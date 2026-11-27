@@ -29,9 +29,31 @@ export interface RepoStatus {
   authorName: string;
   authorEmail: string;
   remoteUrl: string | null;
+  remoteRepoLabel: string | null;
   trackedFileCount: number;
   totalCommitCount: number;
+  aheadCount: number;
+  behindCount: number;
+  hasUpstream: boolean;
+  isWorkingTreeClean: boolean;
   latestBatch: BatchRecord | null;
+}
+
+export interface ParsedPorcelainBranchStatus {
+  headSha: string | null;
+  branch: string | null;
+  isDetachedHead: boolean;
+  hasUpstream: boolean;
+  aheadCount: number;
+  behindCount: number;
+  isWorkingTreeClean: boolean;
+}
+
+export interface PushRepoResult {
+  pushedBranch: string;
+  pushedCommitCount: number;
+  remoteRepoLabel: string | null;
+  status: RepoStatus;
 }
 
 export interface CommitEntryInput {
@@ -182,6 +204,140 @@ export function validatePlannedCommit(
   };
 }
 
+const SAFE_GITHUB_HTTPS_REGEX =
+  /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:\.git)?$/;
+const SAFE_GITHUB_SSH_REGEX =
+  /^git@github\.com:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:\.git)?$/;
+
+export function validateSafeRemoteUrl(rawUrl: string): string {
+  if (typeof rawUrl !== 'string') {
+    throw new Error('Remote URL không hợp lệ.');
+  }
+  if (/[\x00-\x1f\x7f]/.test(rawUrl)) {
+    throw new Error('Remote URL chứa ký tự điều khiển không hợp lệ.');
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw new Error('Remote URL không được để trống (không hợp lệ).');
+  }
+  if (/\s/.test(trimmed)) {
+    throw new Error('Remote URL không được chứa khoảng trắng (không hợp lệ).');
+  }
+  if (trimmed.startsWith('-')) {
+    throw new Error('Remote URL bắt đầu bằng "-" không an toàn.');
+  }
+  if (trimmed.includes('..')) {
+    throw new Error('Remote URL chứa ".." không hợp lệ.');
+  }
+  if (trimmed.startsWith('https://') && trimmed.includes('@')) {
+    throw new Error('Remote URL HTTPS không được nhúng thông tin xác thực (@) vì không an toàn.');
+  }
+
+  const match = SAFE_GITHUB_HTTPS_REGEX.exec(trimmed) ?? SAFE_GITHUB_SSH_REGEX.exec(trimmed);
+  if (!match) {
+    throw new Error(
+      'Remote URL phải là địa chỉ GitHub hợp lệ (https://github.com/owner/repo.git hoặc git@github.com:owner/repo.git).'
+    );
+  }
+
+  const owner = match[1];
+  const rawRepo = match[2];
+  const repoWithoutGit = rawRepo.endsWith('.git') ? rawRepo.slice(0, -4) : rawRepo;
+  if (!owner || owner === '.' || !repoWithoutGit || repoWithoutGit === '.') {
+    throw new Error('Tên owner hoặc repository trong GitHub Remote URL không hợp lệ.');
+  }
+
+  return trimmed;
+}
+
+export function extractGitHubRepoLabel(remoteUrl: string | null): string | null {
+  if (typeof remoteUrl !== 'string') {
+    return null;
+  }
+  try {
+    const safeUrl = validateSafeRemoteUrl(remoteUrl);
+    const match = SAFE_GITHUB_HTTPS_REGEX.exec(safeUrl) ?? SAFE_GITHUB_SSH_REGEX.exec(safeUrl);
+    if (!match) {
+      return null;
+    }
+    const owner = match[1];
+    const rawRepo = match[2];
+    const repo = rawRepo.endsWith('.git') ? rawRepo.slice(0, -4) : rawRepo;
+    return `${owner}/${repo}`;
+  } catch {
+    return null;
+  }
+}
+
+export function parsePorcelainBranchStatus(output: string | null): ParsedPorcelainBranchStatus {
+  let headSha: string | null = null;
+  let branch: string | null = null;
+  let isDetachedHead = false;
+  let hasUpstream = false;
+  let aheadCount = 0;
+  let behindCount = 0;
+  let isWorkingTreeClean = true;
+
+  if (!output) {
+    return {
+      headSha,
+      branch,
+      isDetachedHead,
+      hasUpstream,
+      aheadCount,
+      behindCount,
+      isWorkingTreeClean,
+    };
+  }
+
+  for (const rawLine of output.split(/\r?\n/)) {
+    if (rawLine.trim().length === 0) {
+      continue;
+    }
+    if (!rawLine.startsWith('# ')) {
+      isWorkingTreeClean = false;
+      continue;
+    }
+
+    const header = rawLine.slice(2);
+    if (header.startsWith('branch.oid ')) {
+      const oid = header.slice('branch.oid '.length).trim();
+      headSha = oid && oid !== '(initial)' ? oid : null;
+    } else if (header.startsWith('branch.head ')) {
+      const headName = header.slice('branch.head '.length).trim();
+      if (headName === '(detached)') {
+        branch = null;
+        isDetachedHead = true;
+      } else {
+        branch = headName || null;
+        isDetachedHead = false;
+      }
+    } else if (header.startsWith('branch.upstream ')) {
+      const upstream = header.slice('branch.upstream '.length).trim();
+      if (upstream.length > 0) {
+        hasUpstream = true;
+      }
+    } else if (header.startsWith('branch.ab ')) {
+      const ab = header.slice('branch.ab '.length).trim();
+      const abMatch = /^\+(\d+)\s+-(\d+)$/.exec(ab);
+      if (abMatch) {
+        aheadCount = Number.parseInt(abMatch[1], 10) || 0;
+        behindCount = Number.parseInt(abMatch[2], 10) || 0;
+      }
+    }
+  }
+
+  return {
+    headSha,
+    branch,
+    isDetachedHead,
+    hasUpstream,
+    aheadCount,
+    behindCount,
+    isWorkingTreeClean,
+  };
+}
+
 function parseGitConfigOutput(output: string | null): {
   authorName: string;
   authorEmail: string;
@@ -237,8 +393,13 @@ export async function getRepoStatus(rawRepoPath: string): Promise<RepoStatus> {
       authorName: '',
       authorEmail: '',
       remoteUrl: null,
+      remoteRepoLabel: null,
       trackedFileCount: 0,
       totalCommitCount: 0,
+      aheadCount: 0,
+      behindCount: 0,
+      hasUpstream: false,
+      isWorkingTreeClean: true,
       latestBatch,
     };
   }
@@ -262,8 +423,13 @@ export async function getRepoStatus(rawRepoPath: string): Promise<RepoStatus> {
       authorName: '',
       authorEmail: '',
       remoteUrl: null,
+      remoteRepoLabel: null,
       trackedFileCount: 0,
       totalCommitCount: 0,
+      aheadCount: 0,
+      behindCount: 0,
+      hasUpstream: false,
+      isWorkingTreeClean: true,
       latestBatch,
     };
   }
@@ -280,21 +446,25 @@ export async function getRepoStatus(rawRepoPath: string): Promise<RepoStatus> {
       authorName: '',
       authorEmail: '',
       remoteUrl: null,
+      remoteRepoLabel: null,
       trackedFileCount: 0,
       totalCommitCount: 0,
+      aheadCount: 0,
+      behindCount: 0,
+      hasUpstream: false,
+      isWorkingTreeClean: true,
       latestBatch,
     };
   }
 
-  const [headSha, branchSym, configOut, trackedOut, countStr] = await Promise.all([
-    tryRunGit(['rev-parse', '--verify', 'HEAD'], repoPath),
-    tryRunGit(['symbolic-ref', '--short', 'HEAD'], repoPath),
+  const [porcelainOut, configOut, trackedOut, countStr] = await Promise.all([
+    tryRunGit(['status', '--porcelain=v2', '--branch'], repoPath),
     tryRunGit(['config', '--get-regexp', '^(user\\.(name|email)|remote\\.origin\\.url)$'], repoPath),
     tryRunGit(['ls-files'], repoPath),
     tryRunGit(['rev-list', '--count', 'HEAD'], repoPath),
   ]);
 
-  const isDetachedHead = branchSym === null && headSha !== null;
+  const parsedStatus = parsePorcelainBranchStatus(porcelainOut);
   const { authorName, authorEmail, remoteUrl } = parseGitConfigOutput(configOut);
 
   const trackedFileCount = trackedOut
@@ -302,20 +472,32 @@ export async function getRepoStatus(rawRepoPath: string): Promise<RepoStatus> {
     : 0;
 
   const totalCommitCount =
-    headSha !== null && countStr ? Number.parseInt(countStr, 10) || 0 : 0;
+    parsedStatus.headSha !== null && countStr ? Number.parseInt(countStr, 10) || 0 : 0;
+
+  const aheadCount =
+    !parsedStatus.hasUpstream && totalCommitCount > 0
+      ? totalCommitCount
+      : parsedStatus.aheadCount;
+
+  const remoteRepoLabel = extractGitHubRepoLabel(remoteUrl);
 
   return {
     repoPath,
     exists: true,
     isGitRepo: true,
-    branch: branchSym,
-    isDetachedHead,
-    headSha,
+    branch: parsedStatus.branch,
+    isDetachedHead: parsedStatus.isDetachedHead,
+    headSha: parsedStatus.headSha,
     authorName,
     authorEmail,
     remoteUrl,
+    remoteRepoLabel,
     trackedFileCount,
     totalCommitCount,
+    aheadCount,
+    behindCount: parsedStatus.behindCount,
+    hasUpstream: parsedStatus.hasUpstream,
+    isWorkingTreeClean: parsedStatus.isWorkingTreeClean,
     latestBatch,
   };
 }
@@ -353,6 +535,104 @@ export async function updateLocalAuthor(
   await runGit(['config', '--local', 'user.name', safeName], repoPath);
   await runGit(['config', '--local', 'user.email', safeEmail], repoPath);
   return getRepoStatus(repoPath);
+}
+
+export async function setRemoteOrigin(
+  rawRepoPath: string,
+  rawRemoteUrl: string
+): Promise<RepoStatus> {
+  const repoPath = validateSafeRepoPath(rawRepoPath);
+  const safeUrl = validateSafeRemoteUrl(rawRemoteUrl);
+
+  return repoMutex.runExclusive(async () => {
+    const status = await getRepoStatus(repoPath);
+    if (!status.isGitRepo) {
+      throw new Error('Thư mục được chọn chưa phải là một Git repository.');
+    }
+
+    const subcommand = status.remoteUrl !== null ? 'set-url' : 'add';
+    await runGit(['remote', subcommand, 'origin', safeUrl], repoPath);
+    return getRepoStatus(repoPath);
+  });
+}
+
+export async function pushDedicatedRepo(
+  rawRepoPath: string,
+  options?: { allowLocalRemoteForTest?: boolean }
+): Promise<PushRepoResult> {
+  const repoPath = validateSafeRepoPath(rawRepoPath);
+
+  return repoMutex.runExclusive(async () => {
+    const status = await getRepoStatus(repoPath);
+    if (!status.isGitRepo) {
+      throw new Error('Repository đích chưa được khởi tạo Git.');
+    }
+    if (status.isDetachedHead || !status.branch) {
+      throw new Error(
+        'Repository đang ở trạng thái detached HEAD. Vui lòng checkout một nhánh trước khi push.'
+      );
+    }
+    if (!isValidBranchName(status.branch)) {
+      throw new Error('Tên nhánh Git hiện tại không hợp lệ hoặc chứa ký tự không an toàn.');
+    }
+
+    if (status.trackedFileCount !== 0 || !status.isWorkingTreeClean) {
+      throw new Error(
+        'Tool chỉ cho phép push repository trống chuyên dụng (không có file tracked, staged hay untracked). Phát hiện có file trong working tree nên đã từ chối push.'
+      );
+    }
+
+    if (!status.remoteUrl) {
+      throw new Error(
+        'Repository chưa được cấu hình remote origin. Vui lòng gắn GitHub remote URL trước khi push.'
+      );
+    }
+
+    if (options?.allowLocalRemoteForTest !== true) {
+      validateSafeRemoteUrl(status.remoteUrl);
+    }
+
+    if (status.totalCommitCount <= 0) {
+      throw new Error('Repository chưa có commit nào để push lên remote.');
+    }
+
+    const pushedCommitCount =
+      status.aheadCount > 0 ? status.aheadCount : !status.hasUpstream ? status.totalCommitCount : 0;
+
+    try {
+      await execFileAsync(
+        'git',
+        ['push', '-u', 'origin', `refs/heads/${status.branch}:refs/heads/${status.branch}`],
+        {
+          cwd: repoPath,
+          shell: false,
+          windowsHide: true,
+          encoding: 'utf8',
+          timeout: FAST_IMPORT_TIMEOUT_MS,
+        }
+      );
+    } catch (err) {
+      const stderrText =
+        err && typeof err === 'object' && 'stderr' in err && typeof err.stderr === 'string'
+          ? err.stderr
+          : '';
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const combined = redactSecrets(`${rawMsg}\n${stderrText}`.trim());
+      if (/non-fast-forward|fetch first|\[rejected\]/i.test(combined)) {
+        throw new Error(
+          'Push bị từ chối vì remote đã có commit khác (non-fast-forward). Tool không sử dụng --force để bảo vệ lịch sử remote.'
+        );
+      }
+      throw new Error(combined || 'Không thể push commit lên remote.');
+    }
+
+    return {
+      pushedBranch: status.branch,
+      pushedCommitCount,
+      remoteRepoLabel: status.remoteRepoLabel,
+      status: await getRepoStatus(repoPath),
+    };
+  });
 }
 
 export function buildCommitPlan(params: {

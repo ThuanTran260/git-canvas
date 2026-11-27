@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ToastItem } from '../types/contribution';
+import { CheckIcon, CloseIcon, ErrorIcon, InfoIcon, WarningIcon } from './Icons';
 
 const AUTO_DISMISS_MS = 4200;
 const MAX_VISIBLE_TOASTS = 4;
@@ -13,6 +14,19 @@ interface ToastTimerEntry {
 export interface ToastContainerProps {
   toasts: ToastItem[];
   onDismiss: (id: string) => void;
+}
+
+function renderToneIcon(tone: ToastItem['tone']) {
+  switch (tone) {
+    case 'success':
+      return <CheckIcon size={15} />;
+    case 'warning':
+      return <WarningIcon size={15} />;
+    case 'error':
+      return <ErrorIcon size={15} />;
+    default:
+      return <InfoIcon size={15} />;
+  }
 }
 
 /**
@@ -137,6 +151,9 @@ export function ToastContainer(props: ToastContainerProps) {
     >
       {visibleToasts.map((toast) => (
         <div key={toast.id} className={`toast toast-${toast.tone}`} data-tone={toast.tone}>
+          <span className="toast-icon" aria-hidden="true">
+            {renderToneIcon(toast.tone)}
+          </span>
           <div className="toast-body">
             <div className="toast-title">{toast.title}</div>
             {toast.description && <div className="toast-description">{toast.description}</div>}
@@ -147,7 +164,7 @@ export function ToastContainer(props: ToastContainerProps) {
             aria-label="Đóng thông báo"
             onClick={() => onDismiss(toast.id)}
           >
-            ×
+            <CloseIcon size={13} />
           </button>
         </div>
       ))}

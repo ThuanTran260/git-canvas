@@ -7,6 +7,15 @@ import {
   ToolConfig,
 } from '../types/contribution';
 import { closeTopLayer } from '../utils/topLayer';
+import {
+  CheckIcon,
+  CloseIcon,
+  CopyIcon,
+  ErrorIcon,
+  FolderIcon,
+  SyncIcon,
+  WarningIcon,
+} from './Icons';
 
 export function evaluateEmailMatch(
   authorEmail: string,
@@ -129,6 +138,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [pickingFolder, setPickingFolder] = useState(false);
 
   useEffect(() => {
     setRepoPath(config.repoPath);
@@ -225,12 +235,38 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
       : emailEval.status === 'mismatch'
         ? 'alert-error'
         : 'alert-warning';
-  const emailStatusGlyph =
-    emailEval.status === 'matched' || emailEval.status === 'noreply-matched'
-      ? '✓'
-      : emailEval.status === 'mismatch'
-        ? '✕'
-        : '!';
+  const emailStatusIcon =
+    emailEval.status === 'matched' || emailEval.status === 'noreply-matched' ? (
+      <CheckIcon size={14} />
+    ) : emailEval.status === 'mismatch' ? (
+      <ErrorIcon size={14} />
+    ) : (
+      <WarningIcon size={14} />
+    );
+
+  const isElectronDesktop =
+    typeof window !== 'undefined' && Boolean(window.desktopApi?.isElectron);
+
+  const handlePickFolder = async () => {
+    if (pickingFolder || typeof window === 'undefined' || !window.desktopApi?.pickRepoFolder) return;
+    setPickingFolder(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const res = await window.desktopApi.pickRepoFolder();
+      if (res.error) {
+        setError(res.error);
+        return;
+      }
+      if (res.path) {
+        setRepoPath(res.path);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Không thể mở hộp thoại chọn thư mục.');
+    } finally {
+      setPickingFolder(false);
+    }
+  };
 
   const canApplyNoreply = Boolean(
     account?.noreplyEmail &&
@@ -281,19 +317,22 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
           aria-label="Đóng cài đặt"
           autoFocus
         >
-          Đóng
+          <CloseIcon size={13} />
+          <span>Đóng</span>
         </button>
       </div>
 
       <div className="dialog-body drawer-body scroller">
         {feedback && (
-          <div className="alert alert-success" role="status" style={{ marginTop: 0 }}>
-            {feedback}
+          <div className="alert alert-success alert-icon-row" role="status" style={{ marginTop: 0 }}>
+            <CheckIcon size={14} />
+            <span>{feedback}</span>
           </div>
         )}
         {error && (
-          <div className="alert alert-error" role="alert" style={{ marginTop: 0 }}>
-            {error}
+          <div className="alert alert-error alert-icon-row" role="alert" style={{ marginTop: 0 }}>
+            <ErrorIcon size={14} />
+            <span>{error}</span>
           </div>
         )}
 
@@ -305,13 +344,26 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
 
           <div className="field">
             <label htmlFor={repoPathId}>Đường dẫn thư mục Repo cục bộ</label>
-            <input
-              id={repoPathId}
-              type="text"
-              className="mono"
-              value={repoPath}
-              onChange={(e) => setRepoPath(e.target.value)}
-            />
+            <div className="repo-path-input-row">
+              <input
+                id={repoPathId}
+                type="text"
+                className="mono"
+                value={repoPath}
+                onChange={(e) => setRepoPath(e.target.value)}
+              />
+              {isElectronDesktop && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-pick-folder"
+                  disabled={busy || pickingFolder}
+                  onClick={() => void handlePickFolder()}
+                >
+                  <FolderIcon size={14} />
+                  <span>Chọn thư mục…</span>
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="form-row">
@@ -374,9 +426,12 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
           )}
 
           {status?.isGitRepo && status.trackedFileCount > 0 && (
-            <div className="alert alert-warning">
-              Cảnh báo: Repository đang có {status.trackedFileCount} file được theo dõi. Nên dùng 1
-              repo trống chuyên dụng để tránh làm rối lịch sử commit dự án thật.
+            <div className="alert alert-warning alert-icon-row">
+              <WarningIcon size={14} />
+              <span>
+                Cảnh báo: Repository đang có {status.trackedFileCount} file được theo dõi. Nên dùng
+                1 repo trống chuyên dụng để tránh làm rối lịch sử commit dự án thật.
+              </span>
             </div>
           )}
         </section>
@@ -389,7 +444,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
           <div className={`alert ${emailBannerTone}`} style={{ marginTop: 0 }}>
             <div className="email-match-row">
               <span className="email-match-glyph" aria-hidden="true">
-                {emailStatusGlyph}
+                {emailStatusIcon}
               </span>
               <span>{emailEval.hint}</span>
             </div>
@@ -422,7 +477,8 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                     )
                   }
                 >
-                  {copiedKey === 'scope-cmd' ? 'Đã copy' : 'Copy'}
+                  {copiedKey === 'scope-cmd' ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+                  <span>{copiedKey === 'scope-cmd' ? 'Đã copy' : 'Copy'}</span>
                 </button>
               </div>
             </div>
@@ -488,13 +544,15 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                   disabled={reposLoading}
                   onClick={onRefreshRepos}
                 >
-                  {reposLoading ? 'Đang tải...' : 'Tải lại'}
+                  <SyncIcon size={13} className={reposLoading ? 'ui-icon-spin' : undefined} />
+                  <span>{reposLoading ? 'Đang tải...' : 'Tải lại'}</span>
                 </button>
               </div>
 
               {reposError && (
-                <div className="alert alert-error" style={{ marginTop: 0 }}>
-                  {reposError}
+                <div className="alert alert-error alert-icon-row" style={{ marginTop: 0 }}>
+                  <ErrorIcon size={14} />
+                  <span>{reposError}</span>
                 </div>
               )}
 
@@ -521,7 +579,12 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                           className="btn btn-sm"
                           onClick={() => void copyCommand(repo.fullName, cmd)}
                         >
-                          {copiedKey === repo.fullName ? 'Đã copy' : 'Copy remote cmd'}
+                          {copiedKey === repo.fullName ? (
+                            <CheckIcon size={13} />
+                          ) : (
+                            <CopyIcon size={13} />
+                          )}
+                          <span>{copiedKey === repo.fullName ? 'Đã copy' : 'Copy remote cmd'}</span>
                         </button>
                       </li>
                     );

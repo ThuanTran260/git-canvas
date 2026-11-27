@@ -2,6 +2,8 @@ import { Router } from 'express';
 import {
   getRepoStatus,
   initDedicatedRepo,
+  pushDedicatedRepo,
+  setRemoteOrigin,
   updateLocalAuthor,
 } from '../services/gitService.js';
 import { redactSecrets, validateSafeRepoPath } from '../services/pathGuard.js';
@@ -91,5 +93,32 @@ repoRouter.post('/author', async (req, res) => {
     res.json({ status });
   } catch (err) {
     res.status(400).json({ error: toSafeError(err, 'Không thể cập nhật Git author.') });
+  }
+});
+
+repoRouter.post('/remote', async (req, res) => {
+  try {
+    const body = (req.body ?? {}) as { repoPath?: unknown; remoteUrl?: unknown };
+    const config = await readConfig();
+    const rawRepoPath = typeof body.repoPath === 'string' ? body.repoPath.trim() : '';
+    const targetPath = validateSafeRepoPath(rawRepoPath || config.repoPath);
+    const remoteUrl = typeof body.remoteUrl === 'string' ? body.remoteUrl : '';
+    const status = await setRemoteOrigin(targetPath, remoteUrl);
+    res.json({ status });
+  } catch (err) {
+    res.status(400).json({ error: toSafeError(err, 'Không thể cập nhật remote origin.') });
+  }
+});
+
+repoRouter.post('/push', async (req, res) => {
+  try {
+    const body = (req.body ?? {}) as { repoPath?: unknown };
+    const config = await readConfig();
+    const rawRepoPath = typeof body.repoPath === 'string' ? body.repoPath.trim() : '';
+    const targetPath = validateSafeRepoPath(rawRepoPath || config.repoPath);
+    const result = await pushDedicatedRepo(targetPath);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: toSafeError(err, 'Không thể push repository lên GitHub.') });
   }
 });

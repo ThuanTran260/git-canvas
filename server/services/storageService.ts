@@ -1,6 +1,12 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { storageMutex, validateSafeRepoPath } from './pathGuard.js';
+import { getAppRootDir, storageMutex, validateSafeRepoPath } from './pathGuard.js';
+
+export interface StoragePathsConfig {
+  configFile: string;
+  historyFile: string;
+  defaultRepoPath: string;
+}
 
 export interface ToolConfig {
   repoPath: string;
@@ -22,9 +28,45 @@ export interface BatchRecord {
   lastDate: string;
 }
 
-const WORKSPACE_ROOT = process.cwd();
-const CONFIG_FILE = path.join(WORKSPACE_ROOT, '.tool-config.json');
-const HISTORY_FILE = path.join(WORKSPACE_ROOT, '.tool-history.json');
+let customStoragePaths: Partial<StoragePathsConfig> | null = null;
+
+/**
+ * Overrides storage file locations and/or default repository path (e.g. for Electron userData).
+ */
+export function configureStoragePaths(overrides: Partial<StoragePathsConfig>): void {
+  customStoragePaths = { ...overrides };
+}
+
+/**
+ * Resets storage path overrides back to environment variables / `process.cwd()` defaults.
+ */
+export function resetStoragePaths(): void {
+  customStoragePaths = null;
+}
+
+/**
+ * Dynamically resolves config file, history file, and default repository paths.
+ */
+export function getStoragePaths(): StoragePathsConfig {
+  const dataDir = process.env.TOOL_DATA_DIR?.trim()
+    ? path.resolve(process.env.TOOL_DATA_DIR.trim())
+    : process.cwd();
+  const defaultRepoEnv = process.env.TOOL_DEFAULT_REPO_DIR?.trim();
+
+  return {
+    configFile: customStoragePaths?.configFile?.trim()
+      ? path.resolve(customStoragePaths.configFile.trim())
+      : path.join(dataDir, '.tool-config.json'),
+    historyFile: customStoragePaths?.historyFile?.trim()
+      ? path.resolve(customStoragePaths.historyFile.trim())
+      : path.join(dataDir, '.tool-history.json'),
+    defaultRepoPath: customStoragePaths?.defaultRepoPath?.trim()
+      ? path.resolve(customStoragePaths.defaultRepoPath.trim())
+      : defaultRepoEnv
+        ? path.resolve(defaultRepoEnv)
+        : path.resolve(process.cwd(), 'contribution-repo'),
+  };
+}
 
 export const DEFAULT_TEMPLATES = [
   'chore: update activity log ({date})',
@@ -34,7 +76,7 @@ export const DEFAULT_TEMPLATES = [
 
 export function getDefaultConfig(): ToolConfig {
   return {
-    repoPath: path.resolve(WORKSPACE_ROOT, 'contribution-repo'),
+    repoPath: getStoragePaths().defaultRepoPath,
     githubUsername: '',
     startHour: 9,
     endHour: 22,
@@ -43,6 +85,7 @@ export function getDefaultConfig(): ToolConfig {
 }
 
 async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
   try {
     await fs.writeFile(tmpPath, JSON.stringify(data, null, 2), 'utf8');
@@ -58,14 +101,15 @@ function sanitizeConfig(
   options: { strictRepoPath?: boolean } = {}
 ): ToolConfig {
   const defaults = getDefaultConfig();
+  const appRootDir = getAppRootDir();
   let repoPath = defaults.repoPath;
 
   if (typeof raw.repoPath === 'string' && raw.repoPath.trim().length > 0) {
     if (options.strictRepoPath) {
-      repoPath = validateSafeRepoPath(raw.repoPath, WORKSPACE_ROOT);
+      repoPath = validateSafeRepoPath(raw.repoPath, appRootDir);
     } else {
       try {
-        repoPath = validateSafeRepoPath(raw.repoPath, WORKSPACE_ROOT);
+        repoPath = validateSafeRepoPath(raw.repoPath, appRootDir);
       } catch {
         repoPath = defaults.repoPath;
       }
@@ -101,7 +145,8 @@ function sanitizeConfig(
 
 export async function readConfig(): Promise<ToolConfig> {
   try {
-    const raw = await fs.readFile(CONFIG_FILE, 'utf8');
+    const { configFile } = getStoragePaths();
+    const raw = await fs.readFile(configFile, 'utf8');
     const parsed = JSON.parse(raw) as Partial<ToolConfig>;
     return sanitizeConfig(parsed, { strictRepoPath: false });
   } catch {
@@ -111,6 +156,7 @@ export async function readConfig(): Promise<ToolConfig> {
 
 export async function writeConfig(partial: Partial<ToolConfig>): Promise<ToolConfig> {
   return storageMutex.runExclusive(async () => {
+    const { configFile } = getStoragePaths();
     const current = await readConfig();
     // Never persist tokens or unexpected fields to disk
     const merged = sanitizeConfig(
@@ -123,7 +169,7 @@ export async function writeConfig(partial: Partial<ToolConfig>): Promise<ToolCon
       },
       { strictRepoPath: true }
     );
-    await writeJsonAtomic(CONFIG_FILE, merged);
+    await writeJsonAtomic(configFile, merged);
     return merged;
   });
 }
@@ -166,7 +212,8 @@ function isSafeBatchRecord(item: unknown): item is BatchRecord {
 
 export async function readHistory(): Promise<BatchRecord[]> {
   try {
-    const raw = await fs.readFile(HISTORY_FILE, 'utf8');
+    const { historyFile } = getStoragePaths();
+    const raw = await fs.readFile(historyFile, 'utf8');
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed.filter(isSafeBatchRecord) : [];
   } catch {
@@ -176,18 +223,20 @@ export async function readHistory(): Promise<BatchRecord[]> {
 
 export async function appendBatch(record: BatchRecord): Promise<BatchRecord[]> {
   return storageMutex.runExclusive(async () => {
+    const { historyFile } = getStoragePaths();
     const history = await readHistory();
     const next = [...history, record];
-    await writeJsonAtomic(HISTORY_FILE, next);
+    await writeJsonAtomic(historyFile, next);
     return next;
   });
 }
 
 export async function popBatchById(batchId: string): Promise<BatchRecord[]> {
   return storageMutex.runExclusive(async () => {
+    const { historyFile } = getStoragePaths();
     const history = await readHistory();
     const next = history.filter((item) => item.id !== batchId);
-    await writeJsonAtomic(HISTORY_FILE, next);
+    await writeJsonAtomic(historyFile, next);
     return next;
   });
 }

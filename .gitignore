@@ -1,5 +1,7 @@
 node_modules/
 dist/
+dist-electron/
+release/
 .tool-config.json
 .tool-history.json
 contribution-repo/

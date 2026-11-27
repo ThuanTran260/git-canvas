@@ -1,4 +1,5 @@
 import {
+  CSSProperties,
   FocusEvent,
   KeyboardEvent,
   memo,
@@ -10,6 +11,19 @@ import {
   useRef,
 } from 'react';
 import { CalendarCell, CalendarGrid, YearOption } from '../types/contribution';
+
+function triggerCellMicroPop(el: HTMLElement): void {
+  if (
+    typeof window !== 'undefined' &&
+    typeof el.animate === 'function' &&
+    !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  ) {
+    el.animate(
+      [{ transform: 'scale(1)' }, { transform: 'scale(1.24)' }, { transform: 'scale(1)' }],
+      { duration: 180, easing: 'cubic-bezier(0.23, 1, 0.32, 1)' }
+    );
+  }
+}
 
 export interface ContributionGraphProps {
   grid: CalendarGrid;
@@ -255,6 +269,7 @@ export function ContributionGraph(props: ContributionGraphProps) {
     lastPaintedDateRef.current = cell.date;
     onPaintStrokeStartRef.current();
     onPaintCellRef.current(cell.date);
+    triggerCellMicroPop(e.currentTarget);
   }, []);
 
   const handleCellKeyDown = useCallback((e: KeyboardEvent<HTMLButtonElement>) => {
@@ -272,6 +287,7 @@ export function ContributionGraph(props: ContributionGraphProps) {
     handledByKeyDownRef.current = true;
     onPaintStrokeStartRef.current();
     onPaintCellRef.current(cell.date);
+    triggerCellMicroPop(e.currentTarget);
     queueMicrotask(() => {
       handledByKeyDownRef.current = false;
     });
@@ -295,6 +311,7 @@ export function ContributionGraph(props: ContributionGraphProps) {
 
     onPaintStrokeStartRef.current();
     onPaintCellRef.current(cell.date);
+    triggerCellMicroPop(e.currentTarget);
   }, []);
 
   const handleGridPointerOver = useCallback(
@@ -314,6 +331,7 @@ export function ContributionGraph(props: ContributionGraphProps) {
       if (isPaintingRef.current && !cell.locked && lastPaintedDateRef.current !== cell.date) {
         lastPaintedDateRef.current = cell.date;
         onPaintCellRef.current(cell.date);
+        triggerCellMicroPop(btn);
       }
     },
     [hideTooltip, showTooltipForCell]
@@ -344,6 +362,7 @@ export function ContributionGraph(props: ContributionGraphProps) {
 
   const displayExistingTotal =
     syncedTotalContributions !== null ? syncedTotalContributions : grid.totalExisting;
+  const afterPushTotal = displayExistingTotal + grid.totalPlanned;
   const yearHeading =
     year === 'last-year'
       ? `${displayExistingTotal.toLocaleString()} contributions in the last year`
@@ -352,31 +371,47 @@ export function ContributionGraph(props: ContributionGraphProps) {
   return (
     <section className="graph-section" aria-label="Biểu đồ Contribution">
       <div className="graph-header-row">
-        <h2 className="graph-heading">
-          {yearHeading}
-          {grid.totalPlanned > 0 && (
-            <span className="planned-badge">+{grid.totalPlanned.toLocaleString()} planned</span>
-          )}
-        </h2>
+        <div className="graph-header-main">
+          <h2 className="graph-heading">{yearHeading}</h2>
+          <div className="summary-pills" aria-label="Tóm tắt số lượng contribution">
+            <span className="summary-pill">
+              Đã có: <strong>{displayExistingTotal.toLocaleString()}</strong>
+            </span>
+            {grid.totalPlanned > 0 && (
+              <span className="summary-pill is-planned">
+                +{grid.totalPlanned.toLocaleString()} dự kiến
+              </span>
+            )}
+            <span className="summary-pill is-total">
+              Sau khi push: <strong>{afterPushTotal.toLocaleString()}</strong>
+            </span>
+          </div>
+        </div>
         <span className="muted-text">
           Click hoặc kéo trên lưới để tô (
           {brushCount === 0 ? 'Xóa draft' : `+${brushCount} commit/ô`})
         </span>
       </div>
 
-      <div className="graph-card">
+      <div
+        className="graph-card"
+        style={{ '--week-cols': grid.weeks.length } as CSSProperties}
+      >
         <div className="graph-scroll-wrap scroller" onScroll={hideTooltip}>
           <div className="graph-grid-outer">
             <div className="graph-months" aria-hidden="true">
-              {grid.monthLabels.map((m) => (
-                <span
-                  key={`${m.label}-${m.weekIndex}`}
-                  className="graph-month-label"
-                  style={{ left: `${m.weekIndex * 14}px` }}
-                >
-                  {m.label}
-                </span>
-              ))}
+              {grid.monthLabels.map((m) => {
+                const colSpan = Math.max(1, Math.min(4, grid.weeks.length - m.weekIndex));
+                return (
+                  <span
+                    key={`${m.label}-${m.weekIndex}`}
+                    className="graph-month-label"
+                    style={{ gridColumn: `${m.weekIndex + 1} / span ${colSpan}` }}
+                  >
+                    {m.label}
+                  </span>
+                );
+              })}
             </div>
 
             <div className="graph-weekdays" aria-hidden="true">

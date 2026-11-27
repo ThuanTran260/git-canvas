@@ -84,9 +84,31 @@ export interface RepoStatus {
   authorName: string;
   authorEmail: string;
   remoteUrl: string | null;
+  remoteRepoLabel: string | null;
+  aheadCount: number;
+  behindCount: number;
+  hasUpstream: boolean;
+  isWorkingTreeClean: boolean;
   trackedFileCount: number;
   totalCommitCount: number;
   latestBatch: BatchRecord | null;
+}
+
+export interface PushRepoResponse {
+  pushedBranch: string;
+  pushedCommitCount: number;
+  remoteRepoLabel: string | null;
+  status: RepoStatus;
+}
+
+export type WorkflowStepId = 1 | 2 | 3 | 4 | 5;
+
+export interface WorkflowStep {
+  id: WorkflowStepId;
+  title: string;
+  subtitle: string;
+  state: 'done' | 'current' | 'upcoming';
+  badge?: string;
 }
 
 export interface PlannedCommit {
@@ -142,4 +164,15 @@ export interface ToastItem {
   tone: 'success' | 'error' | 'info' | 'warning';
   title: string;
   description?: string;
+}
+
+export interface DesktopApi {
+  isElectron: boolean;
+  pickRepoFolder: () => Promise<{ path: string | null; error?: string }>;
+}
+
+declare global {
+  interface Window {
+    desktopApi?: DesktopApi;
+  }
 }

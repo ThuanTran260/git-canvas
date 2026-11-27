@@ -4,8 +4,11 @@ import { AutoFillModal } from './components/AutoFillModal';
 import { CommitPreviewPanel } from './components/CommitPreviewPanel';
 import { ContributionGraph } from './components/ContributionGraph';
 import { PaintToolbar } from './components/PaintToolbar';
+import { RepoStatusPanel } from './components/RepoStatusPanel';
 import { evaluateEmailMatch, SettingsDrawer } from './components/SettingsDrawer';
+import { StepGuidePanel } from './components/StepGuidePanel';
 import { ToastContainer } from './components/ToastContainer';
+import { WorkflowStepper } from './components/WorkflowStepper';
 import {
   AuthMode,
   AutoFillConfig,
@@ -14,9 +17,12 @@ import {
   GitHubAccountStatus,
   GitHubRepoSummary,
   PreviewResponse,
+  PushRepoResponse,
   RepoStatus,
   ToastItem,
   ToolConfig,
+  WorkflowStep,
+  WorkflowStepId,
   YearOption,
 } from './types/contribution';
 import { apiJson } from './utils/api';
@@ -73,10 +79,16 @@ export default function App() {
 
   const [autoFillOpen, setAutoFillOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(true);
   const [preview, setPreview] = useState<PreviewResponse | null>(null);
   const [lastCreatedBatch, setLastCreatedBatch] = useState<BatchRecord | null>(null);
   const [busy, setBusy] = useState(false);
+  const [pushing, setPushing] = useState(false);
+  const [pushJustSucceeded, setPushJustSucceeded] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  const commitPanelRef = useRef<HTMLElement | null>(null);
+  const repoPanelRef = useRef<HTMLElement | null>(null);
 
   const pushToast = useCallback((toast: Omit<ToastItem, 'id'>) => {
     const id = createToastId();
@@ -217,13 +229,25 @@ export default function App() {
     }
   }, []);
 
-  // Lazy-fetch user repositories when SettingsDrawer opens and gh CLI is authenticated
+  // Lazy-fetch user repositories when SettingsDrawer opens or a valid repo may pick/change Origin
   useEffect(() => {
-    if (settingsOpen && account?.authenticated && !reposLoadedRef.current && !reposLoading) {
+    const needsOriginRepos = Boolean(repoStatus?.isGitRepo);
+    if (
+      (settingsOpen || needsOriginRepos) &&
+      account?.authenticated &&
+      !reposLoadedRef.current &&
+      !reposLoading
+    ) {
       reposLoadedRef.current = true;
       void loadRepos(false);
     }
-  }, [settingsOpen, account?.authenticated, reposLoading, loadRepos]);
+  }, [
+    settingsOpen,
+    repoStatus?.isGitRepo,
+    account?.authenticated,
+    reposLoading,
+    loadRepos,
+  ]);
 
   const handleRefreshAccount = useCallback(async () => {
     setAccountLoading(true);
@@ -395,6 +419,9 @@ export default function App() {
       });
       setConfig(res.config);
       setRepoStatus(res.status);
+      if (nextPartial.repoPath !== undefined) {
+        setPushJustSucceeded(false);
+      }
     } finally {
       setBusy(false);
     }
@@ -409,6 +436,7 @@ export default function App() {
       });
       setConfig(res.config);
       setRepoStatus(res.status);
+      setPushJustSucceeded(false);
     } finally {
       setBusy(false);
     }
@@ -466,6 +494,7 @@ export default function App() {
         );
         setRepoStatus(res.status);
         setLastCreatedBatch(res.batch);
+        setPushJustSucceeded(false);
         setDraftCounts({});
         setDraftHistory([]);
         setPreview(null);
@@ -488,10 +517,71 @@ export default function App() {
       );
       setRepoStatus(res.status);
       setLastCreatedBatch(null);
+      setPushJustSucceeded(false);
     } finally {
       setBusy(false);
     }
   }, [config.repoPath]);
+
+  const handleSetRemoteOrigin = useCallback(
+    async (remoteUrl: string) => {
+      setBusy(true);
+      try {
+        const res = await apiJson<{ status: RepoStatus }>('/api/repo/remote', {
+          method: 'POST',
+          body: JSON.stringify({
+            repoPath: config.repoPath,
+            remoteUrl,
+          }),
+        });
+        setRepoStatus(res.status);
+        setPushJustSucceeded(false);
+        pushToast({
+          tone: 'success',
+          title: 'Đã lưu Remote Origin',
+          description: res.status.remoteRepoLabel || remoteUrl,
+        });
+      } catch (err) {
+        pushToast({
+          tone: 'error',
+          title: 'Không thể lưu Remote Origin',
+          description: err instanceof Error ? err.message : 'Thao tác thất bại.',
+        });
+        throw err;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [config.repoPath, pushToast]
+  );
+
+  const handlePushRepo = useCallback(async () => {
+    setPushing(true);
+    setPushJustSucceeded(false);
+    try {
+      const res = await apiJson<PushRepoResponse>('/api/repo/push', {
+        method: 'POST',
+        body: JSON.stringify({ repoPath: config.repoPath }),
+      });
+      setRepoStatus(res.status);
+      setPushJustSucceeded(true);
+      pushToast({
+        tone: 'success',
+        title: `Đã push ${res.pushedCommitCount} commits lên GitHub`,
+        description: `Nhánh ${res.pushedBranch}${
+          res.remoteRepoLabel ? ` (${res.remoteRepoLabel})` : ''
+        } · Chờ 1–5 phút để biểu đồ GitHub cập nhật.`,
+      });
+    } catch (err) {
+      pushToast({
+        tone: 'error',
+        title: 'Push lên GitHub thất bại',
+        description: err instanceof Error ? err.message : 'Thao tác thất bại.',
+      });
+    } finally {
+      setPushing(false);
+    }
+  }, [config.repoPath, pushToast]);
 
   const emailMatch = useMemo(
     () => evaluateEmailMatch(repoStatus?.authorEmail ?? '', account),
@@ -499,6 +589,199 @@ export default function App() {
   );
 
   const emailWarning = emailMatch.status === 'mismatch' ? emailMatch.hint : null;
+
+  const repoReady = Boolean(
+    repoStatus?.isGitRepo &&
+      !repoStatus?.isDetachedHead &&
+      repoStatus?.authorName &&
+      repoStatus?.authorEmail
+  );
+  const isRepoHealthy =
+    repoReady && (emailMatch.status === 'matched' || emailMatch.status === 'noreply-matched');
+
+  const { workflowSteps, activeStepId } = useMemo(() => {
+    const aheadCount = repoStatus?.aheadCount ?? 0;
+    const hasUpstream = Boolean(repoStatus?.hasUpstream);
+    const totalCommitCount = repoStatus?.totalCommitCount ?? 0;
+
+    const step1Done = Boolean(syncResult);
+    const step2Done = Boolean(repoReady && (isRepoHealthy || !account?.authenticated));
+    const hasCreatedCommits = aheadCount > 0 || (hasUpstream && totalCommitCount > 0);
+    const step3Done = plannedCommitTotal > 0 || hasCreatedCommits;
+    const step4Done = plannedCommitTotal === 0 && hasCreatedCommits;
+    const step5Done =
+      plannedCommitTotal === 0 && hasUpstream && aheadCount === 0 && totalCommitCount > 0;
+
+    const doneFlags: Record<WorkflowStepId, boolean> = {
+      1: step1Done,
+      2: step2Done,
+      3: step3Done,
+      4: step4Done,
+      5: step5Done,
+    };
+
+    const firstIncomplete = ([1, 2, 3, 4, 5] as WorkflowStepId[]).find((id) => !doneFlags[id]);
+    const currentId: WorkflowStepId = firstIncomplete ?? 5;
+
+    const stateOf = (id: WorkflowStepId): WorkflowStep['state'] => {
+      if (doneFlags[id]) return 'done';
+      return id === currentId ? 'current' : 'upcoming';
+    };
+
+    const steps: WorkflowStep[] = [
+      {
+        id: 1,
+        title: 'Đồng bộ GitHub',
+        subtitle: syncResult
+          ? `@${syncResult.username} (${syncResult.totalContributions.toLocaleString()})`
+          : 'Fetch biểu đồ hiện tại',
+        state: stateOf(1),
+        badge: syncResult ? `@${syncResult.username}` : undefined,
+      },
+      {
+        id: 2,
+        title: 'Repo & Email',
+        subtitle: step2Done
+          ? repoStatus?.remoteRepoLabel || repoStatus?.branch || 'Đã sẵn sàng'
+          : 'Gắn repo rỗng & khớp email',
+        state: stateOf(2),
+        badge: step2Done ? 'OK' : undefined,
+      },
+      {
+        id: 3,
+        title: 'Tô / Auto-fill',
+        subtitle:
+          plannedCommitTotal > 0
+            ? `${plannedCommitTotal} commits nháp`
+            : 'Click/kéo ô hoặc Auto-fill',
+        state: stateOf(3),
+        badge: plannedCommitTotal > 0 ? `+${plannedCommitTotal}` : undefined,
+      },
+      {
+        id: 4,
+        title: 'Tạo Commits',
+        subtitle: preview
+          ? `Preview ${preview.totalCommits} commits`
+          : lastCreatedBatch
+            ? `Đã tạo +${lastCreatedBatch.commitCount} local`
+            : 'Dry-run & tạo commit cục bộ',
+        state: stateOf(4),
+        badge: preview ? `Preview` : undefined,
+      },
+      {
+        id: 5,
+        title: 'Push GitHub',
+        subtitle:
+          aheadCount > 0
+            ? `Còn ${aheadCount} commit chờ push`
+            : step5Done
+              ? 'Đã đồng bộ lên GitHub'
+              : 'Gắn Origin & Giữ để Push',
+        state: stateOf(5),
+        badge: aheadCount > 0 ? `↑${aheadCount}` : step5Done ? '✓' : undefined,
+      },
+    ];
+
+    return { workflowSteps: steps, activeStepId: currentId };
+  }, [
+    account?.authenticated,
+    isRepoHealthy,
+    lastCreatedBatch,
+    plannedCommitTotal,
+    preview,
+    repoReady,
+    repoStatus?.aheadCount,
+    repoStatus?.branch,
+    repoStatus?.hasUpstream,
+    repoStatus?.remoteRepoLabel,
+    repoStatus?.totalCommitCount,
+    syncResult,
+  ]);
+
+  const handleStepAction = useCallback(
+    (stepId: WorkflowStepId) => {
+      const scrollBehavior: ScrollBehavior =
+        typeof window !== 'undefined' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches
+          ? 'auto'
+          : 'smooth';
+
+      switch (stepId) {
+        case 1: {
+          if (!effectiveUsername) {
+            pushToast({
+              tone: 'info',
+              title: 'Chưa có GitHub username',
+              description: 'Hãy nhập username hoặc đăng nhập gh CLI ở thanh trên cùng.',
+            });
+            document.querySelector<HTMLInputElement>('.compact-input')?.focus();
+            return;
+          }
+          if (effectiveAuthMode === 'pat' && !token.trim()) {
+            pushToast({
+              tone: 'info',
+              title: 'Chưa nhập PAT',
+              description: 'Hãy nhập Personal Access Token (RAM) hoặc chuyển sang Public / gh.',
+            });
+            document.querySelector<HTMLInputElement>('.compact-input-pat')?.focus();
+            return;
+          }
+          handleSyncGitHub();
+          return;
+        }
+        case 2:
+          setSettingsOpen(true);
+          return;
+        case 3:
+          setAutoFillOpen(true);
+          return;
+        case 4: {
+          commitPanelRef.current?.scrollIntoView({ behavior: scrollBehavior, block: 'nearest' });
+          commitPanelRef.current?.focus({ preventScroll: true });
+          if (plannedCommitTotal > 0 && !preview && !busy && !pushing) {
+            void handleGeneratePreview().catch((err) => {
+              pushToast({
+                tone: 'error',
+                title: 'Không thể tạo Dry-run preview',
+                description: err instanceof Error ? err.message : 'Thao tác thất bại.',
+              });
+            });
+          }
+          return;
+        }
+        case 5: {
+          if (
+            (pushJustSucceeded ||
+              (repoStatus?.hasUpstream &&
+                repoStatus.aheadCount === 0 &&
+                repoStatus.totalCommitCount > 0)) &&
+            effectiveUsername
+          ) {
+            handleSyncGitHub();
+            return;
+          }
+          repoPanelRef.current?.scrollIntoView({ behavior: scrollBehavior, block: 'nearest' });
+          repoPanelRef.current?.focus({ preventScroll: true });
+        }
+      }
+    },
+    [
+      busy,
+      effectiveAuthMode,
+      effectiveUsername,
+      handleGeneratePreview,
+      handleSyncGitHub,
+      plannedCommitTotal,
+      preview,
+      pushing,
+      pushJustSucceeded,
+      pushToast,
+      repoStatus?.aheadCount,
+      repoStatus?.hasUpstream,
+      repoStatus?.totalCommitCount,
+      token,
+    ]
+  );
 
   const today = getLocalToday();
   const defaultAutoFillEnd = grid.rangeEnd > today ? today : grid.rangeEnd;
@@ -525,55 +808,94 @@ export default function App() {
           onOpenSettings={() => setSettingsOpen(true)}
         />
 
-        <div className="graph-workspace">
-          <ContributionGraph
-            grid={grid}
-            year={year}
-            syncedTotalContributions={syncResult?.totalContributions ?? null}
-            brushCount={brushCount}
-            onPaintStrokeStart={handlePaintStrokeStart}
-            onPaintCell={handlePaintCell}
-          />
-
-          <PaintToolbar
-            brushCount={brushCount}
-            onBrushChange={setBrushCount}
-            onlyEmptyCells={onlyEmptyCells}
-            onOnlyEmptyCellsChange={setOnlyEmptyCells}
-            canUndoDraft={draftHistory.length > 0}
-            hasDraft={Object.keys(draftCounts).length > 0}
-            onUndoDraft={() => {
-              const prev = draftHistory[draftHistory.length - 1];
-              if (!prev) return;
-              setDraftHistory((h) => h.slice(0, -1));
-              setDraftCounts(prev);
-              setPreview(null);
-            }}
-            onClearDraft={() => {
-              pushDraftSnapshot({});
-              pushToast({
-                tone: 'info',
-                title: 'Đã xóa toàn bộ bản nháp',
-              });
-            }}
-            onOpenAutoFill={() => setAutoFillOpen(true)}
-          />
-        </div>
-
-        <CommitPreviewPanel
-          plannedDayCount={plannedEntries.length}
-          plannedCommitTotal={plannedCommitTotal}
-          preview={preview}
-          status={repoStatus}
-          lastCreatedBatch={lastCreatedBatch}
-          busy={busy}
-          emailWarning={emailWarning}
-          onOpenSettings={() => setSettingsOpen(true)}
-          onNotify={pushToast}
-          onGeneratePreview={handleGeneratePreview}
-          onExecute={handleExecute}
-          onUndoLastBatch={handleUndoLastBatch}
+        <WorkflowStepper
+          steps={workflowSteps}
+          activeStepId={activeStepId}
+          guideOpen={guideOpen}
+          onStepAction={handleStepAction}
+          onToggleGuide={() => setGuideOpen((prev) => !prev)}
         />
+
+        <div className="studio-grid">
+          <div className="studio-main-col">
+            <ContributionGraph
+              grid={grid}
+              year={year}
+              syncedTotalContributions={syncResult?.totalContributions ?? null}
+              brushCount={brushCount}
+              onPaintStrokeStart={handlePaintStrokeStart}
+              onPaintCell={handlePaintCell}
+            />
+
+            <PaintToolbar
+              brushCount={brushCount}
+              onBrushChange={setBrushCount}
+              onlyEmptyCells={onlyEmptyCells}
+              onOnlyEmptyCellsChange={setOnlyEmptyCells}
+              canUndoDraft={draftHistory.length > 0}
+              hasDraft={Object.keys(draftCounts).length > 0}
+              onUndoDraft={() => {
+                const prev = draftHistory[draftHistory.length - 1];
+                if (!prev) return;
+                setDraftHistory((h) => h.slice(0, -1));
+                setDraftCounts(prev);
+                setPreview(null);
+              }}
+              onClearDraft={() => {
+                pushDraftSnapshot({});
+                pushToast({
+                  tone: 'info',
+                  title: 'Đã xóa toàn bộ bản nháp',
+                });
+              }}
+              onOpenAutoFill={() => setAutoFillOpen(true)}
+            />
+
+            <CommitPreviewPanel
+              panelRef={commitPanelRef}
+              plannedDayCount={plannedEntries.length}
+              plannedCommitTotal={plannedCommitTotal}
+              preview={preview}
+              status={repoStatus}
+              lastCreatedBatch={lastCreatedBatch}
+              busy={busy || pushing}
+              emailWarning={emailWarning}
+              onOpenSettings={() => setSettingsOpen(true)}
+              onNotify={pushToast}
+              onGeneratePreview={handleGeneratePreview}
+              onExecute={handleExecute}
+              onUndoLastBatch={handleUndoLastBatch}
+            />
+          </div>
+
+          <aside className="studio-side-col" aria-label="Bảng điều khiển Repo và Hướng dẫn">
+            <RepoStatusPanel
+              panelRef={repoPanelRef}
+              status={repoStatus}
+              account={account}
+              repos={repos}
+              reposLoading={reposLoading}
+              busy={busy}
+              pushing={pushing}
+              pushJustSucceeded={pushJustSucceeded}
+              syncLoading={syncLoading}
+              onSetRemoteOrigin={handleSetRemoteOrigin}
+              onPushRepo={handlePushRepo}
+              onFetchGraph={() => handleSyncGitHub()}
+              onRefreshRepos={() => void loadRepos(true)}
+              onOpenSettings={() => setSettingsOpen(true)}
+            />
+
+            {guideOpen && (
+              <StepGuidePanel
+                steps={workflowSteps}
+                activeStepId={activeStepId}
+                onStepAction={handleStepAction}
+                onClose={() => setGuideOpen(false)}
+              />
+            )}
+          </aside>
+        </div>
 
         <AutoFillModal
           open={autoFillOpen}
@@ -593,7 +915,7 @@ export default function App() {
           repos={repos}
           reposLoading={reposLoading}
           reposError={reposError}
-          busy={busy}
+          busy={busy || pushing}
           onSaveConfig={handleSaveConfig}
           onInitRepo={handleInitRepo}
           onUpdateAuthor={handleUpdateAuthor}

@@ -1,13 +1,18 @@
 @echo off
 cd /d "%~dp0"
 
-if not exist "dist\index.html" (
-  echo [Launcher] dist\index.html not found. Building frontend...
-  call npm run build
+if exist "%~dp0release\win-unpacked\GitHub Contribution Filler.exe" (
+  start "" "%~dp0release\win-unpacked\GitHub Contribution Filler.exe"
+  exit /b 0
+)
+
+echo [Launcher] Starting GitHub Contribution Graph Filler (Electron Desktop Mode)...
+call npm run electron
+if errorlevel 1 (
+  echo [Launcher] Electron launch failed. Falling back to Web App Mode...
+  call npm run app
   if errorlevel 1 (
-    echo [Launcher] Build failed. Exiting.
+    echo [Launcher] Startup failed. Exiting.
     exit /b 1
   )
 )
-
-npx tsx server/launcher.ts

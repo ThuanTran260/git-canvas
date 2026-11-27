@@ -10,6 +10,15 @@ import { repoRouter } from './routes/repo.js';
 const PORT = 3001;
 const HOST = '127.0.0.1';
 
+const STATIC_ALLOWLIST = new Map<string, string>([
+  ['/favicon.ico', 'image/x-icon'],
+  ['/favicon.svg', 'image/svg+xml'],
+  ['/icon-192.png', 'image/png'],
+  ['/icon-512.png', 'image/png'],
+  ['/manifest.webmanifest', 'application/manifest+json'],
+  ['/robots.txt', 'text/plain; charset=utf-8'],
+]);
+
 export interface CreateAppOptions {
   sessionToken?: string;
   staticDistDir?: string;
@@ -102,6 +111,27 @@ export function createApp(options?: CreateAppOptions): CreateAppResult {
         maxAge: '365d',
       })
     );
+
+    for (const [reqPath, contentType] of STATIC_ALLOWLIST) {
+      app.get(reqPath, async (_req, res) => {
+        let filePath = path.join(distDir, reqPath.slice(1));
+        if (reqPath === '/favicon.ico' && !fs.existsSync(filePath)) {
+          filePath = path.resolve(distDir, '..', 'build', 'icon.ico');
+        }
+        if (!fs.existsSync(filePath)) {
+          res.status(404).end();
+          return;
+        }
+        try {
+          const content = await fs.promises.readFile(filePath);
+          res.setHeader('Content-Type', contentType);
+          res.setHeader('Cache-Control', 'public, max-age=86400');
+          res.send(content);
+        } catch {
+          res.status(404).end();
+        }
+      });
+    }
 
     app.get('/', (_req, res) => {
       res.setHeader('Cache-Control', 'no-cache, private');

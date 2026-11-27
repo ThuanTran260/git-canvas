@@ -7,7 +7,11 @@ import {
   YearOption,
 } from '../types/contribution';
 import { getYearOptions } from '../utils/calendar';
+import { formatHiDpiAvatarUrl } from '../utils/avatar';
 import { closeTopLayer } from '../utils/topLayer';
+import { CheckIcon, ChevronDownIcon, GearIcon, SyncIcon } from './Icons';
+
+export { formatHiDpiAvatarUrl } from '../utils/avatar';
 
 export interface AccountBarProps {
   authMode: AuthMode;
@@ -83,6 +87,8 @@ export function AccountBar(props: AccountBarProps) {
       ? account?.login || ''
       : username.trim();
 
+  const avatarSrc = formatHiDpiAvatarUrl(account?.avatarUrl, 64);
+
   const canFetch =
     !syncLoading &&
     Boolean(effectiveUsername) &&
@@ -141,28 +147,46 @@ export function AccountBar(props: AccountBarProps) {
           <div className="brand-badge">
             <svg
               className="brand-icon"
-              width="16"
-              height="16"
-              viewBox="0 0 16 16"
+              width="20"
+              height="20"
+              viewBox="0 0 20 20"
+              fill="none"
               aria-hidden="true"
+              focusable="false"
             >
-              <rect x="1" y="1" width="6" height="6" rx="1.5" fill="var(--level-2)" />
-              <rect x="9" y="1" width="6" height="6" rx="1.5" fill="var(--level-4)" />
-              <rect x="1" y="9" width="6" height="6" rx="1.5" fill="var(--level-1)" />
-              <rect x="9" y="9" width="6" height="6" rx="1.5" fill="var(--level-3)" />
+              <rect
+                x="0.75"
+                y="0.75"
+                width="18.5"
+                height="18.5"
+                rx="4.5"
+                fill="#0d1117"
+                stroke="#30363d"
+                strokeWidth="1.25"
+              />
+              <rect x="3" y="3" width="4" height="4" rx="1" fill="#161b22" />
+              <rect x="8" y="3" width="4" height="4" rx="1" fill="#216e39" />
+              <rect x="13" y="3" width="4" height="4" rx="1" fill="#30a14e" />
+              <rect x="3" y="8" width="4" height="4" rx="1" fill="#216e39" />
+              <rect x="8" y="8" width="4" height="4" rx="1" fill="#40c463" />
+              <rect x="13" y="8" width="4" height="4" rx="1" fill="#56d364" />
+              <rect x="3" y="13" width="4" height="4" rx="1" fill="#30a14e" />
+              <rect x="8" y="13" width="4" height="4" rx="1" fill="#56d364" />
+              <rect x="13" y="13" width="4" height="4" rx="1" fill="#40c463" />
             </svg>
             <h1 className="app-brand-title">Contribution Filler</h1>
           </div>
 
           {effectiveMode === 'gh' && ghAuthenticated ? (
             <div className="account-identity" title="Đang xác thực qua GitHub CLI Keyring (local)">
-              {account?.avatarUrl ? (
+              {avatarSrc ? (
                 <img
-                  src={account.avatarUrl}
+                  src={avatarSrc}
                   width={24}
                   height={24}
                   alt=""
                   className="avatar-24"
+                  decoding="async"
                 />
               ) : (
                 <span className="avatar-24 avatar-fallback" aria-hidden="true">
@@ -215,9 +239,7 @@ export function AccountBar(props: AccountBarProps) {
             className="btn btn-sm source-trigger-btn"
           >
             <span>Nguồn: {AUTH_MODE_LABELS[effectiveMode]}</span>
-            <span className="caret-glyph" aria-hidden="true">
-              ▾
-            </span>
+            <ChevronDownIcon size={12} className="caret-glyph" />
           </button>
 
           <div ref={popoverRef} id={popoverId} popover="auto" className="anchored-popover">
@@ -231,7 +253,11 @@ export function AccountBar(props: AccountBarProps) {
             >
               <span className="popover-option-main">
                 <span>gh Keyring</span>
-                {effectiveMode === 'gh' && <span className="popover-check">Đang dùng</span>}
+                {effectiveMode === 'gh' && (
+                  <span className="popover-check">
+                    <CheckIcon size={12} /> Đang dùng
+                  </span>
+                )}
               </span>
               <span className="popover-option-sub">
                 {ghAuthenticated
@@ -249,7 +275,11 @@ export function AccountBar(props: AccountBarProps) {
             >
               <span className="popover-option-main">
                 <span>Public Calendar</span>
-                {effectiveMode === 'public' && <span className="popover-check">Đang dùng</span>}
+                {effectiveMode === 'public' && (
+                  <span className="popover-check">
+                    <CheckIcon size={12} /> Đang dùng
+                  </span>
+                )}
               </span>
               <span className="popover-option-sub">Đọc trang public không cần token</span>
             </button>
@@ -261,7 +291,11 @@ export function AccountBar(props: AccountBarProps) {
             >
               <span className="popover-option-main">
                 <span>PAT (Session RAM)</span>
-                {effectiveMode === 'pat' && <span className="popover-check">Đang dùng</span>}
+                {effectiveMode === 'pat' && (
+                  <span className="popover-check">
+                    <CheckIcon size={12} /> Đang dùng
+                  </span>
+                )}
               </span>
               <span className="popover-option-sub">Chỉ giữ token trong RAM phiên hiện tại</span>
             </button>
@@ -274,6 +308,7 @@ export function AccountBar(props: AccountBarProps) {
               disabled={accountLoading}
               onClick={onRefreshAccount}
             >
+              <SyncIcon size={14} className={accountLoading ? 'ui-icon-spin' : undefined} />
               <span>{accountLoading ? 'Đang kiểm tra gh...' : 'Làm mới trạng thái gh'}</span>
             </button>
           </div>
@@ -295,7 +330,8 @@ export function AccountBar(props: AccountBarProps) {
           </select>
 
           <button type="submit" className="btn btn-sm btn-primary" disabled={!canFetch}>
-            {syncLoading ? 'Đang tải...' : 'Fetch GitHub'}
+            <SyncIcon size={14} className={syncLoading ? 'ui-icon-spin' : undefined} />
+            <span>{syncLoading ? 'Đang tải...' : 'Fetch GitHub'}</span>
           </button>
 
           <button
@@ -314,6 +350,7 @@ export function AccountBar(props: AccountBarProps) {
               className={`status-dot ${isRepoHealthy ? 'is-ok' : 'is-warn'}`}
               aria-hidden="true"
             />
+            <GearIcon size={14} />
             <span>Cài đặt Repo</span>
             <span className="visually-hidden">
               ({isRepoHealthy ? 'Sẵn sàng' : 'Cần kiểm tra cấu hình'})

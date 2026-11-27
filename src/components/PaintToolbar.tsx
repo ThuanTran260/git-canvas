@@ -1,5 +1,6 @@
 import { useId } from 'react';
 import { HoldConfirmButton } from './HoldConfirmButton';
+import { SparklesIcon, UndoIcon } from './Icons';
 
 export interface PaintToolbarProps {
   brushCount: number;
@@ -91,10 +92,12 @@ export function PaintToolbar(props: PaintToolbarProps) {
 
       <div className="paint-toolbar-actions">
         <button type="button" className="btn btn-sm btn-primary" onClick={onOpenAutoFill}>
-          Auto-fill ô trống...
+          <SparklesIcon size={14} />
+          <span>Auto-fill ô trống...</span>
         </button>
         <button type="button" className="btn btn-sm" disabled={!canUndoDraft} onClick={onUndoDraft}>
-          Hoàn tác nét vẽ
+          <UndoIcon size={14} />
+          <span>Hoàn tác nét vẽ</span>
         </button>
         <HoldConfirmButton
           label="Giữ để xóa draft"

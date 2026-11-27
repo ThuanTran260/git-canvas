@@ -96,6 +96,39 @@ function resolveWithRealAncestor(targetPath: string): string {
   }
 }
 
+let configuredAppRoot: string = process.env.TOOL_APP_ROOT
+  ? path.resolve(process.env.TOOL_APP_ROOT)
+  : process.cwd();
+let extraBlockedAppRoots: string[] = [];
+
+/**
+ * Configures the application root directory (and any extra protected app directories such as
+ * the Electron binary directory or resources directory) used by `validateSafeRepoPath`.
+ */
+export function configureAppRoot(appRootDir: string, extraRoots: string[] = []): void {
+  configuredAppRoot = path.resolve(appRootDir);
+  extraBlockedAppRoots = extraRoots
+    .filter((r) => typeof r === 'string' && r.trim().length > 0)
+    .map((r) => path.resolve(r));
+}
+
+/**
+ * Resets the configured application root and extra protected directories back to defaults.
+ */
+export function resetAppRoot(): void {
+  configuredAppRoot = process.env.TOOL_APP_ROOT
+    ? path.resolve(process.env.TOOL_APP_ROOT)
+    : process.cwd();
+  extraBlockedAppRoots = [];
+}
+
+/**
+ * Returns the currently configured application root directory.
+ */
+export function getAppRootDir(): string {
+  return configuredAppRoot;
+}
+
 /**
  * Validates that a user-supplied repository path is safe for local git operations.
  * Rejects control characters, UNC/device paths, Windows reserved names, system directories,
@@ -103,7 +136,7 @@ function resolveWithRealAncestor(targetPath: string): string {
  */
 export function validateSafeRepoPath(
   rawPath: string,
-  workspaceRoot: string = process.cwd()
+  workspaceRoot: string = getAppRootDir()
 ): string {
   if (typeof rawPath !== 'string') {
     throw new Error('Đường dẫn repository không hợp lệ.');
@@ -177,6 +210,13 @@ export function validateSafeRepoPath(
   for (const toolSubdir of BLOCKED_WORKSPACE_SUBDIRS) {
     if (isSameOrDescendant(resolved, path.join(realWorkspace, toolSubdir))) {
       throw new Error(`Thư mục nội bộ của công cụ (${toolSubdir}) bị chặn vì không an toàn.`);
+    }
+  }
+
+  for (const extraRoot of extraBlockedAppRoots) {
+    const realExtra = resolveWithRealAncestor(extraRoot);
+    if (isSameOrDescendant(resolved, realExtra)) {
+      throw new Error('Thư mục ứng dụng được bảo vệ bị chặn vì không an toàn.');
     }
   }
 

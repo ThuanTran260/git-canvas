@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { RefObject, useId, useState } from 'react';
 import { BatchRecord, PreviewResponse, RepoStatus, ToastItem } from '../types/contribution';
 import { HoldConfirmButton } from './HoldConfirmButton';
 
@@ -15,6 +15,7 @@ export interface CommitPreviewPanelProps {
   onGeneratePreview: () => Promise<void>;
   onExecute: (confirmLargeBatch: boolean) => Promise<void>;
   onUndoLastBatch: () => Promise<void>;
+  panelRef?: RefObject<HTMLElement | null>;
 }
 
 /**
@@ -35,6 +36,7 @@ export function CommitPreviewPanel(props: CommitPreviewPanelProps) {
     onGeneratePreview,
     onExecute,
     onUndoLastBatch,
+    panelRef,
   } = props;
 
   const [confirmLargeBatch, setConfirmLargeBatch] = useState(false);
@@ -66,7 +68,7 @@ export function CommitPreviewPanel(props: CommitPreviewPanelProps) {
       onNotify({
         tone: 'success',
         title: 'Đã tạo empty commits cục bộ',
-        description: 'Hãy kiểm tra bằng git log trước khi tự push thủ công.',
+        description: 'Bạn có thể bấm Giữ để Push ở bảng Trạng thái Repo bên phải hoặc kiểm tra bằng git log.',
       });
     } catch (err) {
       onNotify({
@@ -112,8 +114,48 @@ export function CommitPreviewPanel(props: CommitPreviewPanelProps) {
       : `git remote add origin <URL_REPO_CUA_BAN> && git push -u origin ${lastCreatedBatch.branchName}`
     : '';
 
+  const manualCmdBox = lastCreatedBatch ? (
+    <div className="cmd-box">
+      <div className="cmd-box-header">
+        <span>
+          # Đã tạo {lastCreatedBatch.commitCount} empty commits trên nhánh{' '}
+          {lastCreatedBatch.branchName}. Có thể đẩy bằng nút Push ở cột phải hoặc chạy tay:
+        </span>
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => {
+            void navigator.clipboard
+              .writeText(manualPushCmd)
+              .then(() => {
+                setCopiedPushCmd(true);
+                window.setTimeout(() => setCopiedPushCmd(false), 1800);
+              })
+              .catch(() => {
+                onNotify({
+                  tone: 'warning',
+                  title: 'Không thể sao chép tự động',
+                  description: 'Vui lòng copy lệnh thủ công từ khung lệnh.',
+                });
+              });
+          }}
+        >
+          {copiedPushCmd ? 'Đã copy' : 'Copy lệnh push'}
+        </button>
+      </div>
+      <div>cd &quot;{lastCreatedBatch.repoPath}&quot;</div>
+      <div>git log -n 5 --stat</div>
+      <div>{manualPushCmd}</div>
+    </div>
+  ) : null;
+
   return (
-    <section className="panel-card" aria-label="Dry-run và tạo Empty Commit">
+    <section
+      ref={panelRef}
+      tabIndex={-1}
+      className="panel-card"
+      aria-label="Dry-run và tạo Empty Commit"
+    >
       <div className="panel-title-row">
         <h2 className="panel-title">Dry-run Preview & Thực thi cục bộ</h2>
         <span className="muted-text">
@@ -229,40 +271,15 @@ export function CommitPreviewPanel(props: CommitPreviewPanelProps) {
         </div>
       )}
 
-      {lastCreatedBatch && (
-        <div className="cmd-box">
-          <div className="cmd-box-header">
-            <span>
-              # Đã tạo {lastCreatedBatch.commitCount} empty commits trên nhánh{' '}
-              {lastCreatedBatch.branchName}. Kiểm tra và tự push thủ công:
-            </span>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => {
-                void navigator.clipboard
-                  .writeText(manualPushCmd)
-                  .then(() => {
-                    setCopiedPushCmd(true);
-                    window.setTimeout(() => setCopiedPushCmd(false), 1800);
-                  })
-                  .catch(() => {
-                    onNotify({
-                      tone: 'warning',
-                      title: 'Không thể sao chép tự động',
-                      description: 'Vui lòng copy lệnh thủ công từ khung lệnh.',
-                    });
-                  });
-              }}
-            >
-              {copiedPushCmd ? 'Đã copy' : 'Copy lệnh push'}
-            </button>
-          </div>
-          <div>cd &quot;{lastCreatedBatch.repoPath}&quot;</div>
-          <div>git log -n 5 --stat</div>
-          <div>{manualPushCmd}</div>
-        </div>
-      )}
+      {lastCreatedBatch &&
+        (status?.remoteUrl ? (
+          <details className="manual-cmd-details">
+            <summary>Xem lệnh Git terminal tương đương</summary>
+            {manualCmdBox}
+          </details>
+        ) : (
+          manualCmdBox
+        ))}
     </section>
   );
 }
