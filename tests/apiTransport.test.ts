@@ -66,6 +66,31 @@ async function withMockGlobals(
   }
 }
 
+const SESSION_ERROR = 'Thiếu hoặc sai mã phiên làm việc X-App-Session.';
+
+function jsonResponse(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function createRecordingFetch() {
+  const sent: Array<{ url: string; body: Record<string, unknown>; signal?: AbortSignal | null }> =
+    [];
+  const fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = String(input);
+    if (url === '/api/session') return jsonResponse({ token: 'sess_recording' });
+    sent.push({
+      url,
+      body: typeof init?.body === 'string' ? JSON.parse(init.body) : {},
+      signal: init?.signal,
+    });
+    return jsonResponse({ ok: true });
+  }) as typeof globalThis.fetch;
+  return { sent, fetch };
+}
+
 describe('Task 6 — Dual-Transport Adapter (Tauri IPC + Express HTTP)', () => {
   it('maps all 14 REST routes to exact Tauri commands with flat camelCase args', async () => {
     const { apiJson } = apiModule as unknown as {
@@ -308,32 +333,14 @@ describe('Task 6 — Dual-Transport Adapter (Tauri IPC + Express HTTP)', () => {
     assert.equal(apiCall.headers['content-type'], 'application/json');
   });
 
-  it('detects runtime and handles pickDesktopFolder + notifyTauriReady across Tauri, Electron, and browser', async () => {
+  it('detects runtime and handles pickDesktopFolder + notifyTauriReady across Tauri and browser', async () => {
     // 1. Tauri runtime detection
     await withMockGlobals({ window: { __TAURI_INTERNALS__: {} } }, () => {
       assert.equal(apiModule.isTauriRuntime(), true);
       assert.equal(apiModule.isDesktopApp(), true);
     });
 
-    // 2. Electron runtime detection + folder picker fallback
-    await withMockGlobals(
-      {
-        window: {
-          desktopApi: {
-            isElectron: true,
-            pickRepoFolder: async () => ({ path: 'C:\\ElectronRepo' }),
-          },
-        },
-      },
-      async () => {
-        assert.equal(apiModule.isTauriRuntime(), false);
-        assert.equal(apiModule.isDesktopApp(), true);
-        const picked = await apiModule.pickDesktopFolder();
-        assert.deepEqual(picked, { path: 'C:\\ElectronRepo' });
-      }
-    );
-
-    // 3. Plain browser mode
+    // 2. Plain browser mode
     await withMockGlobals({ window: undefined }, async () => {
       assert.equal(apiModule.isTauriRuntime(), false);
       assert.equal(apiModule.isDesktopApp(), false);
@@ -342,7 +349,7 @@ describe('Task 6 — Dual-Transport Adapter (Tauri IPC + Express HTTP)', () => {
       await apiModule.notifyTauriReady();
     });
 
-    // 4. Tauri invoker for pickDesktopFolder & notifyTauriReady
+    // 3. Tauri invoker for pickDesktopFolder & notifyTauriReady
     const { invoker, calls } = createSpyInvoker((cmd) => {
       if (cmd === 'pick_repo_folder') {
         return { path: 'C:\\TauriRepo', error: undefined };
@@ -359,10 +366,189 @@ describe('Task 6 — Dual-Transport Adapter (Tauri IPC + Express HTTP)', () => {
       { cmd: 'show_main_window', args: {} },
     ]);
 
-    // 5. notifyTauriReady swallows non-fatal errors cleanly
+    // 4. notifyTauriReady swallows non-fatal errors cleanly
     const { invoker: failingInvoker } = createSpyInvoker(async () => {
       throw 'window not ready';
     });
     await assert.doesNotReject(() => apiModule.notifyTauriReady(failingInvoker));
+  });
+
+  it('retries once after 403 session error with refreshed token', async () => {
+    let validToken: string | null = null; // null = accept any token (warm the cache)
+    const apiTokens: Array<string | null> = [];
+    let sessionFetches = 0;
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      if (String(input) === '/api/session') {
+        sessionFetches += 1;
+        return jsonResponse({ token: validToken ?? 'sess_before_restart' });
+      }
+      const sent = new Headers(init?.headers).get('x-app-session');
+      apiTokens.push(sent);
+      if (validToken !== null && sent !== validToken) {
+        return jsonResponse({ error: SESSION_ERROR }, 403);
+      }
+      return jsonResponse({ ok: true });
+    }) as typeof globalThis.fetch;
+
+    await withMockGlobals({ window: undefined, fetch: mockFetch }, async () => {
+      await apiModule.apiJson('/api/repo/config');
+      const staleToken = apiTokens[0];
+      apiTokens.length = 0;
+      sessionFetches = 0;
+
+      // Server restarted: new session token
+      validToken = 'sess_after_restart';
+      const results = await Promise.all([
+        apiModule.apiJson('/api/repo/config'),
+        apiModule.apiJson('/api/repo/status'),
+      ]);
+      assert.deepEqual(results, [{ ok: true }, { ok: true }]);
+      assert.deepEqual(apiTokens, [
+        staleToken,
+        staleToken,
+        'sess_after_restart',
+        'sess_after_restart',
+      ]);
+      assert.equal(sessionFetches, 1);
+    });
+  });
+
+  it('gives up after one session retry and never retries other 403 errors', async () => {
+    let apiCalls = 0;
+    let sessionCount = 0;
+    let errorMessage = SESSION_ERROR;
+    const mockFetch = (async (input: RequestInfo | URL): Promise<Response> => {
+      if (String(input) === '/api/session') {
+        sessionCount += 1;
+        return jsonResponse({ token: `sess_rotating_${sessionCount}` });
+      }
+      apiCalls += 1;
+      return jsonResponse({ error: errorMessage }, 403);
+    }) as typeof globalThis.fetch;
+
+    await withMockGlobals({ window: undefined, fetch: mockFetch }, async () => {
+      await assert.rejects(() => apiModule.apiJson('/api/repo/config'), { message: SESSION_ERROR });
+      assert.equal(apiCalls, 2);
+
+      apiCalls = 0;
+      errorMessage = 'Origin không được phép truy cập.';
+      await assert.rejects(() => apiModule.apiJson('/api/repo/config'), { message: errorMessage });
+      assert.equal(apiCalls, 1);
+    });
+  });
+
+  it('persistUsername forwarded to tauri and express', async () => {
+    const body = JSON.stringify({
+      username: 'octocat',
+      year: 'last-year',
+      authMode: 'gh',
+      persistUsername: false,
+    });
+
+    const { invoker, calls } = createSpyInvoker();
+    await apiModule.apiJson('/api/github/contributions', { method: 'POST', body }, invoker);
+    assert.deepEqual(calls, [
+      {
+        cmd: 'github_contributions',
+        args: { username: 'octocat', year: 'last-year', authMode: 'gh', persistUsername: false },
+      },
+    ]);
+
+    const { sent, fetch: mockFetch } = createRecordingFetch();
+    await withMockGlobals({ window: undefined, fetch: mockFetch }, async () => {
+      await apiModule.apiJson('/api/github/contributions', { method: 'POST', body });
+    });
+    assert.equal(sent.at(-1)?.body.persistUsername, false);
+  });
+
+  it('fractional hour is truncated', async () => {
+    const body = JSON.stringify({
+      entries: [{ date: '2026-01-10', count: 2.9 }],
+      startHour: 9.7,
+      endHour: 18.2,
+      messageTemplates: ['chore'],
+    });
+    const expected = {
+      entries: [{ date: '2026-01-10', count: 2 }],
+      startHour: 9,
+      endHour: 18,
+      messageTemplates: ['chore'],
+    };
+
+    const { invoker, calls } = createSpyInvoker();
+    await apiModule.apiJson('/api/commits/preview', { method: 'POST', body }, invoker);
+    await apiModule.apiJson(
+      '/api/repo/config',
+      { method: 'POST', body: JSON.stringify({ startHour: 10.5, endHour: 20.99 }) },
+      invoker
+    );
+    assert.deepEqual(calls[0].args, expected);
+    assert.deepEqual(calls[1].args, { startHour: 10, endHour: 20 });
+
+    const { sent, fetch: mockFetch } = createRecordingFetch();
+    await withMockGlobals({ window: undefined, fetch: mockFetch }, async () => {
+      await apiModule.apiJson('/api/commits/preview', { method: 'POST', body });
+    });
+    assert.deepEqual(sent.at(-1)?.body, expected);
+  });
+
+  for (const [route, method, expectedMs] of [
+    ['/api/repo/push', 'POST', 150000],
+    ['/api/commits/execute', 'POST', 150000],
+    ['/api/commits/undo', 'POST', 150000],
+    ['/api/commits/preview', 'POST', 30000],
+    ['/api/repo/status', 'GET', 30000],
+  ] as const) {
+    it(`uses a ${expectedMs} ms client timeout for ${method} ${route}`, async () => {
+      const requested: number[] = [];
+      const originalTimeout = AbortSignal.timeout;
+      const { sent, fetch: mockFetch } = createRecordingFetch();
+      try {
+        await withMockGlobals({ window: undefined, fetch: mockFetch }, async () => {
+          await apiModule.apiJson('/api/repo/config'); // resolve the session token first
+          AbortSignal.timeout = (ms: number) => {
+            requested.push(ms);
+            return originalTimeout.call(AbortSignal, ms);
+          };
+          await apiModule.apiJson(route, method === 'POST' ? { method, body: '{}' } : undefined);
+        });
+      } finally {
+        AbortSignal.timeout = originalTimeout;
+      }
+      assert.deepEqual(requested, [expectedMs]);
+      assert.equal(sent.at(-1)?.url, route);
+      assert.ok(sent.at(-1)?.signal instanceof AbortSignal);
+    });
+  }
+
+  it('reports timeouts and unreachable servers in Vietnamese', async () => {
+    let failure: Error = new DOMException('timed out', 'TimeoutError');
+    const mockFetch = (async (input: RequestInfo | URL): Promise<Response> => {
+      if (String(input) === '/api/session') return jsonResponse({ token: 'sess_any' });
+      throw failure;
+    }) as typeof globalThis.fetch;
+
+    await withMockGlobals({ window: undefined, fetch: mockFetch }, async () => {
+      await assert.rejects(() => apiModule.apiJson('/api/repo/config'), {
+        message: /quá thời gian chờ \(30 giây\)/,
+      });
+      failure = new TypeError('Failed to fetch');
+      await assert.rejects(() => apiModule.apiJson('/api/repo/config'), {
+        message: /Không kết nối được/,
+      });
+    });
+  });
+
+  it('throws on an empty 2xx body instead of returning an empty object', async () => {
+    const mockFetch = (async (input: RequestInfo | URL): Promise<Response> => {
+      if (String(input) === '/api/session') return jsonResponse({ token: 'sess_any' });
+      return new Response('', { status: 200 });
+    }) as typeof globalThis.fetch;
+
+    await withMockGlobals({ window: undefined, fetch: mockFetch }, async () => {
+      await assert.rejects(() => apiModule.apiJson('/api/repo/config'), {
+        message: /phản hồi rỗng/,
+      });
+    });
   });
 });

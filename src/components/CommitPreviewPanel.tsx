@@ -1,5 +1,6 @@
 import { RefObject, useId, useState } from 'react';
 import { BatchRecord, PreviewResponse, RepoStatus, ToastItem } from '../types/contribution';
+import { isBatchPushed, isLargeBatchConfirmed } from '../utils/draft';
 import { HoldConfirmButton } from './HoldConfirmButton';
 
 export interface CommitPreviewPanelProps {
@@ -15,6 +16,9 @@ export interface CommitPreviewPanelProps {
   onGeneratePreview: () => Promise<void>;
   onExecute: (confirmLargeBatch: boolean) => Promise<void>;
   onUndoLastBatch: () => Promise<void>;
+  /** An execute or undo was lost in transit and the repo status could not be reloaded yet */
+  statusUnconfirmed: boolean;
+  onReloadStatus: () => Promise<void>;
   panelRef?: RefObject<HTMLElement | null>;
 }
 
@@ -36,20 +40,25 @@ export function CommitPreviewPanel(props: CommitPreviewPanelProps) {
     onGeneratePreview,
     onExecute,
     onUndoLastBatch,
+    statusUnconfirmed,
+    onReloadStatus,
     panelRef,
   } = props;
 
-  const [confirmLargeBatch, setConfirmLargeBatch] = useState(false);
+  // The confirmation belongs to one preview object, so any new preview starts unticked
+  const [confirmedPreview, setConfirmedPreview] = useState<PreviewResponse | null>(null);
+  const confirmLargeBatch = isLargeBatchConfirmed(confirmedPreview, preview);
   const [copiedPushCmd, setCopiedPushCmd] = useState(false);
   const largeBatchId = useId();
 
+  const batchPushed = isBatchPushed(status);
   const canUndoBatch =
     Boolean(status?.latestBatch) &&
     status?.branch === status?.latestBatch?.branchName &&
-    status?.headSha === status?.latestBatch?.afterHeadSha;
+    status?.headSha === status?.latestBatch?.afterHeadSha &&
+    !batchPushed;
 
   const handlePreview = async () => {
-    setConfirmLargeBatch(false);
     try {
       await onGeneratePreview();
     } catch (err) {
@@ -64,7 +73,6 @@ export function CommitPreviewPanel(props: CommitPreviewPanelProps) {
   const handleExecute = async () => {
     try {
       await onExecute(confirmLargeBatch);
-      setConfirmLargeBatch(false);
       onNotify({
         tone: 'success',
         title: 'Đã tạo empty commits cục bộ',
@@ -96,6 +104,18 @@ export function CommitPreviewPanel(props: CommitPreviewPanelProps) {
     }
   };
 
+  const handleReloadStatus = async () => {
+    try {
+      await onReloadStatus();
+    } catch (err) {
+      onNotify({
+        tone: 'error',
+        title: 'Không thể tải lại trạng thái repo',
+        description: err instanceof Error ? err.message : 'Thao tác thất bại.',
+      });
+    }
+  };
+
   const repoReady =
     Boolean(status?.isGitRepo) &&
     !status?.isDetachedHead &&
@@ -108,11 +128,21 @@ export function CommitPreviewPanel(props: CommitPreviewPanelProps) {
     ? `Giữ để Undo (${status.latestBatch.commitCount})`
     : 'Giữ để Undo';
 
-  const manualPushCmd = lastCreatedBatch
-    ? status?.remoteUrl
-      ? `git push origin ${lastCreatedBatch.branchName}`
-      : `git remote add origin <URL_REPO_CUA_BAN> && git push -u origin ${lastCreatedBatch.branchName}`
-    : '';
+  const undoTitle = batchPushed
+    ? 'Đợt commit này đã được push lên remote; không thể hoàn tác.'
+    : status?.latestBatch
+      ? `Nhấn giữ để hoàn tác ${status.latestBatch.commitCount} commit tạo lúc ${status.latestBatch.createdAt}`
+      : 'Chưa có batch nào để hoàn tác';
+
+  // One command per line: `&&` is a parser error in Windows PowerShell 5.1
+  const manualPushCmds = !lastCreatedBatch
+    ? []
+    : status?.remoteUrl
+      ? [`git push origin ${lastCreatedBatch.branchName}`]
+      : [
+          'git remote add origin <URL_REPO_CUA_BAN>',
+          `git push -u origin ${lastCreatedBatch.branchName}`,
+        ];
 
   const manualCmdBox = lastCreatedBatch ? (
     <div className="cmd-box">
@@ -126,7 +156,7 @@ export function CommitPreviewPanel(props: CommitPreviewPanelProps) {
           className="btn btn-sm"
           onClick={() => {
             void navigator.clipboard
-              .writeText(manualPushCmd)
+              .writeText(manualPushCmds.join('\n'))
               .then(() => {
                 setCopiedPushCmd(true);
                 window.setTimeout(() => setCopiedPushCmd(false), 1800);
@@ -145,7 +175,9 @@ export function CommitPreviewPanel(props: CommitPreviewPanelProps) {
       </div>
       <div>cd &quot;{lastCreatedBatch.repoPath}&quot;</div>
       <div>git log -n 5 --stat</div>
-      <div>{manualPushCmd}</div>
+      {manualPushCmds.map((cmd) => (
+        <div key={cmd}>{cmd}</div>
+      ))}
     </div>
   ) : null;
 
@@ -177,7 +209,14 @@ export function CommitPreviewPanel(props: CommitPreviewPanelProps) {
         <button
           type="button"
           className="btn btn-primary"
-          disabled={busy || !preview || preview.totalCommits === 0 || !repoReady || needsConfirm}
+          disabled={
+            busy ||
+            statusUnconfirmed ||
+            !preview ||
+            preview.totalCommits === 0 ||
+            !repoReady ||
+            needsConfirm
+          }
           onClick={() => void handleExecute()}
         >
           Tạo Empty Commits (Local Only)
@@ -187,15 +226,28 @@ export function CommitPreviewPanel(props: CommitPreviewPanelProps) {
           label={undoLabel}
           holdingLabel="Đang hoàn tác..."
           className="btn-danger"
-          disabled={busy || !canUndoBatch}
-          title={
-            status?.latestBatch
-              ? `Nhấn giữ để hoàn tác ${status.latestBatch.commitCount} commit tạo lúc ${status.latestBatch.createdAt}`
-              : 'Chưa có batch nào để hoàn tác'
-          }
+          disabled={busy || statusUnconfirmed || !canUndoBatch}
+          title={undoTitle}
           onConfirm={() => void handleUndo()}
         />
       </div>
+
+      {statusUnconfirmed && (
+        <div className="alert alert-warning alert-with-action" role="alert">
+          <span>
+            Chưa xác nhận được trạng thái repo sau lỗi kết nối. Tạm khóa tạo commit và Undo cho đến
+            khi tải lại được trạng thái.
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={busy}
+            onClick={() => void handleReloadStatus()}
+          >
+            Tải lại trạng thái
+          </button>
+        </div>
+      )}
 
       {!repoReady && (
         <div className="alert alert-info alert-with-action">
@@ -230,7 +282,7 @@ export function CommitPreviewPanel(props: CommitPreviewPanelProps) {
                 id={largeBatchId}
                 type="checkbox"
                 checked={confirmLargeBatch}
-                onChange={(e) => setConfirmLargeBatch(e.target.checked)}
+                onChange={(e) => setConfirmedPreview(e.target.checked ? preview : null)}
               />
               <span>Tôi hiểu rủi ro và vẫn muốn tạo {preview.totalCommits} commit cục bộ</span>
             </label>

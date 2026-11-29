@@ -9,6 +9,8 @@ export interface PaintToolbarProps {
   onOnlyEmptyCellsChange: (val: boolean) => void;
   canUndoDraft: boolean;
   hasDraft: boolean;
+  /** Draft editing is frozen while a repository operation is running */
+  disabled: boolean;
   onUndoDraft: () => void;
   onClearDraft: () => void;
   onOpenAutoFill: () => void;
@@ -33,6 +35,7 @@ export function PaintToolbar(props: PaintToolbarProps) {
     onOnlyEmptyCellsChange,
     canUndoDraft,
     hasDraft,
+    disabled,
     onUndoDraft,
     onClearDraft,
     onOpenAutoFill,
@@ -91,11 +94,21 @@ export function PaintToolbar(props: PaintToolbarProps) {
       </div>
 
       <div className="paint-toolbar-actions">
-        <button type="button" className="btn btn-sm btn-primary" onClick={onOpenAutoFill}>
+        <button
+          type="button"
+          className="btn btn-sm btn-primary"
+          disabled={disabled}
+          onClick={onOpenAutoFill}
+        >
           <SparklesIcon size={14} />
           <span>Auto-fill ô trống...</span>
         </button>
-        <button type="button" className="btn btn-sm" disabled={!canUndoDraft} onClick={onUndoDraft}>
+        <button
+          type="button"
+          className="btn btn-sm"
+          disabled={disabled || !canUndoDraft}
+          onClick={onUndoDraft}
+        >
           <UndoIcon size={14} />
           <span>Hoàn tác nét vẽ</span>
         </button>
@@ -103,7 +116,7 @@ export function PaintToolbar(props: PaintToolbarProps) {
           label="Giữ để xóa draft"
           holdingLabel="Đang xóa..."
           className="btn-sm btn-danger"
-          disabled={!hasDraft}
+          disabled={disabled || !hasDraft}
           title="Nhấn giữ để xóa toàn bộ các ô đang vẽ nháp"
           onConfirm={onClearDraft}
         />

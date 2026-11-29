@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AccountBar } from './components/AccountBar';
 import { AutoFillModal } from './components/AutoFillModal';
 import { CommitPreviewPanel } from './components/CommitPreviewPanel';
@@ -28,6 +28,23 @@ import {
 import { apiJson } from './utils/api';
 import { generateAutoFillDraft } from './utils/autofill';
 import { buildCalendarGrid, getLocalToday } from './utils/calendar';
+import {
+  applyBrush,
+  autoFillChangedNothing,
+  bootFetchRequest,
+  contributionLockFrom,
+  createVersionGuard,
+  draftFrom,
+  draftsEqual,
+  isStatusUnconfirmed,
+  keepForRepo,
+  paintCell,
+  previewInputKeyFrom,
+  recoverFailedMutation,
+  settleStartupPart,
+  startupIdentity,
+  visiblePlanFrom,
+} from './utils/draft';
 
 const DEFAULT_CONFIG: ToolConfig = {
   repoPath: '',
@@ -40,6 +57,15 @@ const DEFAULT_CONFIG: ToolConfig = {
     'chore: sync contribution entry ({date})',
   ],
 };
+
+interface ConfigResponse {
+  config: ToolConfig;
+  status: RepoStatus;
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : 'Thao tác thất bại.';
+}
 
 function createToastId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -60,6 +86,19 @@ export default function App() {
   const [reposLoading, setReposLoading] = useState(false);
   const [reposError, setReposError] = useState<string | null>(null);
   const reposLoadedRef = useRef(false);
+  const [reposGuard] = useState(createVersionGuard);
+
+  const [configLoaded, setConfigLoaded] = useState(false);
+  const [loadErrors, setLoadErrors] = useState<{ config: string | null; account: string | null }>({
+    config: null,
+    account: null,
+  });
+  const loadedConfigRef = useRef<ConfigResponse | null>(null);
+  const loadedAccountRef = useRef<GitHubAccountStatus | null>(null);
+  // Set once the user picks an auth mode, username or token
+  const identityTouchedRef = useRef(false);
+  // Set once the user touches anything that selects which contributions to show
+  const userInteractedRef = useRef(false);
 
   const [username, setUsername] = useState('');
   const [year, setYear] = useState<YearOption>('last-year');
@@ -76,16 +115,30 @@ export default function App() {
   const [draftHistory, setDraftHistory] = useState<Record<string, number>[]>([]);
   const draftCountsRef = useRef(draftCounts);
   draftCountsRef.current = draftCounts;
+  const strokeSnapshotRef = useRef<Record<string, number> | null>(null);
+  const [previewGuard] = useState(createVersionGuard);
 
   const [autoFillOpen, setAutoFillOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(true);
   const [preview, setPreview] = useState<PreviewResponse | null>(null);
-  const [lastCreatedBatch, setLastCreatedBatch] = useState<BatchRecord | null>(null);
+  const [createdBatch, setCreatedBatch] = useState<{
+    repoPath: string;
+    batch: BatchRecord;
+  } | null>(null);
+  const lastCreatedBatch = createdBatch?.batch ?? null;
+  // Status that was on screen when an execute or undo got lost in transit
+  const [staleStatus, setStaleStatus] = useState<RepoStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [pushing, setPushing] = useState(false);
   const [pushJustSucceeded, setPushJustSucceeded] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  const pushingRef = useRef(pushing);
+  pushingRef.current = pushing;
+  const repoStatusRef = useRef(repoStatus);
+  repoStatusRef.current = repoStatus;
 
   const commitPanelRef = useRef<HTMLElement | null>(null);
   const repoPanelRef = useRef<HTMLElement | null>(null);
@@ -106,6 +159,7 @@ export default function App() {
       targetAuthMode: AuthMode;
       targetToken: string;
       notifySuccess: boolean;
+      persistUsername?: boolean;
     }) => {
       const trimmedUser = params.targetUsername.trim();
       if (!trimmedUser) return;
@@ -124,6 +178,7 @@ export default function App() {
             username: trimmedUser,
             year: params.targetYear,
             authMode: params.targetAuthMode,
+            persistUsername: params.persistUsername,
           }),
         });
         if (seq !== syncSeqRef.current) return;
@@ -160,74 +215,122 @@ export default function App() {
     [pushToast]
   );
 
-  // Initial parallel boot: repo config + GitHub CLI account detection
-  useEffect(() => {
-    let cancelled = false;
-
-    const boot = async () => {
+  // Boot and "Thử lại": load whatever is still missing, then auto-fetch the contribution graph
+  const loadStartupData = useCallback(
+    async (isCancelled: () => boolean = () => false) => {
       setAccountLoading(true);
-      try {
-        const [configRes, accountRes] = await Promise.all([
-          apiJson<{ config: ToolConfig; status: RepoStatus }>('/api/repo/config').catch(
-            () => null
-          ),
-          apiJson<GitHubAccountStatus>('/api/github/account').catch(() => null),
-        ]);
-        if (cancelled) return;
+      setLoadErrors({ config: null, account: null });
+      const [configResult, accountResult] = await Promise.allSettled([
+        loadedConfigRef.current
+          ? Promise.resolve(null)
+          : apiJson<ConfigResponse>('/api/repo/config'),
+        loadedAccountRef.current
+          ? Promise.resolve(null)
+          : apiJson<GitHubAccountStatus>('/api/github/account'),
+      ]);
+      if (isCancelled()) return;
 
-        if (configRes) {
-          setConfig(configRes.config);
-          setRepoStatus(configRes.status);
-        }
-        if (accountRes) {
-          setAccount(accountRes);
-        }
+      // A slower overlapping load must neither overwrite nor report on already loaded data
+      const configPart = settleStartupPart(configResult, loadedConfigRef.current !== null);
+      const accountPart = settleStartupPart(accountResult, loadedAccountRef.current !== null);
+      const configRes = configPart.value;
+      const accountRes = accountPart.value;
 
-        const savedUsername = configRes?.config.githubUsername?.trim() ?? '';
-        if (accountRes?.authenticated && accountRes.login) {
-          setAuthMode('gh');
-          setUsername(savedUsername || accountRes.login);
-          await fetchAndSetContributions({
-            targetUsername: accountRes.login,
-            targetYear: 'last-year',
-            targetAuthMode: 'gh',
-            targetToken: '',
-            notifySuccess: false,
-          });
-        } else {
-          setAuthMode('public');
-          if (savedUsername) {
-            setUsername(savedUsername);
-          }
-        }
-      } finally {
-        if (!cancelled) {
-          setAccountLoading(false);
+      if (configRes) {
+        loadedConfigRef.current = configRes;
+        setConfig(configRes.config);
+        setRepoStatus(configRes.status);
+        setConfigLoaded(true);
+      }
+      if (accountRes) {
+        loadedAccountRef.current = accountRes;
+        setAccount(accountRes);
+      }
+      setAccountLoading(false);
+
+      const errors = {
+        config: configPart.failure
+          ? `Không tải được cấu hình repo: ${errorText(configPart.failure.reason)}`
+          : null,
+        account: accountPart.failure
+          ? `Không kiểm tra được tài khoản gh: ${errorText(accountPart.failure.reason)}`
+          : null,
+      };
+      setLoadErrors(errors);
+      for (const description of [errors.config, errors.account]) {
+        if (description) {
+          pushToast({ tone: 'error', title: 'Lỗi tải dữ liệu khởi động', description });
         }
       }
-    };
 
-    void boot();
+      const identity = startupIdentity({
+        identityTouched: identityTouchedRef.current,
+        savedUsername: loadedConfigRef.current?.config.githubUsername ?? '',
+        freshAccount: accountRes,
+        knownAccount: loadedAccountRef.current,
+      });
+      if (identity.authMode) setAuthMode(identity.authMode);
+      if (identity.username) setUsername(identity.username);
+
+      // Never overwrite a choice the user made while we were still loading
+      const bootFetch = bootFetchRequest(accountRes, userInteractedRef.current);
+      if (bootFetch) {
+        await fetchAndSetContributions(bootFetch);
+      }
+    },
+    [fetchAndSetContributions, pushToast]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadStartupData(() => cancelled);
     return () => {
       cancelled = true;
     };
-  }, [fetchAndSetContributions]);
+  }, [loadStartupData]);
+
+  // Commits or file edits made outside the app show up when the window regains focus
+  useEffect(() => {
+    const isIdle = () => !busyRef.current && !pushingRef.current;
+    const refreshStatus = async () => {
+      const before = repoStatusRef.current;
+      if (!before || !isIdle()) return;
+      try {
+        const res = await apiJson<{ status: RepoStatus }>('/api/repo/status');
+        // Drop the reply if an operation replaced the status in the meantime
+        if (repoStatusRef.current === before && isIdle()) {
+          setRepoStatus(res.status);
+        }
+      } catch {
+        // Background refresh only: the next user action reports real errors
+      }
+    };
+    const onFocus = () => void refreshStatus();
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, []);
 
   const loadRepos = useCallback(async (forceRefresh = false) => {
+    reposGuard.invalidate();
+    const isCurrent = reposGuard.capture();
     setReposLoading(true);
     setReposError(null);
     try {
       const url = forceRefresh ? '/api/github/repos?refresh=1' : '/api/github/repos';
       const data = await apiJson<{ repos: GitHubRepoSummary[] }>(url);
+      if (!isCurrent()) return;
       setRepos(Array.isArray(data.repos) ? data.repos : []);
     } catch (err) {
+      if (!isCurrent()) return;
       setReposError(
         err instanceof Error ? err.message : 'Không thể tải danh sách repository từ gh CLI.'
       );
     } finally {
-      setReposLoading(false);
+      if (isCurrent()) {
+        setReposLoading(false);
+      }
     }
-  }, []);
+  }, [reposGuard]);
 
   // Lazy-fetch user repositories when SettingsDrawer opens or a valid repo may pick/change Origin
   useEffect(() => {
@@ -250,12 +353,22 @@ export default function App() {
   ]);
 
   const handleRefreshAccount = useCallback(async () => {
+    userInteractedRef.current = true;
     setAccountLoading(true);
     try {
       const nextAccount = await apiJson<GitHubAccountStatus>('/api/github/account?refresh=1');
+      loadedAccountRef.current = nextAccount;
       setAccount(nextAccount);
-      reposLoadedRef.current = false;
+      setLoadErrors((prev) => ({ ...prev, account: null }));
+      // Repositories of the previous account must not survive or arrive late
+      reposGuard.invalidate();
       setRepos([]);
+      setReposError(null);
+      setReposLoading(false);
+      reposLoadedRef.current = nextAccount.authenticated;
+      if (nextAccount.authenticated) {
+        void loadRepos(true);
+      }
 
       if (nextAccount.authenticated && nextAccount.login) {
         if (authMode !== 'pat') {
@@ -288,69 +401,18 @@ export default function App() {
     } finally {
       setAccountLoading(false);
     }
-  }, [authMode, pushToast, username]);
+  }, [authMode, loadRepos, pushToast, reposGuard, username]);
 
   const handleAuthModeChange = useCallback(
     (nextMode: AuthMode) => {
+      identityTouchedRef.current = true;
+      userInteractedRef.current = true;
       setAuthMode(nextMode);
       if (nextMode === 'gh' && account?.authenticated && account.login && !username.trim()) {
         setUsername(account.login);
       }
     },
     [account?.authenticated, account?.login, username]
-  );
-
-  const fetchedDays = useMemo(() => syncResult?.days ?? {}, [syncResult]);
-
-  const grid = useMemo(
-    () =>
-      buildCalendarGrid({
-        year,
-        fetchedDays,
-        draftCounts,
-        onlyEmptyCells,
-      }),
-    [year, fetchedDays, draftCounts, onlyEmptyCells]
-  );
-
-  const plannedEntries = useMemo(() => {
-    return Object.entries(draftCounts)
-      .filter(([date, count]) => count > 0 && date >= grid.rangeStart && date <= grid.rangeEnd)
-      .map(([date, count]) => ({ date, count }))
-      .sort((a, b) => a.date.localeCompare(b.date));
-  }, [draftCounts, grid.rangeStart, grid.rangeEnd]);
-
-  const plannedCommitTotal = useMemo(
-    () => plannedEntries.reduce((sum, item) => sum + item.count, 0),
-    [plannedEntries]
-  );
-
-  const pushDraftSnapshot = useCallback((next: Record<string, number>) => {
-    setDraftHistory((prev) => [...prev.slice(-24), draftCountsRef.current]);
-    setDraftCounts(next);
-    setPreview(null);
-  }, []);
-
-  // Stroke-batched undo: snapshot taken once on pointerdown / keyboard activation
-  const handlePaintStrokeStart = useCallback(() => {
-    setDraftHistory((prev) => [...prev.slice(-24), draftCountsRef.current]);
-  }, []);
-
-  const handlePaintCell = useCallback(
-    (date: string) => {
-      setPreview(null);
-      setDraftCounts((prev) => {
-        const current = prev[date] ?? 0;
-        if (current === brushCount) return prev;
-        if (brushCount <= 0) {
-          const copy = { ...prev };
-          delete copy[date];
-          return copy;
-        }
-        return { ...prev, [date]: brushCount };
-      });
-    },
-    [brushCount]
   );
 
   const effectiveAuthMode: AuthMode =
@@ -361,8 +423,107 @@ export default function App() {
       ? account.login
       : username.trim();
 
+  // Contribution data only counts when it belongs to the selected username and year
+  const { matchedSync, lockUnverified, fetchedDays, lockedDates } = useMemo(
+    () => contributionLockFrom(syncResult, effectiveUsername, year, onlyEmptyCells),
+    [syncResult, effectiveUsername, year, onlyEmptyCells]
+  );
+
+  const plannedEntries = useMemo(
+    () => visiblePlanFrom(draftCounts, lockedDates, year),
+    [draftCounts, lockedDates, year]
+  );
+
+  const grid = useMemo(
+    () =>
+      buildCalendarGrid({
+        year,
+        fetchedDays,
+        draftCounts: draftFrom(plannedEntries),
+        onlyEmptyCells,
+      }),
+    [year, fetchedDays, plannedEntries, onlyEmptyCells]
+  );
+
+  const plannedCommitTotal = useMemo(
+    () => plannedEntries.reduce((sum, item) => sum + item.count, 0),
+    [plannedEntries]
+  );
+
+  // Any change to what a preview was built from discards it, including one still in flight
+  const previewInputKey = previewInputKeyFrom({
+    entries: plannedEntries,
+    startHour: config.startHour,
+    endHour: config.endHour,
+    messageTemplates: config.messageTemplates,
+    repoPath: config.repoPath,
+    lockUnverified,
+  });
+
+  useLayoutEffect(() => {
+    previewGuard.invalidate();
+    setPreview(null);
+  }, [previewGuard, previewInputKey]);
+
+  useLayoutEffect(() => {
+    setCreatedBatch((current) => keepForRepo(current, config.repoPath));
+  }, [config.repoPath]);
+
+  const warnLockUnverified = useCallback(() => {
+    pushToast({
+      tone: 'warning',
+      title: 'Chưa có dữ liệu GitHub để khóa ô đã có contribution',
+      description: `Hãy bấm Fetch GitHub cho đúng username và năm đang chọn (${
+        year === 'last-year' ? 'Last year' : year
+      }), hoặc tắt "Chỉ tô ô trống" nếu chấp nhận tô cả ngày đã có contribution.`,
+    });
+  }, [pushToast, year]);
+
+  const pushDraftSnapshot = useCallback((next: Record<string, number>) => {
+    const previous = draftCountsRef.current;
+    if (draftsEqual(previous, next)) return;
+    setDraftHistory((prev) => [...prev.slice(-24), previous]);
+    draftCountsRef.current = next;
+    setDraftCounts(next);
+  }, []);
+
+  // Stroke-batched undo: snapshot taken at stroke start, saved once the stroke changes a cell
+  const handlePaintStrokeStart = useCallback(() => {
+    strokeSnapshotRef.current = draftCountsRef.current;
+  }, []);
+
+  const handlePaintCell = useCallback(
+    (date: string) => {
+      const current = draftCountsRef.current;
+      const next = paintCell(current, date, brushCount, busyRef.current);
+      if (next === current) return;
+
+      const snapshot = strokeSnapshotRef.current;
+      if (snapshot) {
+        strokeSnapshotRef.current = null;
+        setDraftHistory((prev) => [...prev.slice(-24), snapshot]);
+      }
+      draftCountsRef.current = next;
+      setDraftCounts((prev) => applyBrush(prev, date, brushCount));
+    },
+    [brushCount]
+  );
+
+  const handleUsernameChange = useCallback((value: string) => {
+    identityTouchedRef.current = true;
+    userInteractedRef.current = true;
+    setUsername(value);
+  }, []);
+
+  const handleTokenChange = useCallback((value: string) => {
+    identityTouchedRef.current = true;
+    userInteractedRef.current = true;
+    setToken(value);
+  }, []);
+
   const handleSyncGitHub = useCallback(
     (targetYear: YearOption = year) => {
+      userInteractedRef.current = true;
       if (!effectiveUsername) return;
       void fetchAndSetContributions({
         targetUsername: effectiveUsername,
@@ -377,8 +538,8 @@ export default function App() {
 
   const handleYearChange = useCallback(
     (nextYear: YearOption) => {
+      userInteractedRef.current = true;
       setYear(nextYear);
-      setPreview(null);
       if (syncResult && effectiveUsername) {
         void fetchAndSetContributions({
           targetUsername: effectiveUsername,
@@ -394,12 +555,22 @@ export default function App() {
 
   const handleApplyAutoFill = useCallback(
     (afConfig: AutoFillConfig) => {
+      if (busyRef.current) return;
+      if (lockUnverified) {
+        warnLockUnverified();
+        return;
+      }
+      const current = draftCountsRef.current;
       const next = generateAutoFillDraft({
         config: afConfig,
         fetchedDays,
-        currentDraft: draftCountsRef.current,
+        currentDraft: current,
         onlyEmptyCells,
       });
+      if (autoFillChangedNothing(current, next, lockedDates, year)) {
+        pushToast({ tone: 'info', title: 'Không có ô nào thay đổi.' });
+        return;
+      }
       pushDraftSnapshot(next);
       pushToast({
         tone: 'info',
@@ -407,8 +578,26 @@ export default function App() {
         description: 'Bạn có thể chỉnh sửa thêm hoặc nhấn Hoàn tác nét vẽ.',
       });
     },
-    [fetchedDays, onlyEmptyCells, pushDraftSnapshot, pushToast]
+    [
+      fetchedDays,
+      lockUnverified,
+      lockedDates,
+      onlyEmptyCells,
+      pushDraftSnapshot,
+      pushToast,
+      warnLockUnverified,
+      year,
+    ]
   );
+
+  const handleOpenAutoFill = useCallback(() => {
+    if (busyRef.current) return;
+    if (lockUnverified) {
+      warnLockUnverified();
+      return;
+    }
+    setAutoFillOpen(true);
+  }, [lockUnverified, warnLockUnverified]);
 
   const handleSaveConfig = useCallback(async (nextPartial: Partial<ToolConfig>) => {
     setBusy(true);
@@ -459,6 +648,11 @@ export default function App() {
   );
 
   const handleGeneratePreview = useCallback(async () => {
+    if (lockUnverified) {
+      warnLockUnverified();
+      return;
+    }
+    const isCurrent = previewGuard.capture();
     setBusy(true);
     try {
       const res = await apiJson<PreviewResponse>('/api/commits/preview', {
@@ -470,11 +664,43 @@ export default function App() {
           messageTemplates: config.messageTemplates,
         }),
       });
+      if (!isCurrent()) {
+        pushToast({
+          tone: 'info',
+          title: 'Bản nháp đã thay đổi',
+          description: 'Preview vừa tính đã cũ nên bị bỏ qua. Hãy tạo lại Dry-run Preview.',
+        });
+        return;
+      }
       setPreview(res);
     } finally {
       setBusy(false);
     }
-  }, [config.endHour, config.messageTemplates, config.startHour, plannedEntries]);
+  }, [
+    config.endHour,
+    config.messageTemplates,
+    config.startHour,
+    lockUnverified,
+    plannedEntries,
+    previewGuard,
+    pushToast,
+    warnLockUnverified,
+  ]);
+
+  const reloadStatus = useCallback(async () => {
+    const res = await apiJson<{ status: RepoStatus }>('/api/repo/status');
+    setRepoStatus(res.status);
+  }, []);
+
+  const recoverMutation = useCallback(
+    (error: unknown) =>
+      recoverFailedMutation(error, {
+        clearPreview: () => setPreview(null),
+        markStatusUnconfirmed: () => setStaleStatus(repoStatusRef.current),
+        reloadStatus,
+      }),
+    [reloadStatus]
+  );
 
   const handleExecute = useCallback(
     async (confirmLargeBatch: boolean) => {
@@ -493,16 +719,20 @@ export default function App() {
           }
         );
         setRepoStatus(res.status);
-        setLastCreatedBatch(res.batch);
+        setCreatedBatch({ repoPath: config.repoPath, batch: res.batch });
         setPushJustSucceeded(false);
         setDraftCounts({});
         setDraftHistory([]);
         setPreview(null);
+      } catch (err) {
+        // Stays busy until the status is reloaded, so the action cannot be repeated blindly
+        await recoverMutation(err);
+        throw err;
       } finally {
         setBusy(false);
       }
     },
-    [config.repoPath, preview]
+    [config.repoPath, preview, recoverMutation]
   );
 
   const handleUndoLastBatch = useCallback(async () => {
@@ -516,12 +746,15 @@ export default function App() {
         }
       );
       setRepoStatus(res.status);
-      setLastCreatedBatch(null);
+      setCreatedBatch(null);
       setPushJustSucceeded(false);
+    } catch (err) {
+      await recoverMutation(err);
+      throw err;
     } finally {
       setBusy(false);
     }
-  }, [config.repoPath]);
+  }, [config.repoPath, recoverMutation]);
 
   const handleSetRemoteOrigin = useCallback(
     async (remoteUrl: string) => {
@@ -604,7 +837,7 @@ export default function App() {
     const hasUpstream = Boolean(repoStatus?.hasUpstream);
     const totalCommitCount = repoStatus?.totalCommitCount ?? 0;
 
-    const step1Done = Boolean(syncResult);
+    const step1Done = Boolean(matchedSync);
     const step2Done = Boolean(repoReady && (isRepoHealthy || !account?.authenticated));
     const hasCreatedCommits = aheadCount > 0 || (hasUpstream && totalCommitCount > 0);
     const step3Done = plannedCommitTotal > 0 || hasCreatedCommits;
@@ -632,11 +865,11 @@ export default function App() {
       {
         id: 1,
         title: 'Đồng bộ GitHub',
-        subtitle: syncResult
-          ? `@${syncResult.username} (${syncResult.totalContributions.toLocaleString()})`
+        subtitle: matchedSync
+          ? `@${matchedSync.username} (${matchedSync.totalContributions.toLocaleString()})`
           : 'Fetch biểu đồ hiện tại',
         state: stateOf(1),
-        badge: syncResult ? `@${syncResult.username}` : undefined,
+        badge: matchedSync ? `@${matchedSync.username}` : undefined,
       },
       {
         id: 2,
@@ -695,7 +928,7 @@ export default function App() {
     repoStatus?.hasUpstream,
     repoStatus?.remoteRepoLabel,
     repoStatus?.totalCommitCount,
-    syncResult,
+    matchedSync,
   ]);
 
   const handleStepAction = useCallback(
@@ -733,7 +966,7 @@ export default function App() {
           setSettingsOpen(true);
           return;
         case 3:
-          setAutoFillOpen(true);
+          handleOpenAutoFill();
           return;
         case 4: {
           commitPanelRef.current?.scrollIntoView({ behavior: scrollBehavior, block: 'nearest' });
@@ -770,6 +1003,7 @@ export default function App() {
       effectiveAuthMode,
       effectiveUsername,
       handleGeneratePreview,
+      handleOpenAutoFill,
       handleSyncGitHub,
       plannedCommitTotal,
       preview,
@@ -796,9 +1030,9 @@ export default function App() {
           accountLoading={accountLoading}
           onRefreshAccount={() => void handleRefreshAccount()}
           username={username}
-          onUsernameChange={setUsername}
+          onUsernameChange={handleUsernameChange}
           token={token}
-          onTokenChange={setToken}
+          onTokenChange={handleTokenChange}
           year={year}
           onYearChange={handleYearChange}
           syncLoading={syncLoading}
@@ -807,6 +1041,20 @@ export default function App() {
           emailMatch={emailMatch}
           onOpenSettings={() => setSettingsOpen(true)}
         />
+
+        {(loadErrors.config || loadErrors.account) && (
+          <div className="alert alert-error alert-with-action" role="alert">
+            <span>{[loadErrors.config, loadErrors.account].filter(Boolean).join(' · ')}</span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={accountLoading}
+              onClick={() => void loadStartupData()}
+            >
+              Thử lại
+            </button>
+          </div>
+        )}
 
         <WorkflowStepper
           steps={workflowSteps}
@@ -821,7 +1069,7 @@ export default function App() {
             <ContributionGraph
               grid={grid}
               year={year}
-              syncedTotalContributions={syncResult?.totalContributions ?? null}
+              syncedTotalContributions={matchedSync?.totalContributions ?? null}
               brushCount={brushCount}
               onPaintStrokeStart={handlePaintStrokeStart}
               onPaintCell={handlePaintCell}
@@ -834,12 +1082,12 @@ export default function App() {
               onOnlyEmptyCellsChange={setOnlyEmptyCells}
               canUndoDraft={draftHistory.length > 0}
               hasDraft={Object.keys(draftCounts).length > 0}
+              disabled={busy}
               onUndoDraft={() => {
                 const prev = draftHistory[draftHistory.length - 1];
                 if (!prev) return;
                 setDraftHistory((h) => h.slice(0, -1));
                 setDraftCounts(prev);
-                setPreview(null);
               }}
               onClearDraft={() => {
                 pushDraftSnapshot({});
@@ -848,7 +1096,7 @@ export default function App() {
                   title: 'Đã xóa toàn bộ bản nháp',
                 });
               }}
-              onOpenAutoFill={() => setAutoFillOpen(true)}
+              onOpenAutoFill={handleOpenAutoFill}
             />
 
             <CommitPreviewPanel
@@ -865,6 +1113,8 @@ export default function App() {
               onGeneratePreview={handleGeneratePreview}
               onExecute={handleExecute}
               onUndoLastBatch={handleUndoLastBatch}
+              statusUnconfirmed={isStatusUnconfirmed(staleStatus, repoStatus)}
+              onReloadStatus={reloadStatus}
             />
           </div>
 
@@ -910,6 +1160,8 @@ export default function App() {
           open={settingsOpen}
           onClose={() => setSettingsOpen(false)}
           config={config}
+          configLoaded={configLoaded}
+          onRetryLoad={() => void loadStartupData()}
           status={repoStatus}
           account={account}
           repos={repos}

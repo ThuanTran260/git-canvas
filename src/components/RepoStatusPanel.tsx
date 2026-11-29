@@ -117,6 +117,7 @@ export function RepoStatusPanel(props: RepoStatusPanelProps) {
     status.trackedFileCount > 0 ||
     !status.isWorkingTreeClean ||
     !status.remoteUrl ||
+    status.behindCount > 0 ||
     status.aheadCount === 0;
 
   let blockedNotice: string | null = null;

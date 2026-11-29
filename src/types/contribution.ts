@@ -166,14 +166,8 @@ export interface ToastItem {
   description?: string;
 }
 
-export interface DesktopApi {
-  isElectron: boolean;
-  pickRepoFolder: () => Promise<{ path: string | null; error?: string }>;
-}
-
 declare global {
   interface Window {
-    desktopApi?: DesktopApi;
     __TAURI_INTERNALS__?: unknown;
   }
 }
