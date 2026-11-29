@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { createElement } from 'react';
+import { createElement, isValidElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, it } from 'node:test';
 
+import { AutoFillModal, type AutoFillModalProps } from '../src/components/AutoFillModal.js';
 import { ContributionGraph } from '../src/components/ContributionGraph.js';
-import { runAssistiveClickConfirmation } from '../src/components/HoldConfirmButton.js';
+import { HoldConfirmButton } from '../src/components/HoldConfirmButton.js';
 import { isAutoDismissTone, ToastContainer } from '../src/components/ToastContainer.js';
 import type { AutoFillConfig } from '../src/types/contribution.js';
 import { generateAutoFillDraft } from '../src/utils/autofill.js';
@@ -159,64 +160,203 @@ describe('ContributionGraph — grid semantics and roving tabindex (M10)', () =>
   });
 });
 
-describe('HoldConfirmButton — assistive-tech click confirmation (M11)', () => {
-  it('runs the action only after the user confirms an assistive click', () => {
-    const messages: string[] = [];
-    let confirmed = 0;
+type AnyProps = Record<string, any>;
 
-    const ran = runAssistiveClickConfirmation({
-      detail: 0,
-      label: 'Giữ để Push',
-      confirm: (message) => {
-        messages.push(message);
-        return true;
-      },
-      onConfirm: () => {
-        confirmed += 1;
-      },
+/** Depth-first search of a React element tree (not a DOM) for the elements matching `match`. */
+function findElements(
+  node: ReactNode,
+  match: (type: unknown, props: AnyProps) => boolean
+): AnyProps[] {
+  if (Array.isArray(node)) return node.flatMap((child) => findElements(child, match));
+  if (!isValidElement(node)) return [];
+  const props = node.props as AnyProps;
+  const own = match(node.type, props) ? [props] : [];
+  return [...own, ...findElements(props.children as ReactNode, match)];
+}
+
+/**
+ * Runs a component's hooks through the server renderer and returns the element tree it produced,
+ * so the real event handlers can be invoked without a DOM. `duringRender` may call state-setting
+ * handlers once; React then re-renders and the returned tree reflects the new state.
+ */
+function renderTree(component: () => ReactNode, duringRender?: (tree: ReactNode) => void) {
+  let tree: ReactNode = null;
+  let ran = false;
+  function Probe() {
+    tree = component();
+    if (duringRender && !ran) {
+      ran = true;
+      duringRender(tree);
+    }
+    return null;
+  }
+  renderToStaticMarkup(createElement(Probe));
+  return tree;
+}
+
+describe('HoldConfirmButton — in-app confirmation for assistive clicks (M11)', () => {
+  function setup(disabled = false) {
+    const calls = { confirmed: 0 };
+    const tree = renderTree(() =>
+      HoldConfirmButton({
+        label: 'Giữ để Push',
+        disabled,
+        onConfirm: () => {
+          calls.confirmed += 1;
+        },
+      })
+    );
+    const [holdButton] = findElements(
+      tree,
+      (type, props) => type === 'button' && String(props.className).includes('hold-btn')
+    );
+    const dialogButton = (text: string) => {
+      const [found] = findElements(
+        tree,
+        (type, props) => type === 'button' && props.children === text
+      );
+      assert.ok(found, `dialog button "${text}" is not rendered`);
+      return found;
+    };
+    return { calls, tree, holdButton, dialogButton };
+  }
+
+  // Tauri's dialog plugin replaces window.confirm with an async function.
+  function withTauriLikeConfirm(run: () => void) {
+    const original = (globalThis as AnyProps).window;
+    (globalThis as AnyProps).window = { confirm: () => Promise.resolve(false) };
+    try {
+      run();
+    } finally {
+      (globalThis as AnyProps).window = original;
+    }
+  }
+
+  it('does not run the action before confirmation and runs it once after confirming', () => {
+    withTauriLikeConfirm(() => {
+      const { calls, holdButton, dialogButton } = setup();
+
+      holdButton.onClick({ detail: 0 });
+      assert.equal(calls.confirmed, 0);
+
+      dialogButton('Xác nhận').onClick();
+      assert.equal(calls.confirmed, 1);
+
+      // A second press while the dialog is still animating out must not repeat the action.
+      dialogButton('Xác nhận').onClick();
+      assert.equal(calls.confirmed, 1);
     });
-
-    assert.equal(ran, true);
-    assert.equal(confirmed, 1);
-    assert.equal(messages.length, 1);
-    assert.ok(messages[0].includes('Giữ để Push'));
   });
 
-  it('does not run the action when the user declines the confirmation', () => {
-    let confirmed = 0;
+  it('renders an app dialog that names the action', () => {
+    const { tree } = setup();
+    const dialogs = findElements(
+      tree,
+      (type, props) => type === 'dialog' && props.className === 'app-dialog'
+    );
 
-    const ran = runAssistiveClickConfirmation({
-      detail: 0,
-      label: 'Giữ để Push',
-      confirm: () => false,
-      onConfirm: () => {
-        confirmed += 1;
-      },
-    });
+    assert.equal(dialogs.length, 1);
+    assert.ok(
+      findElements(tree, (type) => type === 'strong').some(
+        (props) => props.children === 'Giữ để Push'
+      )
+    );
+  });
 
-    assert.equal(ran, false);
-    assert.equal(confirmed, 0);
+  it('does not run the action after the user cancels', () => {
+    const { calls, holdButton, dialogButton } = setup();
+
+    holdButton.onClick({ detail: 0 });
+    dialogButton('Hủy').onClick();
+    dialogButton('Xác nhận').onClick();
+
+    assert.equal(calls.confirmed, 0);
   });
 
   it('leaves pointer clicks to the press-and-hold path', () => {
-    let prompts = 0;
-    let confirmed = 0;
+    const { calls, holdButton, dialogButton } = setup();
 
-    const ran = runAssistiveClickConfirmation({
-      detail: 1,
-      label: 'Giữ để Push',
-      confirm: () => {
-        prompts += 1;
-        return true;
-      },
-      onConfirm: () => {
-        confirmed += 1;
-      },
+    holdButton.onClick({ detail: 1 });
+    dialogButton('Xác nhận').onClick();
+
+    assert.equal(calls.confirmed, 0);
+  });
+
+  it('never runs the action while disabled', () => {
+    const { calls, holdButton, dialogButton } = setup(true);
+
+    holdButton.onClick({ detail: 0 });
+    dialogButton('Xác nhận').onClick();
+
+    assert.equal(calls.confirmed, 0);
+  });
+});
+
+describe('AutoFillModal — date range limits (F-L2)', () => {
+  function renderModal(
+    overrides: Partial<AutoFillModalProps>,
+    typed?: { from: string; to: string }
+  ) {
+    const applied: AutoFillConfig[] = [];
+    const tree = renderTree(
+      () =>
+        AutoFillModal({
+          open: true,
+          defaultFromDate: '2024-01-01',
+          defaultToDate: '2024-06-30',
+          onlyEmptyCells: false,
+          onClose: () => {},
+          onApply: (config) => applied.push(config),
+          ...overrides,
+        }),
+      typed &&
+        ((first) => {
+          const [from, to] = findElements(first, (_type, props) => props.type === 'date');
+          from.onChange({ target: { value: typed.from } });
+          to.onChange({ target: { value: typed.to } });
+        })
+    );
+    const dateInputs = findElements(tree, (_type, props) => props.type === 'date');
+    const [form] = findElements(tree, (type) => type === 'form');
+    form.onSubmit({ preventDefault: () => {} });
+    return { dateInputs, applied };
+  }
+
+  it('bounds the date inputs by the default dates when no grid range is passed', () => {
+    const { dateInputs } = renderModal({});
+
+    assert.equal(dateInputs.length, 2);
+    for (const input of dateInputs) {
+      assert.equal(input.min, '2024-01-01');
+      assert.equal(input.max, '2024-06-30');
+    }
+  });
+
+  it('clamps typed dates to the default dates before applying', () => {
+    const { applied } = renderModal({}, { from: '0002-01-01', to: '9999-12-31' });
+
+    assert.equal(applied.length, 1);
+    assert.equal(applied[0].fromDate, '2024-01-01');
+    assert.equal(applied[0].toDate, '2024-06-30');
+  });
+
+  it('prefers an explicit grid range over the default dates', () => {
+    const { dateInputs, applied } = renderModal({
+      rangeStart: '2024-02-01',
+      rangeEnd: '2024-03-31',
     });
 
-    assert.equal(ran, false);
-    assert.equal(prompts, 0);
-    assert.equal(confirmed, 0);
+    assert.equal(dateInputs[0].min, '2024-02-01');
+    assert.equal(dateInputs[0].max, '2024-03-31');
+    assert.equal(applied[0].fromDate, '2024-02-01');
+    assert.equal(applied[0].toDate, '2024-03-31');
+  });
+
+  it('leaves in-range dates unchanged', () => {
+    const { applied } = renderModal({}, { from: '2024-02-10', to: '2024-02-20' });
+
+    assert.equal(applied[0].fromDate, '2024-02-10');
+    assert.equal(applied[0].toDate, '2024-02-20');
   });
 });
 
