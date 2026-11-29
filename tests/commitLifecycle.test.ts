@@ -3,9 +3,10 @@ import { type ChildProcess, execFileSync } from 'node:child_process';
 import diagnosticsChannel from 'node:diagnostics_channel';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { after, describe, it } from 'node:test';
+import { after, describe, it, type TestContext } from 'node:test';
 
 import {
   buildCommitPlan,
@@ -39,6 +40,17 @@ process.env.GIT_CONFIG_GLOBAL = emptyGitConfig;
 process.env.GIT_CONFIG_NOSYSTEM = '1';
 // Safety net: a broken guard must never reach the network from a test.
 process.env.GIT_ALLOW_PROTOCOL = 'file';
+
+// Git for Windows normally puts `<root>\cmd\git.exe` on PATH: a wrapper that starts the real git as
+// a child process. Use it here (Git Bash would put the real binary first) so process handling is
+// tested against that layout.
+const gitWrapperDir = path.resolve(
+  execFileSync('git', ['--exec-path'], { encoding: 'utf8' }).trim(),
+  '../../../cmd'
+);
+if (process.platform === 'win32' && fs.existsSync(path.join(gitWrapperDir, 'git.exe'))) {
+  process.env.PATH = `${gitWrapperDir}${path.delimiter}${process.env.PATH}`;
+}
 configureStoragePaths({ historyFile, configFile: path.join(sandbox, 'config.json') });
 
 after(() => {
@@ -47,8 +59,8 @@ after(() => {
 });
 
 const PUSHED_MESSAGE = 'Đợt commit này đã được push lên remote; không thể hoàn tác.';
-const DEDICATED_REPO_MESSAGE =
-  'Tool chỉ cho phép push repository trống chuyên dụng (không có file tracked, staged hay untracked). Phát hiện có file trong working tree nên đã từ chối push.';
+const EXECUTE_REFUSED_MESSAGE =
+  'Tool chỉ cho phép tạo commit trên repository chuyên dụng không có file nào được track; đã từ chối tạo commit.';
 const DEFAULT_TEMPLATE_RENDERED = 'chore: update activity log (2025-03-01)';
 
 function git(cwd: string, ...args: string[]): string {
@@ -215,7 +227,7 @@ describe('execute and undo lifecycle', () => {
 
     await assert.rejects(
       () => executeCommitPlan({ repoPath: repo, commits: plan(TWO_COMMITS) }),
-      { message: DEDICATED_REPO_MESSAGE }
+      { message: EXECUTE_REFUSED_MESSAGE }
     );
     assert.equal(headOrNull(repo), before);
     assert.deepEqual(await historyFor(repo), []);
@@ -227,7 +239,7 @@ describe('execute and undo lifecycle', () => {
 
     await assert.rejects(
       () => executeCommitPlan({ repoPath: repo, commits: plan(TWO_COMMITS) }),
-      { message: DEDICATED_REPO_MESSAGE }
+      { message: EXECUTE_REFUSED_MESSAGE }
     );
     assert.equal(headOrNull(repo), null);
   });
@@ -288,19 +300,51 @@ describe('execute and undo lifecycle', () => {
   });
 });
 
+function captureChildren(): { children: ChildProcess[]; stop: () => void } {
+  const children: ChildProcess[] = [];
+  const listener = (message: unknown) => {
+    children.push((message as { process: ChildProcess }).process);
+  };
+  diagnosticsChannel.subscribe('child_process', listener);
+  return { children, stop: () => diagnosticsChannel.unsubscribe('child_process', listener) };
+}
+
+const findFastImport = (children: ChildProcess[]) =>
+  children.find((child) => child.spawnargs?.includes('fast-import'));
+
+/** Captures the 30 s fast-import timer so a test can fire it at an exact moment. */
+function controlFastImportTimeout(t: TestContext): () => void {
+  const realSetTimeout = globalThis.setTimeout;
+  let expire: (() => void) | undefined;
+  t.mock.method(globalThis, 'setTimeout', ((fn: () => void, ms?: number) => {
+    if (ms === 30_000) {
+      expire = fn;
+    }
+    return realSetTimeout(fn, ms);
+  }) as typeof setTimeout);
+  return () => {
+    assert.ok(expire, 'fast-import timer should have been armed');
+    expire();
+  };
+}
+
+/** Replaces the write of the final `done` command, the point where the stream is complete. */
+function interceptDone(
+  t: TestContext,
+  onDone: (send: (flushed?: () => void) => boolean) => boolean
+): void {
+  type Write = (this: net.Socket, ...args: unknown[]) => boolean;
+  const realWrite = net.Socket.prototype.write as unknown as Write;
+  const write: Write = function (...args) {
+    if (args[0] !== 'done\n') {
+      return realWrite.apply(this, args);
+    }
+    return onDone((flushed) => realWrite.call(this, 'done\n', 'utf8', flushed));
+  };
+  t.mock.method(net.Socket.prototype, 'write', write as unknown as net.Socket['write']);
+}
+
 describe('git fast-import process handling', () => {
-  function captureChildren(): { children: ChildProcess[]; stop: () => void } {
-    const children: ChildProcess[] = [];
-    const listener = (message: unknown) => {
-      children.push((message as { process: ChildProcess }).process);
-    };
-    diagnosticsChannel.subscribe('child_process', listener);
-    return { children, stop: () => diagnosticsChannel.unsubscribe('child_process', listener) };
-  }
-
-  const findFastImport = (children: ChildProcess[]) =>
-    children.find((child) => child.spawnargs?.includes('fast-import'));
-
   it('runs fast-import with --done so a truncated stream never moves the branch', async () => {
     const repo = await makeRepo();
     const capture = captureChildren();
@@ -315,10 +359,12 @@ describe('git fast-import process handling', () => {
   it('rejects a timed out fast-import only after the process has exited', async (t) => {
     const repo = await makeRepo();
     const commits = plan(TWO_COMMITS);
-    const realSetTimeout = globalThis.setTimeout;
-    // Fire the 30 s fast-import timeout immediately; leave every other timer alone.
-    t.mock.method(globalThis, 'setTimeout', ((fn: () => void, ms?: number) =>
-      realSetTimeout(fn, ms === 30_000 ? 0 : ms)) as typeof setTimeout);
+    const expireTimeout = controlFastImportTimeout(t);
+    // Time out while the stream is still incomplete: `done` is never sent.
+    interceptDone(t, () => {
+      expireTimeout();
+      return true;
+    });
     const capture = captureChildren();
     try {
       await assert.rejects(
@@ -335,6 +381,109 @@ describe('git fast-import process handling', () => {
       capture.stop();
     }
     assert.equal(headOrNull(repo), null);
+  });
+});
+
+describe('git fast-import failures never leave commits without history', () => {
+  async function repoWithBase(): Promise<{ repo: string; base: string }> {
+    const repo = await makeRepo();
+    git(repo, 'commit', '--allow-empty', '-m', 'base');
+    return { repo, base: headOrNull(repo) as string };
+  }
+
+  it('stays consistent when the timeout fires after "done" was sent', async (t) => {
+    const { repo, base } = await repoWithBase();
+    const commits = plan(TWO_COMMITS);
+    const expireTimeout = controlFastImportTimeout(t);
+    interceptDone(t, (send) => {
+      // Let the git.exe behind the wrapper start before the stream completes.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_000);
+      return send(expireTimeout);
+    });
+    const capture = captureChildren();
+    let outcome: Awaited<ReturnType<typeof executeCommitPlan>> | null = null;
+    try {
+      outcome = await executeCommitPlan({ repoPath: repo, commits }).catch(() => null);
+    } finally {
+      capture.stop();
+    }
+
+    // Either git finished first (success, recorded) or it was stopped (nothing changed).
+    if (outcome) {
+      assert.equal(headOrNull(repo), outcome.batch.afterHeadSha);
+      assert.equal((await historyFor(repo)).length, 1);
+    } else {
+      assert.equal(headOrNull(repo), base);
+      assert.deepEqual(await historyFor(repo), []);
+    }
+
+    if (process.platform === 'win32') {
+      const pid = String(findFastImport(capture.children)?.pid);
+      assert.ok(
+        capture.children.some(
+          (child) => child.spawnargs.includes('/T') && child.spawnargs.includes(pid)
+        ),
+        'the whole fast-import process tree must be killed'
+      );
+    }
+  });
+
+  it('treats exit code 0 as success even if the timer fires before close', async (t) => {
+    const { repo } = await repoWithBase();
+    const commits = plan(TWO_COMMITS);
+    const expireTimeout = controlFastImportTimeout(t);
+    const listener = (message: unknown) => {
+      const child = (message as { process: ChildProcess }).process;
+      child.once('exit', () => {
+        if (child.spawnargs.includes('fast-import')) {
+          expireTimeout();
+        }
+      });
+    };
+    diagnosticsChannel.subscribe('child_process', listener);
+    try {
+      const result = await executeCommitPlan({ repoPath: repo, commits });
+      assert.equal(headOrNull(repo), result.batch.afterHeadSha);
+      assert.equal((await historyFor(repo)).length, 1);
+    } finally {
+      diagnosticsChannel.unsubscribe('child_process', listener);
+    }
+  });
+
+  for (const unborn of [false, true]) {
+    const label = unborn ? 'unborn' : 'with parent';
+    it(`rolls back a branch moved by a failed import (${label})`, async (t) => {
+      const repo = unborn ? await makeRepo() : (await repoWithBase()).repo;
+      const before = headOrNull(repo);
+      // git receives the complete stream, but the caller sees a failure afterwards.
+      interceptDone(t, (send) => {
+        send();
+        throw new Error('simulated failure after done');
+      });
+
+      await assert.rejects(
+        () => executeCommitPlan({ repoPath: repo, commits: plan(TWO_COMMITS) }),
+        /simulated failure after done/
+      );
+      assert.equal(headOrNull(repo), before);
+      assert.deepEqual(await historyFor(repo), []);
+    });
+  }
+
+  it('keeps a commit made by someone else while the import was failing', async (t) => {
+    const { repo } = await repoWithBase();
+    let external: string | null = null;
+    interceptDone(t, (send) => {
+      // The branch moves under fast-import, which then refuses to update it.
+      git(repo, 'commit', '--allow-empty', '-m', 'external commit');
+      external = headOrNull(repo);
+      return send();
+    });
+
+    await assert.rejects(() => executeCommitPlan({ repoPath: repo, commits: plan(TWO_COMMITS) }));
+    assert.ok(external);
+    assert.equal(headOrNull(repo), external);
+    assert.deepEqual(await historyFor(repo), []);
   });
 });
 

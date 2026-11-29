@@ -23,8 +23,10 @@ const PUSH_TIMEOUT_MS = 120_000;
 
 const PUSH_TIMEOUT_MESSAGE =
   'Push quá thời gian chờ (120 giây). Kiểm tra mạng hoặc đăng nhập Git Credential Manager rồi thử lại.';
-const DEDICATED_REPO_MESSAGE =
+const PUSH_REFUSED_MESSAGE =
   'Tool chỉ cho phép push repository trống chuyên dụng (không có file tracked, staged hay untracked). Phát hiện có file trong working tree nên đã từ chối push.';
+const EXECUTE_REFUSED_MESSAGE =
+  'Tool chỉ cho phép tạo commit trên repository chuyên dụng không có file nào được track; đã từ chối tạo commit.';
 const HEAD_CHANGED_MESSAGE =
   'HEAD của repository đã thay đổi sau đợt commit gần nhất. Tool từ chối hoàn tác tự động để tránh mất dữ liệu ngoài ý muốn.';
 const ALREADY_PUSHED_MESSAGE = 'Đợt commit này đã được push lên remote; không thể hoàn tác.';
@@ -575,9 +577,9 @@ function assertStatusQueriesSucceeded(failedQueries: string[]): void {
   }
 }
 
-function assertDedicatedEmptyRepo(status: RepoStatus): void {
+function assertDedicatedEmptyRepo(status: RepoStatus, refusalMessage: string): void {
   if (status.trackedFileCount !== 0 || !status.isWorkingTreeClean) {
-    throw new Error(DEDICATED_REPO_MESSAGE);
+    throw new Error(refusalMessage);
   }
 }
 
@@ -664,8 +666,12 @@ export async function setRemoteOrigin(
 }
 
 function killProcessTree(child: ChildProcess): void {
-  // Surviving descendants may hold the pipe open, which would delay 'close' indefinitely.
-  const releasePipes = () => child.stderr?.destroy();
+  // Surviving descendants may hold the pipes open, which would delay 'close' indefinitely.
+  const releasePipes = () => {
+    child.stdin?.destroy();
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+  };
 
   if (process.platform === 'win32') {
     const taskkill = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe');
@@ -752,7 +758,7 @@ export async function pushDedicatedRepo(
       throw new Error('Tên nhánh Git hiện tại không hợp lệ hoặc chứa ký tự không an toàn.');
     }
 
-    assertDedicatedEmptyRepo(status);
+    assertDedicatedEmptyRepo(status, PUSH_REFUSED_MESSAGE);
 
     if (!status.remoteUrl) {
       throw new Error(
@@ -900,6 +906,7 @@ async function runFastImportStream(
     cwd: repoPath,
     shell: false,
     windowsHide: true,
+    detached: process.platform !== 'win32',
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 
@@ -911,8 +918,9 @@ async function runFastImportStream(
   const completion = new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => {
       // Reject from 'close', once the process is gone and can no longer touch the repository.
+      // The whole tree: on Windows `git.exe` may be a wrapper around the process doing the work.
       timedOut = true;
-      child.kill();
+      killProcessTree(child);
     }, FAST_IMPORT_TIMEOUT_MS);
 
     child.stderr.on('data', (chunk) => {
@@ -938,10 +946,11 @@ async function runFastImportStream(
       }
       settled = true;
       clearTimeout(timer);
-      if (timedOut) {
-        reject(new Error('git fast-import vượt quá thời gian chờ (30 giây).'));
-      } else if (code === 0) {
+      if (code === 0) {
+        // The import completed, even if the timer fired while the process was exiting.
         resolve();
+      } else if (timedOut) {
+        reject(new Error('git fast-import vượt quá thời gian chờ (30 giây).'));
       } else {
         const cleaned = redactSecrets(stderr.trim() || stdinError?.message || '');
         reject(new Error(cleaned || `git fast-import thoát với mã lỗi ${code}`));
@@ -1003,6 +1012,45 @@ async function restoreBranch(
   );
 }
 
+async function readBranchSha(repoPath: string, branchRef: string): Promise<string | null> {
+  try {
+    return await execGit(['rev-parse', '--verify', '--quiet', branchRef], repoPath);
+  } catch (err) {
+    // 1: the ref does not exist (unborn branch).
+    if ((err as { code?: unknown }).code === 1) {
+      return null;
+    }
+    throw new Error(redactSecrets(err instanceof Error ? err.message : String(err)));
+  }
+}
+
+/**
+ * A failed import may still have moved the branch (git can finish just as it is being stopped).
+ * Those commits have no history record, so they are removed. A tip written by anyone else stays.
+ */
+async function discardFailedImport(
+  repoPath: string,
+  branchRef: string,
+  beforeSha: string | null,
+  safeName: string,
+  safeEmail: string,
+  commits: PlannedCommit[]
+): Promise<void> {
+  const tip = await readBranchSha(repoPath, branchRef);
+  if (tip === null || tip === beforeSha) {
+    return;
+  }
+
+  const last = commits[commits.length - 1];
+  const range = beforeSha === null ? tip : `${beforeSha}..${tip}`;
+  const addedCount = Number(await runGit(['rev-list', '--count', range], repoPath));
+  const rawTip = await runGit(['cat-file', 'commit', tip], repoPath);
+  const expectedEnd = `\ncommitter ${safeName} <${safeEmail}> ${last.unixSeconds} ${last.tzOffsetNoColon}\n\n${last.message}`;
+  if (addedCount === commits.length && rawTip.endsWith(expectedEnd)) {
+    await restoreBranch(repoPath, branchRef, beforeSha, tip);
+  }
+}
+
 export async function executeCommitPlan(params: {
   repoPath: string;
   commits: PlannedCommit[];
@@ -1036,7 +1084,7 @@ export async function executeCommitPlan(params: {
     if (!isValidBranchName(status.branch)) {
       throw new Error('Tên nhánh Git hiện tại không hợp lệ hoặc chứa ký tự không an toàn.');
     }
-    assertDedicatedEmptyRepo(status);
+    assertDedicatedEmptyRepo(status, EXECUTE_REFUSED_MESSAGE);
 
     const safeName = sanitizeGitIdentity(status.authorName);
     const safeEmail = sanitizeGitIdentity(status.authorEmail);
@@ -1050,14 +1098,37 @@ export async function executeCommitPlan(params: {
     }
     const branchRef = `refs/heads/${status.branch}`;
 
-    await runFastImportStream(
-      repoPath,
-      branchRef,
-      beforeHeadSha,
-      safeName,
-      safeEmail,
-      validatedCommits
-    );
+    try {
+      await runFastImportStream(
+        repoPath,
+        branchRef,
+        beforeHeadSha,
+        safeName,
+        safeEmail,
+        validatedCommits
+      );
+    } catch (importError) {
+      try {
+        await discardFailedImport(
+          repoPath,
+          branchRef,
+          beforeHeadSha,
+          safeName,
+          safeEmail,
+          validatedCommits
+        );
+      } catch (rollbackErr) {
+        const cause = importError instanceof Error ? importError.message : String(importError);
+        const rollbackCause =
+          rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr);
+        throw new Error(
+          redactSecrets(
+            `Tạo commit thất bại và không thể tự rollback nhánh ${status.branch}. Lỗi tạo commit: ${cause}. Lỗi rollback: ${rollbackCause}`
+          )
+        );
+      }
+      throw importError;
+    }
 
     let afterHeadSha: string | null = null;
     let batch: BatchRecord;
