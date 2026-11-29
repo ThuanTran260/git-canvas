@@ -648,22 +648,39 @@ fn empty_repo_status(
     }
 }
 
-/// Names the first status query that failed. `rev-list` only counts when there is a HEAD.
-fn failed_status_query(
+/// Names the status queries that failed. `rev-list` only counts when there is a HEAD.
+fn failed_status_queries(
     status_ok: bool,
     ls_files_ok: bool,
     commit_count_ok: bool,
     has_head: bool,
-) -> Option<&'static str> {
-    if !status_ok {
-        Some("status")
-    } else if !ls_files_ok {
-        Some("ls-files")
-    } else if has_head && !commit_count_ok {
-        Some("rev-list")
-    } else {
-        None
+) -> Vec<&'static str> {
+    [
+        ("status", !status_ok),
+        ("ls-files", !ls_files_ok),
+        ("rev-list", has_head && !commit_count_ok),
+    ]
+    .into_iter()
+    .filter_map(|(name, failed)| failed.then_some(name))
+    .collect()
+}
+
+/// Write operations fail closed: an unknown repository state is never treated as empty.
+fn ensure_status_queries_succeeded(failed_queries: &[&str]) -> Result<(), String> {
+    if failed_queries.is_empty() {
+        return Ok(());
     }
+    Err(format!(
+        "Không thể kiểm tra trạng thái repository (git {} thất bại). Đã từ chối thao tác để bảo vệ dữ liệu.",
+        failed_queries.join(", ")
+    ))
+}
+
+/// Execute and push only touch a dedicated repository without tracked, staged or untracked files.
+/// Known limit: only the current files are checked. A history that once contained files
+/// (since deleted) still passes, because past commits are not scanned.
+fn is_dedicated_empty_repo(status: &RepoStatus) -> bool {
+    status.tracked_file_count == 0 && status.is_working_tree_clean
 }
 
 async fn is_same_directory(left: PathBuf, right: PathBuf) -> bool {
@@ -690,12 +707,12 @@ pub async fn get_repo_status(
     Ok(inspect_repo(storage, raw_repo_path).await?.0)
 }
 
-/// [`get_repo_status`] plus the name of the first status query that failed, so that write
+/// [`get_repo_status`] plus the names of the status queries that failed, so that write
 /// operations can refuse instead of trusting a fallback value.
 async fn inspect_repo(
     storage: &StorageService,
     raw_repo_path: &str,
-) -> Result<(RepoStatus, Option<&'static str>), String> {
+) -> Result<(RepoStatus, Vec<&'static str>), String> {
     let repo_path = storage.validate_path_async(raw_repo_path).await?;
     let repo_path_str = repo_path.to_string_lossy().into_owned();
     let latest_batch = storage.get_latest_batch_for_repo(&repo_path).await;
@@ -705,22 +722,22 @@ async fn inspect_repo(
         .map(|m| m.is_dir())
         .unwrap_or(false);
     if !exists {
-        return Ok((empty_repo_status(repo_path_str, false, latest_batch), None));
+        return Ok((empty_repo_status(repo_path_str, false, latest_batch), Vec::new()));
     }
 
     let has_local_dot_git = tokio::fs::metadata(repo_path.join(".git")).await.is_ok();
     if !has_local_dot_git {
-        return Ok((empty_repo_status(repo_path_str, true, latest_batch), None));
+        return Ok((empty_repo_status(repo_path_str, true, latest_batch), Vec::new()));
     }
 
     let Some(toplevel) = try_run_git(&["rev-parse", "--show-toplevel"], &repo_path).await else {
-        return Ok((empty_repo_status(repo_path_str, true, latest_batch), None));
+        return Ok((empty_repo_status(repo_path_str, true, latest_batch), Vec::new()));
     };
     let toplevel_trimmed = toplevel.trim();
     if toplevel_trimmed.is_empty()
         || !is_same_directory(PathBuf::from(toplevel_trimmed), repo_path.clone()).await
     {
-        return Ok((empty_repo_status(repo_path_str, true, latest_batch), None));
+        return Ok((empty_repo_status(repo_path_str, true, latest_batch), Vec::new()));
     }
 
     let (porcelain_out, config_out, tracked_out, count_str) = tokio::join!(
@@ -761,7 +778,7 @@ async fn inspect_repo(
     };
 
     let remote_repo_label = extract_github_repo_label(remote_url.as_deref());
-    let failed_query = failed_status_query(
+    let failed_queries = failed_status_queries(
         porcelain_out.is_some(),
         tracked_out.is_some(),
         count_str
@@ -789,7 +806,7 @@ async fn inspect_repo(
         total_commit_count,
         latest_batch,
     };
-    Ok((status, failed_query))
+    Ok((status, failed_queries))
 }
 
 /// Holds both repository locks for a mutating operation: the caller's `repo_mutex`, then the
@@ -1001,15 +1018,11 @@ pub async fn execute_commit_plan(
     validated_commits.sort_by_key(|c| c.unix_seconds);
 
     let _guard = lock_repo(storage, repo_mutex).await;
-    let (status, failed_query) = inspect_repo(storage, &repo_str).await?;
+    let (status, failed_queries) = inspect_repo(storage, &repo_str).await?;
     if !status.is_git_repo {
         return Err("Repository đích chưa được khởi tạo Git.".to_string());
     }
-    if let Some(query) = failed_query {
-        return Err(format!(
-            "Không thể kiểm tra trạng thái repository (git {query} lỗi) nên đã từ chối tạo commit."
-        ));
-    }
+    ensure_status_queries_succeeded(&failed_queries)?;
     if status.is_detached_head || status.branch.is_none() {
         return Err(
             "Repository đang ở trạng thái detached HEAD. Vui lòng checkout một nhánh trước."
@@ -1020,7 +1033,7 @@ pub async fn execute_commit_plan(
     if !is_valid_branch_name(branch) {
         return Err("Tên nhánh Git hiện tại không hợp lệ hoặc chứa ký tự không an toàn.".to_string());
     }
-    if status.tracked_file_count != 0 {
+    if !is_dedicated_empty_repo(&status) {
         return Err(DEDICATED_REPO_GUARD_MESSAGE.to_string());
     }
 
@@ -1125,10 +1138,11 @@ pub async fn undo_last_batch(
 
     let _guard = lock_repo(storage, repo_mutex).await;
     let res: Result<(BatchRecord, RepoStatus), String> = async {
-        let status = get_repo_status(storage, &repo_str).await?;
+        let (status, failed_queries) = inspect_repo(storage, &repo_str).await?;
         if !status.is_git_repo {
             return Err("Thư mục hiện tại không phải là Git repository.".to_string());
         }
+        ensure_status_queries_succeeded(&failed_queries)?;
 
         let latest = storage
             .get_latest_batch_for_repo(&repo_path)
@@ -1213,18 +1227,13 @@ async fn push_with_timeout(
     let repo_str = repo_path.to_string_lossy().into_owned();
 
     let _guard = lock_repo(storage, repo_mutex).await;
-    let (status, failed_query) = inspect_repo(storage, &repo_str).await?;
+    let (status, failed_queries) = inspect_repo(storage, &repo_str).await?;
 
     // Layer 1: Valid initialized git repo & non-detached safe branch
     if !status.is_git_repo {
         return Err("Repository đích chưa được khởi tạo Git.".to_string());
     }
-    // Fail closed: a query that failed must not pass as "no files" or "no commits".
-    if let Some(query) = failed_query {
-        return Err(format!(
-            "Không thể kiểm tra trạng thái repository (git {query} lỗi) nên đã từ chối push."
-        ));
-    }
+    ensure_status_queries_succeeded(&failed_queries)?;
     if status.is_detached_head || status.branch.is_none() {
         return Err(
             "Repository đang ở trạng thái detached HEAD. Vui lòng checkout một nhánh trước khi push."
@@ -1236,10 +1245,8 @@ async fn push_with_timeout(
         return Err("Tên nhánh Git hiện tại không hợp lệ hoặc chứa ký tự không an toàn.".to_string());
     }
 
-    // Layer 2: Dedicated empty-tree check (zero tracked, staged, or untracked files).
-    // Known limit: only the current files are checked. A history that once contained files
-    // (since deleted) still passes, because past commits are not scanned.
-    if status.tracked_file_count != 0 || !status.is_working_tree_clean {
+    // Layer 2: Dedicated empty-tree check (zero tracked, staged, or untracked files)
+    if !is_dedicated_empty_repo(&status) {
         return Err(format!(
             "{DEDICATED_REPO_GUARD_MESSAGE} {HISTORY_SCAN_LIMIT_NOTE}"
         ));
@@ -1953,16 +1960,24 @@ mod tests {
     #[tokio::test]
     async fn execute_refused_when_repo_has_tracked_files() {
         let repo = RepoFixture::new().await;
-        std::fs::write(repo.dir.join("app.txt"), "real project\n").expect("write file");
-
-        // Untracked files do not make the repo a real project yet.
-        repo.execute(1).await.expect("untracked file is allowed");
+        repo.execute(1).await.expect("empty repo is accepted");
         let before = repo.main_sha().await;
+        // Exactly the push guard's condition and message, as in the Express backend.
+        let guard_message = "Tool chỉ cho phép push repository trống chuyên dụng (không có file tracked, staged hay untracked). Phát hiện có file trong working tree nên đã từ chối push.";
+
+        std::fs::write(repo.dir.join("app.txt"), "real project\n").expect("write file");
+        let err = repo.execute(1).await.expect_err("untracked file blocks execute");
+        assert_eq!(err, guard_message);
 
         repo.git(&["add", "app.txt"]).await;
+        let err = repo.execute(1).await.expect_err("staged file blocks execute");
+        assert_eq!(err, guard_message);
+
+        repo.git(&["commit", "-m", "track file"]).await;
         let err = repo.execute(1).await.expect_err("tracked file blocks execute");
-        assert!(err.contains("trống chuyên dụng"), "{err}");
-        assert_eq!(repo.main_sha().await, before);
+        assert_eq!(err, guard_message);
+
+        assert_eq!(repo.git(&["rev-parse", "HEAD~1"]).await, before);
         assert_eq!(repo.storage.read_history().await.len(), 1);
     }
 
@@ -2097,11 +2112,15 @@ mod tests {
         std::fs::write(repo.dir.join(".git").join("index"), b"not a git index")
             .expect("corrupt index");
 
+        let message = "Không thể kiểm tra trạng thái repository (git status, ls-files thất bại). Đã từ chối thao tác để bảo vệ dữ liệu.";
         let err = repo.push(true).await.expect_err("push must fail closed");
-        assert!(err.contains("Không thể kiểm tra trạng thái repository"), "{err}");
+        assert_eq!(err, message);
         let err = repo.execute(1).await.expect_err("execute must fail closed");
-        assert!(err.contains("Không thể kiểm tra trạng thái repository"), "{err}");
+        assert_eq!(err, message);
+        let err = repo.undo().await.expect_err("undo must fail closed");
+        assert_eq!(err, message);
         assert_eq!(repo.main_sha().await, before);
+        assert_eq!(repo.storage.read_history().await.len(), 1);
     }
 
     #[tokio::test]
@@ -2275,12 +2294,16 @@ mod tests {
 
     #[test]
     fn failed_status_queries_are_never_read_as_zero() {
-        assert_eq!(failed_status_query(true, true, true, true), None);
+        assert!(failed_status_queries(true, true, true, true).is_empty());
         // rev-list has no HEAD to count on an unborn branch.
-        assert_eq!(failed_status_query(true, true, false, false), None);
-        assert_eq!(failed_status_query(false, true, true, true), Some("status"));
-        assert_eq!(failed_status_query(true, false, true, true), Some("ls-files"));
-        assert_eq!(failed_status_query(true, true, false, true), Some("rev-list"));
+        assert!(failed_status_queries(true, true, false, false).is_empty());
+        assert_eq!(failed_status_queries(false, true, true, true), ["status"]);
+        assert_eq!(failed_status_queries(true, false, true, true), ["ls-files"]);
+        assert_eq!(failed_status_queries(true, true, false, true), ["rev-list"]);
+        assert_eq!(
+            failed_status_queries(false, false, false, true),
+            ["status", "ls-files", "rev-list"]
+        );
     }
 
     #[tokio::test]
