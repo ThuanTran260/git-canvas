@@ -181,6 +181,14 @@
       "tzOffsetNoColon": "-0500",
       "message": "chore: negative offset",
       "expectedMessage": "chore: negative offset"
+    },
+    {
+      "date": "2026-11-28",
+      "isoTimestamp": "2026-11-28T10:00:00+07:00",
+      "unixSeconds": 1795834800,
+      "tzOffsetNoColon": "+0700",
+      "message": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+      "expectedMessage": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
     }
   ],
   "plannedCommitInvalid": [
@@ -263,6 +271,14 @@
       "tzOffsetNoColon": "+0700",
       "message": "chore: wrong day",
       "expectedError": "không khớp ngày"
+    },
+    {
+      "date": "2026-11-28",
+      "isoTimestamp": "2026-11-28T10:00:00+07:00",
+      "unixSeconds": 1795834800,
+      "tzOffsetNoColon": "+0700",
+      "message": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+      "expectedError": "độ dài từ 1 đến 200"
     }
   ],
   "plannedCommitKeys": [
@@ -457,6 +473,15 @@
         { "date": "2025-06-02", "message": "x" },
         { "date": "2025-06-02", "message": "x" }
       ]
+    },
+    {
+      "name": "long non-BMP messages keep 200 code points",
+      "entries": [{ "date": "2025-06-02", "count": 1 }],
+      "startHour": 9,
+      "endHour": 18,
+      "messageTemplates": ["a😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"],
+      "expectedHourRange": [9, 18],
+      "expectedCommits": [{ "date": "2025-06-02", "message": "a😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀" }]
     }
   ],
   "buildCommitPlanInvalid": [
@@ -639,6 +664,34 @@
           "chore: sync contribution entry ({date})"
         ]
       }
+    },
+    {
+      "name": "whole-number float hours are read as integers",
+      "stored": { "startHour": 10.0, "endHour": 18.0 },
+      "expected": {
+        "githubUsername": "",
+        "startHour": 10,
+        "endHour": 18,
+        "messageTemplates": [
+          "chore: update activity log ({date})",
+          "docs: daily progress notes ({date})",
+          "chore: sync contribution entry ({date})"
+        ]
+      }
+    },
+    {
+      "name": "whole-number float hours are clamped",
+      "stored": { "startHour": -5.0, "endHour": 1e30 },
+      "expected": {
+        "githubUsername": "",
+        "startHour": 0,
+        "endHour": 23,
+        "messageTemplates": [
+          "chore: update activity log ({date})",
+          "docs: daily progress notes ({date})",
+          "chore: sync contribution entry ({date})"
+        ]
+      }
     }
   ],
   "configSaveCases": [
@@ -788,7 +841,13 @@
     { "path": "C:\\Users", "expectedError": "Thư mục Users gốc" },
     { "path": "//server/share/repo", "expectedError": "UNC" },
     { "path": "C:\\temp\\bad\nrepo", "expectedError": "ký tự điều khiển" },
-    { "path": "C:\\temp\\aux.txt", "expectedError": "Tên thiết bị dành riêng" }
+    { "path": "C:\\temp\\aux.txt", "expectedError": "Tên thiết bị dành riêng" },
+    { "path": "relative-repo", "expectedError": "Đường dẫn repository không hợp lệ: cần nhập đường dẫn tuyệt đối." },
+    { "path": ".\\contribution-repo", "expectedError": "Đường dẫn repository không hợp lệ: cần nhập đường dẫn tuyệt đối." },
+    { "path": "..\\outside\\repo", "expectedError": "Đường dẫn repository không hợp lệ: cần nhập đường dẫn tuyệt đối." },
+    { "path": "nested/repo", "expectedError": "Đường dẫn repository không hợp lệ: cần nhập đường dẫn tuyệt đối." },
+    { "path": "\\rooted\\without\\drive", "expectedError": "Đường dẫn repository không hợp lệ: cần nhập đường dẫn tuyệt đối." },
+    { "path": "C:drive-relative", "expectedError": "Đường dẫn repository không hợp lệ: cần nhập đường dẫn tuyệt đối." }
   ],
   "safeWorkspaceSubdirs": [
     "contribution-repo"
@@ -801,7 +860,12 @@
     { "subdir": "dist", "expectedError": "Thư mục nội bộ của công cụ (dist)" },
     { "subdir": "tests", "expectedError": "Thư mục nội bộ của công cụ (tests)" },
     { "subdir": ".agents", "expectedError": "Thư mục nội bộ của công cụ (.agents)" },
-    { "subdir": "docs", "expectedError": "Thư mục nội bộ của công cụ (docs)" }
+    { "subdir": "docs", "expectedError": "Thư mục nội bộ của công cụ (docs)" },
+    { "subdir": ".git", "expectedError": "Thư mục nội bộ của công cụ (.git)" },
+    { "subdir": "scripts", "expectedError": "Thư mục nội bộ của công cụ (scripts)" },
+    { "subdir": "public", "expectedError": "Thư mục nội bộ của công cụ (public)" },
+    { "subdir": "build", "expectedError": "Thư mục nội bộ của công cụ (build)" },
+    { "subdir": "release", "expectedError": "Thư mục nội bộ của công cụ (release)" }
   ],
   "emailMatchCases": [
     {

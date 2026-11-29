@@ -324,14 +324,15 @@ impl StorageService {
             .get("githubUsername")
             .and_then(|v| v.as_str())
             .map(ToString::to_string);
-        let start_hour = map
-            .get("startHour")
-            .and_then(|v| v.as_i64())
-            .map(|n| n.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
-        let end_hour = map
-            .get("endHour")
-            .and_then(|v| v.as_i64())
-            .map(|n| n.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+        // A whole number may be written as a float (`10.0`); the cast saturates out-of-range values.
+        let stored_hour = |key: &str| {
+            map.get(key)
+                .and_then(Value::as_f64)
+                .filter(|n| n.fract() == 0.0)
+                .map(|n| n as i32)
+        };
+        let start_hour = stored_hour("startHour");
+        let end_hour = stored_hour("endHour");
         let message_templates = map.get("messageTemplates").and_then(|v| v.as_array()).map(|arr| {
             arr.iter()
                 .filter_map(|item| item.as_str().map(ToString::to_string))

@@ -223,7 +223,8 @@ export function validatePlannedCommit(
   }
 
   const cleanedMessage = commit.message.replace(/[\r\n\0]+/g, ' ').trim();
-  if (!cleanedMessage || cleanedMessage.length > 200) {
+  // Counted in code points, like the Rust backend.
+  if (!cleanedMessage || Array.from(cleanedMessage).length > 200) {
     throw new Error('Commit message phải có độ dài từ 1 đến 200 ký tự.');
   }
 
@@ -872,12 +873,13 @@ export function buildCommitPlan(params: {
 
       // planned.length is the 0-based position of this commit in the whole plan.
       const tpl = templates[planned.length % templates.length];
-      const message = tpl
+      const cleaned = tpl
         .replaceAll('{date}', entry.date)
         .replaceAll('{index}', String(i + 1))
         .replace(/[\r\n\0]+/g, ' ')
-        .trim()
-        .slice(0, 200);
+        .trim();
+      // Cut by code points so a surrogate pair is never split.
+      const message = Array.from(cleaned).slice(0, 200).join('');
 
       planned.push({
         date: entry.date,

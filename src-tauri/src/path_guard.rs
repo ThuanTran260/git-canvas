@@ -31,7 +31,7 @@ const BLOCKED_HOME_SUBDIRS: [&str; 14] = [
     "AppData",
 ];
 
-const BLOCKED_WORKSPACE_SUBDIRS: [&str; 8] = [
+const BLOCKED_WORKSPACE_SUBDIRS: [&str; 13] = [
     "src",
     "src-tauri",
     "server",
@@ -40,6 +40,11 @@ const BLOCKED_WORKSPACE_SUBDIRS: [&str; 8] = [
     "tests",
     ".agents",
     "docs",
+    ".git",
+    "scripts",
+    "public",
+    "build",
+    "release",
 ];
 
 static RESERVED_WINDOWS_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {

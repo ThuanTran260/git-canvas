@@ -79,6 +79,13 @@ function hasReservedDeviceSegment(targetPath: string): boolean {
   return false;
 }
 
+/** On Windows, `path.isAbsolute` also accepts `\rooted` paths, which depend on the current drive. */
+function isFullyQualifiedPath(targetPath: string): boolean {
+  return process.platform === 'win32'
+    ? /^[A-Za-z]:[\\/]/.test(targetPath)
+    : path.isAbsolute(targetPath);
+}
+
 function hasAlternateDataStreamColon(targetPath: string): boolean {
   const withoutDrive = targetPath.replace(/^[A-Za-z]:/, '');
   return withoutDrive.includes(':');
@@ -163,6 +170,11 @@ export function validateSafeRepoPath(
   // Must run before any realpath call: touching a UNC path can leak NTLM credentials
   if (UNC_PREFIX.test(trimmed)) {
     throw new Error('Đường dẫn UNC hoặc thiết bị mạng bị chặn vì không an toàn.');
+  }
+
+  // A relative path would resolve against whatever the process working directory happens to be.
+  if (!isFullyQualifiedPath(trimmed)) {
+    throw new Error('Đường dẫn repository không hợp lệ: cần nhập đường dẫn tuyệt đối.');
   }
 
   if (hasAlternateDataStreamColon(trimmed)) {
