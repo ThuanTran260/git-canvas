@@ -677,11 +677,31 @@ describe('Task 7 — Tauri v2 Security Config, Capabilities, Packaging Guard & Z
     assert.ok(conf.bundle.icon.includes('../build/icon.png'));
   });
 
-  it('locks src-tauri/capabilities/default.json strictly to core:default', () => {
+  it('grants src-tauri/capabilities/default.json only the explicit app-command permissions (R-L9)', () => {
     const capPath = path.join(ROOT_DIR, 'src-tauri', 'capabilities', 'default.json');
     assert.ok(fs.existsSync(capPath), 'src-tauri/capabilities/default.json should exist');
     const cap = JSON.parse(fs.readFileSync(capPath, 'utf8'));
-    assert.deepEqual(cap.permissions, ['core:default']);
+    const expected = [
+      'allow-commits-preview',
+      'allow-commits-execute',
+      'allow-commits-undo',
+      'allow-commits-history',
+      'allow-github-account',
+      'allow-github-repos',
+      'allow-github-contributions',
+      'allow-repo-get-config',
+      'allow-repo-save-config',
+      'allow-repo-status',
+      'allow-repo-init',
+      'allow-repo-author',
+      'allow-repo-remote',
+      'allow-repo-push',
+      'allow-pick-repo-folder',
+      'allow-show-main-window',
+    ];
+    assert.ok(Array.isArray(cap.permissions), 'permissions should be an array');
+    assert.equal(cap.permissions.includes('core:default'), false, 'core:default must not be granted');
+    assert.deepEqual([...cap.permissions].sort(), [...expected].sort());
   });
 
   it('verifyTauriReleaseDir accepts valid dual exes under 25 MB and rejects leaks or oversized files', () => {
