@@ -115,16 +115,6 @@ export function CopyIcon(props: IconProps) {
   );
 }
 
-export function ExternalLinkIcon(props: IconProps) {
-  return (
-    <IconShell {...props}>
-      <path d="M9.5 2.75h3.75V6.5" />
-      <path d="M13.25 2.75 7.5 8.5" />
-      <path d="M11.5 9v3a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 12V6A1.5 1.5 0 0 1 4 4.5h3" />
-    </IconShell>
-  );
-}
-
 export function GearIcon(props: IconProps) {
   return (
     <IconShell {...props}>
@@ -150,17 +140,6 @@ export function UndoIcon(props: IconProps) {
     <IconShell {...props}>
       <path d="M5.5 3.5 2.75 6.25 5.5 9" />
       <path d="M2.75 6.25H9.5a3.5 3.5 0 0 1 0 7H6.5" />
-    </IconShell>
-  );
-}
-
-export function TrashIcon(props: IconProps) {
-  return (
-    <IconShell {...props}>
-      <path d="M3 4.5h10" />
-      <path d="M6 4.5V3.25A1 1 0 0 1 7 2.25h2a1 1 0 0 1 1 1V4.5" />
-      <path d="M4.25 4.5l.65 8.15A1.25 1.25 0 0 0 6.15 13.75h3.7a1.25 1.25 0 0 0 1.25-1.1l.65-8.15" />
-      <path d="M6.75 7.25v3.75M9.25 7.25v3.75" />
     </IconShell>
   );
 }

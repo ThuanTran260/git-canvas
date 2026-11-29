@@ -72,6 +72,37 @@ export function getYearOptions(): { value: YearOption; label: string }[] {
   return options;
 }
 
+// Cells are stored week by week (7 days each, Sunday first), so a flat index is chronological.
+const GRID_ARROW_STEPS: Readonly<Record<string, number>> = {
+  ArrowUp: -1,
+  ArrowDown: 1,
+  ArrowLeft: -7,
+  ArrowRight: 7,
+};
+
+/**
+ * Returns the next visible (in-range) cell from `date` for an arrow key, or null at the edge.
+ * ArrowUp/ArrowDown move one day; ArrowLeft/ArrowRight move one week.
+ */
+export function findAdjacentGridCell(
+  weeks: readonly (readonly CalendarCell[])[],
+  date: string,
+  key: string
+): CalendarCell | null {
+  const step = GRID_ARROW_STEPS[key];
+  if (step === undefined) return null;
+
+  const cells = weeks.flat();
+  const index = cells.findIndex((cell) => cell.date === date);
+  if (index === -1) return null;
+
+  for (let i = index + step; i >= 0 && i < cells.length; i += step) {
+    const candidate = cells[i];
+    if (candidate.inRange) return candidate;
+  }
+  return null;
+}
+
 function computeQuartileThresholds(counts: number[]): [number, number, number] {
   const nonZero = counts.filter((c) => c > 0);
   if (nonZero.length === 0) {

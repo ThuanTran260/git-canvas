@@ -4,21 +4,29 @@ import { addDays, formatLocalDate, getLocalToday, parseLocalDate } from './calen
 /**
  * Generates natural-looking planned commit counts across a date range.
  * Respects `onlyEmptyCells` so days with existing GitHub contributions stay untouched by default.
+ * When `rangeStart`/`rangeEnd` (the visible grid range) are given, the range is clamped to them,
+ * so dates outside the grid never produce draft entries.
  */
 export function generateAutoFillDraft(params: {
   config: AutoFillConfig;
   fetchedDays: Record<string, DayContribution>;
   currentDraft: Record<string, number>;
   onlyEmptyCells: boolean;
+  rangeStart?: string;
+  rangeEnd?: string;
 }): Record<string, number> {
-  const { config, fetchedDays, currentDraft, onlyEmptyCells } = params;
+  const { config, fetchedDays, currentDraft, onlyEmptyCells, rangeStart, rangeEnd } = params;
   const todayStr = getLocalToday();
 
-  const startStr = config.fromDate <= config.toDate ? config.fromDate : config.toDate;
-  const rawEndStr = config.fromDate <= config.toDate ? config.toDate : config.fromDate;
-  const endStr = rawEndStr > todayStr ? todayStr : rawEndStr;
+  const requestedStart = config.fromDate <= config.toDate ? config.fromDate : config.toDate;
+  const requestedEnd = config.fromDate <= config.toDate ? config.toDate : config.fromDate;
+  const clampedStart =
+    rangeStart !== undefined && requestedStart < rangeStart ? rangeStart : requestedStart;
+  const clampedEnd = rangeEnd !== undefined && requestedEnd > rangeEnd ? rangeEnd : requestedEnd;
+  const startStr = clampedStart;
+  const endStr = clampedEnd > todayStr ? todayStr : clampedEnd;
 
-  if (startStr > todayStr) {
+  if (startStr > endStr) {
     return currentDraft;
   }
 

@@ -16,6 +16,13 @@ export interface ToastContainerProps {
   onDismiss: (id: string) => void;
 }
 
+/**
+ * Error toasts often carry long git stderr that takes time to read, so they stay until dismissed.
+ */
+export function isAutoDismissTone(tone: ToastItem['tone']): boolean {
+  return tone !== 'error';
+}
+
 function renderToneIcon(tone: ToastItem['tone']) {
   switch (tone) {
     case 'success':
@@ -31,7 +38,8 @@ function renderToneIcon(tone: ToastItem['tone']) {
 
 /**
  * Accessible stacked toast container with Sonner-style timer hygiene:
- * auto-dismisses after 4.2s, pausing while hovered, focused within, or when the tab is hidden.
+ * auto-dismisses after 4.2s (error toasts stay until dismissed), pausing while hovered,
+ * focused within, or when the tab is hidden.
  */
 export function ToastContainer(props: ToastContainerProps) {
   const { toasts, onDismiss } = props;
@@ -86,6 +94,8 @@ export function ToastContainer(props: ToastContainerProps) {
     }
 
     for (const toast of visibleToasts) {
+      if (!isAutoDismissTone(toast.tone)) continue;
+
       let entry = timers.get(toast.id);
       if (!entry) {
         entry = {
@@ -150,7 +160,12 @@ export function ToastContainer(props: ToastContainerProps) {
       }}
     >
       {visibleToasts.map((toast) => (
-        <div key={toast.id} className={`toast toast-${toast.tone}`} data-tone={toast.tone}>
+        <div
+          key={toast.id}
+          className={`toast toast-${toast.tone}`}
+          data-tone={toast.tone}
+          role={toast.tone === 'error' ? 'alert' : undefined}
+        >
           <span className="toast-icon" aria-hidden="true">
             {renderToneIcon(toast.tone)}
           </span>

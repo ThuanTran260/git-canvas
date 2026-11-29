@@ -1,7 +1,11 @@
 {
+  "id": "/",
   "name": "GitHub Contribution Graph Filler",
   "short_name": "Contribution Filler",
+  "description": "Lên lịch và push các commit rỗng để tô contribution graph GitHub.",
+  "lang": "vi",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
   "background_color": "#0d1117",
   "theme_color": "#0d1117",
@@ -23,6 +27,12 @@
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
     }
   ]
 }

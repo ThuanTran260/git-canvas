@@ -6,6 +6,9 @@ export interface AutoFillModalProps {
   open: boolean;
   defaultFromDate: string;
   defaultToDate: string;
+  /** Visible grid range; bounds both dates. Falls back to the default from/to dates. */
+  rangeStart?: string;
+  rangeEnd?: string;
   onlyEmptyCells: boolean;
   onClose: () => void;
   onApply: (config: AutoFillConfig) => void;
@@ -15,7 +18,16 @@ export interface AutoFillModalProps {
  * Top-layer modal dialog for configuring natural-looking empty-cell auto-fill drafts.
  */
 export function AutoFillModal(props: AutoFillModalProps) {
-  const { open, defaultFromDate, defaultToDate, onlyEmptyCells, onClose, onApply } = props;
+  const {
+    open,
+    defaultFromDate,
+    defaultToDate,
+    rangeStart,
+    rangeEnd,
+    onlyEmptyCells,
+    onClose,
+    onApply,
+  } = props;
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const titleId = useId();
   const fromId = useId();
@@ -24,6 +36,10 @@ export function AutoFillModal(props: AutoFillModalProps) {
   const minId = useId();
   const maxId = useId();
   const weekendId = useId();
+
+  const minDate = rangeStart ?? defaultFromDate;
+  const maxDate = rangeEnd ?? defaultToDate;
+  const clampDate = (date: string) => (date < minDate ? minDate : date > maxDate ? maxDate : date);
 
   const [fromDate, setFromDate] = useState(defaultFromDate);
   const [toDate, setToDate] = useState(defaultToDate);
@@ -121,8 +137,8 @@ export function AutoFillModal(props: AutoFillModalProps) {
         onSubmit={(e) => {
           e.preventDefault();
           onApply({
-            fromDate,
-            toDate,
+            fromDate: clampDate(fromDate),
+            toDate: clampDate(toDate),
             densityPercent,
             reduceWeekends,
             minCommits,
@@ -144,6 +160,8 @@ export function AutoFillModal(props: AutoFillModalProps) {
               <input
                 id={fromId}
                 type="date"
+                min={minDate}
+                max={maxDate}
                 value={fromDate}
                 onChange={(e) => setFromDate(e.target.value)}
                 required
@@ -154,6 +172,8 @@ export function AutoFillModal(props: AutoFillModalProps) {
               <input
                 id={toId}
                 type="date"
+                min={minDate}
+                max={maxDate}
                 value={toDate}
                 onChange={(e) => setToDate(e.target.value)}
                 required
