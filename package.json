@@ -3,7 +3,6 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "main": "dist-electron/main.cjs",
   "scripts": {
     "icons:build": "node scripts/build-icons.mjs",
     "dev": "concurrently -n API,WEB -c cyan,green \"npm run dev:server\" \"npm run dev:client\"",
@@ -11,10 +10,7 @@
     "dev:client": "vite",
     "build:client": "npm run icons:build && vite build",
     "build": "npm run build:client",
-    "build:electron": "npm run build:client && node scripts/build-electron.mjs",
-    "electron": "npm run build:electron && electron .",
-    "dist:win:dir": "npm run build:electron && node scripts/package-win.mjs --dir",
-    "dist:win": "npm run build:electron && node scripts/package-win.mjs",
+    "dist:win": "node scripts/package-tauri-win.mjs",
     "start": "tsx server/index.ts",
     "test": "tsx --test tests/*.test.ts",
     "app": "npm run build && tsx server/launcher.ts",
@@ -24,22 +20,19 @@
     "tauri:build": "npm run icons:build && tauri build"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/api": "~2.12.0",
     "express": "^4.21.2",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.13.0",
+    "@tauri-apps/cli": "~2.12.0",
     "@types/express": "^4.17.21",
     "@types/node": "^22.10.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.3.4",
     "concurrently": "^9.1.2",
-    "electron": "^45.5.0",
-    "electron-builder": "^26.18.0",
-    "esbuild": "^0.28.2",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2",
     "vite": "^6.0.0"
