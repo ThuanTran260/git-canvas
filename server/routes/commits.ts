@@ -10,7 +10,7 @@ import {
 import { sendError } from '../services/httpError.js';
 import { validateSafeRepoPath } from '../services/pathGuard.js';
 import { readConfig, readHistory } from '../services/storageService.js';
-import { optionalRepoPath } from './requestFields.js';
+import { optionalRepoPath, optionalTemplates } from './requestFields.js';
 
 export const commitsRouter = Router();
 
@@ -22,7 +22,7 @@ commitsRouter.post('/preview', async (req, res) => {
       entries?: CommitEntryInput[];
       startHour?: number;
       endHour?: number;
-      messageTemplates?: string[];
+      messageTemplates?: unknown;
     };
     const config = await readConfig();
     const entries = Array.isArray(body.entries) ? body.entries : [];
@@ -31,9 +31,7 @@ commitsRouter.post('/preview', async (req, res) => {
       entries,
       startHour: typeof body.startHour === 'number' ? body.startHour : config.startHour,
       endHour: typeof body.endHour === 'number' ? body.endHour : config.endHour,
-      messageTemplates: Array.isArray(body.messageTemplates)
-        ? body.messageTemplates
-        : config.messageTemplates,
+      messageTemplates: optionalTemplates(body.messageTemplates) ?? config.messageTemplates,
     });
 
     res.json({

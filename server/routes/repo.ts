@@ -9,7 +9,7 @@ import {
 import { HttpError, sendError } from '../services/httpError.js';
 import { validateSafeRepoPath } from '../services/pathGuard.js';
 import { readConfig, writeConfig } from '../services/storageService.js';
-import { optionalRepoPath, optionalString } from './requestFields.js';
+import { optionalRepoPath, optionalString, optionalTemplates } from './requestFields.js';
 
 export const repoRouter = Router();
 
@@ -19,16 +19,6 @@ function optionalHour(value: unknown, field: string): number | undefined {
   }
   if (typeof value !== 'number' || !Number.isInteger(value)) {
     throw new HttpError(400, `Giá trị ${field} phải là số nguyên.`);
-  }
-  return value;
-}
-
-function optionalTemplates(value: unknown): string[] | undefined {
-  if (value === undefined || value === null) {
-    return undefined;
-  }
-  if (!Array.isArray(value) || !value.every((item) => typeof item === 'string')) {
-    throw new HttpError(400, 'Giá trị messageTemplates phải là danh sách chuỗi.');
   }
   return value;
 }

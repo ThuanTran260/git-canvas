@@ -274,6 +274,17 @@ describe('API routes', () => {
     }
   });
 
+  it('preview rejects wrongly typed messageTemplates with 400', async () => {
+    for (const messageTemplates of [[1], 'chore']) {
+      const res = await send(port, 'POST', '/api/commits/preview', {
+        entries: [{ date: '2025-01-02', count: 1 }],
+        messageTemplates,
+      });
+      assert.equal(res.status, 400, JSON.stringify(messageTemplates));
+      assert.equal(res.json.error, 'Giá trị messageTemplates phải là danh sách chuỗi.');
+    }
+  });
+
   it('config saves valid fields and ignores null ones', async () => {
     await writeConfig({ githubUsername: 'octocat' });
     const res = await send(port, 'POST', '/api/repo/config', {

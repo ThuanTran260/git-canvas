@@ -14,6 +14,17 @@ export function optionalString(value: unknown, errorMessage: string): string | u
   return value;
 }
 
+/** Same contract as `optionalString`, for a list of commit message templates. */
+export function optionalTemplates(value: unknown): string[] | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (!Array.isArray(value) || !value.every((item) => typeof item === 'string')) {
+    throw new HttpError(400, 'Giá trị messageTemplates phải là danh sách chuỗi.');
+  }
+  return value;
+}
+
 /** Returns the trimmed repository path, or an empty string when the configured one applies. */
 export function optionalRepoPath(value: unknown): string {
   return optionalString(value, 'Đường dẫn repository không hợp lệ.')?.trim() ?? '';
