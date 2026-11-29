@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{LazyLock, OnceLock};
 
 use regex::Regex;
@@ -60,35 +60,43 @@ static SECRET_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
 static GIT_BIN_CACHE: OnceLock<PathBuf> = OnceLock::new();
 static GH_BIN_CACHE: OnceLock<PathBuf> = OnceLock::new();
 
+fn has_unc_or_device_prefix(raw: &str) -> bool {
+    matches!(raw.as_bytes(), [b'\\' | b'/', b'\\' | b'/', ..])
+}
+
+fn has_non_disk_prefix(p: &Path) -> bool {
+    p.components().any(|comp| {
+        matches!(
+            comp,
+            Component::Prefix(prefix) if !matches!(prefix.kind(), Prefix::Disk(_))
+        )
+    })
+}
+
 /// Normalizes a Windows verbatim path (`\\?\C:\...` -> `C:\...`) while rejecting
-/// UNC namespaces (`\\?\UNC\...`, `\\server\share`, `//server/share`) and Win32 device paths (`\\.\...`).
+/// UNC namespaces (`\\?\UNC\...`, `\\server\share`, `//server/share`, mixed-slash `/\...`, `\/...`)
+/// and Win32 device paths (`\\.\...`, `/\.\...`, `\/.\...`).
 pub fn normalize_windows_verbatim(p: &Path) -> Result<PathBuf, String> {
     let raw = p
         .to_str()
         .ok_or_else(|| "Đường dẫn repository không hợp lệ.".to_string())?;
-    let lower = raw.to_ascii_lowercase();
 
-    if lower.starts_with(r"\\?\unc\")
-        || lower.starts_with("//?/unc/")
-        || raw.starts_with(r"\\.\")
-        || raw.starts_with("//./")
-    {
-        return Err("Đường dẫn UNC hoặc thiết bị mạng bị chặn vì không an toàn.".to_string());
-    }
-
-    if let Some(rest) = raw.strip_prefix(r"\\?\").or_else(|| raw.strip_prefix("//?/")) {
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
         let bytes = rest.as_bytes();
         if bytes.len() >= 3
             && bytes[0].is_ascii_alphabetic()
             && bytes[1] == b':'
             && (bytes[2] == b'\\' || bytes[2] == b'/')
         {
-            return Ok(PathBuf::from(rest));
+            let stripped = PathBuf::from(rest);
+            if !has_unc_or_device_prefix(rest) && !has_non_disk_prefix(&stripped) {
+                return Ok(stripped);
+            }
         }
         return Err("Đường dẫn UNC hoặc thiết bị mạng bị chặn vì không an toàn.".to_string());
     }
 
-    if raw.starts_with(r"\\") || raw.starts_with("//") {
+    if has_unc_or_device_prefix(raw) || has_non_disk_prefix(p) {
         return Err("Đường dẫn UNC hoặc thiết bị mạng bị chặn vì không an toàn.".to_string());
     }
 
@@ -109,7 +117,14 @@ fn lexical_absolutize(p: &Path) -> Result<PathBuf, String> {
     let mut out = PathBuf::new();
     for comp in abs.components() {
         match comp {
-            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::Prefix(prefix) => {
+                if !matches!(prefix.kind(), Prefix::Disk(_)) {
+                    return Err(
+                        "Đường dẫn UNC hoặc thiết bị mạng bị chặn vì không an toàn.".to_string(),
+                    );
+                }
+                out.push(prefix.as_os_str());
+            }
             Component::RootDir => out.push(comp.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
@@ -249,7 +264,7 @@ pub fn validate_safe_repo_path(
         return Err("Đường dẫn repository không được để trống (không hợp lệ).".to_string());
     }
 
-    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+    if has_unc_or_device_prefix(trimmed) || has_non_disk_prefix(Path::new(trimmed)) {
         return Err("Đường dẫn UNC hoặc thiết bị mạng bị chặn vì không an toàn.".to_string());
     }
 
@@ -267,8 +282,8 @@ pub fn validate_safe_repo_path(
     let resolved = resolve_with_real_ancestor(Path::new(trimmed))?;
     let resolved_str = resolved.to_string_lossy();
 
-    if resolved_str.starts_with(r"\\")
-        || resolved_str.starts_with("//")
+    if has_unc_or_device_prefix(&resolved_str)
+        || has_non_disk_prefix(&resolved)
         || has_alternate_data_stream_colon(&resolved_str)
         || has_reserved_device_segment(&resolved_str)
     {
@@ -702,6 +717,34 @@ mod tests {
                     "Expected home subdir {subdir} to be blocked"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_blocks_mixed_slash_unc_and_device_namespace_paths() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace parent");
+
+        let mixed_and_device = [
+            r"/\server\share\sub",
+            r"\/server/share/sub",
+            r"/\?\UNC\server\share",
+            r"/\.\PhysicalDrive0",
+            r"\/.\PhysicalDrive0",
+            r"//?/C:/Temp/repo",
+            r"\\?\Volume{12345678-1234-1234-1234-123456789012}\repo",
+        ];
+
+        for bad in mixed_and_device {
+            assert!(
+                normalize_windows_verbatim(Path::new(bad)).is_err(),
+                "Expected normalize_windows_verbatim to reject {bad:?}"
+            );
+            assert!(
+                validate_safe_repo_path(bad, workspace_root, &[]).is_err(),
+                "Expected validate_safe_repo_path to reject {bad:?}"
+            );
         }
     }
 }
