@@ -247,9 +247,14 @@ fn resolve_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn is_source_checkout(root: &Path) -> bool {
+    root.join("src-tauri").join("tauri.conf.json").is_file()
+}
+
 /// Validates that a user-supplied repository path is safe for local git operations.
-/// Rejects control chars, UNC/device prefixes, NTFS ADS colons, Windows reserved device names,
-/// drive roots, OS system directories, user home root/dotfiles, and protected tool directories.
+/// Rejects relative paths, control chars, UNC/device prefixes, NTFS ADS colons,
+/// Windows reserved device names, drive roots, OS system directories, user home root/dotfiles,
+/// and protected tool directories.
 pub fn validate_safe_repo_path(
     raw: &str,
     workspace_root: &Path,
@@ -266,6 +271,13 @@ pub fn validate_safe_repo_path(
 
     if has_unc_or_device_prefix(trimmed) || has_non_disk_prefix(Path::new(trimmed)) {
         return Err("Đường dẫn UNC hoặc thiết bị mạng bị chặn vì không an toàn.".to_string());
+    }
+
+    // A relative path would resolve against whatever the process working directory happens to be.
+    if !Path::new(trimmed).is_absolute() {
+        return Err(
+            "Đường dẫn repository không hợp lệ: cần nhập đường dẫn tuyệt đối.".to_string(),
+        );
     }
 
     if has_alternate_data_stream_colon(trimmed) {
@@ -334,11 +346,15 @@ pub fn validate_safe_repo_path(
         );
     }
 
-    for tool_subdir in BLOCKED_WORKSPACE_SUBDIRS {
-        if is_same_or_descendant(&resolved, &real_workspace.join(tool_subdir)) {
-            return Err(format!(
-                "Thư mục nội bộ của công cụ ({tool_subdir}) bị chặn vì không an toàn."
-            ));
+    // These folders belong to the tool only when it runs from its source checkout; next to a
+    // release exe, names like `docs` or `src` are the user's own folders.
+    if is_source_checkout(&real_workspace) {
+        for tool_subdir in BLOCKED_WORKSPACE_SUBDIRS {
+            if is_same_or_descendant(&resolved, &real_workspace.join(tool_subdir)) {
+                return Err(format!(
+                    "Thư mục nội bộ của công cụ ({tool_subdir}) bị chặn vì không an toàn."
+                ));
+            }
         }
     }
 
@@ -389,16 +405,20 @@ pub fn is_valid_branch_name(branch: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
 }
 
-fn cli_candidate_filenames(name: &str) -> Vec<String> {
-    if cfg!(windows) {
-        let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") {
-            vec![name.to_string()]
-        } else {
-            vec![format!("{name}.exe"), name.to_string()]
-        }
+/// On Windows only real executables qualify: extensionless shell shims cannot be spawned, and
+/// `.cmd` / `.bat` files would run through `cmd.exe`.
+fn is_spawnable_file_name(path: &Path) -> bool {
+    !cfg!(windows)
+        || path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+}
+
+fn cli_candidate_filename(name: &str) -> String {
+    if !cfg!(windows) || name.to_ascii_lowercase().ends_with(".exe") {
+        name.to_string()
     } else {
-        vec![name.to_string()]
+        format!("{name}.exe")
     }
 }
 
@@ -433,57 +453,35 @@ fn windows_fallback_cli_dirs() -> Vec<PathBuf> {
 }
 
 fn probe_cli_binary(name: &str) -> Option<PathBuf> {
-    let filenames = cli_candidate_filenames(name);
+    let mut search_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path_env| std::env::split_paths(&path_env).collect())
+        .unwrap_or_default();
+    search_dirs.extend(windows_fallback_cli_dirs());
+    probe_cli_binary_in(name, search_dirs)
+}
+
+fn probe_cli_binary_in(name: &str, dirs: Vec<PathBuf>) -> Option<PathBuf> {
+    let file_name = cli_candidate_filename(name);
     let mut seen_dirs = HashSet::new();
-    let mut search_dirs = Vec::new();
 
-    if let Some(path_env) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_env) {
-            if dir.as_os_str().is_empty() {
-                continue;
-            }
-            let key = normalize_for_compare(&dir);
-            if seen_dirs.insert(key) {
-                search_dirs.push(dir);
-            }
-        }
-    }
-
-    for dir in windows_fallback_cli_dirs() {
-        let key = normalize_for_compare(&dir);
-        if seen_dirs.insert(key) {
-            search_dirs.push(dir);
-        }
-    }
-
-    for dir in search_dirs {
-        for file_name in &filenames {
-            let candidate = dir.join(file_name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-
-    None
+    dirs.into_iter()
+        // Relative (and empty) entries would let the working directory plant a binary.
+        .filter(|dir| dir.is_absolute())
+        .filter(|dir| seen_dirs.insert(normalize_for_compare(dir)))
+        .map(|dir| dir.join(&file_name))
+        .find(|candidate| candidate.is_file())
 }
 
 /// Resolves a CLI executable (`git` or `gh`) from an optional override path, or by probing
 /// `PATH` and standard Windows installation directories (cached via `OnceLock` when `env_override` is `None`).
 pub fn resolve_cli_binary(name: &str, env_override: Option<&Path>) -> Option<PathBuf> {
     if let Some(override_path) = env_override {
-        if override_path.is_file() {
-            return Some(override_path.to_path_buf());
-        }
-        if override_path.is_dir() {
-            for file_name in cli_candidate_filenames(name) {
-                let candidate = override_path.join(file_name);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-        return None;
+        let candidate = if override_path.is_dir() {
+            override_path.join(cli_candidate_filename(name))
+        } else {
+            override_path.to_path_buf()
+        };
+        return (candidate.is_file() && is_spawnable_file_name(&candidate)).then_some(candidate);
     }
 
     let base_key = name.trim().to_ascii_lowercase();
@@ -746,5 +744,79 @@ mod tests {
                 "Expected validate_safe_repo_path to reject {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn relative_repo_path_rejected() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace parent");
+
+        for relative in [
+            "contribution-repo",
+            r".\contribution-repo",
+            r"..\outside\repo",
+            "nested/repo",
+            r"\rooted\without\drive",
+            "C:drive-relative",
+        ] {
+            let err = validate_safe_repo_path(relative, workspace_root, &[])
+                .expect_err(&format!("{relative:?} must be rejected"));
+            assert!(
+                err.contains("tuyệt đối"),
+                "{relative:?} rejected for the wrong reason: {err}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_cli_binary_ignores_extensionless_and_relative_entries() {
+        // cargo runs tests from the crate directory, so a path below target/ is reachable relatively.
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("tmp-path-guard-tests");
+        std::fs::create_dir_all(&base).expect("create test base");
+        let tmp = tempfile::tempdir_in(&base).expect("tempdir");
+        let tool = "audit-fake-tool";
+
+        let planted = tmp.path().join("planted");
+        let shim = tmp.path().join("shim");
+        let real = tmp.path().join("real");
+        for dir in [&planted, &shim, &real] {
+            std::fs::create_dir_all(dir).expect("create dir");
+        }
+        std::fs::write(planted.join(format!("{tool}.exe")), b"stub").expect("planted exe");
+        std::fs::write(shim.join(tool), b"#!/bin/sh").expect("extensionless shim");
+        std::fs::write(shim.join(format!("{tool}.cmd")), b"@echo off").expect("cmd shim");
+        let real_exe = real.join(format!("{tool}.exe"));
+        std::fs::write(&real_exe, b"stub").expect("real exe");
+
+        let relative_planted = Path::new("target")
+            .join("tmp-path-guard-tests")
+            .join(tmp.path().file_name().expect("tmp name"))
+            .join("planted");
+        assert!(
+            relative_planted.join(format!("{tool}.exe")).is_file(),
+            "relative entry must be resolvable for this test to mean anything"
+        );
+
+        assert_eq!(
+            probe_cli_binary_in(tool, vec![relative_planted.clone(), shim.clone(), real]),
+            Some(real_exe)
+        );
+        assert_eq!(
+            probe_cli_binary_in(tool, vec![relative_planted, shim.clone()]),
+            None
+        );
+
+        // Explicit overrides follow the same executable rule.
+        assert_eq!(resolve_cli_binary(tool, Some(&shim.join(tool))), None);
+        assert_eq!(
+            resolve_cli_binary(tool, Some(&shim.join(format!("{tool}.cmd")))),
+            None
+        );
+        assert_eq!(resolve_cli_binary(tool, Some(&shim)), None);
+        assert_eq!(resolve_cli_binary(&format!("{tool}.cmd"), Some(&shim)), None);
     }
 }

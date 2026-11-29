@@ -1,6 +1,11 @@
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// Accepts any JSON number and truncates it toward zero, matching the Express backend.
+fn deserialize_truncated_i64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    f64::deserialize(deserializer).map(|n| n.trunc() as i64)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,6 +88,7 @@ pub struct PushRepoResponse {
 #[serde(rename_all = "camelCase")]
 pub struct CommitEntryInput {
     pub date: String,
+    #[serde(deserialize_with = "deserialize_truncated_i64")]
     pub count: i64,
 }
 
