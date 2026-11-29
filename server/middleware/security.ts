@@ -5,7 +5,6 @@ export interface SecurityOptions {
   sessionToken: string;
   allowedHosts: Set<string>;
   allowedOrigins: Set<string>;
-  allowEphemeralPortSync?: (port: number) => void;
 }
 
 const PUBLIC_API_GET_PATHS = new Set(['/api/health', '/api/session']);
@@ -48,7 +47,9 @@ export function createSecurityMiddleware(options: SecurityOptions): express.Requ
       return;
     }
 
-    const isApiRequest = req.path === '/api' || req.path.startsWith('/api/');
+    // Express matches route mounts case-insensitively, so the guard must do the same.
+    const p = req.path.toLowerCase();
+    const isApiRequest = p === '/api' || p.startsWith('/api/');
     const secFetchSite = req.get('Sec-Fetch-Site')?.trim().toLowerCase();
 
     if (secFetchSite) {
@@ -78,8 +79,7 @@ export function createSecurityMiddleware(options: SecurityOptions): express.Requ
       return;
     }
 
-    const isPublicApiGet =
-      req.method.toUpperCase() === 'GET' && PUBLIC_API_GET_PATHS.has(req.path);
+    const isPublicApiGet = req.method.toUpperCase() === 'GET' && PUBLIC_API_GET_PATHS.has(p);
 
     if (isApiRequest && !isPublicApiGet) {
       const provided = req.header('x-app-session') ?? '';

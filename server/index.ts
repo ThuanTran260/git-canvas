@@ -6,9 +6,40 @@ import { createSecurityMiddleware } from './middleware/security.js';
 import { commitsRouter } from './routes/commits.js';
 import { githubRouter } from './routes/github.js';
 import { repoRouter } from './routes/repo.js';
+import { redactSecrets } from './services/pathGuard.js';
 
 const PORT = 3001;
 const HOST = '127.0.0.1';
+
+const BODY_ERROR_MESSAGES: Record<string, string> = {
+  'entity.parse.failed': 'Dữ liệu JSON không hợp lệ.',
+  'entity.too.large': 'Dữ liệu gửi lên vượt quá giới hạn kích thước cho phép.',
+};
+
+interface HttpError extends Error {
+  status?: number;
+  statusCode?: number;
+  type?: string;
+}
+
+/** Final error handler: always answers `{ error }`, never a stack trace or a 5xx detail. */
+const handleError: express.ErrorRequestHandler = (err: HttpError, _req, res, next) => {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+
+  const status = err.status ?? err.statusCode ?? 500;
+  // The failing route may have set its own Content-Type, which res.json() would keep.
+  res.type('json');
+  if (status >= 500) {
+    console.error(`[API] Unhandled error: ${redactSecrets(err.message)}`);
+    res.status(status).json({ error: 'Lỗi máy chủ nội bộ.' });
+    return;
+  }
+
+  res.status(status).json({ error: BODY_ERROR_MESSAGES[err.type ?? ''] ?? redactSecrets(err.message) });
+};
 
 const STATIC_ALLOWLIST = new Map<string, string>([
   ['/favicon.ico', 'image/x-icon'],
@@ -65,14 +96,15 @@ export function createApp(options?: CreateAppOptions): CreateAppResult {
       sessionToken,
       allowedHosts,
       allowedOrigins,
-      allowEphemeralPortSync: registerPort,
     })
   );
 
+  // A full 5000-commit batch exceeds 1mb. This parser must stay ahead of the global one.
+  app.use('/api/commits/execute', express.json({ limit: '4mb' }));
   app.use(express.json({ limit: '1mb' }));
 
-  app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, host: HOST, port: PORT });
+  app.get('/api/health', (req, res) => {
+    res.json({ ok: true, host: HOST, port: req.socket.localPort });
   });
 
   if (!options?.staticDistDir) {
@@ -85,6 +117,9 @@ export function createApp(options?: CreateAppOptions): CreateAppResult {
   app.use('/api/github', githubRouter);
   app.use('/api/repo', repoRouter);
   app.use('/api/commits', commitsRouter);
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'Không tìm thấy API.' });
+  });
 
   if (options?.staticDistDir) {
     const distDir = path.resolve(options.staticDistDir);
@@ -140,6 +175,8 @@ export function createApp(options?: CreateAppOptions): CreateAppResult {
     });
   }
 
+  app.use(handleError);
+
   return { app, sessionToken, registerPort };
 }
 
@@ -149,7 +186,14 @@ const isDirectRun =
 
 if (isDirectRun) {
   const { app } = createApp();
-  app.listen(PORT, HOST, () => {
+  const server = app.listen(PORT, HOST, () => {
     console.log(`[API] GitHub Contribution Filler backend listening at http://${HOST}:${PORT}`);
+  });
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code !== 'EADDRINUSE') {
+      throw err;
+    }
+    console.error(`[API] Port ${PORT} is already in use. Stop the other process and try again.`);
+    process.exit(1);
   });
 }
