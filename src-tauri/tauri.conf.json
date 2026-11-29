@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "GitHub Contribution Filler",
-  "version": "1.0.0",
+  "version": "../package.json",
   "identifier": "com.thuantran.github-contribution-filler",
   "build": {
     "beforeDevCommand": "npm run dev:client",

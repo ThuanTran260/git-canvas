@@ -22,9 +22,23 @@ async fn resolve_target_repo(
         Some(raw) if !raw.trim().is_empty() => raw,
         _ => storage.read_config().await.repo_path,
     };
-    storage
-        .validate_path(&candidate)
-        .map(|p| p.to_string_lossy().into_owned())
+    validate_path_blocking(storage, candidate).await
+}
+
+/// Path validation canonicalizes on disk, which can hang on network or removable drives, so it
+/// runs on the blocking pool instead of an async worker.
+async fn validate_path_blocking(
+    storage: &StorageService,
+    raw: String,
+) -> Result<String, String> {
+    let storage = storage.clone();
+    tokio::task::spawn_blocking(move || {
+        storage
+            .validate_path(&raw)
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| format!("Không thể kiểm tra đường dẫn repository: {e}"))?
 }
 
 pub(crate) fn validate_picked_folder_path(
@@ -57,18 +71,38 @@ pub(crate) fn validate_picked_folder_path(
     }
 }
 
+/// JavaScript numbers may be fractional; truncate them instead of failing IPC deserialization.
+fn truncate_hour(hour: Option<f64>) -> Option<i32> {
+    hour.map(|h| h.trunc() as i32)
+}
+
+pub(crate) async fn github_repos_impl(
+    state: &AppState,
+    limit: Option<f64>,
+    force_refresh: Option<bool>,
+) -> Result<ReposResponse, String> {
+    // The float cast truncates and saturates (negatives become 0); `list_repos` clamps to 1..=100.
+    let limit = limit.map(|l| l as usize);
+    let repos = state
+        .gh
+        .list_repos(limit, force_refresh.unwrap_or(false))
+        .await
+        .map_err(|e| redact_secrets(&e))?;
+    Ok(ReposResponse { repos })
+}
+
 pub(crate) async fn preview_commits_impl(
     state: &AppState,
     entries: Vec<CommitEntryInput>,
-    start_hour: Option<i32>,
-    end_hour: Option<i32>,
+    start_hour: Option<f64>,
+    end_hour: Option<f64>,
     message_templates: Option<Vec<String>>,
 ) -> Result<PreviewResponse, String> {
     let config = state.storage.read_config().await;
-    let start_h = start_hour
+    let start_h = truncate_hour(start_hour)
         .map(|h| h.clamp(0, 23) as u8)
         .unwrap_or(config.start_hour);
-    let end_h = end_hour
+    let end_h = truncate_hour(end_hour)
         .map(|h| h.clamp(0, 23) as u8)
         .unwrap_or(config.end_hour);
     let templates = message_templates.unwrap_or(config.message_templates);
@@ -146,6 +180,7 @@ pub(crate) async fn fetch_github_contributions_impl(
     year: Option<String>,
     auth_mode: Option<String>,
     token: Option<String>,
+    persist_username: Option<bool>,
 ) -> Result<ContributionsResponse, String> {
     let trimmed_username = username.trim().to_string();
     let normalized_year = year
@@ -171,14 +206,22 @@ pub(crate) async fn fetch_github_contributions_impl(
     .map_err(|e| redact_secrets(&e))?;
     drop(token);
 
-    state
-        .storage
-        .write_config(ToolConfigPatch {
-            github_username: Some(data.username.clone()),
-            ..Default::default()
-        })
-        .await
-        .map_err(|e| redact_secrets(&e))?;
+    if persist_username.unwrap_or(true) {
+        let saved = state
+            .storage
+            .write_config(ToolConfigPatch {
+                github_username: Some(data.username.clone()),
+                ..Default::default()
+            })
+            .await;
+        // Remembering the username is a convenience: the fetched data is still returned.
+        if let Err(err) = saved {
+            eprintln!(
+                "Failed to persist GitHub username: {}",
+                redact_secrets(&err)
+            );
+        }
+    }
 
     Ok(data)
 }
@@ -214,8 +257,8 @@ pub(crate) async fn init_repo_impl(
 pub async fn commits_preview(
     state: State<'_, AppState>,
     entries: Vec<CommitEntryInput>,
-    start_hour: Option<i32>,
-    end_hour: Option<i32>,
+    start_hour: Option<f64>,
+    end_hour: Option<f64>,
     message_templates: Option<Vec<String>>,
 ) -> Result<PreviewResponse, String> {
     preview_commits_impl(&state, entries, start_hour, end_hour, message_templates).await
@@ -259,15 +302,10 @@ pub async fn github_account(
 #[tauri::command]
 pub async fn github_repos(
     state: State<'_, AppState>,
-    limit: Option<usize>,
+    limit: Option<f64>,
     force_refresh: Option<bool>,
 ) -> Result<ReposResponse, String> {
-    let repos = state
-        .gh
-        .list_repos(limit, force_refresh.unwrap_or(false))
-        .await
-        .map_err(|e| redact_secrets(&e))?;
-    Ok(ReposResponse { repos })
+    github_repos_impl(&state, limit, force_refresh).await
 }
 
 #[tauri::command]
@@ -277,8 +315,10 @@ pub async fn github_contributions(
     year: Option<String>,
     auth_mode: Option<String>,
     token: Option<String>,
+    persist_username: Option<bool>,
 ) -> Result<ContributionsResponse, String> {
-    fetch_github_contributions_impl(&state, username, year, auth_mode, token).await
+    fetch_github_contributions_impl(&state, username, year, auth_mode, token, persist_username)
+        .await
 }
 
 #[tauri::command]
@@ -297,18 +337,15 @@ pub async fn repo_save_config(
     state: State<'_, AppState>,
     repo_path: Option<String>,
     github_username: Option<String>,
-    start_hour: Option<i32>,
-    end_hour: Option<i32>,
+    start_hour: Option<f64>,
+    end_hour: Option<f64>,
     message_templates: Option<Vec<String>>,
 ) -> Result<ConfigAndStatusResponse, String> {
     let safe_repo_path = match repo_path {
-        Some(ref raw) if !raw.trim().is_empty() => Some(
-            state
-                .storage
-                .validate_path(raw)
-                .map_err(|e| redact_secrets(&e))?
-                .to_string_lossy()
-                .into_owned(),
+        Some(raw) if !raw.trim().is_empty() => Some(
+            validate_path_blocking(&state.storage, raw)
+                .await
+                .map_err(|e| redact_secrets(&e))?,
         ),
         _ => None,
     };
@@ -318,8 +355,8 @@ pub async fn repo_save_config(
         .write_config(ToolConfigPatch {
             repo_path: safe_repo_path,
             github_username,
-            start_hour,
-            end_hour,
+            start_hour: truncate_hour(start_hour),
+            end_hour: truncate_hour(end_hour),
             message_templates,
         })
         .await
@@ -435,7 +472,14 @@ pub async fn pick_repo_folder(
             error: None,
         }),
         Some(file_path) => match file_path.into_path() {
-            Ok(path_buf) => Ok(validate_picked_folder_path(&state.storage, Some(path_buf))),
+            Ok(path_buf) => {
+                let storage = state.storage.clone();
+                tokio::task::spawn_blocking(move || {
+                    validate_picked_folder_path(&storage, Some(path_buf))
+                })
+                .await
+                .map_err(|e| format!("Không thể kiểm tra thư mục đã chọn: {e}"))
+            }
             Err(err) => Ok(PickFolderResponse {
                 path: None,
                 error: Some(redact_secrets(&format!(
@@ -626,8 +670,8 @@ mod tests {
                 date: today.clone(),
                 count: 2,
             }],
-            Some(9),
-            Some(18),
+            Some(9.0),
+            Some(18.0),
             None,
         )
         .await
@@ -673,6 +717,7 @@ mod tests {
             Some("2025".to_string()),
             Some("gh".to_string()),
             None,
+            None,
         )
         .await
         .expect("mock gh contributions succeeds");
@@ -697,5 +742,153 @@ mod tests {
         let picked_ok = validate_picked_folder_path(&state.storage, Some(safe_folder));
         assert!(picked_ok.path.is_some());
         assert_eq!(picked_ok.error, None);
+    }
+
+    async fn fetch_octocat(
+        state: &AppState,
+        persist_username: Option<bool>,
+    ) -> Result<crate::models::ContributionsResponse, String> {
+        fetch_github_contributions_impl(
+            state,
+            "octocat".to_string(),
+            Some("2025".to_string()),
+            Some("gh".to_string()),
+            None,
+            persist_username,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn contributions_succeed_when_username_persist_fails() {
+        let tmp = test_tempdir();
+        let (state, config_file, _) = make_test_state(&tmp);
+        // A directory where the config file should be makes every config write fail.
+        std::fs::create_dir_all(&config_file).expect("block config file path");
+
+        let data = fetch_octocat(&state, None)
+            .await
+            .expect("fetch result must survive a failed username persist");
+        assert_eq!(data.total_contributions, 5);
+    }
+
+    #[tokio::test]
+    async fn persist_username_false_keeps_config() {
+        let tmp = test_tempdir();
+        let (state, config_file, _) = make_test_state(&tmp);
+        state
+            .storage
+            .write_config(ToolConfigPatch {
+                github_username: Some("saved-user".to_string()),
+                ..Default::default()
+            })
+            .await
+            .expect("seed config");
+
+        fetch_octocat(&state, Some(false)).await.expect("fetch");
+        assert_eq!(state.storage.read_config().await.github_username, "saved-user");
+
+        fetch_octocat(&state, Some(true)).await.expect("fetch");
+        assert_eq!(state.storage.read_config().await.github_username, "octocat");
+        assert!(config_file.is_file());
+    }
+
+    #[test]
+    fn path_validation_runs_off_the_async_worker_thread() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        let tmp = test_tempdir();
+        let (state, _, custom_repo) = make_test_state(&tmp);
+
+        runtime.block_on(async {
+            // Occupy the only blocking thread until another async task gets to run,
+            // which can only happen if validation yields instead of blocking in place.
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+            });
+            let other_task_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = other_task_ran.clone();
+            let other = tokio::spawn(async move {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = release_tx.send(());
+            });
+
+            let resolved = validate_path_blocking(
+                &state.storage,
+                custom_repo.to_string_lossy().into_owned(),
+            )
+            .await
+            .expect("safe path");
+
+            assert!(
+                other_task_ran.load(std::sync::atomic::Ordering::SeqCst),
+                "validation blocked the async worker"
+            );
+            assert!(resolved.ends_with("custom-repo"));
+            blocker.await.expect("blocker");
+            other.await.expect("other task");
+        });
+    }
+
+    #[test]
+    fn fractional_hours_are_truncated() {
+        assert_eq!(truncate_hour(Some(9.9)), Some(9));
+        assert_eq!(truncate_hour(Some(-0.5)), Some(0));
+        assert_eq!(truncate_hour(Some(-5.0)), Some(-5));
+        assert_eq!(truncate_hour(None), None);
+    }
+
+    #[test]
+    fn fractional_commit_count_is_truncated() {
+        let parse = |json: &str| {
+            serde_json::from_str::<CommitEntryInput>(json).map(|entry| entry.count)
+        };
+        assert_eq!(parse(r#"{"date":"2025-01-01","count":2.9}"#).ok(), Some(2));
+        assert_eq!(parse(r#"{"date":"2025-01-01","count":-1.5}"#).ok(), Some(-1));
+        assert_eq!(parse(r#"{"date":"2025-01-01","count":3}"#).ok(), Some(3));
+        assert!(parse(r#"{"date":"2025-01-01","count":"3"}"#).is_err());
+    }
+
+    struct RecordingGhRunner(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl GhRunner for RecordingGhRunner {
+        fn run<'a>(
+            &'a self,
+            args: &'a [String],
+        ) -> Pin<Box<dyn Future<Output = Result<String, GhRunError>> + Send + 'a>> {
+            Box::pin(async move {
+                self.0.lock().expect("calls").push(args.join(" "));
+                Ok("[]".to_string())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn repo_limit_is_truncated_and_clamped_like_express() {
+        let tmp = test_tempdir();
+        let (mut state, _, _) = make_test_state(&tmp);
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        state.gh = GhService::with_runner(Arc::new(RecordingGhRunner(calls.clone())));
+
+        for (limit, per_page) in [
+            (Some(-5.0), 1),
+            (Some(0.0), 1),
+            (Some(7.9), 7),
+            (Some(1e12), 100),
+            (None, 50),
+        ] {
+            github_repos_impl(&state, limit, Some(true))
+                .await
+                .expect("repos");
+            let last = calls.lock().expect("calls").last().cloned().expect("a gh call");
+            assert!(
+                last.ends_with(&format!("per_page={per_page}")),
+                "limit {limit:?} produced {last}"
+            );
+        }
     }
 }
