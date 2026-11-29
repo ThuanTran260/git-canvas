@@ -41,7 +41,8 @@ const PUSH_ENV: [(&str, &str); 2] = [
     ("GIT_SSH_COMMAND", "ssh -o BatchMode=yes"),
 ];
 const PUSH_TIMEOUT_MESSAGE: &str = "Push quá thời gian chờ (120 giây). Kiểm tra mạng hoặc đăng nhập Git Credential Manager rồi thử lại.";
-const DEDICATED_REPO_GUARD_MESSAGE: &str = "Tool chỉ cho phép push repository trống chuyên dụng (không có file tracked, staged hay untracked). Phát hiện có file trong working tree nên đã từ chối push.";
+const PUSH_REFUSED_MESSAGE: &str = "Tool chỉ cho phép push repository trống chuyên dụng (không có file tracked, staged hay untracked). Phát hiện có file trong working tree nên đã từ chối push.";
+const EXECUTE_REFUSED_MESSAGE: &str = "Tool chỉ cho phép tạo commit trên repository chuyên dụng không có file nào được track; đã từ chối tạo commit.";
 const HISTORY_SCAN_LIMIT_NOTE: &str =
     "(Giới hạn: chỉ kiểm tra file hiện tại, không quét lịch sử commit.)";
 const ALREADY_PUSHED_MESSAGE: &str =
@@ -437,6 +438,16 @@ fn parse_git_config_output(output: Option<&str>) -> (String, String, Option<Stri
     (author_name, author_email, remote_url)
 }
 
+/// Calendar date (`YYYY-MM-DD`) of `unix_seconds` as seen at a `+HHMM` / `-HHMM` offset.
+fn date_at_offset(unix_seconds: i64, tz_offset: &str) -> Option<String> {
+    let hours: i64 = tz_offset.get(1..3)?.parse().ok()?;
+    let minutes: i64 = tz_offset.get(3..5)?.parse().ok()?;
+    let sign = if tz_offset.starts_with('-') { -1 } else { 1 };
+    let local_seconds = unix_seconds.checked_add(sign * (hours * 3600 + minutes * 60))?;
+    let local = DateTime::from_timestamp(local_seconds, 0)?;
+    Some(local.format("%Y-%m-%d").to_string())
+}
+
 /// Validates and sanitizes a planned commit against `today_str` and deterministic `now_unix_seconds`.
 pub fn validate_planned_commit(
     commit: &PlannedCommit,
@@ -471,6 +482,15 @@ pub fn validate_planned_commit(
     let trimmed = cleaned.trim();
     if trimmed.is_empty() || trimmed.chars().count() > 200 {
         return Err("Commit message phải có độ dài từ 1 đến 200 ký tự.".to_string());
+    }
+
+    if date_at_offset(commit.unix_seconds, &commit.tz_offset_no_colon).as_deref()
+        != Some(commit.date.as_str())
+    {
+        return Err(format!(
+            "Timestamp unixSeconds của commit không hợp lệ: không khớp ngày {} theo múi giờ {}.",
+            commit.date, commit.tz_offset_no_colon
+        ));
     }
 
     Ok(PlannedCommit {
@@ -869,6 +889,34 @@ pub async fn update_local_author(
     get_repo_status(storage, &repo_str).await
 }
 
+/// Whether two remote URLs point at the same repository (same URL, or same GitHub `owner/repo`).
+fn is_same_remote_repo(previous_url: Option<&str>, next_url: &str) -> bool {
+    if previous_url == Some(next_url) {
+        return true;
+    }
+    let label = |url| extract_github_repo_label(url).map(|l| l.to_ascii_lowercase());
+    label(previous_url).is_some_and(|previous| label(Some(next_url)) == Some(previous))
+}
+
+/// Forgets what the previous remote contained, so ahead counts and the pushed-batch guard are
+/// not computed against it.
+async fn drop_origin_tracking(repo_path: &Path, branch: &str) -> Result<(), String> {
+    let tracking_ref = format!("refs/remotes/origin/{branch}");
+    run_git(&["update-ref", "-d", &tracking_ref], repo_path).await?;
+
+    let remote_key = format!("branch.{branch}.remote");
+    let upstream_remote =
+        try_run_git(&["config", "--local", "--get", &remote_key], repo_path).await;
+    if upstream_remote.as_deref() == Some("origin") {
+        // A configured upstream without a tracking ref would report 0 commits ahead.
+        run_git(&["config", "--local", "--unset-all", &remote_key], repo_path).await?;
+        let merge_key = format!("branch.{branch}.merge");
+        // The merge key may legitimately be absent.
+        let _ = try_run_git(&["config", "--local", "--unset-all", &merge_key], repo_path).await;
+    }
+    Ok(())
+}
+
 /// Validates and sets or updates `remote.origin.url` under the repository mutex.
 pub async fn set_remote_origin(
     storage: &StorageService,
@@ -892,6 +940,11 @@ pub async fn set_remote_origin(
         "add"
     };
     run_git(&["remote", subcommand, "origin", &safe_url], &repo_path).await?;
+    if subcommand == "set-url" && !is_same_remote_repo(status.remote_url.as_deref(), &safe_url) {
+        if let Some(branch) = status.branch.as_deref() {
+            drop_origin_tracking(&repo_path, branch).await?;
+        }
+    }
     get_repo_status(storage, &repo_str).await
 }
 
@@ -1034,7 +1087,7 @@ pub async fn execute_commit_plan(
         return Err("Tên nhánh Git hiện tại không hợp lệ hoặc chứa ký tự không an toàn.".to_string());
     }
     if !is_dedicated_empty_repo(&status) {
-        return Err(DEDICATED_REPO_GUARD_MESSAGE.to_string());
+        return Err(EXECUTE_REFUSED_MESSAGE.to_string());
     }
 
     let safe_name = sanitize_git_identity(&status.author_name);
@@ -1111,7 +1164,8 @@ async fn move_branch_ref(
 }
 
 /// Whether `sha` is already contained in the upstream tracking branch, i.e. it was pushed.
-/// Exit code 1 (not an ancestor) and 128 (no upstream) both mean it was not.
+/// Exit code 1 (not an ancestor) and 128 (no upstream) both mean it was not; any other
+/// outcome is an error, so that undo never proceeds on an unanswered question.
 async fn is_in_upstream(repo_path: &Path, sha: &str) -> Result<bool, String> {
     match spawn_git(
         &["merge-base", "--is-ancestor", sha, "@{u}"],
@@ -1121,7 +1175,11 @@ async fn is_in_upstream(repo_path: &Path, sha: &str) -> Result<bool, String> {
     )
     .await
     {
-        Ok(output) => Ok(output.status.success()),
+        Ok(output) => match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1 | 128) => Ok(false),
+            _ => Err(git_failure_message(&output)),
+        },
         Err(GitRunError::TimedOut) => Err(git_timeout_message(GIT_COMMAND_TIMEOUT)),
         Err(GitRunError::Failed(message)) => Err(message),
     }
@@ -1248,7 +1306,7 @@ async fn push_with_timeout(
     // Layer 2: Dedicated empty-tree check (zero tracked, staged, or untracked files)
     if !is_dedicated_empty_repo(&status) {
         return Err(format!(
-            "{DEDICATED_REPO_GUARD_MESSAGE} {HISTORY_SCAN_LIMIT_NOTE}"
+            "{PUSH_REFUSED_MESSAGE} {HISTORY_SCAN_LIMIT_NOTE}"
         ));
     }
 
@@ -1429,10 +1487,11 @@ mod tests {
             );
         }
 
+        // `reference_unix_now` is 2026-11-29T23:00:00 at +07:00.
         let valid_sanitized = validate_planned_commit(
             &PlannedCommit {
-                date: "2026-11-28".into(),
-                iso_timestamp: "2026-11-28T10:00:00+07:00".into(),
+                date: "2026-11-29".into(),
+                iso_timestamp: "2026-11-29T23:00:00+07:00".into(),
                 unix_seconds: vectors.reference_unix_now,
                 tz_offset_no_colon: "+0700".into(),
                 message: "  chore: update\r\nlog\0entry  ".into(),
@@ -1962,8 +2021,8 @@ mod tests {
         let repo = RepoFixture::new().await;
         repo.execute(1).await.expect("empty repo is accepted");
         let before = repo.main_sha().await;
-        // Exactly the push guard's condition and message, as in the Express backend.
-        let guard_message = "Tool chỉ cho phép push repository trống chuyên dụng (không có file tracked, staged hay untracked). Phát hiện có file trong working tree nên đã từ chối push.";
+        // The push guard's condition with execute's own message, as in the Express backend.
+        let guard_message = "Tool chỉ cho phép tạo commit trên repository chuyên dụng không có file nào được track; đã từ chối tạo commit.";
 
         std::fs::write(repo.dir.join("app.txt"), "real project\n").expect("write file");
         let err = repo.execute(1).await.expect_err("untracked file blocks execute");
@@ -2131,7 +2190,154 @@ mod tests {
         std::fs::write(repo.dir.join("README.md"), "# nope\n").expect("write untracked");
 
         let err = repo.push(true).await.expect_err("untracked file blocks push");
+        assert!(err.starts_with("Tool chỉ cho phép push repository trống chuyên dụng"), "{err}");
         assert!(err.contains("không quét lịch sử commit"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn upstream_check_errors_are_not_read_as_unpushed() {
+        let repo = RepoFixture::new().await;
+        repo.add_bare_origin().await;
+        let (first, _) = repo.execute(1).await.expect("first");
+
+        // Exit 128: no upstream configured yet.
+        assert_eq!(is_in_upstream(&repo.dir, &first.after_head_sha).await, Ok(false));
+
+        repo.push(true).await.expect("push");
+        let (second, _) = repo.execute(1).await.expect("second");
+        // Exit 0 and exit 1.
+        assert_eq!(is_in_upstream(&repo.dir, &first.after_head_sha).await, Ok(true));
+        assert_eq!(is_in_upstream(&repo.dir, &second.after_head_sha).await, Ok(false));
+
+        // Exit 129 (usage error): git could not answer, so the caller must not proceed.
+        let err = is_in_upstream(&repo.dir, "--no-such-option")
+            .await
+            .expect_err("an unexpected exit code is an error");
+        assert!(err.contains("no-such-option"), "{err}");
+    }
+
+    fn commit_at(date: &str, instant: &str, tz: &str) -> PlannedCommit {
+        PlannedCommit {
+            date: date.into(),
+            iso_timestamp: instant.into(),
+            unix_seconds: DateTime::parse_from_rfc3339(instant)
+                .expect("rfc3339 instant")
+                .timestamp(),
+            tz_offset_no_colon: tz.into(),
+            message: "chore: dated".into(),
+        }
+    }
+
+    #[test]
+    fn unix_seconds_must_fall_on_the_commit_date() {
+        let now = DateTime::parse_from_rfc3339("2026-11-29T12:00:00Z")
+            .expect("rfc3339 instant")
+            .timestamp();
+        let check = |commit: PlannedCommit| validate_planned_commit(&commit, "2026-11-29", now);
+
+        // The offset decides the local date on both sides of midnight.
+        for (date, instant, tz) in [
+            ("2026-11-28", "2026-11-27T20:00:00Z", "+0700"),
+            ("2026-11-27", "2026-11-28T02:00:00Z", "-0500"),
+            ("2026-11-28", "2026-11-27T18:30:00Z", "+0530"),
+            ("2026-11-28", "2026-11-28T23:59:59Z", "+0000"),
+        ] {
+            check(commit_at(date, instant, tz)).expect("timestamp on the stated date");
+        }
+
+        for (date, instant, tz) in [
+            ("2026-11-27", "2026-11-27T20:00:00Z", "+0700"),
+            ("2026-11-28", "2026-11-28T02:00:00Z", "-0500"),
+            ("2026-11-28", "2026-11-27T18:29:59Z", "+0530"),
+            ("2026-11-27", "2026-11-28T00:00:00Z", "+0000"),
+        ] {
+            assert_eq!(
+                check(commit_at(date, instant, tz)).expect_err("timestamp on another date"),
+                format!(
+                    "Timestamp unixSeconds của commit không hợp lệ: không khớp ngày {date} theo múi giờ {tz}."
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_refuses_timestamp_on_another_date() {
+        let repo = RepoFixture::new().await;
+        let mut commits = sample_plan(2);
+        commits[1].date = "2026-11-27".into();
+
+        let err = execute_commit_plan(&repo.storage, &repo.mutex, &repo.path, commits)
+            .await
+            .expect_err("mismatched entry");
+        assert!(err.contains("không khớp ngày 2026-11-27"), "{err}");
+        assert_eq!(repo.main_sha().await, "");
+        assert!(repo.storage.read_history().await.is_empty());
+    }
+
+    impl RepoFixture {
+        async fn set_origin(&self, url: &str) -> RepoStatus {
+            set_remote_origin(&self.storage, &self.mutex, &self.path, url)
+                .await
+                .expect("set origin")
+        }
+
+        async fn tracking_refs(&self) -> String {
+            self.git(&["for-each-ref", "--format=%(refname)", "refs/remotes"])
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn changing_origin_repo_drops_stale_tracking() {
+        let repo = RepoFixture::new().await;
+        repo.add_bare_origin().await;
+        repo.execute(2).await.expect("batch");
+        repo.push(true).await.expect("push");
+        assert_eq!(repo.tracking_refs().await, "refs/remotes/origin/main");
+
+        let status = repo.set_origin("https://github.com/octocat/first.git").await;
+        assert_eq!(repo.tracking_refs().await, "");
+        assert!(!status.has_upstream);
+        assert_eq!(status.ahead_count, 2);
+        // The new remote never received the batch, so it can be undone.
+        repo.undo().await.expect("undo after switching remote");
+    }
+
+    #[tokio::test]
+    async fn same_origin_repo_keeps_tracking() {
+        let repo = RepoFixture::new().await;
+        repo.execute(1).await.expect("batch");
+        repo.set_origin("https://github.com/OctoCat/Log.git").await;
+        repo.git(&["update-ref", "refs/remotes/origin/main", "HEAD"])
+            .await;
+        repo.git(&["config", "branch.main.remote", "origin"]).await;
+        repo.git(&["config", "branch.main.merge", "refs/heads/main"])
+            .await;
+
+        // Same URL, then the same repository through another URL form.
+        for url in [
+            "https://github.com/OctoCat/Log.git",
+            "git@github.com:octocat/log.git",
+        ] {
+            let status = repo.set_origin(url).await;
+            assert!(status.has_upstream, "{url}");
+            assert_eq!(repo.tracking_refs().await, "refs/remotes/origin/main");
+        }
+
+        let status = repo.set_origin("git@github.com:octocat/other.git").await;
+        assert!(!status.has_upstream);
+        assert_eq!(repo.tracking_refs().await, "");
+    }
+
+    #[tokio::test]
+    async fn changing_origin_leaves_another_remotes_upstream() {
+        let repo = RepoFixture::new().await;
+        repo.execute(1).await.expect("batch");
+        repo.set_origin("https://github.com/octocat/first.git").await;
+        repo.git(&["config", "branch.main.remote", "backup"]).await;
+
+        repo.set_origin("https://github.com/octocat/second.git").await;
+        assert_eq!(repo.git(&["config", "branch.main.remote"]).await, "backup");
     }
 
     #[tokio::test]
