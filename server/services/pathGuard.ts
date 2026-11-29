@@ -4,6 +4,9 @@ import path from 'node:path';
 
 const RESERVED_WINDOWS_NAMES = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
 
+// Two leading separators in any combination of slash and backslash
+const UNC_PREFIX = /^[\\/]{2}/;
+
 const BLOCKED_SYSTEM_DIRS = [
   'Windows',
   'Program Files',
@@ -40,6 +43,11 @@ const BLOCKED_WORKSPACE_SUBDIRS = [
   'tests',
   '.agents',
   'docs',
+  '.git',
+  'scripts',
+  'public',
+  'build',
+  'release',
 ];
 
 function normalizeForCompare(targetPath: string): string {
@@ -152,7 +160,8 @@ export function validateSafeRepoPath(
     throw new Error('Đường dẫn repository không được để trống (không hợp lệ).');
   }
 
-  if (/^\\\\/.test(trimmed) || /^\/\//.test(trimmed)) {
+  // Must run before any realpath call: touching a UNC path can leak NTLM credentials
+  if (UNC_PREFIX.test(trimmed)) {
     throw new Error('Đường dẫn UNC hoặc thiết bị mạng bị chặn vì không an toàn.');
   }
 
@@ -167,8 +176,7 @@ export function validateSafeRepoPath(
   const resolved = resolveWithRealAncestor(trimmed);
 
   if (
-    /^\\\\/.test(resolved) ||
-    /^\/\//.test(resolved) ||
+    UNC_PREFIX.test(resolved) ||
     hasAlternateDataStreamColon(resolved) ||
     hasReservedDeviceSegment(resolved)
   ) {

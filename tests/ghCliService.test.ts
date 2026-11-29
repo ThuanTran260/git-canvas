@@ -151,6 +151,36 @@ describe('ghCliService', () => {
       assert.equal(status.error, null);
     });
 
+    it('403 rate limit is not reported as missing scope', async () => {
+      const runner: GhRunner = async (args) => {
+        if (args[1] === 'user') {
+          return JSON.stringify({ id: 1, login: 'alice' });
+        }
+        throw new Error('gh: API rate limit exceeded for user ID 1. (HTTP 403)');
+      };
+
+      const status = await getGhAccountStatus({ runner });
+      assert.equal(status.authenticated, true);
+      assert.equal(status.emailScopeMissing, false);
+      assert.match(status.error ?? '', /rate limit exceeded/);
+    });
+
+    it('force refresh of the account clears the repos cache', async () => {
+      let repoCalls = 0;
+      const runner: GhRunner = async (args) => {
+        if (args[1] === 'user') {
+          return JSON.stringify({ id: 1, login: 'alice' });
+        }
+        if (args[1] !== 'user/emails') repoCalls++;
+        return JSON.stringify([]);
+      };
+
+      await listGhRepos({ runner, useCache: true });
+      await getGhAccountStatus({ runner, useCache: true, forceRefresh: true });
+      await listGhRepos({ runner, useCache: true });
+      assert.equal(repoCalls, 2);
+    });
+
     it('returns ghInstalled=false without throwing when gh binary is missing (ENOENT)', async () => {
       const runner: GhRunner = async () => {
         const err = new Error('spawn gh ENOENT') as NodeJS.ErrnoException;
@@ -443,7 +473,11 @@ describe('ghCliService', () => {
   });
 
   describe('github routes', () => {
-    it('redacts tokens in POST /api/github/contributions error responses', async () => {
+    it('redacts tokens in POST /api/github/contributions error responses', async (t) => {
+      const token = 'ghp_secretRouteToken1234567890';
+      t.mock.method(globalThis, 'fetch', async () => {
+        throw new Error(`upstream rejected header Authorization: Bearer ${token} (${token})`);
+      });
       const appResult = createApp({ sessionToken: 'test-session-token-123456' });
       await withServer(appResult, async (port) => {
         const res = await sendHttpRequest({
@@ -453,43 +487,46 @@ describe('ghCliService', () => {
           headers: {
             'Content-Type': 'application/json',
             'X-App-Session': 'test-session-token-123456',
-            'X-GitHub-Token': 'ghp_secretRouteToken1234567890',
+            'X-GitHub-Token': token,
           },
-          body: JSON.stringify({
-            username: 'invalid username!',
-            year: '2025',
-            authMode: 'pat',
-          }),
+          body: JSON.stringify({ username: 'octocat', year: '2025', authMode: 'pat' }),
         });
-        assert.equal(res.status, 400);
-        assert.ok(!res.body.includes('ghp_secretRouteToken1234567890'));
+        assert.equal(res.status, 502);
+        assert.ok(!res.body.includes(token));
+        assert.ok(res.body.includes('<REDACTED>'));
       });
     });
 
-    it('exposes GET /api/github/account with X-App-Session without leaking tokens and blocks unauthenticated GET', async () => {
+    it('blocks GET /api/github/account without X-App-Session', async () => {
       const appResult = createApp({ sessionToken: 'test-session-token-123456' });
       await withServer(appResult, async (port) => {
-        const unauthRes = await sendHttpRequest({
-          port,
-          method: 'GET',
-          path: '/api/github/account',
-        });
-        assert.equal(unauthRes.status, 403);
-
-        const res = await sendHttpRequest({
-          port,
-          method: 'GET',
-          path: '/api/github/account',
-          headers: {
-            'X-App-Session': 'test-session-token-123456',
-          },
-        });
-        assert.equal(res.status, 200);
-        const parsed = JSON.parse(res.body) as GitHubAccountStatus;
-        assert.equal(typeof parsed.ghInstalled, 'boolean');
-        assert.equal(typeof parsed.authenticated, 'boolean');
-        assert.ok(!/(?:gh[pousr]_|github_pat_)/i.test(res.body));
+        const res = await sendHttpRequest({ port, method: 'GET', path: '/api/github/account' });
+        assert.equal(res.status, 403);
       });
     });
+
+    // Calls the real gh CLI with the developer's account and network, so it is opt-in
+    it(
+      'exposes GET /api/github/account with X-App-Session without leaking tokens',
+      { skip: process.env.RUN_GH_E2E !== '1' && 'set RUN_GH_E2E=1 to run against the real gh CLI' },
+      async () => {
+        const appResult = createApp({ sessionToken: 'test-session-token-123456' });
+        await withServer(appResult, async (port) => {
+          const res = await sendHttpRequest({
+            port,
+            method: 'GET',
+            path: '/api/github/account',
+            headers: {
+              'X-App-Session': 'test-session-token-123456',
+            },
+          });
+          assert.equal(res.status, 200);
+          const parsed = JSON.parse(res.body) as GitHubAccountStatus;
+          assert.equal(typeof parsed.ghInstalled, 'boolean');
+          assert.equal(typeof parsed.authenticated, 'boolean');
+          assert.ok(!/(?:gh[pousr]_|github_pat_)/i.test(res.body));
+        });
+      }
+    );
   });
 });

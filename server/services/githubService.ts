@@ -1,4 +1,5 @@
 import { fetchContributionsViaGh } from './ghCliService.js';
+import { HttpError } from './httpError.js';
 import { redactSecrets } from './pathGuard.js';
 
 export interface DayContribution {
@@ -34,7 +35,7 @@ export interface GraphQLContributionPayload {
       };
     } | null;
   };
-  errors?: { message: string }[];
+  errors?: { message: string; type?: string }[];
 }
 
 export const CONTRIBUTION_CALENDAR_GRAPHQL_QUERY = `
@@ -129,12 +130,19 @@ export function buildContributionsFromGraphQLPayload(params: {
   const { payload, username, year, source } = params;
 
   if (payload.errors && payload.errors.length > 0) {
-    throw new Error(payload.errors.map((e) => e.message).join('; '));
+    const message = payload.errors.map((e) => e.message).join('; ');
+    const userMissing = payload.errors.some(
+      (e) => e.type === 'NOT_FOUND' || /Could not resolve to a User/i.test(e.message)
+    );
+    throw new HttpError(userMissing ? 404 : 502, message);
   }
 
   const calendar = payload.data?.user?.contributionsCollection?.contributionCalendar;
   if (!calendar) {
-    throw new Error(`Không tìm thấy tài khoản GitHub "${username}".`);
+    if (!payload.data) {
+      throw new HttpError(502, 'GitHub trả về dữ liệu contribution không hợp lệ.');
+    }
+    throw new HttpError(404, `Không tìm thấy tài khoản GitHub "${username}".`);
   }
 
   const days: Record<string, DayContribution> = {};
@@ -183,9 +191,9 @@ async function fetchViaGraphQL(params: {
 
   if (!response.ok) {
     if (response.status === 401) {
-      throw new Error('GitHub Token không hợp lệ hoặc đã hết hạn (401 Unauthorized).');
+      throw new HttpError(400, 'GitHub Token không hợp lệ hoặc đã hết hạn (401 Unauthorized).');
     }
-    throw new Error(`GitHub GraphQL trả về lỗi HTTP ${response.status}.`);
+    throw new HttpError(502, `GitHub GraphQL trả về lỗi HTTP ${response.status}.`);
   }
 
   const payload = (await response.json()) as GraphQLContributionPayload;
@@ -216,10 +224,10 @@ async function fetchViaPublicHtml(params: {
   });
 
   if (response.status === 404) {
-    throw new Error(`Không tìm thấy người dùng GitHub "${username}" (404).`);
+    throw new HttpError(404, `Không tìm thấy người dùng GitHub "${username}" (404).`);
   }
   if (!response.ok) {
-    throw new Error(`Không thể tải dữ liệu từ GitHub (HTTP ${response.status}).`);
+    throw new HttpError(502, `Không thể tải dữ liệu từ GitHub (HTTP ${response.status}).`);
   }
 
   const html = await response.text();
@@ -270,7 +278,7 @@ async function fetchViaPublicHtml(params: {
   }
 
   if (Object.keys(days).length === 0) {
-    throw new Error(`Không đọc được bảng contribution cho "${username}".`);
+    throw new HttpError(502, `Không đọc được bảng contribution cho "${username}".`);
   }
 
   // Parse header total e.g. "1,315 contributions in the last year"
@@ -323,7 +331,14 @@ export async function fetchContributions(params: {
     }
     return await fetchViaPublicHtml({ username, year });
   } catch (err) {
-    const rawMessage = err instanceof Error ? err.message : String(err);
-    throw new Error(redactSecrets(rawMessage));
+    const message = redactSecrets(err instanceof Error ? err.message : String(err));
+    if (err instanceof HttpError) {
+      throw new HttpError(err.status, message);
+    }
+    if (err instanceof Error && err.name === 'TimeoutError') {
+      throw new HttpError(504, 'GitHub phản hồi quá thời gian chờ. Vui lòng thử lại.');
+    }
+    // Network failures and unreadable bodies are upstream faults
+    throw new HttpError(502, `Không thể lấy dữ liệu từ GitHub: ${message}`);
   }
 }
