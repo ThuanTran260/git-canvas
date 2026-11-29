@@ -6,3 +6,8 @@ src-tauri/target/
 .tool-history.json
 contribution-repo/
 .env*
+release.tmp/
+release.old/
+_temp-*/
+_sa01-*/
+src-tauri/gen/schemas/

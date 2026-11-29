@@ -42,7 +42,7 @@ At the same time, **100% of the React + TypeScript UI, multi-resolution crisp ic
 ## 3. Dev Environment Constraints & Prerequisites
 
 Direct inspection on `2026-11-29` established that all required toolchains are installed and active:
-- **Node & Package Manager:** `Node v24.18.0`, `winget`, `@tauri-apps/cli@2.13.0`, `@tauri-apps/api@2.13.0`.
+- **Node & Package Manager:** `Node v24.18.0`, `winget`, `@tauri-apps/cli@2.12.x`, `@tauri-apps/api@2.12.x`.
 - **Rust Toolchain:** `rustc 1.100.1`, `cargo 1.100.1`, default `stable-x86_64-pc-windows-msvc`, `RUSTUP_HOME=E:\Rust\.rustup`, `CARGO_HOME=E:\Rust\.cargo`, `E:\Rust\.cargo\bin` on `PATH` (supports standard library `std::sync::LazyLock` and `std::sync::OnceLock` out of the box).
 - **MSVC & Windows SDK:** `E:\VSBuildTools` (`MSVC 14.44.35207`, `Microsoft.VisualStudio.Component.VC.Tools.x86.x64`), `Windows SDK 10.0.26100.0`.
 - **Browser & WebView2:** Microsoft **Edge WebView2 Runtime** `158.0.4370.45`, Microsoft Edge, `git`, `gh`, plus built multi-resolution icons at `build/icon.ico` and `build/icon.png`.
@@ -138,8 +138,8 @@ Every `#[tauri::command]` function in `src-tauri/src/commands.rs` MUST declare *
    - `redact_secrets`: Regex scanner masking `gh[pousr]_[A-Za-z0-9_]{8,}`, `github_pat_[A-Za-z0-9_]{8,}`, `Bearer <token>`, and `https?://user:pass@` URL credentials with `<REDACTED>`.
 
 2. **`storage.rs` (Port of `server/services/storageService.ts` + Audit Fix #4 `SA-04`)**
-   - Packaged release Tauri desktop stores `.tool-config.json` and `.tool-history.json` in `app.path().app_data_dir()` (`%APPDATA%\com.thuantran.contributionfiller`), creating the directory recursively if missing.
-   - In `tauri:dev` (`cfg!(debug_assertions)` without explicit override), isolates storage into `%APPDATA%\com.thuantran.contributionfiller-dev\` so dev runs never mutate workspace `.tool-config.json`, `.tool-history.json`, or `contribution-repo`.
+   - Packaged release Tauri desktop stores `.tool-config.json` and `.tool-history.json` in `app.path().app_data_dir()` (`%APPDATA%\com.thuantran.github-contribution-filler`), creating the directory recursively if missing.
+   - In `tauri:dev` (`cfg!(debug_assertions)` without explicit override), isolates storage into `%APPDATA%\com.thuantran.github-contribution-filler-dev\` so dev runs never mutate workspace `.tool-config.json`, `.tool-history.json`, or `contribution-repo`.
    - Default suggested `repoPath`: `<Documents>\ContributionFiller\contribution-repo` via `app.path().document_dir()`, falling back cleanly if Documents is unavailable.
    - Atomic writes: serialize JSON -> write + `flush` to `<file>.<pid>.<uuid>.tmp` -> `std::fs::rename` with **bounded 3x retry (`20ms` backoff)** for transient Windows Defender / AV file locks, unlinking `.tmp` on failure, under `storage_mutex`.
    - **Per-Record `SA-04` History Validation (`read_history`):** Parses `.tool-history.json` as `serde_json::Value::Array`, deserializes each element individually, and filters with `is_safe_batch_record(&rec)` (verifying non-empty `id` and `repo_path`, `git::is_valid_branch_name(&rec.branch_name)`, `git::is_valid_git_sha(&rec.after_head_sha)`, valid optional `before_head_sha`, and `commit_count > 0`) so a single malformed record never bricks history or injects git flags.

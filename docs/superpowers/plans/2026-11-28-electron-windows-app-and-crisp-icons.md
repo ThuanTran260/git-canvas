@@ -1,5 +1,7 @@
 # Native Windows Desktop App (Electron `.exe`) & Crisp Multi-DPI Icon System — Hardened Implementation Plan
 
+Status: superseded by [2026-11-29-tauri-rust-windows-app.md](2026-11-29-tauri-rust-windows-app.md)
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use `superpowers:subagent-driven-development` (recommended) or `superpowers:executing-plans` to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Package GitHub Contribution Graph Filler as a native Windows Desktop `.exe` application (Electron shell + NSIS User-Level Installer & Portable directory) while eliminating blurry icons across the Windows Taskbar, Titlebar, Start Menu, browser tab, and internal React UI on 100%–200% HiDPI displays.
