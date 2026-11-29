@@ -7,7 +7,12 @@ import {
   ToolConfig,
 } from '../types/contribution';
 import { isDesktopApp, pickDesktopFolder } from '../utils/api';
-import { validateSchedule } from '../utils/draft';
+import {
+  formValue,
+  isAuthorSaveDisabled,
+  isRepoPathUnbound,
+  validateSchedule,
+} from '../utils/draft';
 import { closeTopLayer } from '../utils/topLayer';
 import {
   CheckIcon,
@@ -145,13 +150,19 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   const [endHourDraft, setEndHour] = useState<string | null>(null);
   const [templatesDraft, setTemplatesText] = useState<string | null>(null);
 
-  const repoPath = repoPathDraft ?? config.repoPath;
-  const authorName = authorNameDraft ?? status?.authorName ?? '';
-  const authorEmail = authorEmailDraft ?? status?.authorEmail ?? '';
-  const startHour = startHourDraft ?? String(config.startHour);
-  const endHour = endHourDraft ?? String(config.endHour);
-  const templatesText = templatesDraft ?? config.messageTemplates.join('\n');
-  const repoPathUnbound = repoPath.trim() !== config.repoPath.trim();
+  const repoPath = formValue(repoPathDraft, config.repoPath);
+  const authorName = formValue(authorNameDraft, status?.authorName ?? '');
+  const authorEmail = formValue(authorEmailDraft, status?.authorEmail ?? '');
+  const startHour = formValue(startHourDraft, String(config.startHour));
+  const endHour = formValue(endHourDraft, String(config.endHour));
+  const templatesText = formValue(templatesDraft, config.messageTemplates.join('\n'));
+  const repoPathUnbound = isRepoPathUnbound(repoPath, config.repoPath);
+  const authorSaveDisabled = isAuthorSaveDisabled({
+    busy,
+    isGitRepo: Boolean(status?.isGitRepo),
+    repoPath,
+    boundRepoPath: config.repoPath,
+  });
 
   const [scheduleMessage, setScheduleMessage] = useState<{
     tone: 'success' | 'error';
@@ -512,7 +523,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
-                  disabled={busy || !status?.isGitRepo || repoPathUnbound}
+                  disabled={authorSaveDisabled}
                   onClick={handleApplyNoreply}
                 >
                   Áp dụng {account.noreplyEmail}
@@ -572,7 +583,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
             <button
               type="button"
               className="btn btn-sm"
-              disabled={busy || !status?.isGitRepo || repoPathUnbound}
+              disabled={authorSaveDisabled}
               onClick={() =>
                 void runAction(
                   () => saveAuthor(authorName, authorEmail),

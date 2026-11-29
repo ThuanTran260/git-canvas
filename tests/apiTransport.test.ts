@@ -492,27 +492,34 @@ describe('Task 6 — Dual-Transport Adapter (Tauri IPC + Express HTTP)', () => {
     assert.deepEqual(sent.at(-1)?.body, expected);
   });
 
-  it('applies a 150s client timeout to push and 30s to every other request', async () => {
-    const requested: number[] = [];
-    const originalTimeout = AbortSignal.timeout;
-    AbortSignal.timeout = (ms: number) => {
-      requested.push(ms);
-      return originalTimeout.call(AbortSignal, ms);
-    };
-    try {
+  for (const [route, method, expectedMs] of [
+    ['/api/repo/push', 'POST', 150000],
+    ['/api/commits/execute', 'POST', 150000],
+    ['/api/commits/undo', 'POST', 150000],
+    ['/api/commits/preview', 'POST', 30000],
+    ['/api/repo/status', 'GET', 30000],
+  ] as const) {
+    it(`uses a ${expectedMs} ms client timeout for ${method} ${route}`, async () => {
+      const requested: number[] = [];
+      const originalTimeout = AbortSignal.timeout;
       const { sent, fetch: mockFetch } = createRecordingFetch();
-      await withMockGlobals({ window: undefined, fetch: mockFetch }, async () => {
-        await apiModule.apiJson('/api/repo/config');
-        requested.length = 0;
-        await apiModule.apiJson('/api/repo/push', { method: 'POST', body: '{}' });
-        await apiModule.apiJson('/api/repo/config');
-      });
-      assert.deepEqual(requested, [150000, 30000]);
+      try {
+        await withMockGlobals({ window: undefined, fetch: mockFetch }, async () => {
+          await apiModule.apiJson('/api/repo/config'); // resolve the session token first
+          AbortSignal.timeout = (ms: number) => {
+            requested.push(ms);
+            return originalTimeout.call(AbortSignal, ms);
+          };
+          await apiModule.apiJson(route, method === 'POST' ? { method, body: '{}' } : undefined);
+        });
+      } finally {
+        AbortSignal.timeout = originalTimeout;
+      }
+      assert.deepEqual(requested, [expectedMs]);
+      assert.equal(sent.at(-1)?.url, route);
       assert.ok(sent.at(-1)?.signal instanceof AbortSignal);
-    } finally {
-      AbortSignal.timeout = originalTimeout;
-    }
-  });
+    });
+  }
 
   it('reports timeouts and unreachable servers in Vietnamese', async () => {
     let failure: Error = new DOMException('timed out', 'TimeoutError');

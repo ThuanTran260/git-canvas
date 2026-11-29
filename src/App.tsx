@@ -14,7 +14,6 @@ import {
   AutoFillConfig,
   BatchRecord,
   ContributionsResponse,
-  DayContribution,
   GitHubAccountStatus,
   GitHubRepoSummary,
   PreviewResponse,
@@ -28,13 +27,23 @@ import {
 } from './types/contribution';
 import { apiJson } from './utils/api';
 import { generateAutoFillDraft } from './utils/autofill';
-import { buildCalendarGrid, getLocalToday, getRangeForYear } from './utils/calendar';
+import { buildCalendarGrid, getLocalToday } from './utils/calendar';
 import {
   applyBrush,
+  autoFillChangedNothing,
+  bootFetchRequest,
+  contributionLockFrom,
+  createVersionGuard,
+  draftFrom,
   draftsEqual,
-  lockedDatesFrom,
-  plannedEntriesFrom,
-  syncMatches,
+  isStatusUnconfirmed,
+  keepForRepo,
+  paintCell,
+  previewInputKeyFrom,
+  recoverFailedMutation,
+  settleStartupPart,
+  startupIdentity,
+  visiblePlanFrom,
 } from './utils/draft';
 
 const DEFAULT_CONFIG: ToolConfig = {
@@ -52,12 +61,6 @@ const DEFAULT_CONFIG: ToolConfig = {
 interface ConfigResponse {
   config: ToolConfig;
   status: RepoStatus;
-}
-
-const NO_DAYS: Record<string, DayContribution> = {};
-
-function toDraft(entries: Array<{ date: string; count: number }>): Record<string, number> {
-  return Object.fromEntries(entries.map((entry) => [entry.date, entry.count]));
 }
 
 function errorText(err: unknown): string {
@@ -83,7 +86,7 @@ export default function App() {
   const [reposLoading, setReposLoading] = useState(false);
   const [reposError, setReposError] = useState<string | null>(null);
   const reposLoadedRef = useRef(false);
-  const reposSeqRef = useRef(0);
+  const [reposGuard] = useState(createVersionGuard);
 
   const [configLoaded, setConfigLoaded] = useState(false);
   const [loadErrors, setLoadErrors] = useState<{ config: string | null; account: string | null }>({
@@ -113,13 +116,19 @@ export default function App() {
   const draftCountsRef = useRef(draftCounts);
   draftCountsRef.current = draftCounts;
   const strokeSnapshotRef = useRef<Record<string, number> | null>(null);
-  const draftVersionRef = useRef(0);
+  const [previewGuard] = useState(createVersionGuard);
 
   const [autoFillOpen, setAutoFillOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(true);
   const [preview, setPreview] = useState<PreviewResponse | null>(null);
-  const [lastCreatedBatch, setLastCreatedBatch] = useState<BatchRecord | null>(null);
+  const [createdBatch, setCreatedBatch] = useState<{
+    repoPath: string;
+    batch: BatchRecord;
+  } | null>(null);
+  const lastCreatedBatch = createdBatch?.batch ?? null;
+  // Status that was on screen when an execute or undo got lost in transit
+  const [staleStatus, setStaleStatus] = useState<RepoStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [pushing, setPushing] = useState(false);
   const [pushJustSucceeded, setPushJustSucceeded] = useState(false);
@@ -221,13 +230,11 @@ export default function App() {
       ]);
       if (isCancelled()) return;
 
-      // A slower overlapping load must not overwrite data another load already applied
-      const configRes =
-        configResult.status === 'fulfilled' && !loadedConfigRef.current ? configResult.value : null;
-      const accountRes =
-        accountResult.status === 'fulfilled' && !loadedAccountRef.current
-          ? accountResult.value
-          : null;
+      // A slower overlapping load must neither overwrite nor report on already loaded data
+      const configPart = settleStartupPart(configResult, loadedConfigRef.current !== null);
+      const accountPart = settleStartupPart(accountResult, loadedAccountRef.current !== null);
+      const configRes = configPart.value;
+      const accountRes = accountPart.value;
 
       if (configRes) {
         loadedConfigRef.current = configRes;
@@ -242,14 +249,12 @@ export default function App() {
       setAccountLoading(false);
 
       const errors = {
-        config:
-          configResult.status === 'rejected' && !loadedConfigRef.current
-            ? `Không tải được cấu hình repo: ${errorText(configResult.reason)}`
-            : null,
-        account:
-          accountResult.status === 'rejected' && !loadedAccountRef.current
-            ? `Không kiểm tra được tài khoản gh: ${errorText(accountResult.reason)}`
-            : null,
+        config: configPart.failure
+          ? `Không tải được cấu hình repo: ${errorText(configPart.failure.reason)}`
+          : null,
+        account: accountPart.failure
+          ? `Không kiểm tra được tài khoản gh: ${errorText(accountPart.failure.reason)}`
+          : null,
       };
       setLoadErrors(errors);
       for (const description of [errors.config, errors.account]) {
@@ -258,29 +263,19 @@ export default function App() {
         }
       }
 
-      const login = accountRes?.authenticated ? accountRes.login : null;
-      if (!identityTouchedRef.current) {
-        const savedUsername = loadedConfigRef.current?.config.githubUsername?.trim() ?? '';
-        const knownAccount = loadedAccountRef.current;
-        const knownLogin = knownAccount?.authenticated ? knownAccount.login : null;
-        if (accountRes) {
-          setAuthMode(login ? 'gh' : 'public');
-        }
-        if (savedUsername || knownLogin) {
-          setUsername(savedUsername || knownLogin || '');
-        }
-      }
+      const identity = startupIdentity({
+        identityTouched: identityTouchedRef.current,
+        savedUsername: loadedConfigRef.current?.config.githubUsername ?? '',
+        freshAccount: accountRes,
+        knownAccount: loadedAccountRef.current,
+      });
+      if (identity.authMode) setAuthMode(identity.authMode);
+      if (identity.username) setUsername(identity.username);
 
       // Never overwrite a choice the user made while we were still loading
-      if (login && !userInteractedRef.current) {
-        await fetchAndSetContributions({
-          targetUsername: login,
-          targetYear: 'last-year',
-          targetAuthMode: 'gh',
-          targetToken: '',
-          notifySuccess: false,
-          persistUsername: false,
-        });
+      const bootFetch = bootFetchRequest(accountRes, userInteractedRef.current);
+      if (bootFetch) {
+        await fetchAndSetContributions(bootFetch);
       }
     },
     [fetchAndSetContributions, pushToast]
@@ -316,25 +311,26 @@ export default function App() {
   }, []);
 
   const loadRepos = useCallback(async (forceRefresh = false) => {
-    const seq = ++reposSeqRef.current;
+    reposGuard.invalidate();
+    const isCurrent = reposGuard.capture();
     setReposLoading(true);
     setReposError(null);
     try {
       const url = forceRefresh ? '/api/github/repos?refresh=1' : '/api/github/repos';
       const data = await apiJson<{ repos: GitHubRepoSummary[] }>(url);
-      if (seq !== reposSeqRef.current) return;
+      if (!isCurrent()) return;
       setRepos(Array.isArray(data.repos) ? data.repos : []);
     } catch (err) {
-      if (seq !== reposSeqRef.current) return;
+      if (!isCurrent()) return;
       setReposError(
         err instanceof Error ? err.message : 'Không thể tải danh sách repository từ gh CLI.'
       );
     } finally {
-      if (seq === reposSeqRef.current) {
+      if (isCurrent()) {
         setReposLoading(false);
       }
     }
-  }, []);
+  }, [reposGuard]);
 
   // Lazy-fetch user repositories when SettingsDrawer opens or a valid repo may pick/change Origin
   useEffect(() => {
@@ -365,7 +361,7 @@ export default function App() {
       setAccount(nextAccount);
       setLoadErrors((prev) => ({ ...prev, account: null }));
       // Repositories of the previous account must not survive or arrive late
-      reposSeqRef.current += 1;
+      reposGuard.invalidate();
       setRepos([]);
       setReposError(null);
       setReposLoading(false);
@@ -405,7 +401,7 @@ export default function App() {
     } finally {
       setAccountLoading(false);
     }
-  }, [authMode, loadRepos, pushToast, username]);
+  }, [authMode, loadRepos, pushToast, reposGuard, username]);
 
   const handleAuthModeChange = useCallback(
     (nextMode: AuthMode) => {
@@ -428,34 +424,22 @@ export default function App() {
       : username.trim();
 
   // Contribution data only counts when it belongs to the selected username and year
-  const matchedSync = syncMatches(syncResult, effectiveUsername, year) ? syncResult : null;
-  const lockUnverified = onlyEmptyCells && !matchedSync;
-  const fetchedDays = matchedSync?.days ?? NO_DAYS;
-
-  const lockedDates = useMemo(
-    () => lockedDatesFrom(fetchedDays, onlyEmptyCells),
-    [fetchedDays, onlyEmptyCells]
+  const { matchedSync, lockUnverified, fetchedDays, lockedDates } = useMemo(
+    () => contributionLockFrom(syncResult, effectiveUsername, year, onlyEmptyCells),
+    [syncResult, effectiveUsername, year, onlyEmptyCells]
   );
 
-  /** The part of a draft that is visible in the selected range and not locked. */
-  const planDraft = useCallback(
-    (draft: Record<string, number>) => {
-      const { rangeStart, rangeEnd } = getRangeForYear(year);
-      return plannedEntriesFrom(draft, lockedDates).filter(
-        (entry) => entry.date >= rangeStart && entry.date <= rangeEnd
-      );
-    },
-    [lockedDates, year]
+  const plannedEntries = useMemo(
+    () => visiblePlanFrom(draftCounts, lockedDates, year),
+    [draftCounts, lockedDates, year]
   );
-
-  const plannedEntries = useMemo(() => planDraft(draftCounts), [planDraft, draftCounts]);
 
   const grid = useMemo(
     () =>
       buildCalendarGrid({
         year,
         fetchedDays,
-        draftCounts: toDraft(plannedEntries),
+        draftCounts: draftFrom(plannedEntries),
         onlyEmptyCells,
       }),
     [year, fetchedDays, plannedEntries, onlyEmptyCells]
@@ -467,22 +451,22 @@ export default function App() {
   );
 
   // Any change to what a preview was built from discards it, including one still in flight
-  const previewInputKey = JSON.stringify([
-    plannedEntries,
-    config.startHour,
-    config.endHour,
-    config.messageTemplates,
-    config.repoPath,
+  const previewInputKey = previewInputKeyFrom({
+    entries: plannedEntries,
+    startHour: config.startHour,
+    endHour: config.endHour,
+    messageTemplates: config.messageTemplates,
+    repoPath: config.repoPath,
     lockUnverified,
-  ]);
+  });
 
   useLayoutEffect(() => {
-    draftVersionRef.current += 1;
+    previewGuard.invalidate();
     setPreview(null);
-  }, [previewInputKey]);
+  }, [previewGuard, previewInputKey]);
 
   useLayoutEffect(() => {
-    setLastCreatedBatch(null);
+    setCreatedBatch((current) => keepForRepo(current, config.repoPath));
   }, [config.repoPath]);
 
   const warnLockUnverified = useCallback(() => {
@@ -510,9 +494,8 @@ export default function App() {
 
   const handlePaintCell = useCallback(
     (date: string) => {
-      if (busyRef.current) return;
       const current = draftCountsRef.current;
-      const next = applyBrush(current, date, brushCount);
+      const next = paintCell(current, date, brushCount, busyRef.current);
       if (next === current) return;
 
       const snapshot = strokeSnapshotRef.current;
@@ -584,7 +567,7 @@ export default function App() {
         currentDraft: current,
         onlyEmptyCells,
       });
-      if (draftsEqual(toDraft(planDraft(current)), toDraft(planDraft(next)))) {
+      if (autoFillChangedNothing(current, next, lockedDates, year)) {
         pushToast({ tone: 'info', title: 'Không có ô nào thay đổi.' });
         return;
       }
@@ -598,11 +581,12 @@ export default function App() {
     [
       fetchedDays,
       lockUnverified,
+      lockedDates,
       onlyEmptyCells,
-      planDraft,
       pushDraftSnapshot,
       pushToast,
       warnLockUnverified,
+      year,
     ]
   );
 
@@ -668,7 +652,7 @@ export default function App() {
       warnLockUnverified();
       return;
     }
-    const version = draftVersionRef.current;
+    const isCurrent = previewGuard.capture();
     setBusy(true);
     try {
       const res = await apiJson<PreviewResponse>('/api/commits/preview', {
@@ -680,7 +664,7 @@ export default function App() {
           messageTemplates: config.messageTemplates,
         }),
       });
-      if (version !== draftVersionRef.current) {
+      if (!isCurrent()) {
         pushToast({
           tone: 'info',
           title: 'Bản nháp đã thay đổi',
@@ -698,9 +682,25 @@ export default function App() {
     config.startHour,
     lockUnverified,
     plannedEntries,
+    previewGuard,
     pushToast,
     warnLockUnverified,
   ]);
+
+  const reloadStatus = useCallback(async () => {
+    const res = await apiJson<{ status: RepoStatus }>('/api/repo/status');
+    setRepoStatus(res.status);
+  }, []);
+
+  const recoverMutation = useCallback(
+    (error: unknown) =>
+      recoverFailedMutation(error, {
+        clearPreview: () => setPreview(null),
+        markStatusUnconfirmed: () => setStaleStatus(repoStatusRef.current),
+        reloadStatus,
+      }),
+    [reloadStatus]
+  );
 
   const handleExecute = useCallback(
     async (confirmLargeBatch: boolean) => {
@@ -719,16 +719,20 @@ export default function App() {
           }
         );
         setRepoStatus(res.status);
-        setLastCreatedBatch(res.batch);
+        setCreatedBatch({ repoPath: config.repoPath, batch: res.batch });
         setPushJustSucceeded(false);
         setDraftCounts({});
         setDraftHistory([]);
         setPreview(null);
+      } catch (err) {
+        // Stays busy until the status is reloaded, so the action cannot be repeated blindly
+        await recoverMutation(err);
+        throw err;
       } finally {
         setBusy(false);
       }
     },
-    [config.repoPath, preview]
+    [config.repoPath, preview, recoverMutation]
   );
 
   const handleUndoLastBatch = useCallback(async () => {
@@ -742,12 +746,15 @@ export default function App() {
         }
       );
       setRepoStatus(res.status);
-      setLastCreatedBatch(null);
+      setCreatedBatch(null);
       setPushJustSucceeded(false);
+    } catch (err) {
+      await recoverMutation(err);
+      throw err;
     } finally {
       setBusy(false);
     }
-  }, [config.repoPath]);
+  }, [config.repoPath, recoverMutation]);
 
   const handleSetRemoteOrigin = useCallback(
     async (remoteUrl: string) => {
@@ -1106,6 +1113,8 @@ export default function App() {
               onGeneratePreview={handleGeneratePreview}
               onExecute={handleExecute}
               onUndoLastBatch={handleUndoLastBatch}
+              statusUnconfirmed={isStatusUnconfirmed(staleStatus, repoStatus)}
+              onReloadStatus={reloadStatus}
             />
           </div>
 

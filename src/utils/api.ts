@@ -4,8 +4,14 @@ let cachedSessionToken: string | null = null;
 let pendingTokenPromise: Promise<string | null> | null = null;
 
 const REQUEST_TIMEOUT_MS = 30_000;
-// Longer than the 120s backend push timeout so the server error reaches the UI first
-const PUSH_TIMEOUT_MS = 150_000;
+// Routes that change the repository must outlast the server's worst case (push alone is 120s):
+// giving up early would invite the user to run an operation that is still in progress
+const LONG_TIMEOUT_MS = 150_000;
+const LONG_RUNNING_PATHS = new Set([
+  '/api/repo/push',
+  '/api/commits/execute',
+  '/api/commits/undo',
+]);
 const INTEGER_BODY_KEYS = new Set(['startHour', 'endHour', 'count']);
 
 /**
@@ -29,6 +35,11 @@ export function isDesktopApp(): boolean {
 async function loadTauriInvoker(): Promise<TauriInvoker> {
   const { invoke } = await import('@tauri-apps/api/core');
   return <T>(cmd: string, args?: Record<string, unknown>) => invoke<T>(cmd, args);
+}
+
+/** The request timed out or the connection failed, so the server may still have applied it. */
+export class TransportError extends Error {
+  override name = 'TransportError';
 }
 
 function toError(err: unknown): Error {
@@ -298,7 +309,7 @@ async function sendHttp(
   }
 
   const { pathname } = new URL(url, 'http://localhost');
-  const timeoutMs = pathname === '/api/repo/push' ? PUSH_TIMEOUT_MS : REQUEST_TIMEOUT_MS;
+  const timeoutMs = LONG_RUNNING_PATHS.has(pathname) ? LONG_TIMEOUT_MS : REQUEST_TIMEOUT_MS;
 
   try {
     const res = await fetch(url, {
@@ -310,12 +321,12 @@ async function sendHttp(
     return { ok: res.ok, status: res.status, raw: await res.text() };
   } catch (err) {
     if (err instanceof Error && err.name === 'TimeoutError') {
-      throw new Error(
+      throw new TransportError(
         `Yêu cầu quá thời gian chờ (${timeoutMs / 1000} giây). Thao tác có thể vẫn đang chạy trên máy chủ; hãy kiểm tra trạng thái trước khi thử lại.`
       );
     }
     if (err instanceof TypeError) {
-      throw new Error(
+      throw new TransportError(
         'Không kết nối được tới máy chủ cục bộ. Hãy kiểm tra máy chủ đang chạy rồi thử lại.'
       );
     }

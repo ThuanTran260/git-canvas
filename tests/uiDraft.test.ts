@@ -6,16 +6,39 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { CommitPreviewPanel } from '../src/components/CommitPreviewPanel.js';
 import { RepoStatusPanel } from '../src/components/RepoStatusPanel.js';
 import { SettingsDrawer } from '../src/components/SettingsDrawer.js';
-import type { BatchRecord, DayContribution, RepoStatus } from '../src/types/contribution.js';
+import type {
+  BatchRecord,
+  DayContribution,
+  GitHubAccountStatus,
+  PreviewResponse,
+  RepoStatus,
+} from '../src/types/contribution.js';
 import { buildCalendarGrid } from '../src/utils/calendar.js';
+import { apiJson } from '../src/utils/api.js';
 import {
   applyBrush,
+  autoFillChangedNothing,
+  bootFetchRequest,
+  contributionLockFrom,
+  createVersionGuard,
   draftsEqual,
+  formValue,
+  isAuthorSaveDisabled,
   isBatchPushed,
-  lockedDatesFrom,
+  isLargeBatchConfirmed,
+  isRepoPathUnbound,
+  isStatusUnconfirmed,
+  keepForRepo,
+  matchedSyncFrom,
+  paintCell,
   plannedEntriesFrom,
+  previewInputKeyFrom,
+  recoverFailedMutation,
+  settleStartupPart,
+  startupIdentity,
   syncMatches,
   validateSchedule,
+  visiblePlanFrom,
 } from '../src/utils/draft.js';
 
 const noop = () => {};
@@ -74,6 +97,43 @@ function buttonTag(html: string, label: string): string {
 
 const isDisabled = (attrs: string) => /\sdisabled=""/.test(attrs);
 
+function previewOf(totalCommits: number): PreviewResponse {
+  return { totalCommits, exceedsSafeThreshold: false, threshold: 500, commits: [] };
+}
+
+function account(login: string | null): GitHubAccountStatus {
+  return {
+    ghInstalled: true,
+    authenticated: login !== null,
+    login,
+    name: null,
+    avatarUrl: null,
+    htmlUrl: null,
+    userId: null,
+    noreplyEmail: null,
+    verifiedEmails: [],
+    emailScopeMissing: false,
+    error: null,
+  };
+}
+
+/** Run real `apiJson` against a stubbed fetch and return the error it throws. */
+async function apiFailure(reply: () => Promise<Response>): Promise<unknown> {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) =>
+    String(input) === '/api/session'
+      ? new Response(JSON.stringify({ token: 'sess_ui' }))
+      : reply()) as typeof globalThis.fetch;
+  try {
+    await apiJson('/api/commits/execute', { method: 'POST', body: '{}' });
+  } catch (err) {
+    return err;
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.fail('Expected apiJson to reject');
+}
+
 describe('draft planning and contribution lock', () => {
   it('locked dates are excluded from planned entries', () => {
     const entries = plannedEntriesFrom(
@@ -108,25 +168,70 @@ describe('draft planning and contribution lock', () => {
       days: { '2025-03-03': day('2025-03-03', 4) },
     };
     const draft = { '2025-03-03': 2 };
-    const planFor = (days: Record<string, DayContribution>) =>
-      plannedEntriesFrom(draft, lockedDatesFrom(days, true));
 
-    const staleDays = syncMatches(stale, 'octocat', '2025') ? stale.days : {};
+    // Exactly what App derives after the user switches to 2025 while old data is still held
+    const lock = contributionLockFrom(stale, 'octocat', '2025', true);
+    assert.equal(lock.matchedSync, null);
+    assert.equal(lock.lockUnverified, true);
+    assert.equal(lock.lockedDates.size, 0);
     const grid = buildCalendarGrid({
       year: '2025',
-      fetchedDays: staleDays,
+      fetchedDays: lock.fetchedDays,
       draftCounts: draft,
       onlyEmptyCells: true,
     });
     const cell = grid.weeks.flat().find((c) => c.date === '2025-03-03');
     assert.equal(cell?.locked, false);
     assert.equal(cell?.existingCount, 0);
-    assert.deepEqual(planFor(staleDays), [{ date: '2025-03-03', count: 2 }]);
+    assert.deepEqual(visiblePlanFrom(draft, lock.lockedDates, '2025'), [
+      { date: '2025-03-03', count: 2 },
+    ]);
 
-    // Once matching data arrives the same draft entry is locked out
-    assert.deepEqual(planFor(stale.days), []);
-    // With the toggle off nothing is locked
-    assert.equal(lockedDatesFrom(stale.days, false).size, 0);
+    // Once data for the selected year arrives the same draft entry is locked out
+    const fresh = contributionLockFrom({ ...stale, year: '2025' }, 'octocat', '2025', true);
+    assert.equal(fresh.lockUnverified, false);
+    assert.deepEqual(visiblePlanFrom(draft, fresh.lockedDates, '2025'), []);
+
+    // With the toggle off nothing is locked and nothing is blocked
+    const off = contributionLockFrom(stale, 'octocat', '2025', false);
+    assert.equal(off.lockUnverified, false);
+    assert.equal(off.lockedDates.size, 0);
+  });
+
+  it('returns fetched data only for the selected username and year', () => {
+    const sync = { username: 'octocat', year: '2025' };
+    assert.equal(matchedSyncFrom(sync, 'octocat', '2025'), sync);
+    assert.equal(matchedSyncFrom(sync, 'hubot', '2025'), null);
+    assert.equal(matchedSyncFrom(sync, 'octocat', '2024'), null);
+    assert.equal(matchedSyncFrom(null, 'octocat', '2025'), null);
+  });
+
+  it('plans only entries inside the selected year', () => {
+    assert.deepEqual(
+      visiblePlanFrom({ '2024-12-31': 1, '2025-01-01': 2, '2026-01-01': 3 }, new Set(), '2025'),
+      [{ date: '2025-01-01', count: 2 }]
+    );
+  });
+
+  it('ignores paint strokes while a repository operation is running', () => {
+    const draft = { '2026-01-10': 3 };
+    assert.equal(paintCell(draft, '2026-01-11', 6, true), draft);
+    assert.deepEqual(paintCell(draft, '2026-01-11', 6, false), {
+      '2026-01-10': 3,
+      '2026-01-11': 6,
+    });
+  });
+
+  it('reports auto-fill as unchanged when no visible cell differs', () => {
+    const locked = new Set(['2025-03-03']);
+    const current = { '2025-03-01': 2 };
+    const unchanged = (next: Record<string, number>) =>
+      autoFillChangedNothing(current, next, locked, '2025');
+    assert.equal(unchanged({ '2025-03-01': 2 }), true);
+    // Only a locked day and a day outside the range differ
+    assert.equal(unchanged({ '2025-03-01': 2, '2025-03-03': 5, '2019-01-01': 5 }), true);
+    assert.equal(unchanged({ '2025-03-01': 2, '2025-03-02': 1 }), false);
+    assert.equal(unchanged({ '2025-03-01': 4 }), false);
   });
 
   it('a paint stroke that changes nothing keeps the same draft object', () => {
@@ -187,12 +292,18 @@ describe('push and undo guards', () => {
     assert.equal(isBatchPushed(null), false);
   });
 
-  function renderPreviewPanel(status: RepoStatus, lastCreatedBatch: BatchRecord | null = null) {
+  function renderPreviewPanel(
+    status: RepoStatus,
+    lastCreatedBatch: BatchRecord | null = null,
+    extra: { preview?: PreviewResponse; statusUnconfirmed?: boolean } = {}
+  ) {
     return renderToStaticMarkup(
       createElement(CommitPreviewPanel, {
         plannedDayCount: 0,
         plannedCommitTotal: 0,
-        preview: null,
+        preview: extra.preview ?? null,
+        statusUnconfirmed: extra.statusUnconfirmed ?? false,
+        onReloadStatus: asyncNoop,
         status,
         lastCreatedBatch,
         busy: false,
@@ -212,6 +323,19 @@ describe('push and undo guards', () => {
     const pushed = buttonTag(renderPreviewPanel(repoStatus({ aheadCount: 0 })), 'Giữ để Undo');
     assert.equal(isDisabled(pushed), true);
     assert.match(pushed, /đã được push lên remote; không thể hoàn tác/);
+  });
+
+  it('blocks execute and undo until an unconfirmed status is reloaded', () => {
+    const preview = previewOf(1);
+    const ready = renderPreviewPanel(repoStatus(), null, { preview });
+    assert.equal(isDisabled(buttonTag(ready, 'Tạo Empty Commits')), false);
+    assert.equal(isDisabled(buttonTag(ready, 'Giữ để Undo')), false);
+    assert.doesNotMatch(ready, /Tải lại trạng thái/);
+
+    const blocked = renderPreviewPanel(repoStatus(), null, { preview, statusUnconfirmed: true });
+    assert.equal(isDisabled(buttonTag(blocked, 'Tạo Empty Commits')), true);
+    assert.equal(isDisabled(buttonTag(blocked, 'Giữ để Undo')), true);
+    assert.equal(isDisabled(buttonTag(blocked, 'Tải lại trạng thái')), false);
   });
 
   it('shows the first-push commands on two lines without &&', () => {
@@ -289,5 +413,194 @@ describe('settings drawer save guards', () => {
     for (const label of labels) {
       assert.equal(isDisabled(buttonTag(loaded, label)), false, `${label} must be enabled`);
     }
+  });
+});
+
+describe('execute and undo failure recovery', () => {
+  function recordingEffects(reload: () => Promise<void> = asyncNoop) {
+    const calls: string[] = [];
+    return {
+      calls,
+      effects: {
+        clearPreview: () => calls.push('clearPreview'),
+        markStatusUnconfirmed: () => calls.push('markStatusUnconfirmed'),
+        reloadStatus: () => {
+          calls.push('reloadStatus');
+          return reload();
+        },
+      },
+    };
+  }
+
+  for (const [label, failure] of [
+    ['timeout', () => new DOMException('timed out', 'TimeoutError')],
+    ['network error', () => new TypeError('Failed to fetch')],
+  ] as const) {
+    it(`clears the preview and reloads status after a ${label}`, async () => {
+      const error = await apiFailure(async () => {
+        throw failure();
+      });
+      const { calls, effects } = recordingEffects();
+      await recoverFailedMutation(error, effects);
+      assert.deepEqual(calls, ['clearPreview', 'markStatusUnconfirmed', 'reloadStatus']);
+    });
+  }
+
+  it('leaves the preview alone when the server answered with an error', async () => {
+    const error = await apiFailure(
+      async () => new Response(JSON.stringify({ error: 'Repo bẩn' }), { status: 400 })
+    );
+    const { calls, effects } = recordingEffects();
+    await recoverFailedMutation(error, effects);
+    assert.deepEqual(calls, []);
+  });
+
+  it('does not settle before the status reload does, and tolerates a failed reload', async () => {
+    const error = await apiFailure(async () => {
+      throw new TypeError('Failed to fetch');
+    });
+    let failReload: (err: Error) => void = noop;
+    const { effects } = recordingEffects(
+      () => new Promise<void>((_resolve, reject) => (failReload = reject))
+    );
+    let settled = false;
+    const recovery = recoverFailedMutation(error, effects).then(() => {
+      settled = true;
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(settled, false);
+
+    failReload(new Error('server down'));
+    await recovery; // the original failure is what gets reported, not the reload one
+    assert.equal(settled, true);
+  });
+
+  it('keeps the status unconfirmed until a new status object replaces the stale one', () => {
+    const stale = repoStatus();
+    assert.equal(isStatusUnconfirmed(null, stale), false);
+    assert.equal(isStatusUnconfirmed(stale, stale), true);
+    assert.equal(isStatusUnconfirmed(stale, { ...stale }), false);
+  });
+});
+
+describe('stale state decisions', () => {
+  it('changes the preview key whenever an input of the preview changes', () => {
+    const base = {
+      entries: [{ date: '2026-01-10', count: 1 }],
+      startHour: 9,
+      endHour: 22,
+      messageTemplates: ['a'],
+      repoPath: 'C:\\Repo',
+      lockUnverified: false,
+    };
+    const key = previewInputKeyFrom(base);
+    assert.equal(previewInputKeyFrom({ ...base, entries: [...base.entries] }), key);
+    for (const change of [
+      { entries: [{ date: '2026-01-10', count: 2 }] },
+      { startHour: 10 },
+      { endHour: 21 },
+      { messageTemplates: ['b'] },
+      { repoPath: 'C:\\Other' },
+      { lockUnverified: true },
+    ]) {
+      assert.notEqual(previewInputKeyFrom({ ...base, ...change }), key, JSON.stringify(change));
+    }
+  });
+
+  it('drops replies captured before the latest invalidation', () => {
+    const guard = createVersionGuard();
+    const first = guard.capture();
+    assert.equal(first(), true);
+    guard.invalidate();
+    const second = guard.capture();
+    assert.equal(first(), false);
+    assert.equal(second(), true);
+  });
+
+  it('forgets the created batch once another repository is bound', () => {
+    const created = { repoPath: 'C:\\Repo', batch: batch() };
+    assert.equal(keepForRepo(created, 'C:\\Repo'), created);
+    assert.equal(keepForRepo(created, 'C:\\Other'), null);
+    assert.equal(keepForRepo(null, 'C:\\Repo'), null);
+  });
+
+  it('ties the large-batch confirmation to one preview', () => {
+    const confirmed = previewOf(600);
+    assert.equal(isLargeBatchConfirmed(confirmed, confirmed), true);
+    assert.equal(isLargeBatchConfirmed(confirmed, previewOf(600)), false);
+    assert.equal(isLargeBatchConfirmed(null, null), false);
+    assert.equal(isLargeBatchConfirmed(confirmed, null), false);
+  });
+});
+
+describe('startup decisions', () => {
+  it('auto-fetches at boot without persisting the username', () => {
+    assert.deepEqual(bootFetchRequest(account('octocat'), false), {
+      targetUsername: 'octocat',
+      targetYear: 'last-year',
+      targetAuthMode: 'gh',
+      targetToken: '',
+      notifySuccess: false,
+      persistUsername: false,
+    });
+  });
+
+  it('skips the boot auto-fetch after user interaction or without a gh login', () => {
+    assert.equal(bootFetchRequest(account('octocat'), true), null);
+    assert.equal(bootFetchRequest(account(null), false), null);
+    assert.equal(bootFetchRequest(null, false), null);
+  });
+
+  it('applies identity defaults only while the user has not chosen one', () => {
+    const base = {
+      identityTouched: false,
+      savedUsername: ' saved ',
+      freshAccount: account('octocat'),
+      knownAccount: account('octocat'),
+    };
+    assert.deepEqual(startupIdentity(base), { authMode: 'gh', username: 'saved' });
+    assert.deepEqual(startupIdentity({ ...base, savedUsername: '' }), {
+      authMode: 'gh',
+      username: 'octocat',
+    });
+    assert.deepEqual(
+      startupIdentity({ ...base, freshAccount: account(null), knownAccount: account(null) }),
+      { authMode: 'public', username: 'saved' }
+    );
+    // A retry that only reloaded the config must not touch the auth mode
+    assert.deepEqual(startupIdentity({ ...base, freshAccount: null }), { username: 'saved' });
+    assert.deepEqual(startupIdentity({ ...base, identityTouched: true }), {});
+  });
+
+  it('never lets a slower load overwrite or report on data that is already loaded', () => {
+    const ok: PromiseSettledResult<string> = { status: 'fulfilled', value: 'new' };
+    const failed: PromiseSettledResult<string> = { status: 'rejected', reason: 'boom' };
+    assert.deepEqual(settleStartupPart(ok, false), { value: 'new', failure: null });
+    assert.deepEqual(settleStartupPart(ok, true), { value: null, failure: null });
+    assert.deepEqual(settleStartupPart(failed, false), { value: null, failure: { reason: 'boom' } });
+    assert.deepEqual(settleStartupPart(failed, true), { value: null, failure: null });
+  });
+});
+
+describe('settings form decisions', () => {
+  it('follows the saved value until the user edits a field', () => {
+    assert.equal(formValue(null, 'saved'), 'saved');
+    assert.equal(formValue('typing', 'refreshed'), 'typing');
+    assert.equal(formValue('', 'refreshed'), '');
+  });
+
+  it('blocks author saves while the edited path is not the bound repository', () => {
+    const base = {
+      busy: false,
+      isGitRepo: true,
+      repoPath: 'C:\\Repo',
+      boundRepoPath: 'C:\\Repo',
+    };
+    assert.equal(isAuthorSaveDisabled(base), false);
+    assert.equal(isAuthorSaveDisabled({ ...base, repoPath: ' C:\\Repo ' }), false);
+    assert.equal(isAuthorSaveDisabled({ ...base, repoPath: 'C:\\Other' }), true);
+    assert.equal(isAuthorSaveDisabled({ ...base, busy: true }), true);
+    assert.equal(isAuthorSaveDisabled({ ...base, isGitRepo: false }), true);
+    assert.equal(isRepoPathUnbound('C:\\Other', 'C:\\Repo'), true);
   });
 });
