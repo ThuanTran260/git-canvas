@@ -6,14 +6,21 @@ import {
   setRemoteOrigin,
   updateLocalAuthor,
 } from '../services/gitService.js';
-import { redactSecrets, validateSafeRepoPath } from '../services/pathGuard.js';
+import { HttpError, sendError } from '../services/httpError.js';
+import { validateSafeRepoPath } from '../services/pathGuard.js';
 import { readConfig, writeConfig } from '../services/storageService.js';
+import { optionalRepoPath, optionalString, optionalTemplates } from './requestFields.js';
 
 export const repoRouter = Router();
 
-function toSafeError(err: unknown, fallback: string): string {
-  const message = err instanceof Error ? err.message : fallback;
-  return redactSecrets(message);
+function optionalHour(value: unknown, field: string): number | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    throw new HttpError(400, `Giá trị ${field} phải là số nguyên.`);
+  }
+  return value;
 }
 
 repoRouter.get('/config', async (_req, res) => {
@@ -22,35 +29,32 @@ repoRouter.get('/config', async (_req, res) => {
     const status = await getRepoStatus(config.repoPath);
     res.json({ config, status });
   } catch (err) {
-    res.status(500).json({ error: toSafeError(err, 'Không thể đọc cấu hình.') });
+    sendError(res, err, 'Không thể đọc cấu hình.', 500);
   }
 });
 
 repoRouter.post('/config', async (req, res) => {
   try {
     const body = (req.body ?? {}) as {
-      repoPath?: string;
-      githubUsername?: string;
-      startHour?: number;
-      endHour?: number;
-      messageTemplates?: string[];
+      repoPath?: unknown;
+      githubUsername?: unknown;
+      startHour?: unknown;
+      endHour?: unknown;
+      messageTemplates?: unknown;
     };
-    const safeRepoPath =
-      typeof body.repoPath === 'string' && body.repoPath.trim().length > 0
-        ? validateSafeRepoPath(body.repoPath)
-        : undefined;
+    const rawRepoPath = optionalRepoPath(body.repoPath);
 
     const config = await writeConfig({
-      repoPath: safeRepoPath,
-      githubUsername: body.githubUsername,
-      startHour: body.startHour,
-      endHour: body.endHour,
-      messageTemplates: body.messageTemplates,
+      repoPath: rawRepoPath ? validateSafeRepoPath(rawRepoPath) : undefined,
+      githubUsername: optionalString(body.githubUsername, 'Giá trị githubUsername phải là chuỗi.'),
+      startHour: optionalHour(body.startHour, 'startHour'),
+      endHour: optionalHour(body.endHour, 'endHour'),
+      messageTemplates: optionalTemplates(body.messageTemplates),
     });
     const status = await getRepoStatus(config.repoPath);
     res.json({ config, status });
   } catch (err) {
-    res.status(400).json({ error: toSafeError(err, 'Không thể lưu cấu hình.') });
+    sendError(res, err, 'Không thể lưu cấu hình.');
   }
 });
 
@@ -62,37 +66,36 @@ repoRouter.get('/status', async (req, res) => {
     const status = await getRepoStatus(targetPath);
     res.json({ status });
   } catch (err) {
-    res.status(400).json({ error: toSafeError(err, 'Không thể kiểm tra repository.') });
+    sendError(res, err, 'Không thể kiểm tra repository.');
   }
 });
 
 repoRouter.post('/init', async (req, res) => {
   try {
-    const body = (req.body ?? {}) as { repoPath?: string };
+    const body = (req.body ?? {}) as { repoPath?: unknown };
     const config = await readConfig();
-    const rawTarget =
-      typeof body.repoPath === 'string' && body.repoPath.trim().length > 0
-        ? body.repoPath.trim()
-        : config.repoPath;
-    const targetPath = validateSafeRepoPath(rawTarget);
+    const targetPath = validateSafeRepoPath(optionalRepoPath(body.repoPath) || config.repoPath);
 
+    const status = await initDedicatedRepo(targetPath);
     const updatedConfig = await writeConfig({ repoPath: targetPath });
-    const status = await initDedicatedRepo(updatedConfig.repoPath);
     res.json({ config: updatedConfig, status });
   } catch (err) {
-    res.status(400).json({ error: toSafeError(err, 'Không thể khởi tạo repository.') });
+    sendError(res, err, 'Không thể khởi tạo repository.');
   }
 });
 
 repoRouter.post('/author', async (req, res) => {
   try {
-    const body = (req.body ?? {}) as { repoPath?: string; name?: string; email?: string };
+    const body = (req.body ?? {}) as { repoPath?: unknown; name?: unknown; email?: unknown };
     const config = await readConfig();
-    const targetPath = validateSafeRepoPath(body.repoPath?.trim() || config.repoPath);
-    const status = await updateLocalAuthor(targetPath, body.name ?? '', body.email ?? '');
+    const targetPath = validateSafeRepoPath(optionalRepoPath(body.repoPath) || config.repoPath);
+    const identityError = 'Tên hoặc Email Git không hợp lệ.';
+    const name = optionalString(body.name, identityError) ?? '';
+    const email = optionalString(body.email, identityError) ?? '';
+    const status = await updateLocalAuthor(targetPath, name, email);
     res.json({ status });
   } catch (err) {
-    res.status(400).json({ error: toSafeError(err, 'Không thể cập nhật Git author.') });
+    sendError(res, err, 'Không thể cập nhật Git author.');
   }
 });
 
@@ -100,13 +103,12 @@ repoRouter.post('/remote', async (req, res) => {
   try {
     const body = (req.body ?? {}) as { repoPath?: unknown; remoteUrl?: unknown };
     const config = await readConfig();
-    const rawRepoPath = typeof body.repoPath === 'string' ? body.repoPath.trim() : '';
-    const targetPath = validateSafeRepoPath(rawRepoPath || config.repoPath);
+    const targetPath = validateSafeRepoPath(optionalRepoPath(body.repoPath) || config.repoPath);
     const remoteUrl = typeof body.remoteUrl === 'string' ? body.remoteUrl : '';
     const status = await setRemoteOrigin(targetPath, remoteUrl);
     res.json({ status });
   } catch (err) {
-    res.status(400).json({ error: toSafeError(err, 'Không thể cập nhật remote origin.') });
+    sendError(res, err, 'Không thể cập nhật remote origin.');
   }
 });
 
@@ -114,11 +116,10 @@ repoRouter.post('/push', async (req, res) => {
   try {
     const body = (req.body ?? {}) as { repoPath?: unknown };
     const config = await readConfig();
-    const rawRepoPath = typeof body.repoPath === 'string' ? body.repoPath.trim() : '';
-    const targetPath = validateSafeRepoPath(rawRepoPath || config.repoPath);
+    const targetPath = validateSafeRepoPath(optionalRepoPath(body.repoPath) || config.repoPath);
     const result = await pushDedicatedRepo(targetPath);
     res.json(result);
   } catch (err) {
-    res.status(400).json({ error: toSafeError(err, 'Không thể push repository lên GitHub.') });
+    sendError(res, err, 'Không thể push repository lên GitHub.');
   }
 });

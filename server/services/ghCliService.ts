@@ -7,6 +7,7 @@ import {
   type ContributionsResponse,
   type GraphQLContributionPayload,
 } from './githubService.js';
+import { HttpError } from './httpError.js';
 import { redactSecrets } from './pathGuard.js';
 
 const execFileAsync = promisify(execFile);
@@ -87,7 +88,25 @@ function isEnoentError(err: unknown): boolean {
 }
 
 function isEmailScopeError(message: string): boolean {
-  return /404|needs\s+"?user"?\s+scope|Resource not accessible|403/i.test(message);
+  // A bare 403/404 can also be a rate limit, so the message must name the missing scope
+  return /HTTP 40[34]/i.test(message) && /scope|user:email/i.test(message);
+}
+
+function toGhUpstreamError(err: unknown): HttpError {
+  const message = redactSecrets(extractErrorMessage(err));
+  // execFile sets `killed` when it terminates the process on timeout
+  if ((err as { killed?: unknown } | null)?.killed === true) {
+    return new HttpError(504, `GitHub CLI phản hồi quá thời gian chờ.\n${message}`);
+  }
+  return new HttpError(/Could not resolve to a User/i.test(message) ? 404 : 502, message);
+}
+
+function parseGhJson(stdout: string): unknown {
+  try {
+    return JSON.parse(stdout);
+  } catch {
+    throw new HttpError(502, 'GitHub CLI trả về dữ liệu không hợp lệ.');
+  }
 }
 
 function buildUnauthenticatedStatus(
@@ -141,6 +160,10 @@ export async function getGhAccountStatus(options?: {
 
   if (shouldCache && !options?.forceRefresh && accountCache && accountCache.expiresAt > getNow()) {
     return accountCache.value;
+  }
+
+  if (shouldCache && options?.forceRefresh) {
+    reposCache = null;
   }
 
   const runner = options?.runner ?? defaultGhRunner;
@@ -262,10 +285,10 @@ export async function listGhRepos(options?: {
   try {
     stdout = await runner(['api', `user/repos?sort=updated&per_page=${normalizedLimit}`]);
   } catch (err) {
-    throw new Error(redactSecrets(extractErrorMessage(err)));
+    throw toGhUpstreamError(err);
   }
 
-  const parsed = JSON.parse(stdout) as unknown;
+  const parsed = parseGhJson(stdout);
   const repos: GitHubRepoSummary[] = Array.isArray(parsed)
     ? parsed
         .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
@@ -321,10 +344,10 @@ export async function fetchContributionsViaGh(params: {
       `to=${toIso}`,
     ]);
   } catch (err) {
-    throw new Error(redactSecrets(extractErrorMessage(err)));
+    throw toGhUpstreamError(err);
   }
 
-  const payload = JSON.parse(stdout) as GraphQLContributionPayload;
+  const payload = parseGhJson(stdout) as GraphQLContributionPayload;
   return buildContributionsFromGraphQLPayload({
     payload,
     username,
