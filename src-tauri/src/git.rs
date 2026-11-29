@@ -131,9 +131,18 @@ enum GitRunError {
 /// Feeds `input` to a spawned git process and waits for it. On timeout the whole process tree
 /// is killed and its exit awaited before returning.
 async fn wait_for_git(
+    child: Child,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Result<(Output, std::io::Result<()>), GitRunError> {
+    wait_for_git_with_kill(child, input, timeout, kill_process_tree).await
+}
+
+async fn wait_for_git_with_kill<K: std::future::Future<Output = ()>>(
     mut child: Child,
     input: Option<Vec<u8>>,
     timeout: Duration,
+    kill: impl FnOnce(u32) -> K,
 ) -> Result<(Output, std::io::Result<()>), GitRunError> {
     let pid = child.id();
     let stdin = child.stdin.take();
@@ -156,10 +165,13 @@ async fn wait_for_git(
         )))),
         Err(_) => {
             if let Some(pid) = pid {
-                kill_process_tree(pid).await;
+                kill(pid).await;
             }
-            let _ = tokio::time::timeout(KILL_WAIT_TIMEOUT, &mut run).await;
-            Err(GitRunError::TimedOut)
+            match tokio::time::timeout(KILL_WAIT_TIMEOUT, &mut run).await {
+                // Exit code 0 means git completed its work before the kill took effect.
+                Ok((write_res, Ok(output))) if output.status.success() => Ok((output, write_res)),
+                _ => Err(GitRunError::TimedOut),
+            }
         }
     }
 }
@@ -985,21 +997,103 @@ fn build_fast_import_payload(
     stream.into_bytes()
 }
 
-async fn run_fast_import_stream(
-    repo_path: &Path,
-    branch_ref: &str,
-    before_head_sha: Option<&str>,
-    safe_name: &str,
-    safe_email: &str,
-    commits: &[PlannedCommit],
-) -> Result<String, String> {
-    let payload =
-        build_fast_import_payload(branch_ref, before_head_sha, safe_name, safe_email, commits);
-    let stdout = run_fast_import(repo_path, payload, FAST_IMPORT_TIMEOUT).await?;
-    if !is_valid_git_sha(&stdout) {
-        return Err("git fast-import không trả về SHA của commit mới.".to_string());
+/// What one execute call asks `git fast-import` to write.
+struct ImportPlan<'a> {
+    repo_path: &'a Path,
+    branch_ref: &'a str,
+    before_head_sha: Option<&'a str>,
+    safe_name: &'a str,
+    safe_email: &'a str,
+    commits: &'a [PlannedCommit],
+}
+
+impl ImportPlan<'_> {
+    fn payload(&self) -> Vec<u8> {
+        build_fast_import_payload(
+            self.branch_ref,
+            self.before_head_sha,
+            self.safe_name,
+            self.safe_email,
+            self.commits,
+        )
     }
-    Ok(stdout)
+}
+
+/// Streams `payload` through `fast-import` and returns the new branch tip. After any failure,
+/// commits the import still managed to write are removed before the error is returned.
+async fn import_or_discard(
+    plan: &ImportPlan<'_>,
+    payload: Vec<u8>,
+    timeout: Duration,
+) -> Result<String, String> {
+    let import_err = match run_fast_import(plan.repo_path, payload, timeout).await {
+        Ok(stdout) if is_valid_git_sha(&stdout) => return Ok(stdout),
+        Ok(_) => "git fast-import không trả về SHA của commit mới.".to_string(),
+        Err(message) => message,
+    };
+    match discard_failed_import(plan).await {
+        Ok(()) => Err(import_err),
+        Err(rollback_err) => {
+            let branch = plan.branch_ref.trim_start_matches("refs/heads/");
+            Err(redact_secrets(&format!(
+                "Tạo commit thất bại và không thể tự rollback nhánh {branch}. Lỗi tạo commit: {import_err}. Lỗi rollback: {rollback_err}"
+            )))
+        }
+    }
+}
+
+/// Tip of `branch_ref`, or `None` while the branch is unborn.
+async fn read_branch_sha(repo_path: &Path, branch_ref: &str) -> Result<Option<String>, String> {
+    match spawn_git(
+        &["rev-parse", "--verify", "--quiet", branch_ref],
+        repo_path,
+        GIT_COMMAND_TIMEOUT,
+        &[],
+    )
+    .await
+    {
+        Ok(output) => match output.status.code() {
+            Some(0) => Ok(Some(
+                String::from_utf8_lossy(&output.stdout).trim().to_string(),
+            )),
+            // 1: the ref does not exist.
+            Some(1) => Ok(None),
+            _ => Err(git_failure_message(&output)),
+        },
+        Err(GitRunError::TimedOut) => Err(git_timeout_message(GIT_COMMAND_TIMEOUT)),
+        Err(GitRunError::Failed(message)) => Err(message),
+    }
+}
+
+/// A failed import may still have moved the branch (git can finish just as it is being stopped).
+/// Those commits have no history record, so they are removed. A tip written by anyone else stays.
+async fn discard_failed_import(plan: &ImportPlan<'_>) -> Result<(), String> {
+    let Some(tip) = read_branch_sha(plan.repo_path, plan.branch_ref).await? else {
+        return Ok(());
+    };
+    if Some(tip.as_str()) == plan.before_head_sha {
+        return Ok(());
+    }
+    let Some(last) = plan.commits.last() else {
+        return Ok(());
+    };
+
+    // The tip is this import's only if it adds exactly the planned number of commits and ends
+    // with the last planned one.
+    let range = match plan.before_head_sha {
+        Some(before) => format!("{before}..{tip}"),
+        None => tip.clone(),
+    };
+    let added_count = run_git(&["rev-list", "--count", &range], plan.repo_path).await?;
+    let raw_tip = run_git(&["cat-file", "commit", &tip], plan.repo_path).await?;
+    let expected_end = format!(
+        "\ncommitter {} <{}> {} {}\n\n{}",
+        plan.safe_name, plan.safe_email, last.unix_seconds, last.tz_offset_no_colon, last.message
+    );
+    if added_count == plan.commits.len().to_string() && raw_tip.ends_with(&expected_end) {
+        move_branch_ref(plan.repo_path, plan.branch_ref, &tip, plan.before_head_sha).await?;
+    }
+    Ok(())
 }
 
 /// Runs `git fast-import --done` and returns its trimmed stdout.
@@ -1024,22 +1118,20 @@ async fn run_fast_import(
         Err(GitRunError::Failed(message)) => return Err(message),
     };
 
-    if !output.status.success() {
-        let stderr_text = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let msg = if stderr_text.is_empty() {
-            format!(
-                "git fast-import thoát với mã lỗi {:?}.",
-                output.status.code()
-            )
-        } else {
-            stderr_text
-        };
-        return Err(redact_secrets(&msg));
+    // Exit code 0 is success even if the pipe broke: with `--done`, git has the whole stream.
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
     }
-
-    write_res
-        .map_err(|e| redact_secrets(&format!("Lỗi ghi dữ liệu vào git fast-import: {e}")))?;
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    let stderr_text = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let msg = match write_res {
+        _ if !stderr_text.is_empty() => stderr_text,
+        Err(e) => format!("Lỗi ghi dữ liệu vào git fast-import: {e}"),
+        Ok(()) => format!(
+            "git fast-import thoát với mã lỗi {:?}.",
+            output.status.code()
+        ),
+    };
+    Err(redact_secrets(&msg))
 }
 
 /// Validates commits, streams them through `git fast-import`, records the `SA-04` batch, and returns status.
@@ -1104,15 +1196,15 @@ pub async fn execute_commit_plan(
     }
 
     let branch_ref = format!("refs/heads/{branch}");
-    let after_head_sha = run_fast_import_stream(
-        &repo_path,
-        &branch_ref,
-        before_head_sha.as_deref(),
-        &safe_name,
-        &safe_email,
-        &validated_commits,
-    )
-    .await?;
+    let plan = ImportPlan {
+        repo_path: &repo_path,
+        branch_ref: &branch_ref,
+        before_head_sha: before_head_sha.as_deref(),
+        safe_name: &safe_name,
+        safe_email: &safe_email,
+        commits: &validated_commits,
+    };
+    let after_head_sha = import_or_discard(&plan, plan.payload(), FAST_IMPORT_TIMEOUT).await?;
 
     let batch = BatchRecord {
         id: uuid::Uuid::new_v4().to_string(),
@@ -2392,6 +2484,181 @@ mod tests {
             .await
             .expect_err("truncated stream must be rejected");
         assert_eq!(repo.main_sha().await, "");
+    }
+
+    /// An [`ImportPlan`] for `refs/heads/main` of the fixture, with its default author.
+    fn main_import<'a>(
+        repo: &'a RepoFixture,
+        before_head_sha: Option<&'a str>,
+        commits: &'a [PlannedCommit],
+    ) -> ImportPlan<'a> {
+        ImportPlan {
+            repo_path: &repo.dir,
+            branch_ref: "refs/heads/main",
+            before_head_sha,
+            safe_name: "Thuan Test",
+            safe_email: "test@example.com",
+            commits,
+        }
+    }
+
+    fn replace_once(payload: Vec<u8>, from: &str, to: &str) -> Vec<u8> {
+        let text = String::from_utf8(payload).expect("utf-8 payload");
+        assert_eq!(text.matches(from).count(), 1, "payload must contain {from:?} once");
+        text.replacen(from, to, 1).into_bytes()
+    }
+
+    /// A repo whose `main` is either unborn or has one commit made by someone else.
+    async fn repo_with_optional_base(with_base: bool) -> (RepoFixture, Option<String>) {
+        let repo = RepoFixture::new().await;
+        if !with_base {
+            return (repo, None);
+        }
+        repo.git(&["commit", "--allow-empty", "-m", "base"]).await;
+        let base = repo.main_sha().await;
+        (repo, Some(base))
+    }
+
+    #[tokio::test]
+    async fn fast_import_timeout_after_stream_written_rolls_back() {
+        for with_base in [false, true] {
+            let (repo, base) = repo_with_optional_base(with_base).await;
+            let commits = sample_plan(2);
+            let plan = main_import(&repo, base.as_deref(), &commits);
+            // `checkpoint` publishes main mid-stream; the later update of a locked branch then
+            // blocks forever, so git has the whole stream and main has moved when time runs out.
+            repo.git(&["config", "core.filesRefLockTimeout", "-1"]).await;
+            let heads = repo.dir.join(".git").join("refs").join("heads");
+            std::fs::create_dir_all(&heads).expect("create refs/heads");
+            std::fs::write(heads.join("zz-blocked.lock"), "").expect("lock second branch");
+            let payload = replace_once(
+                plan.payload(),
+                "done\n",
+                "checkpoint\n\ncommit refs/heads/zz-blocked\ncommitter T <t@example.com> 1 +0000\ndata 1\nz\n\ndone\n",
+            );
+
+            let err = import_or_discard(&plan, payload, Duration::from_secs(4))
+                .await
+                .expect_err("blocked import must time out");
+            assert!(err.contains("vượt quá thời gian chờ"), "{err}");
+            assert_eq!(repo.main_sha().await, base.unwrap_or_default());
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_import_without_sha_output_rolls_back() {
+        for with_base in [false, true] {
+            let (repo, base) = repo_with_optional_base(with_base).await;
+            let commits = sample_plan(2);
+            let plan = main_import(&repo, base.as_deref(), &commits);
+            let payload = replace_once(plan.payload(), "get-mark :2\n", "progress no-sha\n");
+
+            let err = import_or_discard(&plan, payload, FAST_IMPORT_TIMEOUT)
+                .await
+                .expect_err("output without a SHA");
+            assert_eq!(err, "git fast-import không trả về SHA của commit mới.");
+            assert_eq!(repo.main_sha().await, base.unwrap_or_default());
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_import_nonzero_exit_after_ref_moved_rolls_back() {
+        let (repo, base) = repo_with_optional_base(true).await;
+        let commits = sample_plan(2);
+        let plan = main_import(&repo, base.as_deref(), &commits);
+        let payload = replace_once(plan.payload(), "done\n", "checkpoint\n\nnot-a-command\n");
+
+        let err = import_or_discard(&plan, payload, FAST_IMPORT_TIMEOUT)
+            .await
+            .expect_err("invalid command after checkpoint");
+        assert!(err.contains("not-a-command"), "{err}");
+        assert_eq!(repo.main_sha().await, base.unwrap_or_default());
+    }
+
+    #[tokio::test]
+    async fn failed_import_keeps_commits_made_by_someone_else() {
+        let (repo, base) = repo_with_optional_base(true).await;
+        let commits = sample_plan(2);
+        // As many commits as the plan, so only their content tells them apart.
+        for message in ["external one", "external two"] {
+            repo.git(&["commit", "--allow-empty", "-m", message]).await;
+        }
+        let external = repo.main_sha().await;
+        let plan = main_import(&repo, base.as_deref(), &commits);
+
+        import_or_discard(&plan, plan.payload(), FAST_IMPORT_TIMEOUT)
+            .await
+            .expect_err("fast-import refuses to drop the external commits");
+        assert_eq!(repo.main_sha().await, external);
+    }
+
+    #[tokio::test]
+    async fn failed_import_reports_when_rollback_is_impossible() {
+        let repo = RepoFixture::new().await;
+        let commits = sample_plan(2);
+        let plan = main_import(&repo, None, &commits);
+        let imported = run_fast_import(&repo.dir, plan.payload(), FAST_IMPORT_TIMEOUT)
+            .await
+            .expect("import");
+        std::fs::write(
+            repo.dir.join(".git").join("refs").join("heads").join("main.lock"),
+            "",
+        )
+        .expect("lock main");
+
+        let err = import_or_discard(&plan, b"not-a-command\n".to_vec(), FAST_IMPORT_TIMEOUT)
+            .await
+            .expect_err("import fails and rollback is blocked");
+        assert!(
+            err.starts_with(
+                "Tạo commit thất bại và không thể tự rollback nhánh main. Lỗi tạo commit: "
+            ),
+            "{err}"
+        );
+        assert!(err.contains("not-a-command"), "{err}");
+        assert!(err.contains(". Lỗi rollback: "), "{err}");
+        assert_eq!(repo.main_sha().await, imported);
+    }
+
+    #[tokio::test]
+    async fn exit_code_zero_wins_over_a_concurrent_timeout() {
+        let repo = RepoFixture::new().await;
+        for (script, expect_success) in [("!sleep 1", true), ("!sleep 1; exit 3", false)] {
+            let alias = format!("alias.slow={script}");
+            let mut cmd =
+                git_command(&["-c", &alias, "slow"], &repo.dir).expect("git command");
+            cmd.stdin(Stdio::null());
+            let child = cmd.spawn().expect("spawn git");
+
+            // A kill that takes no effect stands for git finishing just as the timer fires.
+            let outcome = wait_for_git_with_kill(
+                child,
+                None,
+                Duration::from_millis(100),
+                |_| async {},
+            )
+            .await;
+            match outcome {
+                Ok((output, _)) => assert!(expect_success && output.status.success()),
+                Err(GitRunError::TimedOut) => assert!(!expect_success, "exit 0 is a success"),
+                Err(GitRunError::Failed(message)) => panic!("unexpected failure: {message}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn exit_code_zero_wins_over_a_stdin_write_error() {
+        let repo = RepoFixture::new().await;
+        let commits = sample_plan(1);
+        let plan = main_import(&repo, None, &commits);
+        let mut payload = plan.payload();
+        // git exits after `done`, so writing the rest hits a broken pipe.
+        payload.extend(std::iter::repeat_n(b'\n', 8 * 1024 * 1024));
+
+        let sha = import_or_discard(&plan, payload, FAST_IMPORT_TIMEOUT)
+            .await
+            .expect("a completed import is a success");
+        assert_eq!(repo.main_sha().await, sha);
     }
 
     #[tokio::test]
