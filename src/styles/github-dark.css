@@ -137,6 +137,9 @@ body {
 .studio-side-col {
   position: sticky;
   top: 14px;
+  /* Keep the whole column reachable on short windows; scroll inside it instead */
+  max-height: calc(100vh - 14px);
+  overflow: auto;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -825,12 +828,6 @@ textarea {
 }
 
 /* GitHub Contribution Graph Workspace */
-.graph-workspace {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
 .graph-section {
   display: flex;
   flex-direction: column;
@@ -897,18 +894,6 @@ textarea {
 
 .summary-pill.is-total strong {
   color: #aff5b4;
-}
-
-.planned-badge {
-  display: inline-block;
-  margin-left: 10px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 500;
-  background: rgba(56, 139, 253, 0.15);
-  color: #79c0ff;
-  border: 1px solid rgba(56, 139, 253, 0.35);
 }
 
 .graph-card {
@@ -994,14 +979,17 @@ textarea {
   grid-column: 2;
   grid-row: 2;
   display: grid;
-  grid-template-columns: repeat(var(--week-cols, 53), var(--cell-size));
-  column-gap: var(--cell-gap);
+  grid-template-rows: repeat(7, var(--cell-size));
+  row-gap: var(--cell-gap);
+  /* Keep touch drags on the grid for painting instead of scrolling the page */
+  touch-action: none;
 }
 
-.graph-week-col {
+/* One row per weekday; each row lays out the weeks as columns */
+.graph-week-row {
   display: grid;
-  grid-template-rows: repeat(7, var(--cell-size));
-  gap: var(--cell-gap);
+  grid-template-columns: repeat(var(--week-cols, 53), var(--cell-size));
+  column-gap: var(--cell-gap);
 }
 
 .contrib-cell {
@@ -2009,8 +1997,7 @@ dialog.app-dialog.settings-drawer[open]:where(:not([data-closing])) {
   pointer-events: none;
 }
 
-.toast,
-.toast-item {
+.toast {
   pointer-events: auto;
   position: relative;
   display: flex;
@@ -2034,8 +2021,7 @@ dialog.app-dialog.settings-drawer[open]:where(:not([data-closing])) {
 }
 
 /* Hover gap bridge so moving between stacked toasts never drops hover */
-.toast::before,
-.toast-item::before {
+.toast::before {
   content: '';
   position: absolute;
   left: 0;
@@ -2168,8 +2154,7 @@ dialog.app-dialog.settings-drawer[open]:where(:not([data-closing])) {
     transform: none;
   }
 
-  .toast,
-  .toast-item {
+  .toast {
     transform: none;
     transition: opacity 100ms ease;
 

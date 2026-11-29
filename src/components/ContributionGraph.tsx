@@ -9,8 +9,10 @@ import {
   useEffect,
   useMemo,
   useRef,
+  useState,
 } from 'react';
 import { CalendarCell, CalendarGrid, YearOption } from '../types/contribution';
+import { findAdjacentGridCell } from '../utils/calendar';
 
 function triggerCellMicroPop(el: HTMLElement): void {
   if (
@@ -39,6 +41,8 @@ const TOOLTIP_GRACE_WINDOW_MS = 350;
 
 interface GridCellProps {
   cell: CalendarCell;
+  /** Roving tabindex: exactly one visible cell is in the Tab order at a time. */
+  isTabStop: boolean;
   onCellPointerDown: (e: PointerEvent<HTMLButtonElement>) => void;
   onCellKeyDown: (e: KeyboardEvent<HTMLButtonElement>) => void;
   onCellClick: (e: MouseEvent<HTMLButtonElement>) => void;
@@ -54,12 +58,13 @@ function areCellPropsEqual(prev: GridCellProps, next: GridCellProps): boolean {
     a.existingCount === b.existingCount &&
     a.locked === b.locked &&
     a.inRange === b.inRange &&
-    a.isFuture === b.isFuture
+    a.isFuture === b.isFuture &&
+    prev.isTabStop === next.isTabStop
   );
 }
 
 const GridCell = memo(function GridCell(props: GridCellProps) {
-  const { cell, onCellPointerDown, onCellKeyDown, onCellClick } = props;
+  const { cell, isTabStop, onCellPointerDown, onCellKeyDown, onCellClick } = props;
 
   const classes = ['contrib-cell'];
   if (!cell.inRange) classes.push('is-out-of-range');
@@ -78,8 +83,9 @@ const GridCell = memo(function GridCell(props: GridCellProps) {
       type="button"
       role="gridcell"
       data-date={cell.date}
-      tabIndex={cell.inRange ? 0 : -1}
+      tabIndex={cell.inRange && isTabStop ? 0 : -1}
       aria-hidden={!cell.inRange}
+      aria-disabled={cell.inRange && cell.locked ? 'true' : undefined}
       aria-label={labelParts.join(' — ')}
       data-level={cell.displayLevel}
       className={classes.join(' ')}
@@ -116,6 +122,38 @@ export function ContributionGraph(props: ContributionGraphProps) {
 
   const cellMapRef = useRef(cellMap);
   cellMapRef.current = cellMap;
+
+  const weeksRef = useRef(grid.weeks);
+  weeksRef.current = grid.weeks;
+
+  // Rows are weekdays (Sun..Sat), columns are weeks, matching the ARIA grid structure.
+  const weekdayRows = useMemo(() => {
+    const rows: CalendarCell[][] = Array.from({ length: 7 }, () => []);
+    for (const week of grid.weeks) {
+      for (const cell of week) {
+        rows[cell.dayOfWeek]?.push(cell);
+      }
+    }
+    return rows;
+  }, [grid.weeks]);
+
+  const gridElRef = useRef<HTMLDivElement | null>(null);
+
+  // Roving tabindex state: the last focused visible cell, or the first visible cell by default.
+  const [focusedDate, setFocusedDate] = useState<string | null>(null);
+  const tabStopDate = useMemo(() => {
+    if (focusedDate !== null && cellMap.get(focusedDate)?.inRange) {
+      return focusedDate;
+    }
+    for (const week of grid.weeks) {
+      const first = week.find((cell) => cell.inRange);
+      if (first) return first.date;
+    }
+    return null;
+  }, [focusedDate, cellMap, grid.weeks]);
+
+  // Touch pointer captured on press, released on pointerup/pointercancel.
+  const capturedTouchRef = useRef<{ el: HTMLButtonElement; pointerId: number } | null>(null);
 
   const onPaintStrokeStartRef = useRef(onPaintStrokeStart);
   onPaintStrokeStartRef.current = onPaintStrokeStart;
@@ -235,9 +273,16 @@ export function ContributionGraph(props: ContributionGraphProps) {
   }, [cellMap, writeTooltipContent]);
 
   useEffect(() => {
-    const stopPainting = () => {
+    const stopPainting = (e: globalThis.PointerEvent) => {
       isPaintingRef.current = false;
       lastPaintedDateRef.current = null;
+      const captured = capturedTouchRef.current;
+      if (captured && captured.pointerId === e.pointerId) {
+        if (captured.el.hasPointerCapture(e.pointerId)) {
+          captured.el.releasePointerCapture(e.pointerId);
+        }
+        capturedTouchRef.current = null;
+      }
       queueMicrotask(() => {
         paintedByPointerRef.current = false;
       });
@@ -270,9 +315,45 @@ export function ContributionGraph(props: ContributionGraphProps) {
     onPaintStrokeStartRef.current();
     onPaintCellRef.current(cell.date);
     triggerCellMicroPop(e.currentTarget);
+
+    if (e.pointerType === 'touch') {
+      // Touch drags are delivered to the pressed cell, so keep the stroke bound to it explicitly.
+      e.currentTarget.setPointerCapture(e.pointerId);
+      capturedTouchRef.current = { el: e.currentTarget, pointerId: e.pointerId };
+    }
+  }, []);
+
+  // Touch drags do not fire pointerover on neighbouring cells, so resolve the cell under the pointer.
+  const handleGridPointerMove = useCallback((e: PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType !== 'touch' || !isPaintingRef.current) return;
+    const under = document.elementFromPoint(e.clientX, e.clientY);
+    const btn = under?.closest<HTMLButtonElement>('[data-date]') ?? null;
+    const date = btn?.dataset.date;
+    if (!btn || !date) return;
+
+    const cell = cellMapRef.current.get(date);
+    if (!cell || !cell.inRange || cell.locked || lastPaintedDateRef.current === cell.date) return;
+
+    lastPaintedDateRef.current = cell.date;
+    onPaintCellRef.current(cell.date);
+    triggerCellMicroPop(btn);
   }, []);
 
   const handleCellKeyDown = useCallback((e: KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key.startsWith('Arrow')) {
+      const from = e.currentTarget.dataset.date;
+      if (!from) return;
+      e.preventDefault();
+      const target = findAdjacentGridCell(weeksRef.current, from, e.key);
+      if (target) {
+        setFocusedDate(target.date);
+        gridElRef.current
+          ?.querySelector<HTMLButtonElement>(`[data-date="${target.date}"]`)
+          ?.focus();
+      }
+      return;
+    }
+
     if (e.key !== 'Enter' && e.key !== ' ') return;
     if (e.repeat) {
       e.preventDefault();
@@ -346,6 +427,7 @@ export function ContributionGraph(props: ContributionGraphProps) {
       const cell = cellMapRef.current.get(date);
       if (!cell || !cell.inRange) return;
 
+      setFocusedDate(cell.date);
       showTooltipForCell(cell, btn, true);
     },
     [showTooltipForCell]
@@ -425,20 +507,23 @@ export function ContributionGraph(props: ContributionGraphProps) {
             </div>
 
             <div
+              ref={gridElRef}
               className="graph-weeks"
               role="grid"
               aria-label="Lưới contribution theo ngày"
               onPointerOver={handleGridPointerOver}
+              onPointerMove={handleGridPointerMove}
               onPointerLeave={hideTooltip}
               onFocusCapture={handleGridFocusCapture}
               onBlurCapture={handleGridBlurCapture}
             >
-              {grid.weeks.map((week, weekIdx) => (
-                <div key={weekIdx} className="graph-week-col" role="row">
-                  {week.map((cell) => (
+              {weekdayRows.map((row, dayIdx) => (
+                <div key={dayIdx} className="graph-week-row" role="row">
+                  {row.map((cell) => (
                     <GridCell
                       key={cell.date}
                       cell={cell}
+                      isTabStop={cell.date === tabStopDate}
                       onCellPointerDown={handleCellPointerDown}
                       onCellKeyDown={handleCellKeyDown}
                       onCellClick={handleCellClick}

@@ -13,9 +13,29 @@ export interface HoldConfirmButtonProps {
 }
 
 /**
+ * Handles a click that did not come from a pointer (`detail === 0`), such as a screen reader
+ * or switch/voice control activation. Those users cannot press-and-hold, so the action runs
+ * only after an explicit confirmation step. Pointer clicks are ignored here: the hold handles them.
+ * Returns true when the action was confirmed and run.
+ */
+export function runAssistiveClickConfirmation(params: {
+  detail: number;
+  label: string;
+  confirm: (message: string) => boolean;
+  onConfirm: () => void;
+}): boolean {
+  const { detail, label, confirm, onConfirm } = params;
+  if (detail !== 0) return false;
+  if (!confirm(`Xác nhận thao tác "${label}"?`)) return false;
+  onConfirm();
+  return true;
+}
+
+/**
  * Press-and-hold confirmation button for high-impact actions.
  * Supports primary pointer press and Space/Enter keyboard hold, cancelling cleanly
  * if released, blurred, or if the pointer leaves the button before completion.
+ * Assistive-tech activations (click without a pointer) go through a native confirm step instead.
  */
 export function HoldConfirmButton(props: HoldConfirmButtonProps) {
   const {
@@ -88,6 +108,15 @@ export function HoldConfirmButton(props: HoldConfirmButtonProps) {
       onPointerLeave={cancelHold}
       onPointerCancel={cancelHold}
       onBlur={cancelHold}
+      onClick={(e) => {
+        if (disabled) return;
+        runAssistiveClickConfirmation({
+          detail: e.detail,
+          label,
+          confirm: (message) => window.confirm(message),
+          onConfirm: () => onConfirmRef.current(),
+        });
+      }}
       onKeyDown={(e) => {
         if (disabled || e.repeat) return;
         if (e.key === ' ' || e.key === 'Enter') {
@@ -97,6 +126,8 @@ export function HoldConfirmButton(props: HoldConfirmButtonProps) {
       }}
       onKeyUp={(e) => {
         if (e.key === ' ' || e.key === 'Enter') {
+          // Keyboard activation must stay a hold, so suppress the click it would otherwise synthesize.
+          e.preventDefault();
           cancelHold();
         }
       }}

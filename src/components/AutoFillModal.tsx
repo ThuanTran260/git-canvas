@@ -6,6 +6,9 @@ export interface AutoFillModalProps {
   open: boolean;
   defaultFromDate: string;
   defaultToDate: string;
+  /** Visible grid range; bounds the date inputs so out-of-grid dates cannot be picked. */
+  rangeStart?: string;
+  rangeEnd?: string;
   onlyEmptyCells: boolean;
   onClose: () => void;
   onApply: (config: AutoFillConfig) => void;
@@ -15,7 +18,16 @@ export interface AutoFillModalProps {
  * Top-layer modal dialog for configuring natural-looking empty-cell auto-fill drafts.
  */
 export function AutoFillModal(props: AutoFillModalProps) {
-  const { open, defaultFromDate, defaultToDate, onlyEmptyCells, onClose, onApply } = props;
+  const {
+    open,
+    defaultFromDate,
+    defaultToDate,
+    rangeStart,
+    rangeEnd,
+    onlyEmptyCells,
+    onClose,
+    onApply,
+  } = props;
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const titleId = useId();
   const fromId = useId();
@@ -144,6 +156,8 @@ export function AutoFillModal(props: AutoFillModalProps) {
               <input
                 id={fromId}
                 type="date"
+                min={rangeStart}
+                max={rangeEnd}
                 value={fromDate}
                 onChange={(e) => setFromDate(e.target.value)}
                 required
@@ -154,6 +168,8 @@ export function AutoFillModal(props: AutoFillModalProps) {
               <input
                 id={toId}
                 type="date"
+                min={rangeStart}
+                max={rangeEnd}
                 value={toDate}
                 onChange={(e) => setToDate(e.target.value)}
                 required
