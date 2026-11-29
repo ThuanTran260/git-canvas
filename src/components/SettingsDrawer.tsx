@@ -7,6 +7,7 @@ import {
   ToolConfig,
 } from '../types/contribution';
 import { isDesktopApp, pickDesktopFolder } from '../utils/api';
+import { validateSchedule } from '../utils/draft';
 import { closeTopLayer } from '../utils/topLayer';
 import {
   CheckIcon,
@@ -88,6 +89,9 @@ export interface SettingsDrawerProps {
   open: boolean;
   onClose: () => void;
   config: ToolConfig;
+  /** False until the saved config was read, so defaults never overwrite it */
+  configLoaded: boolean;
+  onRetryLoad: () => void;
   status: RepoStatus | null;
   account: GitHubAccountStatus | null;
   repos: GitHubRepoSummary[];
@@ -109,6 +113,8 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     open,
     onClose,
     config,
+    configLoaded,
+    onRetryLoad,
     status,
     account,
     repos,
@@ -130,30 +136,31 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
   const endHourId = useId();
   const templatesId = useId();
 
-  const [repoPath, setRepoPath] = useState(config.repoPath);
-  const [authorName, setAuthorName] = useState(status?.authorName ?? '');
-  const [authorEmail, setAuthorEmail] = useState(status?.authorEmail ?? '');
-  const [startHour, setStartHour] = useState(config.startHour);
-  const [endHour, setEndHour] = useState(config.endHour);
-  const [templatesText, setTemplatesText] = useState(config.messageTemplates.join('\n'));
+  // A field holds a draft only while the user's edit is unsaved; otherwise it follows props,
+  // so a config or status refresh never wipes what is being typed.
+  const [repoPathDraft, setRepoPath] = useState<string | null>(null);
+  const [authorNameDraft, setAuthorName] = useState<string | null>(null);
+  const [authorEmailDraft, setAuthorEmail] = useState<string | null>(null);
+  const [startHourDraft, setStartHour] = useState<string | null>(null);
+  const [endHourDraft, setEndHour] = useState<string | null>(null);
+  const [templatesDraft, setTemplatesText] = useState<string | null>(null);
+
+  const repoPath = repoPathDraft ?? config.repoPath;
+  const authorName = authorNameDraft ?? status?.authorName ?? '';
+  const authorEmail = authorEmailDraft ?? status?.authorEmail ?? '';
+  const startHour = startHourDraft ?? String(config.startHour);
+  const endHour = endHourDraft ?? String(config.endHour);
+  const templatesText = templatesDraft ?? config.messageTemplates.join('\n');
+  const repoPathUnbound = repoPath.trim() !== config.repoPath.trim();
+
+  const [scheduleMessage, setScheduleMessage] = useState<{
+    tone: 'success' | 'error';
+    text: string;
+  } | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [pickingFolder, setPickingFolder] = useState(false);
-
-  useEffect(() => {
-    setRepoPath(config.repoPath);
-    setStartHour(config.startHour);
-    setEndHour(config.endHour);
-    setTemplatesText(config.messageTemplates.join('\n'));
-  }, [config]);
-
-  useEffect(() => {
-    if (status) {
-      setAuthorName(status.authorName);
-      setAuthorEmail(status.authorEmail);
-    }
-  }, [status]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -162,6 +169,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     if (open && !dialog.open) {
       setFeedback(null);
       setError(null);
+      setScheduleMessage(null);
       dialog.showModal();
     } else if (!open && dialog.open) {
       void closeTopLayer(dialog);
@@ -214,6 +222,45 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
       setFeedback(successMsg);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Thao tác thất bại.');
+    }
+  };
+
+  // Binding another repository also discards author edits typed for the previous one
+  const bindRepo = async (action: () => Promise<void>) => {
+    await action();
+    setRepoPath(null);
+    setAuthorName(null);
+    setAuthorEmail(null);
+  };
+
+  const saveAuthor = async (name: string, email: string) => {
+    await onUpdateAuthor(name, email);
+    setAuthorName(null);
+    setAuthorEmail(null);
+  };
+
+  const saveSchedule = async () => {
+    const schedule = validateSchedule(startHour, endHour, templatesText);
+    if (!schedule.ok) {
+      setScheduleMessage({ tone: 'error', text: schedule.error });
+      return;
+    }
+    setScheduleMessage(null);
+    try {
+      await onSaveConfig({
+        startHour: schedule.startHour,
+        endHour: schedule.endHour,
+        messageTemplates: schedule.messageTemplates,
+      });
+      setStartHour(null);
+      setEndHour(null);
+      setTemplatesText(null);
+      setScheduleMessage({ tone: 'success', text: 'Đã lưu khung giờ & mẫu commit message.' });
+    } catch (err) {
+      setScheduleMessage({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Thao tác thất bại.',
+      });
     }
   };
 
@@ -281,7 +328,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
     setAuthorName(nextName);
     setAuthorEmail(nextEmail);
     void runAction(
-      () => onUpdateAuthor(nextName, nextEmail),
+      () => saveAuthor(nextName, nextEmail),
       'Đã áp dụng GitHub Noreply Email cho repository cục bộ.'
     );
   };
@@ -336,6 +383,15 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
           </div>
         )}
 
+        {!configLoaded && (
+          <div className="alert alert-warning alert-with-action" style={{ marginTop: 0 }}>
+            <span>Chưa tải được cấu hình đã lưu nên tạm khóa các nút lưu.</span>
+            <button type="button" className="btn btn-sm" onClick={onRetryLoad}>
+              Thử lại
+            </button>
+          </div>
+        )}
+
         <section className="drawer-section">
           <div className="drawer-section-header">
             <h2 className="drawer-section-title">Single-Repo Target (1 repo duy nhất)</h2>
@@ -370,9 +426,12 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
             <button
               type="button"
               className="btn btn-sm"
-              disabled={busy || !repoPath.trim()}
+              disabled={busy || !configLoaded || !repoPath.trim()}
               onClick={() =>
-                void runAction(() => onSaveConfig({ repoPath }), 'Đã gắn đường dẫn repository.')
+                void runAction(
+                  () => bindRepo(() => onSaveConfig({ repoPath })),
+                  'Đã gắn đường dẫn repository.'
+                )
               }
             >
               Gắn Repo này
@@ -380,10 +439,10 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
             <button
               type="button"
               className="btn btn-sm btn-primary"
-              disabled={busy || !repoPath.trim()}
+              disabled={busy || !configLoaded || !repoPath.trim()}
               onClick={() =>
                 void runAction(
-                  () => onInitRepo(repoPath),
+                  () => bindRepo(() => onInitRepo(repoPath)),
                   'Đã khởi tạo / xác nhận Git repository chuyên dụng.'
                 )
               }
@@ -453,7 +512,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
-                  disabled={busy || !status?.isGitRepo}
+                  disabled={busy || !status?.isGitRepo || repoPathUnbound}
                   onClick={handleApplyNoreply}
                 >
                   Áp dụng {account.noreplyEmail}
@@ -513,16 +572,21 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
             <button
               type="button"
               className="btn btn-sm"
-              disabled={busy || !status?.isGitRepo}
+              disabled={busy || !status?.isGitRepo || repoPathUnbound}
               onClick={() =>
                 void runAction(
-                  () => onUpdateAuthor(authorName, authorEmail),
+                  () => saveAuthor(authorName, authorEmail),
                   'Đã cập nhật user.name và user.email cục bộ cho repo này.'
                 )
               }
             >
               Lưu Author Local
             </button>
+            {repoPathUnbound && (
+              <p className="muted-text">
+                Đường dẫn repo đang sửa chưa được gắn — bấm “Gắn Repo này” trước khi lưu Author.
+              </p>
+            )}
           </div>
         </section>
 
@@ -607,9 +671,10 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                   min={0}
                   max={23}
                   value={startHour}
-                  onChange={(e) =>
-                    setStartHour(Math.max(0, Math.min(23, Number(e.target.value) || 0)))
-                  }
+                  onChange={(e) => {
+                    setStartHour(e.target.value);
+                    setScheduleMessage(null);
+                  }}
                 />
               </div>
               <div className="field grow">
@@ -620,9 +685,10 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                   min={0}
                   max={23}
                   value={endHour}
-                  onChange={(e) =>
-                    setEndHour(Math.max(0, Math.min(23, Number(e.target.value) || 0)))
-                  }
+                  onChange={(e) => {
+                    setEndHour(e.target.value);
+                    setScheduleMessage(null);
+                  }}
                 />
               </div>
             </div>
@@ -634,7 +700,10 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
               <textarea
                 id={templatesId}
                 value={templatesText}
-                onChange={(e) => setTemplatesText(e.target.value)}
+                onChange={(e) => {
+                  setTemplatesText(e.target.value);
+                  setScheduleMessage(null);
+                }}
               />
             </div>
 
@@ -642,24 +711,19 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
               <button
                 type="button"
                 className="btn btn-sm"
-                disabled={busy}
-                onClick={() =>
-                  void runAction(
-                    () =>
-                      onSaveConfig({
-                        startHour,
-                        endHour: Math.max(startHour, endHour),
-                        messageTemplates: templatesText
-                          .split(/\r?\n/)
-                          .map((s) => s.trim())
-                          .filter(Boolean),
-                      }),
-                    'Đã lưu khung giờ & mẫu commit message.'
-                  )
-                }
+                disabled={busy || !configLoaded}
+                onClick={() => void saveSchedule()}
               >
                 Lưu khung giờ & message
               </button>
+              {scheduleMessage && (
+                <div
+                  className={`alert alert-${scheduleMessage.tone}`}
+                  role={scheduleMessage.tone === 'error' ? 'alert' : 'status'}
+                >
+                  {scheduleMessage.text}
+                </div>
+              )}
             </div>
           </div>
         </details>

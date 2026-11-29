@@ -3,6 +3,11 @@ export type TauriInvoker = <T>(cmd: string, args?: Record<string, unknown>) => P
 let cachedSessionToken: string | null = null;
 let pendingTokenPromise: Promise<string | null> | null = null;
 
+const REQUEST_TIMEOUT_MS = 30_000;
+// Longer than the 120s backend push timeout so the server error reaches the UI first
+const PUSH_TIMEOUT_MS = 150_000;
+const INTEGER_BODY_KEYS = new Set(['startHour', 'endHour', 'count']);
+
 /**
  * Returns true when running inside a Tauri v2 WebView2 shell.
  */
@@ -15,10 +20,10 @@ export function isTauriRuntime(): boolean {
 }
 
 /**
- * Returns true when running inside either Tauri or the transitional Electron shell.
+ * Returns true when running inside the desktop (Tauri) shell.
  */
 export function isDesktopApp(): boolean {
-  return isTauriRuntime() || Boolean(typeof window !== 'undefined' && window.desktopApi?.isElectron);
+  return isTauriRuntime();
 }
 
 async function loadTauriInvoker(): Promise<TauriInvoker> {
@@ -51,6 +56,20 @@ function parseJsonBody(body?: BodyInit | null): Record<string, unknown> {
     return parsed as Record<string, unknown>;
   }
   return {};
+}
+
+/**
+ * Truncate fractional hours and commit counts: the Rust commands deserialize them as
+ * integers and reject the whole call otherwise.
+ */
+function withIntegerFields(options?: RequestInit): RequestInit | undefined {
+  if (typeof options?.body !== 'string' || !options.body.trim()) {
+    return options;
+  }
+  const parsed: unknown = JSON.parse(options.body, (key, value: unknown) =>
+    INTEGER_BODY_KEYS.has(key) && typeof value === 'number' ? Math.trunc(value) : value
+  );
+  return { ...options, body: JSON.stringify(parsed) };
 }
 
 function parseRefreshParam(url: URL): boolean {
@@ -136,6 +155,7 @@ function mapRestToTauriCommand(urlStr: string, options?: RequestInit): MappedTau
           year: body.year,
           authMode: body.authMode,
           token,
+          persistUsername: body.persistUsername,
         }),
       };
     }
@@ -214,8 +234,12 @@ function mapRestToTauriCommand(urlStr: string, options?: RequestInit): MappedTau
  * Resolve the per-server-boot session token purely in RAM.
  * Reads the server-injected `<meta name="x-app-session">` first and falls back
  * to a deduplicated `GET /api/session` call in Vite dev mode.
+ * Pass a token the server `rejected` to drop it and resolve a fresh one.
  */
-async function getSessionToken(): Promise<string | null> {
+async function getSessionToken(rejected?: string | null): Promise<string | null> {
+  if (rejected && cachedSessionToken === rejected) {
+    cachedSessionToken = null;
+  }
   if (cachedSessionToken !== null) {
     return cachedSessionToken;
   }
@@ -223,7 +247,7 @@ async function getSessionToken(): Promise<string | null> {
   if (typeof document !== 'undefined') {
     const meta = document.querySelector<HTMLMetaElement>('meta[name="x-app-session"]');
     const metaToken = meta?.getAttribute('content')?.trim() || '';
-    if (metaToken) {
+    if (metaToken && metaToken !== rejected) {
       cachedSessionToken = metaToken;
       return cachedSessionToken;
     }
@@ -233,6 +257,7 @@ async function getSessionToken(): Promise<string | null> {
     pendingTokenPromise = fetch('/api/session', {
       method: 'GET',
       credentials: 'same-origin',
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     })
       .then(async (res) => {
         if (!res.ok) return null;
@@ -252,26 +277,17 @@ async function getSessionToken(): Promise<string | null> {
   return pendingTokenPromise;
 }
 
-/**
- * Execute an API call via Tauri IPC when running in Tauri (or when a test `invoker` is provided),
- * or fall back to Express HTTP `fetch` with `Content-Type` and `X-App-Session` headers.
- */
-export async function apiJson<T>(
-  url: string,
-  options?: RequestInit,
-  invoker?: TauriInvoker
-): Promise<T> {
-  if (invoker || isTauriRuntime()) {
-    const { cmd, args } = mapRestToTauriCommand(url, options);
-    const fn = invoker ?? (await loadTauriInvoker());
-    try {
-      return await fn<T>(cmd, args);
-    } catch (err) {
-      throw toError(err);
-    }
-  }
+interface HttpReply {
+  ok: boolean;
+  status: number;
+  raw: string;
+}
 
-  const token = await getSessionToken();
+async function sendHttp(
+  url: string,
+  options: RequestInit | undefined,
+  token: string | null
+): Promise<HttpReply> {
   const headers = new Headers(options?.headers);
 
   if (!headers.has('Content-Type')) {
@@ -281,58 +297,108 @@ export async function apiJson<T>(
     headers.set('X-App-Session', token);
   }
 
-  const res = await fetch(url, {
-    credentials: 'same-origin',
-    ...options,
-    headers,
-  });
+  const { pathname } = new URL(url, 'http://localhost');
+  const timeoutMs = pathname === '/api/repo/push' ? PUSH_TIMEOUT_MS : REQUEST_TIMEOUT_MS;
 
-  const raw = await res.text();
-  let data: (T & { error?: string }) | null = null;
-
-  if (raw) {
-    try {
-      data = JSON.parse(raw) as T & { error?: string };
-    } catch {
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
-      }
-      throw new Error('Invalid JSON response');
+  try {
+    const res = await fetch(url, {
+      credentials: 'same-origin',
+      ...options,
+      headers,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return { ok: res.ok, status: res.status, raw: await res.text() };
+  } catch (err) {
+    if (err instanceof Error && err.name === 'TimeoutError') {
+      throw new Error(
+        `Yêu cầu quá thời gian chờ (${timeoutMs / 1000} giây). Thao tác có thể vẫn đang chạy trên máy chủ; hãy kiểm tra trạng thái trước khi thử lại.`
+      );
     }
+    if (err instanceof TypeError) {
+      throw new Error(
+        'Không kết nối được tới máy chủ cục bộ. Hãy kiểm tra máy chủ đang chạy rồi thử lại.'
+      );
+    }
+    throw toError(err);
   }
+}
 
-  if (!res.ok) {
-    throw new Error(data?.error || `HTTP ${res.status}`);
+type ApiPayload<T> = (T & { error?: string }) | null;
+
+function parseReply<T>(reply: HttpReply): ApiPayload<T> {
+  if (!reply.raw) return null;
+  try {
+    return JSON.parse(reply.raw) as ApiPayload<T>;
+  } catch {
+    throw new Error(reply.ok ? 'Máy chủ trả về JSON không hợp lệ.' : `HTTP ${reply.status}`);
   }
-
-  return (data ?? {}) as T;
 }
 
 /**
- * Open the native desktop folder picker via Tauri IPC or transitional Electron preload bridge.
+ * Execute an API call via Tauri IPC when running in Tauri (or when a test `invoker` is provided),
+ * or fall back to Express HTTP `fetch` with `Content-Type` and `X-App-Session` headers.
  */
-export async function pickDesktopFolder(
+export async function apiJson<T>(
+  url: string,
+  options?: RequestInit,
   invoker?: TauriInvoker
-): Promise<{ path: string | null; error?: string }> {
+): Promise<T> {
+  const request = withIntegerFields(options);
+
   if (invoker || isTauriRuntime()) {
+    const { cmd, args } = mapRestToTauriCommand(url, request);
     const fn = invoker ?? (await loadTauriInvoker());
     try {
-      return await fn<{ path: string | null; error?: string }>('pick_repo_folder', {});
+      return await fn<T>(cmd, args);
     } catch (err) {
       throw toError(err);
     }
   }
 
-  if (typeof window !== 'undefined' && window.desktopApi?.pickRepoFolder) {
-    return window.desktopApi.pickRepoFolder();
+  const token = await getSessionToken();
+  let reply = await sendHttp(url, request, token);
+  let data = parseReply<T>(reply);
+
+  // A restarted server issues a new token: refresh it and retry exactly once.
+  // The rejected request never reached a handler, so retrying a mutation is safe.
+  if (reply.status === 403 && data?.error?.includes('X-App-Session')) {
+    const freshToken = await getSessionToken(token);
+    if (freshToken && freshToken !== token) {
+      reply = await sendHttp(url, request, freshToken);
+      data = parseReply<T>(reply);
+    }
   }
 
-  return { path: null };
+  if (!reply.ok) {
+    throw new Error(data?.error || `HTTP ${reply.status}`);
+  }
+  if (data === null) {
+    throw new Error('Máy chủ trả về phản hồi rỗng. Hãy thử lại.');
+  }
+
+  return data as T;
+}
+
+/**
+ * Open the native desktop folder picker via Tauri IPC. Resolves to no path in a plain browser.
+ */
+export async function pickDesktopFolder(
+  invoker?: TauriInvoker
+): Promise<{ path: string | null; error?: string }> {
+  if (!invoker && !isTauriRuntime()) {
+    return { path: null };
+  }
+  const fn = invoker ?? (await loadTauriInvoker());
+  try {
+    return await fn<{ path: string | null; error?: string }>('pick_repo_folder', {});
+  } catch (err) {
+    throw toError(err);
+  }
 }
 
 /**
  * Reveal the hidden Tauri main window after the first frontend paint (anti-flash mount).
- * No-op in browser or Electron dev mode; swallows non-fatal errors.
+ * No-op in a plain browser; swallows non-fatal errors.
  */
 export async function notifyTauriReady(invoker?: TauriInvoker): Promise<void> {
   if (!invoker && !isTauriRuntime()) {
