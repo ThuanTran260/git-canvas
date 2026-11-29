@@ -6,6 +6,7 @@ import { createApp } from './index.js';
 
 const HOST = '127.0.0.1';
 const DEFAULT_PORT = 3001;
+const FORCE_CLOSE_DELAY_MS = 2000;
 
 const BROWSER_CANDIDATES = [
   'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
@@ -14,11 +15,12 @@ const BROWSER_CANDIDATES = [
   'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
 ];
 
-function startServer(server: http.Server, port: number): Promise<number> {
+export function startServer(server: http.Server, port: number): Promise<number> {
   return new Promise((resolve, reject) => {
     const onError = (err: NodeJS.ErrnoException) => {
       server.removeListener('listening', onListening);
-      if (err.code === 'EADDRINUSE' && port === DEFAULT_PORT) {
+      // EACCES: Windows reserves port ranges (Hyper-V/WinNAT), which can include the default.
+      if ((err.code === 'EADDRINUSE' || err.code === 'EACCES') && port === DEFAULT_PORT) {
         resolve(startServer(server, 0));
         return;
       }
@@ -66,6 +68,32 @@ function launchBrowser(appUrl: string): void {
   fallback.unref();
 }
 
+export function createShutdownHandler(
+  server: http.Server,
+  exit: (code: number) => void = process.exit
+): (signal: string) => void {
+  let isShuttingDown = false;
+  return (signal) => {
+    if (isShuttingDown) {
+      exit(130);
+      return;
+    }
+    isShuttingDown = true;
+    console.log(`\n[Launcher] Received ${signal}. Closing server...`);
+    server.close((err) => {
+      if (err) {
+        console.error('[Launcher] Error closing server:', err);
+        exit(1);
+        return;
+      }
+      exit(0);
+    });
+    server.closeIdleConnections?.();
+    // Give in-flight requests a grace period, then drop them so close() can finish.
+    setTimeout(() => server.closeAllConnections(), FORCE_CLOSE_DELAY_MS).unref();
+  };
+}
+
 async function main(): Promise<void> {
   const distDir = path.resolve(process.cwd(), 'dist');
   const indexHtmlPath = path.join(distDir, 'index.html');
@@ -78,23 +106,7 @@ async function main(): Promise<void> {
 
   const { app, registerPort } = createApp({ staticDistDir: distDir });
   const server = http.createServer(app);
-
-  let isShuttingDown = false;
-  const shutdown = (signal: string) => {
-    if (isShuttingDown) {
-      return;
-    }
-    isShuttingDown = true;
-    console.log(`\n[Launcher] Received ${signal}. Closing server...`);
-    server.close((err) => {
-      if (err) {
-        console.error('[Launcher] Error closing server:', err);
-        process.exit(1);
-      }
-      process.exit(0);
-    });
-    server.closeIdleConnections?.();
-  };
+  const shutdown = createShutdownHandler(server);
 
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
@@ -109,7 +121,13 @@ async function main(): Promise<void> {
   launchBrowser(appUrl);
 }
 
-main().catch((err) => {
-  console.error('[Launcher] Fatal startup error:', err);
-  process.exit(1);
-});
+const isDirectRun =
+  process.argv[1] &&
+  (process.argv[1].endsWith('server/launcher.ts') || process.argv[1].endsWith('server\\launcher.ts'));
+
+if (isDirectRun) {
+  main().catch((err) => {
+    console.error('[Launcher] Fatal startup error:', err);
+    process.exit(1);
+  });
+}
