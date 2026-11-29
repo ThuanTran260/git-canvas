@@ -4,7 +4,11 @@
     // Tests import browser modules from src/ (window, document, RequestInfo)
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "allowJs": true,
-    "checkJs": false
+    "checkJs": false,
+    // Bundler-style resolution (extensionless imports) and JSX for .tsx components
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx"
   },
   // src/types holds the global Window augmentation used by the imported src/ modules
   "include": ["tests/**/*.ts", "scripts/**/*.mjs", "src/types/**/*.ts"]

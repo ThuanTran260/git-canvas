@@ -306,7 +306,7 @@ describe('AutoFillModal — date range limits (F-L2)', () => {
           defaultToDate: '2024-06-30',
           onlyEmptyCells: false,
           onClose: () => {},
-          onApply: (config) => applied.push(config),
+          onApply: (config: AutoFillConfig) => applied.push(config),
           ...overrides,
         }),
       typed &&
