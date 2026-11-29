@@ -143,12 +143,78 @@ function sanitizeConfig(
   };
 }
 
+function errorCode(err: unknown): string {
+  return (err as NodeJS.ErrnoException | null)?.code ?? 'UNKNOWN';
+}
+
+/** Copies an unparsable file aside so the next write cannot destroy the only copy of its data. */
+async function backupCorruptFile(filePath: string, content: Buffer): Promise<void> {
+  const dir = path.dirname(filePath);
+  const prefix = `${path.basename(filePath)}.corrupt-`;
+  for (const name of await fs.readdir(dir)) {
+    // Display paths re-read the same broken file often; one copy per distinct content is enough.
+    if (name.startsWith(prefix) && content.equals(await fs.readFile(path.join(dir, name)))) {
+      return;
+    }
+  }
+
+  for (let stamp = Math.floor(Date.now() / 1000); ; stamp += 1) {
+    try {
+      // 'wx' never overwrites an earlier backup made within the same second.
+      await fs.writeFile(path.join(dir, `${prefix}${stamp}`), content, { flag: 'wx' });
+      return;
+    } catch (err) {
+      if (errorCode(err) !== 'EEXIST') {
+        throw err;
+      }
+    }
+  }
+}
+
+/**
+ * Returns `null` when the file is missing, or corrupt (after backing it up). Any other IO error
+ * throws, so callers that are about to write never mistake an unreadable file for an empty one.
+ */
+async function loadJson<T>(
+  filePath: string,
+  hasExpectedShape: (value: unknown) => value is T
+): Promise<T | null> {
+  let content: Buffer;
+  try {
+    content = await fs.readFile(filePath);
+  } catch (err) {
+    if (errorCode(err) === 'ENOENT') {
+      return null;
+    }
+    throw new Error(
+      `Không thể đọc file ${path.basename(filePath)} (${errorCode(err)}). Đã dừng để tránh ghi đè mất dữ liệu.`
+    );
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(content.toString('utf8'));
+    if (hasExpectedShape(parsed)) {
+      return parsed;
+    }
+  } catch {
+    // Unparsable JSON is handled the same way as an unexpected shape.
+  }
+  await backupCorruptFile(filePath, content);
+  return null;
+}
+
+function isPlainObject(value: unknown): value is Partial<ToolConfig> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+async function loadConfig(): Promise<ToolConfig> {
+  const parsed = await loadJson(getStoragePaths().configFile, isPlainObject);
+  return parsed ? sanitizeConfig(parsed, { strictRepoPath: false }) : getDefaultConfig();
+}
+
 export async function readConfig(): Promise<ToolConfig> {
   try {
-    const { configFile } = getStoragePaths();
-    const raw = await fs.readFile(configFile, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<ToolConfig>;
-    return sanitizeConfig(parsed, { strictRepoPath: false });
+    return await loadConfig();
   } catch {
     return getDefaultConfig();
   }
@@ -157,7 +223,7 @@ export async function readConfig(): Promise<ToolConfig> {
 export async function writeConfig(partial: Partial<ToolConfig>): Promise<ToolConfig> {
   return storageMutex.runExclusive(async () => {
     const { configFile } = getStoragePaths();
-    const current = await readConfig();
+    const current = await loadConfig();
     // Never persist tokens or unexpected fields to disk
     const merged = sanitizeConfig(
       {
@@ -210,12 +276,14 @@ function isSafeBatchRecord(item: unknown): item is BatchRecord {
   return true;
 }
 
+async function loadHistory(): Promise<BatchRecord[]> {
+  const parsed = await loadJson<unknown[]>(getStoragePaths().historyFile, Array.isArray);
+  return parsed ? parsed.filter(isSafeBatchRecord) : [];
+}
+
 export async function readHistory(): Promise<BatchRecord[]> {
   try {
-    const { historyFile } = getStoragePaths();
-    const raw = await fs.readFile(historyFile, 'utf8');
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter(isSafeBatchRecord) : [];
+    return await loadHistory();
   } catch {
     return [];
   }
@@ -224,7 +292,7 @@ export async function readHistory(): Promise<BatchRecord[]> {
 export async function appendBatch(record: BatchRecord): Promise<BatchRecord[]> {
   return storageMutex.runExclusive(async () => {
     const { historyFile } = getStoragePaths();
-    const history = await readHistory();
+    const history = await loadHistory();
     const next = [...history, record];
     await writeJsonAtomic(historyFile, next);
     return next;
@@ -234,7 +302,7 @@ export async function appendBatch(record: BatchRecord): Promise<BatchRecord[]> {
 export async function popBatchById(batchId: string): Promise<BatchRecord[]> {
   return storageMutex.runExclusive(async () => {
     const { historyFile } = getStoragePaths();
-    const history = await readHistory();
+    const history = await loadHistory();
     const next = history.filter((item) => item.id !== batchId);
     await writeJsonAtomic(historyFile, next);
     return next;
