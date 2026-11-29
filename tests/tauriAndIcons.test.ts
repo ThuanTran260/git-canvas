@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -9,6 +10,11 @@ import {
   MAX_EXE_BYTES,
   PORTABLE_EXE_NAME,
   SETUP_EXE_NAME,
+  buildChildEnv,
+  findNsisSetupExe,
+  formatChecksums,
+  isMainModule,
+  swapReleaseDir,
   verifyTauriReleaseDir,
 } from '../scripts/package-tauri-win.mjs';
 import { createApp } from '../server/index.js';
@@ -290,6 +296,358 @@ describe('Task 2 — Packaged-Safe Express Storage & App-Root Guard', () => {
 
     const restoredPaths = getStoragePaths();
     assert.notEqual(restoredPaths.configFile, path.resolve(configFile));
+  });
+});
+
+describe('Task E — Versioned packaging, safe release swap & script entrypoint', () => {
+  const withTempDir = (fn: (dir: string) => void): void => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tool-pack-'));
+    try {
+      fn(dir);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  const setupName = (version: string) => `GitHub Contribution Filler_${version}_x64-setup.exe`;
+
+  it('picks installer matching tauri.conf version', () => {
+    withTempDir((dir) => {
+      fs.writeFileSync(path.join(dir, setupName('1.0.0')), 'old');
+      fs.writeFileSync(path.join(dir, setupName('1.0.1')), 'new');
+      // The stale installer is newer on disk: selection must not depend on mtime
+      const future = new Date(Date.now() + 60_000);
+      fs.utimesSync(path.join(dir, setupName('1.0.0')), future, future);
+
+      const picked = findNsisSetupExe(dir, 'GitHub Contribution Filler', '1.0.1');
+      assert.equal(picked, path.join(dir, setupName('1.0.1')));
+    });
+  });
+
+  it('fails when no installer matches version', () => {
+    withTempDir((dir) => {
+      fs.writeFileSync(path.join(dir, setupName('1.0.0')), 'old');
+      assert.throws(
+        () => findNsisSetupExe(dir, 'GitHub Contribution Filler', '1.0.1'),
+        /GitHub Contribution Filler_1\.0\.1_x64-setup\.exe/
+      );
+    });
+  });
+
+  it('names release artifacts after the package.json version', () => {
+    const { version } = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8'));
+    assert.equal(SETUP_EXE_NAME, `GitHub Contribution Filler Setup ${version}.exe`);
+    assert.equal(PORTABLE_EXE_NAME, `GitHub Contribution Filler Portable ${version}.exe`);
+  });
+
+  it('release dir kept when build fails', () => {
+    withTempDir((dir) => {
+      const releaseDir = path.join(dir, 'release');
+      const stagingDir = path.join(dir, 'release.tmp');
+      fs.mkdirSync(releaseDir);
+      fs.writeFileSync(path.join(releaseDir, 'good.exe'), 'last good build');
+
+      assert.throws(
+        () =>
+          swapReleaseDir(releaseDir, stagingDir, (staging: string) => {
+            fs.writeFileSync(path.join(staging, 'partial.exe'), 'half');
+            throw new Error('cargo build failed');
+          }),
+        /cargo build failed/
+      );
+
+      assert.deepEqual(fs.readdirSync(releaseDir), ['good.exe']);
+      assert.equal(fs.readFileSync(path.join(releaseDir, 'good.exe'), 'utf8'), 'last good build');
+      assert.equal(fs.existsSync(stagingDir), false, 'staging dir must be cleaned up');
+    });
+  });
+
+  it('replaces release dir and discards stale staging only after a successful build', () => {
+    withTempDir((dir) => {
+      const releaseDir = path.join(dir, 'release');
+      const stagingDir = path.join(dir, 'release.tmp');
+      fs.mkdirSync(releaseDir);
+      fs.writeFileSync(path.join(releaseDir, 'old.exe'), 'old');
+      fs.mkdirSync(stagingDir);
+      fs.writeFileSync(path.join(stagingDir, 'leftover.exe'), 'from a killed run');
+
+      swapReleaseDir(releaseDir, stagingDir, (staging: string) => {
+        assert.deepEqual(fs.readdirSync(releaseDir), ['old.exe'], 'release untouched during build');
+        fs.writeFileSync(path.join(staging, 'new.exe'), 'new');
+      });
+
+      assert.deepEqual(fs.readdirSync(releaseDir), ['new.exe']);
+      assert.deepEqual(fs.readdirSync(dir), ['release']);
+    });
+  });
+
+  for (const code of ['EPERM', 'EBUSY']) {
+    it(`reports a locked release file (${code}) clearly and keeps both builds`, (t) => {
+      withTempDir((dir) => {
+        const releaseDir = path.join(dir, 'release');
+        const stagingDir = path.join(dir, 'release.tmp');
+        fs.mkdirSync(releaseDir);
+        fs.writeFileSync(path.join(releaseDir, 'old.exe'), 'old');
+
+        const realRename = fs.renameSync;
+        t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+          if (String(from) === releaseDir) {
+            throw Object.assign(new Error('operation not permitted'), { code });
+          }
+          realRename(from, to);
+        });
+
+        assert.throws(
+          () =>
+            swapReleaseDir(releaseDir, stagingDir, (staging: string) => {
+              fs.writeFileSync(path.join(staging, 'new.exe'), 'new');
+            }),
+          new RegExp(`${code}.*đang chạy.*release\\.tmp`, 's')
+        );
+
+        assert.deepEqual(fs.readdirSync(releaseDir), ['old.exe']);
+        assert.deepEqual(fs.readdirSync(stagingDir), ['new.exe'], 'new build must not be thrown away');
+      });
+    });
+  }
+
+  it('restores the previous release when moving the new build into place fails', (t) => {
+    withTempDir((dir) => {
+      const releaseDir = path.join(dir, 'release');
+      const stagingDir = path.join(dir, 'release.tmp');
+      fs.mkdirSync(releaseDir);
+      fs.writeFileSync(path.join(releaseDir, 'old.exe'), 'old');
+
+      const realRename = fs.renameSync;
+      t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+        if (String(from) === stagingDir) {
+          throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+        }
+        realRename(from, to);
+      });
+
+      assert.throws(
+        () =>
+          swapReleaseDir(releaseDir, stagingDir, (staging: string) => {
+            fs.writeFileSync(path.join(staging, 'new.exe'), 'new');
+          }),
+        /EPERM/
+      );
+
+      assert.deepEqual(fs.readdirSync(releaseDir), ['old.exe']);
+      assert.deepEqual(fs.readdirSync(dir).sort(), ['release', 'release.tmp']);
+    });
+  });
+
+  it('names the locked leftover when an earlier release.old is still running', (t) => {
+    withTempDir((dir) => {
+      const releaseDir = path.join(dir, 'release');
+      const stagingDir = path.join(dir, 'release.tmp');
+      const retiredDir = path.join(dir, 'release.old');
+      fs.mkdirSync(releaseDir);
+      fs.writeFileSync(path.join(releaseDir, 'current.exe'), 'current');
+
+      const realRm = fs.rmSync;
+      t.mock.method(fs, 'rmSync', (target: fs.PathLike, options?: fs.RmOptions) => {
+        if (String(target) === retiredDir) {
+          throw Object.assign(new Error('operation not permitted'), { code: 'EPERM', path: retiredDir });
+        }
+        realRm(target, options);
+      });
+
+      assert.throws(
+        () =>
+          swapReleaseDir(releaseDir, stagingDir, (staging: string) => {
+            fs.writeFileSync(path.join(staging, 'new.exe'), 'new');
+          }),
+        (error: Error) => error.message.includes(`${retiredDir} có file đang chạy`)
+      );
+      t.mock.restoreAll();
+
+      assert.deepEqual(fs.readdirSync(releaseDir), ['current.exe']);
+    });
+  });
+
+  it('explains a locked release.tmp instead of surfacing a raw EPERM, without building', (t) => {
+    withTempDir((dir) => {
+      const releaseDir = path.join(dir, 'release');
+      const stagingDir = path.join(dir, 'release.tmp');
+
+      const realRm = fs.rmSync;
+      t.mock.method(fs, 'rmSync', (target: fs.PathLike, options?: fs.RmOptions) => {
+        if (String(target) === stagingDir) {
+          throw Object.assign(new Error('operation not permitted'), { code: 'EPERM', path: stagingDir });
+        }
+        realRm(target, options);
+      });
+
+      let built = false;
+      assert.throws(
+        () =>
+          swapReleaseDir(releaseDir, stagingDir, () => {
+            built = true;
+          }),
+        (error: Error) => error.message.includes(`${stagingDir} có file đang chạy`)
+      );
+      t.mock.restoreAll();
+
+      assert.equal(built, false);
+    });
+  });
+
+  it('leaves PATH untouched when cargo is already reachable', () => {
+    withTempDir((dir) => {
+      const existing = path.join(dir, 'existing');
+      const cargoHome = path.join(dir, 'cargo-home');
+      fs.mkdirSync(existing);
+      fs.mkdirSync(path.join(cargoHome, 'bin'), { recursive: true });
+      fs.writeFileSync(path.join(existing, 'cargo.exe'), '');
+
+      const env = buildChildEnv({ Path: existing, CARGO_HOME: cargoHome });
+      assert.equal(env.Path, existing);
+    });
+  });
+
+  it('adds CARGO_HOME/bin, else USERPROFILE/.cargo/bin, only when cargo is missing', () => {
+    withTempDir((dir) => {
+      const empty = path.join(dir, 'empty');
+      const cargoHome = path.join(dir, 'cargo-home');
+      const profile = path.join(dir, 'profile');
+      fs.mkdirSync(empty);
+
+      const viaHome = buildChildEnv({ Path: empty, CARGO_HOME: cargoHome, USERPROFILE: profile });
+      assert.equal(viaHome.Path, `${path.join(cargoHome, 'bin')}${path.delimiter}${empty}`);
+
+      const viaProfile = buildChildEnv({ Path: empty, USERPROFILE: profile });
+      assert.equal(viaProfile.Path, `${path.join(profile, '.cargo', 'bin')}${path.delimiter}${empty}`);
+
+      const noHints = buildChildEnv({ Path: empty });
+      assert.equal(noHints.Path, empty);
+    });
+  });
+
+  it('prints the SHA-256 of each artifact', () => {
+    withTempDir((dir) => {
+      const first = path.join(dir, 'a.exe');
+      const second = path.join(dir, 'b.exe');
+      fs.writeFileSync(first, 'abc');
+      fs.writeFileSync(second, '');
+
+      assert.deepEqual(formatChecksums([first, second]), [
+        'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  a.exe',
+        'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  b.exe',
+      ]);
+    });
+  });
+
+  it('reports verified names/sizes instead of claiming a leak scan', (t) => {
+    withTempDir((dir) => {
+      fs.writeFileSync(path.join(dir, SETUP_EXE_NAME), 'x');
+      fs.writeFileSync(path.join(dir, PORTABLE_EXE_NAME), 'y');
+      const log = t.mock.method(console, 'log', () => {});
+
+      verifyTauriReleaseDir(dir, { exitOnFailure: false });
+
+      const printed = log.mock.calls.map((call) => String(call.arguments[0])).join('\n');
+      log.mock.restore();
+      assert.match(printed, /artifact names\/sizes verified/);
+      assert.doesNotMatch(printed, /0 leaks/);
+    });
+  });
+
+  it('detects the main module through a junction (realpath on both sides)', () => {
+    withTempDir((dir) => {
+      const realDir = path.join(dir, 'real');
+      const linkDir = path.join(dir, 'link');
+      fs.mkdirSync(realDir);
+      fs.writeFileSync(path.join(realDir, 'tool.mjs'), '');
+      fs.writeFileSync(path.join(realDir, 'other.mjs'), '');
+      fs.symlinkSync(realDir, linkDir, 'junction');
+
+      const modulePath = path.join(realDir, 'tool.mjs');
+      assert.equal(isMainModule(path.join(linkDir, 'tool.mjs'), modulePath), true);
+      assert.equal(isMainModule(path.join(realDir, 'other.mjs'), modulePath), false);
+      assert.equal(isMainModule(path.join(dir, 'missing.mjs'), modulePath), false);
+      assert.equal(isMainModule(undefined, modulePath), false);
+    });
+  });
+
+  it('builds icons only once per Tauri build (beforeBuildCommand owns it)', () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8'));
+    assert.equal(pkg.scripts['tauri:build'], 'tauri build');
+    assert.match(pkg.scripts['build:client'], /icons:build/);
+    const script = fs.readFileSync(path.join(ROOT_DIR, 'scripts', 'package-tauri-win.mjs'), 'utf8');
+    assert.doesNotMatch(script, /icons:build/);
+  });
+
+  it('--help exits 0 without building or touching release/', () => {
+    const scriptPath = path.join(ROOT_DIR, 'scripts', 'package-tauri-win.mjs');
+    const result = spawnSync(process.execPath, [scriptPath, '--help'], {
+      cwd: ROOT_DIR,
+      encoding: 'utf8',
+      timeout: 30_000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /Usage:/);
+  });
+});
+
+describe('Task E — start-app.bat launcher', { skip: process.platform !== 'win32' }, () => {
+  /** Runs a copy of start-app.bat in a throwaway project, echoing instead of launching. */
+  function runLauncher(setup: (projectDir: string, localAppData: string) => void) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tool-bat-'));
+    try {
+      const projectDir = path.join(root, 'Dữ liệu dự án');
+      const localAppData = path.join(root, 'local app data');
+      fs.mkdirSync(projectDir);
+      fs.mkdirSync(localAppData);
+      const script = fs.readFileSync(path.join(ROOT_DIR, 'start-app.bat'), 'utf8');
+      fs.writeFileSync(
+        path.join(projectDir, 'start-app.bat'),
+        script.replace(/^(\s*)start "" /gm, '$1echo LAUNCH ').replace(/\r?\n/g, '\r\n')
+      );
+      setup(projectDir, localAppData);
+
+      return spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/c', '.\\start-app.bat'], {
+        cwd: projectDir,
+        env: { ...process.env, LOCALAPPDATA: localAppData },
+        encoding: 'utf8',
+        input: '\r\n',
+        timeout: 30_000,
+      });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  const touch = (filePath: string) => {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, '');
+  };
+
+  it('launches a portable exe from release/ whatever its version', () => {
+    const result = runLauncher((projectDir) => {
+      touch(path.join(projectDir, 'release', 'GitHub Contribution Filler Portable 9.8.7.exe'));
+    });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /LAUNCH ".*Portable 9\.8\.7\.exe"/);
+  });
+
+  it('launches the NSIS install under %LOCALAPPDATA%\\GitHub Contribution Filler', () => {
+    const result = runLauncher((_projectDir, localAppData) => {
+      touch(path.join(localAppData, 'GitHub Contribution Filler', 'github-contribution-filler.exe'));
+    });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(
+      result.stdout,
+      /LAUNCH ".*local app data\\GitHub Contribution Filler\\github-contribution-filler\.exe"/
+    );
+  });
+
+  it('asks for npm ci when there is no executable and no node_modules', () => {
+    const result = runLauncher(() => {});
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    assert.match(result.stdout, /Chạy npm ci trước\./);
+    assert.doesNotMatch(result.stdout, /LAUNCH|Starting|Launch failed|launch failed/);
   });
 });
 

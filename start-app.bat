@@ -1,19 +1,26 @@
 @echo off
+chcp 65001 >nul
 cd /d "%~dp0"
 
-if exist "%~dp0release\GitHub Contribution Filler Portable 1.0.0.exe" (
-  start "" "%~dp0release\GitHub Contribution Filler Portable 1.0.0.exe"
+for %%F in ("%~dp0release\GitHub Contribution Filler Portable *.exe") do (
+  start "" "%%~fF"
   exit /b 0
 )
 
-if exist "%LOCALAPPDATA%\Programs\GitHub Contribution Filler\github-contribution-filler.exe" (
-  start "" "%LOCALAPPDATA%\Programs\GitHub Contribution Filler\github-contribution-filler.exe"
+if exist "%LOCALAPPDATA%\GitHub Contribution Filler\github-contribution-filler.exe" (
+  start "" "%LOCALAPPDATA%\GitHub Contribution Filler\github-contribution-filler.exe"
   exit /b 0
 )
 
 if exist "%~dp0src-tauri\target\release\github-contribution-filler.exe" (
   start "" "%~dp0src-tauri\target\release\github-contribution-filler.exe"
   exit /b 0
+)
+
+if not exist "%~dp0node_modules\" (
+  echo [Launcher] Chạy npm ci trước.
+  pause
+  exit /b 1
 )
 
 echo [Launcher] Starting GitHub Contribution Graph Filler (Tauri Desktop Mode)...

@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,23 +8,56 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 
+function readJson(...segments) {
+  return JSON.parse(fs.readFileSync(path.join(ROOT_DIR, ...segments), 'utf8'));
+}
+
+// package.json is the single source of the version; productName names the Tauri bundle
+const VERSION = readJson('package.json').version;
+const PRODUCT_NAME = readJson('src-tauri', 'tauri.conf.json').productName;
+
 export const MAX_EXE_BYTES = 25 * 1024 * 1024;
-export const SETUP_EXE_NAME = 'GitHub Contribution Filler Setup 1.0.0.exe';
-export const PORTABLE_EXE_NAME = 'GitHub Contribution Filler Portable 1.0.0.exe';
+export const SETUP_EXE_NAME = `${PRODUCT_NAME} Setup ${VERSION}.exe`;
+export const PORTABLE_EXE_NAME = `${PRODUCT_NAME} Portable ${VERSION}.exe`;
 const EXPECTED_RELEASE_FILES = [PORTABLE_EXE_NAME, SETUP_EXE_NAME].sort();
 
-const CARGO_BIN_DIR = 'E:\\Rust\\.cargo\\bin';
+const LOCKED_FILE_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
 
-function buildChildEnv() {
-  const env = { ...process.env };
-  const pathKey = Object.keys(env).find((key) => key.toLowerCase() === 'path') ?? 'PATH';
+const USAGE = `Usage: node scripts/package-tauri-win.mjs [--help]
+
+Builds the Tauri v2 Windows release and writes the installer and portable exe to release/.
+The previous release/ is replaced only after the new build has been verified.`;
+
+/**
+ * Returns a copy of baseEnv whose PATH can reach cargo. PATH is left untouched when cargo is
+ * already on it, so an existing toolchain is never shadowed.
+ */
+export function buildChildEnv(baseEnv = process.env) {
+  const env = { ...baseEnv };
+  // Windows environment variable names are case-insensitive, a plain object copy is not
+  const findKey = (name) => Object.keys(env).find((key) => key.toLowerCase() === name.toLowerCase());
+  const pathKey = findKey('PATH') ?? 'PATH';
   const currentPath = env[pathKey] ?? '';
-  const hasCargoBin = currentPath
+  const cargoName = process.platform === 'win32' ? 'cargo.exe' : 'cargo';
+  const hasCargo = currentPath
     .split(path.delimiter)
-    .some((segment) => segment.trim().toLowerCase() === CARGO_BIN_DIR.toLowerCase());
+    .map((segment) => segment.trim().replace(/^"|"$/g, ''))
+    .some((segment) => segment && fs.existsSync(path.join(segment, cargoName)));
 
-  if (!hasCargoBin) {
-    env[pathKey] = currentPath ? `${CARGO_BIN_DIR}${path.delimiter}${currentPath}` : CARGO_BIN_DIR;
+  if (hasCargo) {
+    return env;
+  }
+
+  const cargoHome = env[findKey('CARGO_HOME')];
+  const userProfile = env[findKey('USERPROFILE')];
+  const cargoBin = cargoHome
+    ? path.join(cargoHome, 'bin')
+    : userProfile
+      ? path.join(userProfile, '.cargo', 'bin')
+      : null;
+
+  if (cargoBin) {
+    env[pathKey] = currentPath ? `${cargoBin}${path.delimiter}${currentPath}` : cargoBin;
   }
 
   return env;
@@ -39,66 +73,104 @@ function runWinCommand(commandArgs, env) {
     env,
   });
 
+  // Throw instead of exiting so swapReleaseDir can clean up its staging directory
   if (result.error) {
-    console.error(`[package-tauri-win] Failed to execute "${commandArgs.join(' ')}":`, result.error);
-    process.exit(1);
+    throw new Error(
+      `[package-tauri-win] Failed to execute "${commandArgs.join(' ')}": ${result.error.message}`
+    );
   }
 
   if (result.status !== 0) {
-    console.error(
+    throw new Error(
       `[package-tauri-win] Command "${commandArgs.join(' ')}" exited with status ${result.status ?? 1}.`
     );
-    process.exit(result.status ?? 1);
   }
 }
 
-function assertSafeReleaseDir(releaseDir) {
-  const resolved = path.resolve(releaseDir);
-  const expected = path.resolve(ROOT_DIR, 'release');
-  if (resolved !== expected || path.basename(resolved) !== 'release' || path.dirname(resolved) !== ROOT_DIR) {
-    console.error(`[package-tauri-win] Refusing to modify unexpected release directory: ${resolved}`);
-    process.exit(1);
+function assertSafeOutputDir(dir, expectedName) {
+  const resolved = path.resolve(dir);
+  if (resolved !== path.resolve(ROOT_DIR, expectedName)) {
+    throw new Error(`[package-tauri-win] Refusing to modify unexpected release directory: ${resolved}`);
   }
 }
 
-function findNsisSetupExe(nsisDir) {
-  if (!fs.existsSync(nsisDir) || !fs.statSync(nsisDir).isDirectory()) {
-    console.error(`[package-tauri-win] Missing NSIS bundle directory: ${nsisDir}`);
-    process.exit(1);
+/** Returns the installer Tauri produced for exactly this version; stale ones are never picked. */
+export function findNsisSetupExe(nsisDir, productName, version) {
+  const expectedName = `${productName}_${version}_x64-setup.exe`;
+  const setupPath = path.join(nsisDir, expectedName);
+
+  if (!fs.existsSync(setupPath) || !fs.statSync(setupPath).isFile()) {
+    throw new Error(`[package-tauri-win] Missing NSIS installer "${expectedName}" in ${nsisDir}`);
   }
 
-  const candidates = fs
-    .readdirSync(nsisDir, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith('-setup.exe'))
-    .map((entry) => {
-      const fullPath = path.join(nsisDir, entry.name);
-      return {
-        name: entry.name,
-        fullPath,
-        mtimeMs: fs.statSync(fullPath).mtimeMs,
-      };
-    });
+  return setupPath;
+}
 
-  if (candidates.length === 0) {
-    console.error(`[package-tauri-win] No *-setup.exe found inside ${nsisDir}`);
-    process.exit(1);
+/** Turns a Windows file-lock failure into an actionable message; other errors pass through. */
+function explainLockedFile(error, action, targetDir, hint = '') {
+  if (!LOCKED_FILE_CODES.has(error.code)) {
+    return error;
+  }
+  return new Error(
+    `[package-tauri-win] Không thể ${action} ${targetDir} (${error.code}): ` +
+      `${error.path ?? targetDir} có file đang chạy hoặc bị khoá. ` +
+      `Hãy đóng ứng dụng rồi chạy lại.${hint}`,
+    { cause: error }
+  );
+}
+
+/**
+ * Runs build(stagingDir) and replaces releaseDir with the staging directory only when it succeeds.
+ * The old release is renamed aside first, so a locked file can never leave it half deleted.
+ */
+export function swapReleaseDir(releaseDir, stagingDir, build) {
+  const retiredDir = `${releaseDir}.old`;
+
+  try {
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+  } catch (error) {
+    throw explainLockedFile(error, 'xoá', stagingDir);
+  }
+  fs.mkdirSync(stagingDir, { recursive: true });
+
+  try {
+    build(stagingDir);
+  } catch (error) {
+    fs.rmSync(stagingDir, { recursive: true, force: true });
+    throw error;
   }
 
-  if (candidates.length === 1) {
-    return candidates[0].fullPath;
-  }
-
-  // If stale setup files exist alongside current version, prefer current version then newest mtime
-  candidates.sort((a, b) => {
-    const aHasVersion = a.name.includes('1.0.0') ? 1 : 0;
-    const bHasVersion = b.name.includes('1.0.0') ? 1 : 0;
-    if (aHasVersion !== bHasVersion) {
-      return bHasVersion - aHasVersion;
+  try {
+    fs.rmSync(retiredDir, { recursive: true, force: true });
+    const hadRelease = fs.existsSync(releaseDir);
+    if (hadRelease) {
+      fs.renameSync(releaseDir, retiredDir);
     }
-    return b.mtimeMs - a.mtimeMs;
-  });
+    try {
+      fs.renameSync(stagingDir, releaseDir);
+    } catch (error) {
+      if (hadRelease) {
+        fs.renameSync(retiredDir, releaseDir);
+      }
+      throw error;
+    }
+  } catch (error) {
+    throw explainLockedFile(error, 'thay thế', releaseDir, ` Bản build mới vẫn nằm trong ${stagingDir}`);
+  }
 
-  return candidates[0].fullPath;
+  try {
+    fs.rmSync(retiredDir, { recursive: true, force: true });
+  } catch (error) {
+    // The new release is already in place; leftovers are removed on the next run
+    console.warn(`[package-tauri-win] Could not remove ${retiredDir}: ${error.message}`);
+  }
+}
+
+export function formatChecksums(filePaths) {
+  return filePaths.map((filePath) => {
+    const digest = createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+    return `${digest}  ${path.basename(filePath)}`;
+  });
 }
 
 function formatMb(bytes) {
@@ -158,7 +230,7 @@ export function verifyTauriReleaseDir(releaseDir, options = {}) {
     );
   }
 
-  const summary = `[package-tauri-win] Setup: ${formatMb(setupStat.size)} MB (${setupStat.size} bytes), Portable: ${formatMb(portableStat.size)} MB (${portableStat.size} bytes) — 0 leaks`;
+  const summary = `[package-tauri-win] Setup: ${formatMb(setupStat.size)} MB (${setupStat.size} bytes), Portable: ${formatMb(portableStat.size)} MB (${portableStat.size} bytes) — artifact names/sizes verified`;
   console.log(summary);
 
   return {
@@ -169,49 +241,60 @@ export function verifyTauriReleaseDir(releaseDir, options = {}) {
   };
 }
 
-function main() {
-  const releaseDir = path.resolve(ROOT_DIR, 'release');
-  assertSafeReleaseDir(releaseDir);
-
-  fs.rmSync(releaseDir, { recursive: true, force: true });
-  fs.mkdirSync(releaseDir, { recursive: true });
-
-  const env = buildChildEnv();
-
-  console.log('[package-tauri-win] Building crisp multi-DPI icons...');
-  runWinCommand(['npm.cmd', 'run', 'icons:build'], env);
-
+function buildRelease(stagingDir) {
   console.log('[package-tauri-win] Running Tauri v2 release build...');
-  runWinCommand(['npx.cmd', 'tauri', 'build'], env);
+  runWinCommand(['npx.cmd', 'tauri', 'build'], buildChildEnv());
 
-  const portableSrc = path.join(
-    ROOT_DIR,
-    'src-tauri',
-    'target',
-    'release',
-    'github-contribution-filler.exe'
-  );
+  const targetDir = path.join(ROOT_DIR, 'src-tauri', 'target', 'release');
+  const portableSrc = path.join(targetDir, 'github-contribution-filler.exe');
   if (!fs.existsSync(portableSrc) || !fs.statSync(portableSrc).isFile()) {
-    console.error(`[package-tauri-win] Missing compiled Tauri executable: ${portableSrc}`);
-    process.exit(1);
+    throw new Error(`[package-tauri-win] Missing compiled Tauri executable: ${portableSrc}`);
   }
+  const setupSrc = findNsisSetupExe(path.join(targetDir, 'bundle', 'nsis'), PRODUCT_NAME, VERSION);
 
-  const nsisDir = path.join(ROOT_DIR, 'src-tauri', 'target', 'release', 'bundle', 'nsis');
-  const setupSrc = findNsisSetupExe(nsisDir);
+  fs.copyFileSync(setupSrc, path.join(stagingDir, SETUP_EXE_NAME));
+  fs.copyFileSync(portableSrc, path.join(stagingDir, PORTABLE_EXE_NAME));
 
-  const setupDest = path.join(releaseDir, SETUP_EXE_NAME);
-  const portableDest = path.join(releaseDir, PORTABLE_EXE_NAME);
-
-  fs.copyFileSync(setupSrc, setupDest);
-  fs.copyFileSync(portableSrc, portableDest);
-
-  verifyTauriReleaseDir(releaseDir);
+  verifyTauriReleaseDir(stagingDir, { exitOnFailure: false });
 }
 
-const isEntrypoint =
-  typeof process.argv[1] === 'string' &&
-  path.resolve(process.argv[1]) === path.resolve(__filename);
+function main(args) {
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(USAGE);
+    return;
+  }
 
-if (isEntrypoint) {
-  main();
+  const releaseDir = path.resolve(ROOT_DIR, 'release');
+  const stagingDir = path.resolve(ROOT_DIR, 'release.tmp');
+  assertSafeOutputDir(releaseDir, 'release');
+  assertSafeOutputDir(stagingDir, 'release.tmp');
+
+  swapReleaseDir(releaseDir, stagingDir, buildRelease);
+
+  console.log('[package-tauri-win] SHA-256:');
+  const artifacts = EXPECTED_RELEASE_FILES.map((name) => path.join(releaseDir, name));
+  for (const line of formatChecksums(artifacts)) {
+    console.log(`  ${line}`);
+  }
+}
+
+/** Compares real paths so an invocation through a junction or symlink still runs main(). */
+export function isMainModule(argvPath, modulePath) {
+  if (typeof argvPath !== 'string') {
+    return false;
+  }
+  try {
+    return fs.realpathSync(path.resolve(argvPath)) === fs.realpathSync(modulePath);
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule(process.argv[1], __filename)) {
+  try {
+    main(process.argv.slice(2));
+  } catch (error) {
+    console.error(error.message);
+    process.exit(1);
+  }
 }

@@ -1,5 +1,7 @@
 # PC App Mode, Security Hardening, GitHub Account Connect & High-Performance UI/UX Implementation Plan
 
+Status: implemented. Ràng buộc cấm `git push` trong plan này đã được thay thế: superseded by [2026-11-27-push-status-fullscreen-guide.md](2026-11-27-push-status-fullscreen-guide.md).
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use `superpowers:subagent-driven-development` (recommended) or `superpowers:executing-plans` to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Nâng cấp **GitHub Contribution Graph Filler** thành một **Local PC App 1-server** đạt chuẩn bảo mật sâu (chống CSRF, DNS Rebinding, Same-Site Port Hijacking, Git `fast-import` Stream Injection, Symlink/UNC Path Traversal, Race Condition) và tối ưu hiệu suất cực đại (gộp/song song hóa tiến trình Git giảm 5–7× độ trễ, TTL cache cho `gh` CLI, zero-rerender floating tooltip & memoized grid cells cho INP < 8ms, stroke-batched undo), kết hợp giao diện chuẩn **`desogn-emil`** và **`modern-web-guidance`**.

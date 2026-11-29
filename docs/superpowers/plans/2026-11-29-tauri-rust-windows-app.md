@@ -1,14 +1,16 @@
 # GitHub Contribution Filler — Tauri v2 (Rust) Windows Desktop App Implementation Plan (Hardened Audit Edition)
 
+Status: implemented
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use `superpowers:subagent-driven-development` (recommended) or `superpowers:executing-plans` to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Replace the 368.68 MB Electron shell and packaging pipeline with a native Tauri v2 (Rust + WebView2) Windows desktop application targeting ~7–12 MB portable / ~3.5–6 MB NSIS Setup `.exe`, while keeping `server/` Express intact for browser dev fallback (`Hướng 1`).
 
 **Architecture:** Port all backend security, storage, Git (`fast-import`, 4-Layer Safe Push, safe Undo), GitHub CLI, and GitHub GraphQL/HTML services into a `#![forbid(unsafe_code)]` Rust crate (`src-tauri/`) exposing 15 typed IPC commands with flat top-level parameter signatures (+ `show_main_window` anti-flash helper). Build the main window programmatically via `WebviewWindowBuilder::from_config` (`"create": false` in `tauri.conf.json`) so `.on_navigation` origin guards attach cleanly without duplicate-label panics. Route frontend requests in `src/utils/api.ts` between Tauri `invoke` and Express `fetch`, lock shared logic against `tests/fixtures/contract-vectors.json` run by both `cargo test` and `npm test`, verify full build/NSIS/Portable `.exe` outputs (< 25 MB, 0 leaks), and retire Electron only in Task 7 after all Tauri gates pass.
 
-**Tech Stack:** Rust `1.100.1` (`stable-x86_64-pc-windows-msvc`, `std::sync::LazyLock` / `OnceLock`), MSVC `14.44.35207` (`E:\VSBuildTools`), Windows SDK `10.0.26100.0`, WebView2 `158.0.4370.45`, `@tauri-apps/cli@2.13.0`, `@tauri-apps/api@2.13.0`, `tauri` v2, `tauri-plugin-dialog`, `tauri-plugin-single-instance`, `tokio`, `serde`, `serde_json`, `reqwest` (`default-features = false`, `json` + `native-tls`), `chrono`, `regex`, `uuid`, React 19, Vite 6, `tsx --test`.
+**Tech Stack:** Rust `1.100.1` (`stable-x86_64-pc-windows-msvc`, `std::sync::LazyLock` / `OnceLock`), MSVC `14.44.35207` (`E:\VSBuildTools`), Windows SDK `10.0.26100.0`, WebView2 `158.0.4370.45`, `@tauri-apps/cli@2.12.x`, `@tauri-apps/api@2.12.x`, `tauri` v2, `tauri-plugin-dialog`, `tauri-plugin-single-instance`, `tokio`, `serde`, `serde_json`, `reqwest` (`default-features = false`, `json` + `native-tls`), `chrono`, `regex`, `uuid`, React 19, Vite 6, `tsx --test`.
 
-**Spec:** [2026-11-29-tauri-rust-windows-app-design.md](file:///e:/luyentaphe/portfolio/Tool/docs/superpowers/specs/2026-11-29-tauri-rust-windows-app-design.md)
+**Spec:** [2026-11-29-tauri-rust-windows-app-design.md](../specs/2026-11-29-tauri-rust-windows-app-design.md)
 
 ---
 
@@ -16,10 +18,10 @@
 
 - **Workstation Toolchain (Verified):** `RUSTUP_HOME=E:\Rust\.rustup`, `CARGO_HOME=E:\Rust\.cargo`, `E:\Rust\.cargo\bin` on `PATH`; `rustc 1.100.1`, `cargo 1.100.1`, `MSVC 14.44.35207`, `Windows SDK 10.0.26100.0`, `WebView2 158.0.4370.45`.
 - **Zero Unsafe Rust / Pure Rust Backend:** `#![forbid(unsafe_code)]` at top of `src-tauri/src/lib.rs` (no `std::env::set_var`); resolve `git.exe` / `gh.exe` once with `OnceLock<PathBuf>` and pass per-process `.env("PATH", ...)` if needed; use `std::sync::LazyLock<Regex>` for precompiled regexes; zero Node.js sidecar.
-- **Exact Wire Compatibility & Flat Top-Level IPC Args:** All Rust DTO structs MUST use `#[serde(rename_all = "camelCase")]` matching [src/types/contribution.ts](file:///e:/luyentaphe/portfolio/Tool/src/types/contribution.ts) 1:1. Every `#[tauri::command]` handler MUST declare **flat top-level snake_case arguments** (e.g. `repo_path: Option<String>`, `force_refresh: Option<bool>`, `confirm_large_batch: Option<bool>`) so Tauri v2 maps top-level JS `camelCase` keys directly without nested struct wrapper mismatches.
+- **Exact Wire Compatibility & Flat Top-Level IPC Args:** All Rust DTO structs MUST use `#[serde(rename_all = "camelCase")]` matching [src/types/contribution.ts](../../../src/types/contribution.ts) 1:1. Every `#[tauri::command]` handler MUST declare **flat top-level snake_case arguments** (e.g. `repo_path: Option<String>`, `force_refresh: Option<bool>`, `confirm_large_batch: Option<bool>`) so Tauri v2 maps top-level JS `camelCase` keys directly without nested struct wrapper mismatches.
 - **Safety & Secret Invariants (`SA-01..SA-05`, `HD-01..HD-02`, 4-Layer Safe Push):** Never run `gh auth token`, never persist PATs to disk or WebStorage, redact tokens/URLs on every returned error (`redact_secrets`), never use shell execution (`cmd.exe` / PowerShell), always set `.creation_flags(0x08000000)` (`CREATE_NO_WINDOW`) + `.kill_on_drop(true)` on Windows child processes, never use `--force`, `git reset --hard`, or `git clean`.
 - **WebView2 & Programmatic Window Hardening:** Keep `withGlobalTauri: false`; set `"create": false` on the `"main"` window in `src-tauri/tauri.conf.json` and instantiate it in `setup` via `WebviewWindowBuilder::from_config(app, &window_cfg)?.on_navigation(...)?.build()?`; CSP `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https://avatars.githubusercontent.com data:; connect-src 'self' ipc: http://ipc.localhost; manifest-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`; lock navigation to Tauri origin (`http://tauri.localhost` / `https://tauri.localhost` / `tauri://localhost`, plus `http://127.0.0.1:5173` in debug).
-- **Storage Isolation:** Packaged release stores `.tool-config.json` and `.tool-history.json` in `%APPDATA%\com.thuantran.contributionfiller\`; `tauri:dev` (`cfg!(debug_assertions)`) isolates into `%APPDATA%\com.thuantran.contributionfiller-dev\`; default suggested `repoPath` is `<Documents>\ContributionFiller\contribution-repo`.
+- **Storage Isolation:** Packaged release stores `.tool-config.json` and `.tool-history.json` in `%APPDATA%\com.thuantran.github-contribution-filler\`; `tauri:dev` (`cfg!(debug_assertions)`) isolates into `%APPDATA%\com.thuantran.github-contribution-filler-dev\`; default suggested `repoPath` is `<Documents>\ContributionFiller\contribution-repo`.
 - **User Repo Protection & Git Rules:** NEVER modify, commit to, reset, or package `e:\luyentaphe\portfolio\Tool\contribution-repo` (`17` commits on `main`). Commit only locally (`git commit`), NEVER `git push`.
 - **Dual `.exe` Output & Deferred Electron Removal:** `npm run dist:win` outputs non-admin `installMode: "currentUser"` NSIS Setup `.exe` (`webviewInstallMode: "downloadBootstrapper"`) + single-file Portable `.exe`, each `< 25 MB` with zero workspace leaks. Retire `electron/` only in Task 7 after all Tauri gates pass.
 
@@ -43,7 +45,7 @@
 - `server/services/pathGuard.ts` (Modify): Add `'src-tauri'` to `BLOCKED_WORKSPACE_SUBDIRS`.
 - `vite.config.ts` (Modify): Add `strictPort: true` and `clearScreen: false` for deterministic `tauri dev` binding on `127.0.0.1:5173`.
 - `.gitignore` (Modify): Add `src-tauri/target/`.
-- `package.json` (Modify): Add `@tauri-apps/cli@^2.13.0`, `@tauri-apps/api@^2.13.0`, `tauri:dev`, `tauri:build`, update `dist:win` and remove `"main": "dist-electron/main.cjs"` in Task 7.
+- `package.json` (Modify): Add `@tauri-apps/cli@~2.12.0`, `@tauri-apps/api@~2.12.0`, `tauri:dev`, `tauri:build`, update `dist:win` and remove `"main": "dist-electron/main.cjs"` in Task 7.
 - `src-tauri/Cargo.toml` (Create): Crate deps + LTO/strip `[profile.release]`.
 - `src-tauri/build.rs` (Create): Standard `tauri_build::build()`.
 - `src-tauri/tauri.conf.json` (Create): Window (`create: false`, `Dark`, `#0d1117`, `visible: false`), CSP, NSIS `currentUser`, `downloadBootstrapper`, crisp icons.
@@ -77,7 +79,7 @@
 - Modify: `server/services/pathGuard.ts:34-42`, `vite.config.ts:1-16`, `.gitignore:1-10`, `package.json:1-42`
 
 **Interfaces:**
-- Consumes: [src/types/contribution.ts](file:///e:/luyentaphe/portfolio/Tool/src/types/contribution.ts), `build/icon.ico`, `build/icon.png`
+- Consumes: [src/types/contribution.ts](../../../src/types/contribution.ts), `build/icon.ico`, `build/icon.png`
 - Produces:
   - `tests/fixtures/contract-vectors.json` schema sections: `referenceToday: "2026-11-29"`, `referenceUnixNow: 1795968000`, `remoteUrlValid`, `remoteUrlInvalid`, `redactSecrets`, `plannedCommitInvalid`, `porcelainCases`, `unsafeRepoPaths`, `unsafeWorkspaceSubdirs`, `emailMatchCases`, `batchRecordCases`
   - `src-tauri/src/models.rs` types (`ToolConfig`, `ToolConfigPatch`, `BatchRecord`, `RepoStatus`, `PushRepoResponse`, `PlannedCommit`, `PreviewResponse`, `ExecuteResponse`, `UndoResponse`, `HistoryResponse`, `ReposResponse`, `ConfigAndStatusResponse`, `StatusResponse`, `CommitEntryInput`, `ContributionsResponse`, `DayContribution`, `GitHubAccountStatus`, `GitHubRepoSummary`, `EmailMatchEvaluation`, `PickFolderResponse`)
@@ -102,9 +104,9 @@ Create `tests/contractVectors.test.ts` asserting `validateSafeRepoPath` blocks `
 Run: `npx.cmd tsx --test tests/contractVectors.test.ts`
 Expected: FAIL asserting `validateSafeRepoPath('<root>/src-tauri')` throws blocked internal subdir error.
 
-- [ ] **Step 3: Install Tauri deps (`@tauri-apps/cli@2.13.0`, `@tauri-apps/api@2.13.0`), update `pathGuard.ts`, `vite.config.ts`, `.gitignore`, `package.json`, and scaffold `src-tauri/`**
+- [ ] **Step 3: Install Tauri deps (`@tauri-apps/cli@2.12.x`, `@tauri-apps/api@2.12.x`), update `pathGuard.ts`, `vite.config.ts`, `.gitignore`, `package.json`, and scaffold `src-tauri/`**
 
-1. Run: `npm install -D @tauri-apps/cli@^2.13.0 && npm install @tauri-apps/api@^2.13.0` (keep `node-gyp` unused; pure Rust + JS).
+1. Run: `npm install -D @tauri-apps/cli@~2.12.0 && npm install @tauri-apps/api@~2.12.0` (keep `node-gyp` unused; pure Rust + JS).
 2. Add `'src-tauri'` to `BLOCKED_WORKSPACE_SUBDIRS` in `server/services/pathGuard.ts:34-42`, add `strictPort: true` and `clearScreen: false` in `vite.config.ts`, add `src-tauri/target/` to `.gitignore`, and add scripts `"tauri": "tauri"`, `"tauri:dev": "tauri dev"`, `"tauri:build": "npm run icons:build && tauri build"` in `package.json` (leave Electron `"dist:win"` untouched until Task 7).
 3. Create `src-tauri/Cargo.toml` with package `name = "github-contribution-filler"`, lib `name = "github_contribution_filler_lib"`, dependencies:
    - `tauri = { version = "2", features = [] }`
@@ -120,7 +122,7 @@ Expected: FAIL asserting `validateSafeRepoPath('<root>/src-tauri')` throws block
    - `[dev-dependencies] tempfile = "3"`
    - `[profile.release] opt-level = "s"; lto = true; codegen-units = 1; panic = "abort"; strip = true`
 4. Create `src-tauri/tauri.conf.json`:
-   - `productName: "GitHub Contribution Filler"`, `version: "1.0.0"`, `identifier: "com.thuantran.contributionfiller"`
+   - `productName: "GitHub Contribution Filler"`, `version: "1.0.0"`, `identifier: "com.thuantran.github-contribution-filler"`
    - `build`: `devUrl: "http://127.0.0.1:5173"`, `beforeDevCommand: "npm run dev:client"`, `frontendDist: "../dist"`, `beforeBuildCommand: "npm run build:client"`
    - `app`: `withGlobalTauri: false`, main window (`label: "main"`, `create: false`, `title: "GitHub Contribution Graph Filler"`, `width: 1400`, `height: 880`, `minWidth: 960`, `minHeight: 680`, `center: true`, `theme: "Dark"`, `backgroundColor: "#0d1117"`, `visible: false`), `security.csp` matching Global Constraints.
    - `bundle`: `active: true`, `targets: ["nsis"]`, `icon: ["../build/icon.ico", "../build/icon.png"]`, `windows: { webviewInstallMode: { type: "downloadBootstrapper" }, nsis: { installMode: "currentUser", installerIcon: "../build/icon.ico" } }`.
@@ -436,7 +438,7 @@ Expected: **Do NOT delete Electron files until Steps 1–4 here pass 100%.**
    - `src-tauri/tauri.conf.json` enforces dark `#0d1117` window, `"create": false`, `withGlobalTauri: false`, CSP (`object-src 'none'`, `frame-ancestors 'none'`, `script-src 'self'`), `installMode: "currentUser"`, `downloadBootstrapper`.
    - `src-tauri/capabilities/default.json` has only `core:default` (no `shell` or broad `fs` scopes).
    - Zero Electron leftovers (`!fs.existsSync('electron')`, `!fs.existsSync('electron-builder.yml')`, no `main` pointing to `dist-electron`, no `electron` / `electron-builder` in `package.json`).
-2. Remove `electron/`, `electron-builder.yml`, `scripts/build-electron.mjs`, `scripts/package-win.mjs`, `dist-electron/`, `tests/electronAndIcons.test.ts`, remove `"main": "dist-electron/main.cjs"` and Electron scripts/devDependencies from `package.json`, point `"dist:win": "node scripts/package-tauri-win.mjs"`, update `.gitignore`, and update `start-app.bat` (`release\GitHub Contribution Filler Portable*.exe` -> installed `%LOCALAPPDATA%\Programs\GitHub Contribution Filler\github-contribution-filler.exe` -> `src-tauri\target\release\github-contribution-filler.exe` -> `npm run tauri:dev` -> `npm run app`).
+2. Remove `electron/`, `electron-builder.yml`, `scripts/build-electron.mjs`, `scripts/package-win.mjs`, `dist-electron/`, `tests/electronAndIcons.test.ts`, remove `"main": "dist-electron/main.cjs"` and Electron scripts/devDependencies from `package.json`, point `"dist:win": "node scripts/package-tauri-win.mjs"`, update `.gitignore`, and update `start-app.bat` (`release\GitHub Contribution Filler Portable*.exe` -> installed `%LOCALAPPDATA%\GitHub Contribution Filler\github-contribution-filler.exe` -> `src-tauri\target\release\github-contribution-filler.exe` -> `npm run tauri:dev` -> `npm run app`).
 
 - [ ] **Step 4: Run Final End-to-End Verification Gate & Security Scan**
 
