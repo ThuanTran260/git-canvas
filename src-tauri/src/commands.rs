@@ -76,6 +76,14 @@ fn truncate_hour(hour: Option<f64>) -> Option<i32> {
     hour.map(|h| h.trunc() as i32)
 }
 
+/// Saving the config mirrors Express: a fractional hour is an input error, not rounded.
+fn integer_hour(hour: Option<f64>, field: &str) -> Result<Option<i32>, String> {
+    if hour.is_some_and(|h| h.fract() != 0.0) {
+        return Err(format!("Giá trị {field} phải là số nguyên."));
+    }
+    Ok(truncate_hour(hour))
+}
+
 pub(crate) async fn github_repos_impl(
     state: &AppState,
     limit: Option<f64>,
@@ -332,9 +340,8 @@ pub async fn repo_get_config(
     Ok(ConfigAndStatusResponse { config, status })
 }
 
-#[tauri::command]
-pub async fn repo_save_config(
-    state: State<'_, AppState>,
+pub(crate) async fn save_config_impl(
+    state: &AppState,
     repo_path: Option<String>,
     github_username: Option<String>,
     start_hour: Option<f64>,
@@ -349,14 +356,16 @@ pub async fn repo_save_config(
         ),
         _ => None,
     };
+    let start_hour = integer_hour(start_hour, "startHour")?;
+    let end_hour = integer_hour(end_hour, "endHour")?;
 
     let config = state
         .storage
         .write_config(ToolConfigPatch {
             repo_path: safe_repo_path,
             github_username,
-            start_hour: truncate_hour(start_hour),
-            end_hour: truncate_hour(end_hour),
+            start_hour,
+            end_hour,
             message_templates,
         })
         .await
@@ -366,6 +375,26 @@ pub async fn repo_save_config(
         .await
         .map_err(|e| redact_secrets(&e))?;
     Ok(ConfigAndStatusResponse { config, status })
+}
+
+#[tauri::command]
+pub async fn repo_save_config(
+    state: State<'_, AppState>,
+    repo_path: Option<String>,
+    github_username: Option<String>,
+    start_hour: Option<f64>,
+    end_hour: Option<f64>,
+    message_templates: Option<Vec<String>>,
+) -> Result<ConfigAndStatusResponse, String> {
+    save_config_impl(
+        &state,
+        repo_path,
+        github_username,
+        start_hour,
+        end_hour,
+        message_templates,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -832,6 +861,57 @@ mod tests {
             blocker.await.expect("blocker");
             other.await.expect("other task");
         });
+    }
+
+    #[tokio::test]
+    async fn save_config_rejects_fractional_hours_like_express() {
+        let tmp = test_tempdir();
+        let (state, config_file, _) = make_test_state(&tmp);
+        save_config_impl(&state, None, None, Some(8.0), Some(20.0), None)
+            .await
+            .expect("seed config");
+        let before = std::fs::read_to_string(&config_file).expect("seeded config");
+
+        for (start, end, field) in [
+            (Some(9.5), None, "startHour"),
+            (None, Some(18.5), "endHour"),
+            (Some(-0.5), Some(18.0), "startHour"),
+            (Some(9.5), Some(18.5), "startHour"),
+        ] {
+            let err = save_config_impl(
+                &state,
+                None,
+                Some("must-not-be-saved".to_string()),
+                start,
+                end,
+                None,
+            )
+            .await
+            .expect_err(&format!("{start:?}/{end:?} must be rejected"));
+            assert_eq!(err, format!("Giá trị {field} phải là số nguyên."));
+        }
+
+        assert_eq!(
+            std::fs::read_to_string(&config_file).expect("config"),
+            before,
+            "a rejected request must not write anything"
+        );
+    }
+
+    #[tokio::test]
+    async fn save_config_accepts_and_clamps_integral_hours() {
+        let tmp = test_tempdir();
+        let (state, _, _) = make_test_state(&tmp);
+
+        let saved = save_config_impl(&state, None, None, Some(-5.0), Some(99.0), None)
+            .await
+            .expect("integral hours are accepted");
+        assert_eq!((saved.config.start_hour, saved.config.end_hour), (0, 23));
+
+        let kept = save_config_impl(&state, None, None, Some(7.0), None, None)
+            .await
+            .expect("omitted hour keeps the stored value");
+        assert_eq!((kept.config.start_hour, kept.config.end_hour), (7, 23));
     }
 
     #[test]

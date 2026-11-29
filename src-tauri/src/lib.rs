@@ -129,6 +129,17 @@ pub(crate) async fn wait_for_page_load_or_timeout(
     let _ = tokio::time::timeout(timeout, page_loaded.notified()).await;
 }
 
+/// Reports a failed window call; swallowing it would leave a windowless process without a trace.
+fn log_window_failure<E: std::fmt::Display>(
+    out: &mut impl std::io::Write,
+    action: &str,
+    result: Result<(), E>,
+) {
+    if let Err(err) = result {
+        let _ = writeln!(out, "Failed to {action} the main window: {err}");
+    }
+}
+
 fn app_context() -> tauri::Context<tauri::Wry> {
     tauri::generate_context!()
 }
@@ -227,7 +238,7 @@ pub fn run() {
             // `show_main_window`; this covers a bundle that never gets that far.
             tauri::async_runtime::spawn(async move {
                 wait_for_page_load_or_timeout(&page_loaded, WINDOW_REVEAL_FALLBACK).await;
-                let _ = window.show();
+                log_window_failure(&mut std::io::stderr(), "show", window.show());
                 let _ = window.set_focus();
             });
 
@@ -468,6 +479,47 @@ mod tests {
         )
         .await
         .expect("page load must reveal the window without waiting for the fallback");
+    }
+
+    // Source-level check: building the opener plugin for `Wry` inside the test binary makes it
+    // fail to load (STATUS_ENTRYPOINT_NOT_FOUND), and its builder exposes no getter.
+    #[test]
+    fn opener_plugin_does_not_inject_the_link_click_script() {
+        let source = include_str!("lib.rs");
+        let (production, _) = source
+            .split_once("#[cfg(test)]")
+            .expect("test module marker");
+        let code: String = production
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(str::chars)
+            .filter(|c| !c.is_whitespace())
+            .collect();
+
+        assert!(
+            code.contains(
+                "tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build()"
+            ),
+            "the opener plugin must be built with open_js_links_on_click(false)"
+        );
+        assert_eq!(
+            code.matches("tauri_plugin_opener::").count(),
+            2,
+            "expected only the OpenerExt import and that one builder"
+        );
+    }
+
+    #[test]
+    fn window_reveal_failure_is_logged() {
+        let mut log = Vec::new();
+        log_window_failure(&mut log, "show", Ok::<(), &str>(()));
+        assert!(log.is_empty(), "success must stay silent");
+
+        log_window_failure(&mut log, "show", Err::<(), &str>("window is gone"));
+        assert_eq!(
+            String::from_utf8(log).expect("utf8"),
+            "Failed to show the main window: window is gone\n"
+        );
     }
 
     fn registered_command_names() -> Vec<&'static str> {
