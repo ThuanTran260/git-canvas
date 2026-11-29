@@ -10,16 +10,18 @@ name = "github_contribution_filler_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "~2.7", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
-tauri-plugin-dialog = "2"
-tauri-plugin-single-instance = "2"
-tauri-plugin-opener = "2"
+# Minor versions are pinned to match the npm side (`@tauri-apps/*` ~2.12).
+tauri = { version = "~2.12", features = [] }
+tauri-plugin-dialog = "~2.8"
+tauri-plugin-single-instance = "~2.5"
+tauri-plugin-opener = "~2.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
+# `system-proxy` honours the proxy configured in the Windows settings.
+reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls", "system-proxy"] }
 tokio = { version = "1", features = ["process", "time", "sync", "io-util", "fs", "macros", "rt-multi-thread"] }
 regex = "1"
 uuid = { version = "1", features = ["v4"] }

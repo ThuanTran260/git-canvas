@@ -20,10 +20,17 @@ const GH_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-static EMAIL_SCOPE_ERROR_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)404|needs\s+"?user"?\s+scope|Resource not accessible|403"#)
-        .expect("valid email scope error regex")
+static HTTP_403_404_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bHTTP 40[34]\b").expect("valid HTTP status regex"));
+
+static SCOPE_MENTION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bscopes?\b|user:email").expect("valid scope mention regex")
 });
+
+/// A missing email scope needs both signals: a 403/404 status alone also covers rate limits.
+fn is_missing_email_scope(message: &str) -> bool {
+    HTTP_403_404_RE.is_match(message) && SCOPE_MENTION_RE.is_match(message)
+}
 
 /// Error returned by a [`GhRunner`] invocation, distinguishing missing CLI binaries.
 #[derive(Debug, Clone)]
@@ -224,8 +231,11 @@ impl GhService {
     }
 
     /// Reads the authenticated GitHub CLI account and verified emails, cached for 15 seconds.
+    /// A forced refresh also drops cached repositories, which may belong to a previous account.
     pub async fn get_account_status(&self, force_refresh: bool) -> GitHubAccountStatus {
-        if !force_refresh {
+        if force_refresh {
+            self.clear_cache().await;
+        } else {
             let guard = self.account_cache.read().await;
             if let Some(entry) = guard.as_ref() {
                 if entry.expires_at > tokio::time::Instant::now() {
@@ -285,18 +295,11 @@ impl GhService {
                     match self.runner.run(&email_args).await {
                         Ok(emails_raw) => match parse_verified_emails(&emails_raw) {
                             Ok(emails) => verified_emails = emails,
-                            Err(msg) => {
-                                let redacted = redact_secrets(&msg);
-                                if EMAIL_SCOPE_ERROR_RE.is_match(&redacted) {
-                                    email_scope_missing = true;
-                                } else {
-                                    email_error = Some(redacted);
-                                }
-                            }
+                            Err(msg) => email_error = Some(redact_secrets(&msg)),
                         },
                         Err(err) => {
                             let redacted = redact_secrets(&err.message);
-                            if EMAIL_SCOPE_ERROR_RE.is_match(&redacted) {
+                            if is_missing_email_scope(&redacted) {
                                 email_scope_missing = true;
                             } else {
                                 email_error = Some(redacted);
@@ -764,6 +767,75 @@ mod tests {
         assert!(!err_msg.contains("secret.jwt.token"));
         assert!(!err_msg.contains("ghp_1234567890abcdef"));
         assert!(err_msg.contains("<REDACTED>"));
+    }
+
+    async fn account_status_for_email_error(message: &'static str) -> GitHubAccountStatus {
+        let runner = Arc::new(MockGhRunner::new(move |args, _idx| {
+            if args == ["api", "user"] {
+                Ok(r#"{"id": 1, "login": "alice"}"#.to_string())
+            } else {
+                Err(GhRunError {
+                    message: message.to_string(),
+                    not_found: false,
+                })
+            }
+        }));
+        GhService::with_runner(runner).get_account_status(false).await
+    }
+
+    #[tokio::test]
+    async fn rate_limit_403_not_scope_error() {
+        for message in [
+            "gh: API rate limit exceeded for user ID 1. (HTTP 403)",
+            "gh: Resource not accessible by personal access token (HTTP 403)",
+            "gh: Not Found (HTTP 404)",
+            // A status-like number outside an HTTP status, and a scope word without 403/404.
+            "dial tcp 10.0.0.1:40404: connection refused",
+            "gh: Server Error (HTTP 502) while checking scope",
+        ] {
+            let status = account_status_for_email_error(message).await;
+            assert!(!status.email_scope_missing, "not a scope error: {message}");
+            assert_eq!(status.error.as_deref(), Some(message));
+        }
+
+        for message in [
+            "gh: Not Found (HTTP 404)\ngh: This API operation needs the \"user\" scope.",
+            "gh: HTTP 403: token lacks the user:email permission",
+        ] {
+            let status = account_status_for_email_error(message).await;
+            assert!(status.email_scope_missing, "scope error: {message}");
+            assert_eq!(status.error, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn force_refresh_clears_repo_cache() {
+        let repo_calls = Arc::new(AtomicUsize::new(0));
+        let counter = repo_calls.clone();
+        let runner = Arc::new(MockGhRunner::new(move |args, _idx| {
+            if args[1].starts_with("user/repos") {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok("[]".to_string())
+            } else if args[1] == "user" {
+                Ok(r#"{"id": 1, "login": "alice"}"#.to_string())
+            } else {
+                Ok("[]".to_string())
+            }
+        }));
+        let service = GhService::with_runner(runner);
+
+        service.list_repos(None, false).await.expect("list repos");
+        service.get_account_status(false).await;
+        service.list_repos(None, false).await.expect("cached repos");
+        assert_eq!(
+            repo_calls.load(Ordering::SeqCst),
+            1,
+            "a normal account read keeps the repo cache"
+        );
+
+        service.get_account_status(true).await;
+        service.list_repos(None, false).await.expect("refetched repos");
+        assert_eq!(repo_calls.load(Ordering::SeqCst), 2);
     }
 
     #[derive(Deserialize)]

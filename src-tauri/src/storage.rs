@@ -62,16 +62,87 @@ fn is_transient_windows_lock_error(err: &std::io::Error) -> bool {
     matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
+/// Runs a synchronous filesystem task on the blocking pool so slow drives never stall the runtime.
+async fn run_blocking<T: Send + 'static>(
+    task: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(|e| format!("Tác vụ lưu trữ bị gián đoạn: {e}"))
+}
+
+/// Copies unparsable storage bytes to `<file>.corrupt-<unixSeconds>`. Content that is already
+/// backed up is skipped, so repeated reads do not pile up copies.
+fn backup_corrupt_file(file_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let file_name = file_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("storage.json");
+    let prefix = format!("{file_name}.corrupt-");
+
+    if let Some(parent) = file_path.parent() {
+        for entry in std::fs::read_dir(parent)?.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix)
+                && std::fs::read(entry.path()).is_ok_and(|existing| existing == bytes)
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    let mut unix_seconds = chrono::Utc::now().timestamp();
+    loop {
+        let backup_path = file_path.with_file_name(format!("{prefix}{unix_seconds}"));
+        match std::fs::File::create_new(&backup_path) {
+            Ok(mut file) => {
+                file.write_all(bytes)?;
+                return file.sync_all();
+            }
+            // Never overwrite an earlier backup that holds different content.
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => unix_seconds += 1,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Reads a JSON storage file. A missing file, or a corrupt one (backed up first), yields `None`.
+/// Every other IO failure is an error so write paths never replace data they could not read.
+async fn load_json(
+    file_path: PathBuf,
+    has_expected_shape: fn(&Value) -> bool,
+) -> Result<Option<Value>, String> {
+    run_blocking(move || {
+        let bytes = match std::fs::read(&file_path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(format!("Không thể đọc tệp lưu trữ: {err}")),
+        };
+        match serde_json::from_slice::<Value>(&bytes) {
+            Ok(value) if has_expected_shape(&value) => Ok(Some(value)),
+            _ => {
+                backup_corrupt_file(&file_path, &bytes)
+                    .map_err(|err| format!("Không thể sao lưu tệp lưu trữ bị hỏng: {err}"))?;
+                Ok(None)
+            }
+        }
+    })
+    .await?
+}
+
 async fn write_json_atomic<T: Serialize>(file_path: &Path, data: &T) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(data)
+        .map_err(|e| format!("Không thể tuần tự hóa JSON: {e}"))?;
+    let file_path = file_path.to_path_buf();
+    run_blocking(move || write_file_atomic(&file_path, &json)).await?
+}
+
+fn write_file_atomic(file_path: &Path, json: &str) -> Result<(), String> {
     if let Some(parent) = file_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Không thể tạo thư mục lưu trữ: {e}"))?;
         }
     }
-
-    let json = serde_json::to_string_pretty(data)
-        .map_err(|e| format!("Không thể tuần tự hóa JSON: {e}"))?;
 
     let file_name = file_path
         .file_name()
@@ -102,7 +173,7 @@ async fn write_json_atomic<T: Serialize>(file_path: &Path, data: &T) -> Result<(
         match std::fs::rename(&tmp_path, file_path) {
             Ok(()) => return Ok(()),
             Err(err) if attempt < MAX_RENAME_RETRIES && is_transient_windows_lock_error(&err) => {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                std::thread::sleep(Duration::from_millis(20));
             }
             Err(err) => {
                 let _ = std::fs::remove_file(&tmp_path);
@@ -135,6 +206,7 @@ pub struct StorageService {
     app_root: PathBuf,
     extra_roots: Vec<PathBuf>,
     mutex: Arc<Mutex<()>>,
+    repo_lock: Arc<Mutex<()>>,
 }
 
 impl StorageService {
@@ -144,6 +216,7 @@ impl StorageService {
             app_root,
             extra_roots,
             mutex: Arc::new(Mutex::new(())),
+            repo_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -151,9 +224,22 @@ impl StorageService {
         &self.paths
     }
 
+    /// Serializes every operation that mutates a repository. It lives here because `init` and
+    /// `author` receive only the storage service.
+    pub(crate) fn repo_lock(&self) -> &Mutex<()> {
+        &self.repo_lock
+    }
+
     /// Validates a user-supplied repository path against configured workspace & protected roots.
     pub fn validate_path(&self, raw: &str) -> Result<PathBuf, String> {
         validate_safe_repo_path(raw, &self.app_root, &self.extra_roots)
+    }
+
+    /// [`Self::validate_path`] on the blocking pool, for async callers.
+    pub(crate) async fn validate_path_async(&self, raw: &str) -> Result<PathBuf, String> {
+        let service = self.clone();
+        let raw = raw.to_string();
+        run_blocking(move || service.validate_path(&raw)).await?
     }
 
     pub fn default_config(&self) -> ToolConfig {
@@ -229,11 +315,7 @@ impl StorageService {
         })
     }
 
-    fn parse_lenient_config_patch(raw_json: &str) -> Option<ToolConfigPatch> {
-        let Value::Object(map) = serde_json::from_str::<Value>(raw_json).ok()? else {
-            return None;
-        };
-
+    fn parse_lenient_config_patch(map: &serde_json::Map<String, Value>) -> ToolConfigPatch {
         let repo_path = map
             .get("repoPath")
             .and_then(|v| v.as_str())
@@ -256,51 +338,61 @@ impl StorageService {
                 .collect()
         });
 
-        Some(ToolConfigPatch {
+        ToolConfigPatch {
             repo_path,
             github_username,
             start_hour,
             end_hour,
             message_templates,
-        })
+        }
     }
 
-    async fn read_config_unlocked(&self) -> ToolConfig {
-        let Ok(raw) = tokio::fs::read_to_string(&self.paths.config_file).await else {
-            return self.default_config();
-        };
-        let Some(patch) = Self::parse_lenient_config_patch(&raw) else {
-            return self.default_config();
-        };
-        self.sanitize_config(patch, false)
-            .unwrap_or_else(|_| self.default_config())
+    async fn sanitize_config_async(
+        &self,
+        patch: ToolConfigPatch,
+        strict_repo_path: bool,
+    ) -> Result<ToolConfig, String> {
+        let service = self.clone();
+        run_blocking(move || service.sanitize_config(patch, strict_repo_path)).await?
     }
 
-    async fn read_history_unlocked(&self) -> Vec<BatchRecord> {
-        let Ok(raw) = tokio::fs::read_to_string(&self.paths.history_file).await else {
-            return Vec::new();
+    async fn read_config_strict(&self) -> Result<ToolConfig, String> {
+        match load_json(self.paths.config_file.clone(), Value::is_object).await? {
+            Some(Value::Object(map)) => {
+                self.sanitize_config_async(Self::parse_lenient_config_patch(&map), false)
+                    .await
+            }
+            _ => Ok(self.default_config()),
+        }
+    }
+
+    async fn read_history_strict(&self) -> Result<Vec<BatchRecord>, String> {
+        let Some(Value::Array(items)) =
+            load_json(self.paths.history_file.clone(), Value::is_array).await?
+        else {
+            return Ok(Vec::new());
         };
-        let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) else {
-            return Vec::new();
-        };
-        items
+        Ok(items
             .into_iter()
             .filter_map(|item| {
                 serde_json::from_value::<BatchRecord>(item)
                     .ok()
                     .filter(is_safe_batch_record)
             })
-            .collect()
+            .collect())
     }
 
     pub async fn read_config(&self) -> ToolConfig {
         let _guard = self.mutex.lock().await;
-        self.read_config_unlocked().await
+        // Display path: fall back to defaults when the file cannot be read.
+        self.read_config_strict()
+            .await
+            .unwrap_or_else(|_| self.default_config())
     }
 
     pub async fn write_config(&self, patch: ToolConfigPatch) -> Result<ToolConfig, String> {
         let _guard = self.mutex.lock().await;
-        let current = self.read_config_unlocked().await;
+        let current = self.read_config_strict().await?;
 
         let merged_patch = ToolConfigPatch {
             repo_path: Some(patch.repo_path.unwrap_or(current.repo_path)),
@@ -314,14 +406,15 @@ impl StorageService {
             ),
         };
 
-        let merged = self.sanitize_config(merged_patch, true)?;
+        let merged = self.sanitize_config_async(merged_patch, true).await?;
         write_json_atomic(&self.paths.config_file, &merged).await?;
         Ok(merged)
     }
 
     pub async fn read_history(&self) -> Vec<BatchRecord> {
         let _guard = self.mutex.lock().await;
-        self.read_history_unlocked().await
+        // Display path: fall back to an empty list when the file cannot be read.
+        self.read_history_strict().await.unwrap_or_default()
     }
 
     pub async fn append_batch(&self, record: BatchRecord) -> Result<Vec<BatchRecord>, String> {
@@ -329,7 +422,7 @@ impl StorageService {
             return Err("Bản ghi lịch sử batch không hợp lệ.".to_string());
         }
         let _guard = self.mutex.lock().await;
-        let mut history = self.read_history_unlocked().await;
+        let mut history = self.read_history_strict().await?;
         history.push(record);
         write_json_atomic(&self.paths.history_file, &history).await?;
         Ok(history)
@@ -337,7 +430,7 @@ impl StorageService {
 
     pub async fn pop_batch_by_id(&self, batch_id: &str) -> Result<Vec<BatchRecord>, String> {
         let _guard = self.mutex.lock().await;
-        let history = self.read_history_unlocked().await;
+        let history = self.read_history_strict().await?;
         let next: Vec<BatchRecord> = history
             .into_iter()
             .filter(|item| item.id != batch_id)
@@ -347,12 +440,18 @@ impl StorageService {
     }
 
     pub async fn get_latest_batch_for_repo(&self, repo_path: &Path) -> Option<BatchRecord> {
-        let normalized_target = normalize_repo_key(repo_path);
         let history = self.read_history().await;
-        history
-            .into_iter()
-            .rev()
-            .find(|item| normalize_repo_key(Path::new(&item.repo_path)) == normalized_target)
+        let repo_path = repo_path.to_path_buf();
+        run_blocking(move || {
+            let normalized_target = normalize_repo_key(&repo_path);
+            history
+                .into_iter()
+                .rev()
+                .find(|item| normalize_repo_key(Path::new(&item.repo_path)) == normalized_target)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 }
 
@@ -588,6 +687,153 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
             .collect();
         assert!(leftover_hist_tmps.is_empty());
+    }
+
+    fn state_dir(tmp_dir: &Path) -> PathBuf {
+        let dir = tmp_dir.join("nested").join("state");
+        std::fs::create_dir_all(&dir).expect("create state dir");
+        dir
+    }
+
+    fn sample_batch(id: &str) -> BatchRecord {
+        BatchRecord {
+            id: id.into(),
+            repo_path: r"C:\ContribFillerTests\RepoA".into(),
+            branch_name: "main".into(),
+            before_head_sha: None,
+            after_head_sha: "a".repeat(40),
+            commit_count: 1,
+            created_at: "2026-11-29T10:00:00Z".into(),
+            first_date: "2026-11-01".into(),
+            last_date: "2026-11-01".into(),
+        }
+    }
+
+    fn corrupt_backups(dir: &Path, file_name: &str) -> Vec<PathBuf> {
+        let prefix = format!("{file_name}.corrupt-");
+        std::fs::read_dir(dir)
+            .expect("read state dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|e| e.path())
+            .collect()
+    }
+
+    /// Opens a file so that readers hit a sharing violation while rename-over still works.
+    #[cfg(windows)]
+    fn lock_against_reads(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_DELETE: u32 = 0x4;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_DELETE)
+            .open(path)
+            .expect("open with exclusive read share mode")
+    }
+
+    #[tokio::test]
+    async fn corrupt_history_backed_up() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let service = test_service(tmp.path());
+        let dir = state_dir(tmp.path());
+        let history_file = dir.join(".tool-history.json");
+
+        // Both unparsable bytes and a wrong top-level shape count as corrupt.
+        for (round, garbage) in [&b"[{\"id\": \xff broken"[..], &b"{\"not\":\"an array\"}"[..]]
+            .into_iter()
+            .enumerate()
+        {
+            std::fs::write(&history_file, garbage).expect("write corrupt history");
+
+            assert!(service.read_history().await.is_empty());
+            assert!(service.read_history().await.is_empty());
+
+            let backups = corrupt_backups(&dir, ".tool-history.json");
+            assert_eq!(
+                backups.len(),
+                round + 1,
+                "one backup per distinct corrupt content, not one per read: {backups:?}"
+            );
+            assert!(backups
+                .iter()
+                .any(|b| std::fs::read(b).expect("read backup") == garbage));
+
+            let history = service
+                .append_batch(sample_batch("after-corrupt"))
+                .await
+                .expect("append after backup succeeds");
+            assert_eq!(history.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn corrupt_config_backed_up() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let service = test_service(tmp.path());
+        let dir = state_dir(tmp.path());
+        let config_file = dir.join(".tool-config.json");
+        let garbage = b"{\"githubUsername\": \"octo";
+        std::fs::write(&config_file, garbage).expect("write corrupt config");
+
+        assert_eq!(service.read_config().await, service.default_config());
+        service
+            .write_config(ToolConfigPatch {
+                github_username: Some("alice".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("write after backup succeeds");
+
+        let backups = corrupt_backups(&dir, ".tool-config.json");
+        assert_eq!(backups.len(), 1, "expected one backup: {backups:?}");
+        assert_eq!(std::fs::read(&backups[0]).expect("read backup"), garbage);
+        assert_eq!(service.read_config().await.github_username, "alice");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn non_not_found_read_error_blocks_write() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let service = test_service(tmp.path());
+        let dir = state_dir(tmp.path());
+
+        service
+            .append_batch(sample_batch("keep-me"))
+            .await
+            .expect("seed history");
+        service
+            .write_config(ToolConfigPatch {
+                github_username: Some("keep-user".into()),
+                ..Default::default()
+            })
+            .await
+            .expect("seed config");
+
+        let history_file = dir.join(".tool-history.json");
+        let config_file = dir.join(".tool-config.json");
+        let history_before = std::fs::read(&history_file).expect("read history");
+        let config_before = std::fs::read(&config_file).expect("read config");
+
+        {
+            let _history_lock = lock_against_reads(&history_file);
+            let _config_lock = lock_against_reads(&config_file);
+
+            // Display reads fall back, write paths must refuse.
+            assert!(service.read_history().await.is_empty());
+            assert!(service.append_batch(sample_batch("lost")).await.is_err());
+            assert!(service.pop_batch_by_id("keep-me").await.is_err());
+            assert!(service
+                .write_config(ToolConfigPatch {
+                    start_hour: Some(1),
+                    ..Default::default()
+                })
+                .await
+                .is_err());
+        }
+
+        assert_eq!(std::fs::read(&history_file).unwrap(), history_before);
+        assert_eq!(std::fs::read(&config_file).unwrap(), config_before);
+        assert!(corrupt_backups(&dir, ".tool-history.json").is_empty());
     }
 
     #[tokio::test]
