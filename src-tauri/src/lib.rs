@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod git;
 pub mod models;
 pub mod path_guard;
 pub mod storage;
