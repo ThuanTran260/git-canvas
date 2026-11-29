@@ -174,5 +174,6 @@ export interface DesktopApi {
 declare global {
   interface Window {
     desktopApi?: DesktopApi;
+    __TAURI_INTERNALS__?: unknown;
   }
 }

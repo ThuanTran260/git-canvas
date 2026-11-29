@@ -6,6 +6,7 @@ import {
   RepoStatus,
   ToolConfig,
 } from '../types/contribution';
+import { isDesktopApp, pickDesktopFolder } from '../utils/api';
 import { closeTopLayer } from '../utils/topLayer';
 import {
   CheckIcon,
@@ -244,16 +245,15 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
       <WarningIcon size={14} />
     );
 
-  const isElectronDesktop =
-    typeof window !== 'undefined' && Boolean(window.desktopApi?.isElectron);
+  const isDesktop = isDesktopApp();
 
   const handlePickFolder = async () => {
-    if (pickingFolder || typeof window === 'undefined' || !window.desktopApi?.pickRepoFolder) return;
+    if (pickingFolder || !isDesktop) return;
     setPickingFolder(true);
     setError(null);
     setFeedback(null);
     try {
-      const res = await window.desktopApi.pickRepoFolder();
+      const res = await pickDesktopFolder();
       if (res.error) {
         setError(res.error);
         return;
@@ -352,7 +352,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
                 value={repoPath}
                 onChange={(e) => setRepoPath(e.target.value)}
               />
-              {isElectronDesktop && (
+              {isDesktop && (
                 <button
                   type="button"
                   className="btn btn-sm btn-pick-folder"
