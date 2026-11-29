@@ -33,6 +33,7 @@ const BLOCKED_HOME_SUBDIRS = [
 
 const BLOCKED_WORKSPACE_SUBDIRS = [
   'src',
+  'src-tauri',
   'server',
   'node_modules',
   'dist',

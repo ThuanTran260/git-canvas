@@ -5,6 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 
+import {
+  MAX_EXE_BYTES,
+  PORTABLE_EXE_NAME,
+  SETUP_EXE_NAME,
+  verifyTauriReleaseDir,
+} from '../scripts/package-tauri-win.mjs';
 import { createApp } from '../server/index.js';
 import {
   configureAppRoot,
@@ -20,10 +26,6 @@ import {
   writeConfig,
 } from '../server/services/storageService.js';
 import { formatHiDpiAvatarUrl } from '../src/utils/avatar.js';
-
-async function loadSecurityHelpers() {
-  return import('../electron/securityHelpers.js');
-}
 
 const ROOT_DIR = process.cwd();
 
@@ -99,16 +101,18 @@ function assertPngDimensions(filePath: string, expectedSize: number): void {
 }
 
 describe('Task 1 — Crisp App Icons, Static Asset Allowlist & HiDPI Avatar', () => {
-  it('verifies generated SVG, PNG (192/512), and multi-frame Vista+ ICO icon artifacts', () => {
+  it('verifies generated SVG, PNG (192/256/512), and multi-frame Vista+ ICO icon artifacts', () => {
     const svgPath = path.join(ROOT_DIR, 'public', 'favicon.svg');
     const png192Path = path.join(ROOT_DIR, 'public', 'icon-192.png');
     const png512Path = path.join(ROOT_DIR, 'public', 'icon-512.png');
+    const png256Path = path.join(ROOT_DIR, 'build', 'icon.png');
     const icoPath = path.join(ROOT_DIR, 'build', 'icon.ico');
 
     assert.ok(fs.existsSync(svgPath), 'public/favicon.svg should exist');
     assert.ok(fs.readFileSync(svgPath, 'utf8').includes('<svg'), 'favicon.svg should contain <svg');
 
     assertPngDimensions(png192Path, 192);
+    assertPngDimensions(png256Path, 256);
     assertPngDimensions(png512Path, 512);
 
     assert.ok(fs.existsSync(icoPath), 'build/icon.ico should exist');
@@ -217,12 +221,12 @@ describe('Task 1 — Crisp App Icons, Static Asset Allowlist & HiDPI Avatar', ()
   });
 });
 
-describe('Task 2 — Packaged-Safe Storage & App-Root Guard', () => {
+describe('Task 2 — Packaged-Safe Express Storage & App-Root Guard', () => {
   it('configureAppRoot blocks install/exec directories and resetAppRoot restores defaults', () => {
     const originalRoot = getAppRootDir();
     // Place fake install/exec dirs under Documents (not AppData/tmpdir) so only appRoot rules block them
-    const fakeInstallDir = path.join(os.homedir(), 'Documents', `FakeElectronInstall-${process.pid}`);
-    const fakeExecDir = path.join(os.homedir(), 'Documents', `FakeElectronExec-${process.pid}`);
+    const fakeInstallDir = path.join(os.homedir(), 'Documents', `FakeDesktopInstall-${process.pid}`);
+    const fakeExecDir = path.join(os.homedir(), 'Documents', `FakeDesktopExec-${process.pid}`);
 
     try {
       configureAppRoot(fakeInstallDir, [fakeExecDir]);
@@ -289,61 +293,110 @@ describe('Task 2 — Packaged-Safe Storage & App-Root Guard', () => {
   });
 });
 
-describe('Task 3 — Electron Navigation, External URL & IPC Dialog Guards', () => {
-  it('isAllowedAppNavigation strictly allows 127.0.0.1 on the bound port', async () => {
-    const { isAllowedAppNavigation } = await loadSecurityHelpers();
-    assert.equal(isAllowedAppNavigation('http://127.0.0.1:54321/', 54321), true);
-    assert.equal(isAllowedAppNavigation('http://127.0.0.1:54321/index.html', 54321), true);
+describe('Task 7 — Tauri v2 Security Config, Capabilities, Packaging Guard & Zero Electron Leftovers', () => {
+  it('enforces src-tauri/tauri.conf.json anti-flash dark window, strict CSP, and currentUser NSIS settings', () => {
+    const confPath = path.join(ROOT_DIR, 'src-tauri', 'tauri.conf.json');
+    assert.ok(fs.existsSync(confPath), 'src-tauri/tauri.conf.json should exist');
+    const conf = JSON.parse(fs.readFileSync(confPath, 'utf8'));
 
-    assert.equal(isAllowedAppNavigation('http://localhost:54321/', 54321), false);
-    assert.equal(isAllowedAppNavigation('http://127.0.0.1:3001/', 54321), false);
-    assert.equal(isAllowedAppNavigation('https://github.com/', 54321), false);
-    assert.equal(isAllowedAppNavigation('file:///C:/index.html', 54321), false);
+    assert.equal(conf.app?.withGlobalTauri, false);
+    const mainWin = conf.app?.windows?.[0];
+    assert.ok(mainWin, 'main window entry should exist');
+    assert.equal(mainWin.create, false);
+    assert.equal(mainWin.visible, false);
+    assert.equal(mainWin.theme, 'Dark');
+    assert.equal(mainWin.backgroundColor, '#0d1117');
+
+    const csp = String(conf.app?.security?.csp ?? '');
+    assert.match(csp, /script-src\s+'self'/);
+    assert.match(csp, /object-src\s+'none'/);
+    assert.match(csp, /frame-ancestors\s+'none'/);
+
+    assert.equal(conf.bundle?.windows?.nsis?.installMode, 'currentUser');
+    assert.equal(conf.bundle?.windows?.webviewInstallMode?.type, 'downloadBootstrapper');
+    assert.ok(Array.isArray(conf.bundle?.icon));
+    assert.ok(conf.bundle.icon.includes('../build/icon.ico'));
+    assert.ok(conf.bundle.icon.includes('../build/icon.png'));
   });
 
-  it('isAllowedExternalUrl strictly allows HTTPS GitHub documentation/repo URLs', async () => {
-    const { isAllowedExternalUrl } = await loadSecurityHelpers();
-    assert.equal(isAllowedExternalUrl('https://github.com/octocat/Hello-World'), true);
-    assert.equal(isAllowedExternalUrl('https://docs.github.com/en/get-started'), true);
-
-    assert.equal(isAllowedExternalUrl('http://github.com/octocat'), false);
-    assert.equal(isAllowedExternalUrl('https://evil.example.com'), false);
-    assert.equal(isAllowedExternalUrl('javascript:alert(1)'), false);
-    assert.equal(isAllowedExternalUrl('file:///C:/Windows/System32'), false);
+  it('locks src-tauri/capabilities/default.json strictly to core:default', () => {
+    const capPath = path.join(ROOT_DIR, 'src-tauri', 'capabilities', 'default.json');
+    assert.ok(fs.existsSync(capPath), 'src-tauri/capabilities/default.json should exist');
+    const cap = JSON.parse(fs.readFileSync(capPath, 'utf8'));
+    assert.deepEqual(cap.permissions, ['core:default']);
   });
 
-  it('validatePickedRepoFolder checks IPC sender frame and validates chosen folder safely', async () => {
-    const { validatePickedRepoFolder } = await loadSecurityHelpers();
-    const safeRepo = path.join(os.homedir(), 'Documents', `ElectronPickedRepo-${process.pid}`);
+  it('verifyTauriReleaseDir accepts valid dual exes under 25 MB and rejects leaks or oversized files', () => {
+    const tempRelease = fs.mkdtempSync(path.join(os.tmpdir(), 'tool-tauri-release-'));
+    try {
+      const setupFile = path.join(tempRelease, SETUP_EXE_NAME);
+      const portableFile = path.join(tempRelease, PORTABLE_EXE_NAME);
+      fs.writeFileSync(setupFile, Buffer.alloc(1024, 1));
+      fs.writeFileSync(portableFile, Buffer.alloc(2048, 2));
 
-    assert.throws(
-      () => validatePickedRepoFolder('https://evil.com', 54321, safeRepo),
-      /Untrusted IPC sender frame/
+      const verified = verifyTauriReleaseDir(tempRelease, { exitOnFailure: false });
+      assert.equal(verified.setupBytes, 1024);
+      assert.equal(verified.portableBytes, 2048);
+
+      // Extra leaked file must fail
+      const leakFile = path.join(tempRelease, '.tool-config.json');
+      fs.writeFileSync(leakFile, '{}', 'utf8');
+      assert.throws(
+        () => verifyTauriReleaseDir(tempRelease, { exitOnFailure: false }),
+        /Forbidden extra entries/
+      );
+      fs.rmSync(leakFile);
+
+      // Oversized >= 25 MB exe must fail
+      const bigHandle = fs.openSync(portableFile, 'w');
+      try {
+        fs.ftruncateSync(bigHandle, MAX_EXE_BYTES);
+      } finally {
+        fs.closeSync(bigHandle);
+      }
+      assert.throws(
+        () => verifyTauriReleaseDir(tempRelease, { exitOnFailure: false }),
+        /size out of bounds/
+      );
+    } finally {
+      fs.rmSync(tempRelease, { recursive: true, force: true });
+    }
+  });
+
+  it('confirms zero Electron leftovers in workspace files and package.json', () => {
+    assert.equal(fs.existsSync(path.join(ROOT_DIR, 'electron')), false, 'electron/ must be removed');
+    assert.equal(
+      fs.existsSync(path.join(ROOT_DIR, 'electron-builder.yml')),
+      false,
+      'electron-builder.yml must be removed'
+    );
+    assert.equal(
+      fs.existsSync(path.join(ROOT_DIR, 'scripts', 'build-electron.mjs')),
+      false,
+      'scripts/build-electron.mjs must be removed'
+    );
+    assert.equal(
+      fs.existsSync(path.join(ROOT_DIR, 'scripts', 'package-win.mjs')),
+      false,
+      'scripts/package-win.mjs must be removed'
+    );
+    assert.equal(fs.existsSync(path.join(ROOT_DIR, 'dist-electron')), false, 'dist-electron/ must be removed');
+    assert.equal(
+      fs.existsSync(path.join(ROOT_DIR, 'tests', 'electronAndIcons.test.ts')),
+      false,
+      'tests/electronAndIcons.test.ts must be removed'
     );
 
-    const blockedResult = validatePickedRepoFolder('http://127.0.0.1:54321/', 54321, 'C:\\Windows\\System32');
-    assert.equal(blockedResult.path, null);
-    assert.ok(typeof blockedResult.error === 'string' && blockedResult.error.length > 0);
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf8'));
+    assert.equal(pkg.main, undefined, 'package.json must not define main');
+    assert.equal(pkg.scripts?.['dist:win'], 'node scripts/package-tauri-win.mjs');
+    assert.equal(pkg.scripts?.['build:electron'], undefined);
+    assert.equal(pkg.scripts?.electron, undefined);
+    assert.equal(pkg.scripts?.['dist:win:dir'], undefined);
 
-    const allowedResult = validatePickedRepoFolder('http://127.0.0.1:54321/', 54321, safeRepo);
-    assert.ok(allowedResult.path !== null);
-    assert.equal(allowedResult.path.toLowerCase(), path.resolve(safeRepo).toLowerCase());
-    assert.equal(allowedResult.error, undefined);
-  });
-});
-
-describe('Task 4 — Supply-Chain & Packaging Config Guard', () => {
-  it('electron-builder.yml exists and enforces exclusions, asarUnpack, and non-admin per-user NSIS settings', () => {
-    const ymlPath = path.join(ROOT_DIR, 'electron-builder.yml');
-    assert.ok(fs.existsSync(ymlPath), 'electron-builder.yml should exist');
-
-    const content = fs.readFileSync(ymlPath, 'utf8');
-    assert.match(content, /!\.tool-config\.json/);
-    assert.match(content, /!\.tool-history\.json/);
-    assert.match(content, /!contribution-repo/);
-    assert.match(content, /!tests/);
-    assert.match(content, /asarUnpack:/);
-    assert.match(content, /requestedExecutionLevel:\s*asInvoker/);
-    assert.match(content, /perMachine:\s*false/);
+    for (const removedPkg of ['electron', 'electron-builder', 'esbuild']) {
+      assert.equal(pkg.dependencies?.[removedPkg], undefined, `${removedPkg} must not be in dependencies`);
+      assert.equal(pkg.devDependencies?.[removedPkg], undefined, `${removedPkg} must not be in devDependencies`);
+    }
   });
 });
