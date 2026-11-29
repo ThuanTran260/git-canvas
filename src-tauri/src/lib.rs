@@ -1,0 +1,11 @@
+#![forbid(unsafe_code)]
+
+pub mod models;
+
+/// Entry point for the Tauri v2 desktop runtime.
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

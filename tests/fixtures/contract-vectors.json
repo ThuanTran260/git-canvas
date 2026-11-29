@@ -1,0 +1,430 @@
+{
+  "referenceToday": "2026-11-29",
+  "referenceUnixNow": 1795968000,
+  "remoteUrlValid": [
+    {
+      "url": "https://github.com/octocat/hello-world.git",
+      "expectedLabel": "octocat/hello-world"
+    },
+    {
+      "url": "https://github.com/octocat/hello-world",
+      "expectedLabel": "octocat/hello-world"
+    },
+    {
+      "url": "https://github.com/ThuanTran260/my_repo.v2.git",
+      "expectedLabel": "ThuanTran260/my_repo.v2"
+    },
+    {
+      "url": "git@github.com:octocat/hello-world.git",
+      "expectedLabel": "octocat/hello-world"
+    },
+    {
+      "url": "git@github.com:ThuanTran260/contrib-log",
+      "expectedLabel": "ThuanTran260/contrib-log"
+    }
+  ],
+  "remoteUrlInvalid": [
+    "",
+    "   ",
+    "-oProxyCommand=calc",
+    "https://github.com/octocat/repo\n.git",
+    "https://github.com/octo cat/repo.git",
+    "https://github.com/octocat/../evil.git",
+    "https://user:pass@github.com/octocat/repo.git",
+    "https://gitlab.com/octocat/repo.git",
+    "http://github.com/octocat/repo.git",
+    "https://github.com/./repo.git",
+    "https://github.com/octocat/.",
+    "git@gitlab.com:octocat/repo.git"
+  ],
+  "redactSecrets": [
+    {
+      "input": "Auth failed with ghp_1234567890abcdef and gho_abcdef12345678 and github_pat_1234567890_XYZ and Bearer my.secret.jwt and https://oauth2:super_secret_pw@github.com/org/repo.git",
+      "expected": "Auth failed with <REDACTED> and <REDACTED> and <REDACTED> and <REDACTED> and https://<REDACTED>@github.com/org/repo.git"
+    },
+    {
+      "input": "tokens: ghu_abcdefghij ghs_abcdefghij ghr_abcdefghij",
+      "expected": "tokens: <REDACTED> <REDACTED> <REDACTED>"
+    },
+    {
+      "input": "http://alice:hunter2@localhost:3001/repo.git",
+      "expected": "http://<REDACTED>@localhost:3001/repo.git"
+    },
+    {
+      "input": "clean message without credentials",
+      "expected": "clean message without credentials"
+    }
+  ],
+  "plannedCommitInvalid": [
+    {
+      "date": "2099-01-01",
+      "isoTimestamp": "2099-01-01T10:00:00+07:00",
+      "unixSeconds": 1795968000,
+      "tzOffsetNoColon": "+0700",
+      "message": "chore: future date"
+    },
+    {
+      "date": "2025-02-30",
+      "isoTimestamp": "2025-02-30T10:00:00+07:00",
+      "unixSeconds": 1795968000,
+      "tzOffsetNoColon": "+0700",
+      "message": "chore: invalid calendar date"
+    },
+    {
+      "date": "2026-11-28",
+      "isoTimestamp": "2026-11-28T10:00:00+07:00",
+      "unixSeconds": 1795968000,
+      "tzOffsetNoColon": "UTC+7",
+      "message": "chore: bad timezone"
+    },
+    {
+      "date": "2026-11-28",
+      "isoTimestamp": "2026-11-28T10:00:00+07:00",
+      "unixSeconds": 1795968000,
+      "tzOffsetNoColon": "+0700\ndeleteall",
+      "message": "chore: newline in tz"
+    },
+    {
+      "date": "2026-11-28",
+      "isoTimestamp": "2026-11-28T10:00:00+07:00",
+      "unixSeconds": 1795968000,
+      "tzOffsetNoColon": "+0700",
+      "message": "   \r\n\t  "
+    },
+    {
+      "date": "2026-11-28",
+      "isoTimestamp": "2026-11-28T10:00:00+07:00",
+      "unixSeconds": 1795968000,
+      "tzOffsetNoColon": "+0700",
+      "message": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "date": "2026-11-28",
+      "isoTimestamp": "2026-11-28T10:00:00+07:00",
+      "unixSeconds": -1,
+      "tzOffsetNoColon": "+0700",
+      "message": "chore: negative unixSeconds"
+    },
+    {
+      "date": "2026-11-28",
+      "isoTimestamp": "2026-11-28T10:00:00+07:00",
+      "unixSeconds": 4102444800,
+      "tzOffsetNoColon": "+0700",
+      "message": "chore: future unixSeconds year 2100"
+    }
+  ],
+  "porcelainCases": [
+    {
+      "name": "empty output",
+      "raw": "",
+      "expected": {
+        "headSha": null,
+        "branch": null,
+        "isDetachedHead": false,
+        "hasUpstream": false,
+        "aheadCount": 0,
+        "behindCount": 0,
+        "isWorkingTreeClean": true
+      }
+    },
+    {
+      "name": "unborn initial branch",
+      "raw": "# branch.oid (initial)\n# branch.head main\n",
+      "expected": {
+        "headSha": null,
+        "branch": "main",
+        "isDetachedHead": false,
+        "hasUpstream": false,
+        "aheadCount": 0,
+        "behindCount": 0,
+        "isWorkingTreeClean": true
+      }
+    },
+    {
+      "name": "clean branch with upstream and ahead/behind",
+      "raw": "# branch.oid 0123456789abcdef0123456789abcdef01234567\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +3 -1\n",
+      "expected": {
+        "headSha": "0123456789abcdef0123456789abcdef01234567",
+        "branch": "main",
+        "isDetachedHead": false,
+        "hasUpstream": true,
+        "aheadCount": 3,
+        "behindCount": 1,
+        "isWorkingTreeClean": true
+      }
+    },
+    {
+      "name": "detached HEAD with dirty file",
+      "raw": "# branch.oid fedcba9876543210fedcba9876543210fedcba98\n# branch.head (detached)\n? untracked.txt\n",
+      "expected": {
+        "headSha": "fedcba9876543210fedcba9876543210fedcba98",
+        "branch": null,
+        "isDetachedHead": true,
+        "hasUpstream": false,
+        "aheadCount": 0,
+        "behindCount": 0,
+        "isWorkingTreeClean": false
+      }
+    },
+    {
+      "name": "clean branch without upstream",
+      "raw": "# branch.oid 1111111111111111111111111111111111111111\r\n# branch.head feat/tauri-migration\r\n",
+      "expected": {
+        "headSha": "1111111111111111111111111111111111111111",
+        "branch": "feat/tauri-migration",
+        "isDetachedHead": false,
+        "hasUpstream": false,
+        "aheadCount": 0,
+        "behindCount": 0,
+        "isWorkingTreeClean": true
+      }
+    }
+  ],
+  "unsafeRepoPaths": [
+    "",
+    "   ",
+    "C:\\Windows\\System32",
+    "\\\\server\\share\\repo",
+    "C:\\temp\\repo:stream",
+    "C:\\temp\\CON",
+    "C:\\temp\\trailing.",
+    "C:\\",
+    "C:\\Users",
+    "//server/share/repo",
+    "C:\\temp\\bad\nrepo",
+    "C:\\temp\\aux.txt"
+  ],
+  "unsafeWorkspaceSubdirs": [
+    "src",
+    "src-tauri",
+    "server",
+    "node_modules",
+    "dist",
+    "tests",
+    ".agents",
+    "docs"
+  ],
+  "emailMatchCases": [
+    {
+      "authorEmail": "",
+      "account": {
+        "ghInstalled": true,
+        "authenticated": true,
+        "login": "ThuanTran260",
+        "name": "Thuan Tran",
+        "avatarUrl": "https://avatars.githubusercontent.com/u/241057594?v=4",
+        "htmlUrl": "https://github.com/ThuanTran260",
+        "userId": 241057594,
+        "noreplyEmail": "241057594+ThuanTran260@users.noreply.github.com",
+        "verifiedEmails": ["thuan@example.com"],
+        "emailScopeMissing": false,
+        "error": null
+      },
+      "expectedStatus": "unknown",
+      "expectedMatchedEmail": null,
+      "expectedSuggestedNoreply": "241057594+ThuanTran260@users.noreply.github.com"
+    },
+    {
+      "authorEmail": "thuan@example.com",
+      "account": {
+        "ghInstalled": true,
+        "authenticated": false,
+        "login": null,
+        "name": null,
+        "avatarUrl": null,
+        "htmlUrl": null,
+        "userId": null,
+        "noreplyEmail": null,
+        "verifiedEmails": [],
+        "emailScopeMissing": false,
+        "error": "not logged in"
+      },
+      "expectedStatus": "unknown",
+      "expectedMatchedEmail": null,
+      "expectedSuggestedNoreply": null
+    },
+    {
+      "authorEmail": "THUAN@EXAMPLE.COM",
+      "account": {
+        "ghInstalled": true,
+        "authenticated": true,
+        "login": "ThuanTran260",
+        "name": "Thuan Tran",
+        "avatarUrl": "https://avatars.githubusercontent.com/u/241057594?v=4",
+        "htmlUrl": "https://github.com/ThuanTran260",
+        "userId": 241057594,
+        "noreplyEmail": "241057594+ThuanTran260@users.noreply.github.com",
+        "verifiedEmails": ["thuan@example.com"],
+        "emailScopeMissing": false,
+        "error": null
+      },
+      "expectedStatus": "matched",
+      "expectedMatchedEmail": "thuan@example.com",
+      "expectedSuggestedNoreply": "241057594+ThuanTran260@users.noreply.github.com"
+    },
+    {
+      "authorEmail": "241057594+thuantran260@users.noreply.github.com",
+      "account": {
+        "ghInstalled": true,
+        "authenticated": true,
+        "login": "ThuanTran260",
+        "name": "Thuan Tran",
+        "avatarUrl": "https://avatars.githubusercontent.com/u/241057594?v=4",
+        "htmlUrl": "https://github.com/ThuanTran260",
+        "userId": 241057594,
+        "noreplyEmail": "241057594+ThuanTran260@users.noreply.github.com",
+        "verifiedEmails": ["thuan@example.com"],
+        "emailScopeMissing": false,
+        "error": null
+      },
+      "expectedStatus": "noreply-matched",
+      "expectedMatchedEmail": "241057594+ThuanTran260@users.noreply.github.com",
+      "expectedSuggestedNoreply": "241057594+ThuanTran260@users.noreply.github.com"
+    },
+    {
+      "authorEmail": "wrong@other.dev",
+      "account": {
+        "ghInstalled": true,
+        "authenticated": true,
+        "login": "ThuanTran260",
+        "name": "Thuan Tran",
+        "avatarUrl": "https://avatars.githubusercontent.com/u/241057594?v=4",
+        "htmlUrl": "https://github.com/ThuanTran260",
+        "userId": 241057594,
+        "noreplyEmail": "241057594+ThuanTran260@users.noreply.github.com",
+        "verifiedEmails": ["thuan@example.com"],
+        "emailScopeMissing": false,
+        "error": null
+      },
+      "expectedStatus": "mismatch",
+      "expectedMatchedEmail": null,
+      "expectedSuggestedNoreply": "241057594+ThuanTran260@users.noreply.github.com"
+    },
+    {
+      "authorEmail": "custom@example.com",
+      "account": {
+        "ghInstalled": true,
+        "authenticated": true,
+        "login": "ThuanTran260",
+        "name": "Thuan Tran",
+        "avatarUrl": "https://avatars.githubusercontent.com/u/241057594?v=4",
+        "htmlUrl": "https://github.com/ThuanTran260",
+        "userId": 241057594,
+        "noreplyEmail": "241057594+ThuanTran260@users.noreply.github.com",
+        "verifiedEmails": [],
+        "emailScopeMissing": true,
+        "error": null
+      },
+      "expectedStatus": "unknown",
+      "expectedMatchedEmail": null,
+      "expectedSuggestedNoreply": "241057594+ThuanTran260@users.noreply.github.com"
+    }
+  ],
+  "batchRecordCases": [
+    {
+      "name": "valid batch with beforeHeadSha",
+      "record": {
+        "id": "batch-1",
+        "repoPath": "C:\\repos\\contrib",
+        "branchName": "main",
+        "beforeHeadSha": "0123456789abcdef0123456789abcdef01234567",
+        "afterHeadSha": "fedcba9876543210fedcba9876543210fedcba98",
+        "commitCount": 5,
+        "createdAt": "2026-11-29T10:00:00.000Z",
+        "firstDate": "2026-11-01",
+        "lastDate": "2026-11-28"
+      },
+      "valid": true
+    },
+    {
+      "name": "valid batch with null beforeHeadSha",
+      "record": {
+        "id": "batch-2",
+        "repoPath": "C:\\repos\\contrib",
+        "branchName": "feature/gh-1",
+        "beforeHeadSha": null,
+        "afterHeadSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "commitCount": 1,
+        "createdAt": "2026-11-29T10:00:00.000Z",
+        "firstDate": "2026-11-28",
+        "lastDate": "2026-11-28"
+      },
+      "valid": true
+    },
+    {
+      "name": "SA-04 branch flag injection --evil",
+      "record": {
+        "id": "batch-bad-1",
+        "repoPath": "C:\\repos\\contrib",
+        "branchName": "--evil",
+        "beforeHeadSha": null,
+        "afterHeadSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "commitCount": 1,
+        "createdAt": "2026-11-29T10:00:00.000Z",
+        "firstDate": "2026-11-28",
+        "lastDate": "2026-11-28"
+      },
+      "valid": false
+    },
+    {
+      "name": "SA-04 branch dotdot main..bad",
+      "record": {
+        "id": "batch-bad-2",
+        "repoPath": "C:\\repos\\contrib",
+        "branchName": "main..bad",
+        "beforeHeadSha": null,
+        "afterHeadSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "commitCount": 1,
+        "createdAt": "2026-11-29T10:00:00.000Z",
+        "firstDate": "2026-11-28",
+        "lastDate": "2026-11-28"
+      },
+      "valid": false
+    },
+    {
+      "name": "SA-04 branch .lock suffix refs.lock",
+      "record": {
+        "id": "batch-bad-3",
+        "repoPath": "C:\\repos\\contrib",
+        "branchName": "refs.lock",
+        "beforeHeadSha": null,
+        "afterHeadSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "commitCount": 1,
+        "createdAt": "2026-11-29T10:00:00.000Z",
+        "firstDate": "2026-11-28",
+        "lastDate": "2026-11-28"
+      },
+      "valid": false
+    },
+    {
+      "name": "SA-04 bad afterHeadSha not-a-sha",
+      "record": {
+        "id": "batch-bad-4",
+        "repoPath": "C:\\repos\\contrib",
+        "branchName": "main",
+        "beforeHeadSha": null,
+        "afterHeadSha": "not-a-sha",
+        "commitCount": 1,
+        "createdAt": "2026-11-29T10:00:00.000Z",
+        "firstDate": "2026-11-28",
+        "lastDate": "2026-11-28"
+      },
+      "valid": false
+    },
+    {
+      "name": "invalid commitCount 0",
+      "record": {
+        "id": "batch-bad-5",
+        "repoPath": "C:\\repos\\contrib",
+        "branchName": "main",
+        "beforeHeadSha": null,
+        "afterHeadSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "commitCount": 0,
+        "createdAt": "2026-11-29T10:00:00.000Z",
+        "firstDate": "2026-11-28",
+        "lastDate": "2026-11-28"
+      },
+      "valid": false
+    }
+  ]
+}

@@ -2,6 +2,7 @@ node_modules/
 dist/
 dist-electron/
 release/
+src-tauri/target/
 .tool-config.json
 .tool-history.json
 contribution-repo/
