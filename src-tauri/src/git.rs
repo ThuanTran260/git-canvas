@@ -1479,6 +1479,64 @@ mod tests {
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
+    struct RemoteUrlInvalidCase {
+        url: String,
+        expected_error: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PlannedCommitValidCase {
+        #[serde(flatten)]
+        commit: PlannedCommit,
+        expected_message: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PlannedCommitInvalidCase {
+        #[serde(flatten)]
+        commit: PlannedCommit,
+        expected_error: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PlanInput {
+        entries: Vec<CommitEntryInput>,
+        start_hour: f64,
+        end_hour: f64,
+        message_templates: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct ExpectedCommit {
+        date: String,
+        message: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PlanCase {
+        name: String,
+        #[serde(flatten)]
+        input: PlanInput,
+        expected_hour_range: (u32, u32),
+        expected_commits: Vec<ExpectedCommit>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PlanInvalidCase {
+        name: String,
+        #[serde(flatten)]
+        input: PlanInput,
+        entry_repeat: Option<usize>,
+        expected_error: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct PorcelainCase {
         name: String,
         raw: Option<String>,
@@ -1491,8 +1549,12 @@ mod tests {
         reference_today: String,
         reference_unix_now: i64,
         remote_url_valid: Vec<RemoteUrlValidCase>,
-        remote_url_invalid: Vec<String>,
-        planned_commit_invalid: Vec<PlannedCommit>,
+        remote_url_invalid: Vec<RemoteUrlInvalidCase>,
+        planned_commit_valid: Vec<PlannedCommitValidCase>,
+        planned_commit_invalid: Vec<PlannedCommitInvalidCase>,
+        planned_commit_keys: Vec<String>,
+        build_commit_plan_cases: Vec<PlanCase>,
+        build_commit_plan_invalid: Vec<PlanInvalidCase>,
         porcelain_cases: Vec<PorcelainCase>,
     }
 
@@ -1557,46 +1619,127 @@ mod tests {
             );
         }
 
-        for bad_url in &vectors.remote_url_invalid {
+        for tc in &vectors.remote_url_invalid {
+            let err = validate_safe_remote_url(&tc.url)
+                .expect_err(&format!("Expected invalid remote URL {:?} to fail", tc.url));
             assert!(
-                validate_safe_remote_url(bad_url).is_err(),
-                "Expected invalid remote URL {bad_url:?} to fail"
+                !tc.expected_error.is_empty() && err.contains(&tc.expected_error),
+                "remote URL {:?}: unexpected error {err:?}",
+                tc.url
             );
-            assert_eq!(extract_github_repo_label(Some(bad_url)), None);
+            assert_eq!(extract_github_repo_label(Some(&tc.url)), None);
         }
         assert_eq!(extract_github_repo_label(None), None);
 
-        for bad_commit in &vectors.planned_commit_invalid {
-            assert!(
-                validate_planned_commit(
-                    bad_commit,
-                    &vectors.reference_today,
-                    vectors.reference_unix_now
-                )
-                .is_err(),
-                "Expected invalid planned commit {:?} to fail",
-                bad_commit
-            );
+        for tc in &vectors.planned_commit_valid {
+            let actual = validate_planned_commit(
+                &tc.commit,
+                &vectors.reference_today,
+                vectors.reference_unix_now,
+            )
+            .unwrap_or_else(|err| panic!("valid commit {:?} rejected: {err}", tc.commit));
+            let expected = PlannedCommit {
+                message: tc.expected_message.clone(),
+                ..tc.commit.clone()
+            };
+            assert_eq!(actual, expected);
         }
 
-        // `reference_unix_now` is 2026-11-29T23:00:00 at +07:00.
-        let valid_sanitized = validate_planned_commit(
-            &PlannedCommit {
-                date: "2026-11-29".into(),
-                iso_timestamp: "2026-11-29T23:00:00+07:00".into(),
-                unix_seconds: vectors.reference_unix_now,
-                tz_offset_no_colon: "+0700".into(),
-                message: "  chore: update\r\nlog\0entry  ".into(),
-            },
-            &vectors.reference_today,
-            vectors.reference_unix_now,
-        )
-        .expect("valid commit with control chars sanitized");
-        assert_eq!(valid_sanitized.message, "chore: update log entry");
+        for tc in &vectors.planned_commit_invalid {
+            let err = validate_planned_commit(
+                &tc.commit,
+                &vectors.reference_today,
+                vectors.reference_unix_now,
+            )
+            .expect_err(&format!("Expected planned commit {:?} to fail", tc.commit));
+            assert!(
+                !tc.expected_error.is_empty() && err.contains(&tc.expected_error),
+                "planned commit {:?}: unexpected error {err:?}",
+                tc.commit
+            );
+        }
 
         for tc in &vectors.porcelain_cases {
             let actual = parse_porcelain_branch_status(tc.raw.as_deref());
             assert_eq!(actual, tc.expected, "Porcelain case failed: {}", tc.name);
+        }
+    }
+
+    /// Goes through the command layer, where requested hours are truncated and clamped.
+    #[tokio::test]
+    async fn test_contract_vectors_build_commit_plan() {
+        let vectors: ContractVectors =
+            serde_json::from_str(VECTORS_JSON).expect("valid contract-vectors.json");
+        let tmp = test_tempdir();
+        let state = crate::AppState {
+            storage: test_storage(tmp.path()),
+            gh: crate::gh_cli::GhService::new(),
+            http_client: reqwest::Client::new(),
+            repo_mutex: std::sync::Arc::new(Mutex::new(())),
+        };
+
+        for tc in vectors.build_commit_plan_cases {
+            let preview = crate::commands::preview_commits_impl(
+                &state,
+                tc.input.entries,
+                Some(tc.input.start_hour),
+                Some(tc.input.end_hour),
+                Some(tc.input.message_templates),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{}: {err}", tc.name));
+
+            let actual: Vec<(&str, &str)> = preview
+                .commits
+                .iter()
+                .map(|c| (c.date.as_str(), c.message.as_str()))
+                .collect();
+            let expected: Vec<(&str, &str)> = tc
+                .expected_commits
+                .iter()
+                .map(|c| (c.date.as_str(), c.message.as_str()))
+                .collect();
+            assert_eq!(actual, expected, "{}", tc.name);
+
+            let (min_hour, max_hour) = tc.expected_hour_range;
+            for commit in &preview.commits {
+                let json = serde_json::to_value(commit).expect("serialize commit");
+                let mut keys: Vec<&String> =
+                    json.as_object().expect("commit object").keys().collect();
+                keys.sort();
+                assert_eq!(
+                    keys,
+                    vectors.planned_commit_keys.iter().collect::<Vec<_>>(),
+                    "{}",
+                    tc.name
+                );
+                let hour: u32 = commit.iso_timestamp[11..13].parse().expect("hour");
+                assert!(
+                    (min_hour..=max_hour).contains(&hour),
+                    "{}: hour {hour}",
+                    tc.name
+                );
+            }
+        }
+
+        for tc in vectors.build_commit_plan_invalid {
+            let entries: Vec<CommitEntryInput> = (0..tc.entry_repeat.unwrap_or(1))
+                .flat_map(|_| tc.input.entries.clone())
+                .collect();
+            let err = crate::commands::preview_commits_impl(
+                &state,
+                entries,
+                Some(tc.input.start_hour),
+                Some(tc.input.end_hour),
+                Some(tc.input.message_templates),
+            )
+            .await
+            .expect_err(&format!("Expected plan case {} to fail", tc.name));
+            assert!(
+                !tc.expected_error.is_empty() && err.contains(&tc.expected_error),
+                "{}: unexpected error {err:?}",
+                tc.name
+            );
         }
     }
 

@@ -469,9 +469,41 @@ mod tests {
     }
 
     #[derive(Deserialize)]
+    struct ConfigReadCase {
+        name: String,
+        stored: Value,
+        expected: Value,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ConfigSaveCase {
+        name: String,
+        patch: SavePatch,
+        expected: Option<SavedHours>,
+        expected_error: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SavePatch {
+        start_hour: Option<f64>,
+        end_hour: Option<f64>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SavedHours {
+        start_hour: u8,
+        end_hour: u8,
+    }
+
+    #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct ContractVectors {
         batch_record_cases: Vec<BatchRecordCase>,
+        config_read_cases: Vec<ConfigReadCase>,
+        config_save_cases: Vec<ConfigSaveCase>,
     }
 
     const VECTORS_JSON: &str = include_str!("../../tests/fixtures/contract-vectors.json");
@@ -538,6 +570,66 @@ mod tests {
             .collect();
         let loaded_ids: Vec<&str> = loaded.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(loaded_ids, expected_ids);
+    }
+
+    #[tokio::test]
+    async fn test_contract_vectors_config_read() {
+        let vectors: ContractVectors =
+            serde_json::from_str(VECTORS_JSON).expect("valid contract-vectors.json");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let service = test_service(tmp.path());
+        let config_file = service.paths().config_file.clone();
+        std::fs::create_dir_all(config_file.parent().expect("state dir")).expect("create dir");
+
+        for tc in &vectors.config_read_cases {
+            std::fs::write(&config_file, tc.stored.to_string()).expect("write config");
+            let mut actual =
+                serde_json::to_value(service.read_config().await).expect("serialize config");
+            actual.as_object_mut().expect("config object").remove("repoPath");
+            assert_eq!(actual, tc.expected, "{}", tc.name);
+        }
+    }
+
+    /// Goes through the command layer, which is where fractional hours are rejected.
+    #[tokio::test]
+    async fn test_contract_vectors_config_save() {
+        let vectors: ContractVectors =
+            serde_json::from_str(VECTORS_JSON).expect("valid contract-vectors.json");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = crate::AppState {
+            storage: test_service(tmp.path()),
+            gh: crate::gh_cli::GhService::new(),
+            http_client: reqwest::Client::new(),
+            repo_mutex: Arc::new(Mutex::new(())),
+        };
+
+        for tc in &vectors.config_save_cases {
+            let result = crate::commands::save_config_impl(
+                &state,
+                None,
+                None,
+                tc.patch.start_hour,
+                tc.patch.end_hour,
+                None,
+            )
+            .await;
+            match (&tc.expected, &tc.expected_error) {
+                (Some(hours), None) => {
+                    let saved = result.unwrap_or_else(|err| panic!("{}: {err}", tc.name));
+                    assert_eq!(
+                        (saved.config.start_hour, saved.config.end_hour),
+                        (hours.start_hour, hours.end_hour),
+                        "{}",
+                        tc.name
+                    );
+                }
+                (None, Some(expected_error)) => {
+                    let err = result.expect_err(&tc.name);
+                    assert!(err.contains(expected_error), "{}: {err:?}", tc.name);
+                }
+                _ => panic!("{}: needs exactly one of expected / expectedError", tc.name),
+            }
+        }
     }
 
     #[tokio::test]

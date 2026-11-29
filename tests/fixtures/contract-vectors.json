@@ -1,41 +1,127 @@
 {
   "referenceToday": "2026-11-29",
   "referenceUnixNow": 1795968000,
+  "routeCommandMap": [
+    {
+      "route": "POST /api/commits/preview",
+      "command": "commits_preview",
+      "args": ["entries", "startHour", "endHour", "messageTemplates"],
+      "body": {
+        "entries": [{ "date": "2025-06-02", "count": 1 }],
+        "startHour": 9,
+        "endHour": 18,
+        "messageTemplates": ["x"]
+      }
+    },
+    {
+      "route": "POST /api/commits/execute",
+      "command": "commits_execute",
+      "args": ["repoPath", "commits", "confirmLargeBatch"],
+      "body": { "repoPath": "C:\\Repo", "commits": [], "confirmLargeBatch": true }
+    },
+    {
+      "route": "POST /api/commits/undo",
+      "command": "commits_undo",
+      "args": ["repoPath"],
+      "body": { "repoPath": "C:\\Repo" }
+    },
+    { "route": "GET /api/commits/history", "command": "commits_history", "args": [] },
+    {
+      "route": "GET /api/github/account",
+      "command": "github_account",
+      "args": ["forceRefresh"],
+      "query": "?refresh=1"
+    },
+    {
+      "route": "GET /api/github/repos",
+      "command": "github_repos",
+      "args": ["limit", "forceRefresh"],
+      "query": "?limit=25&refresh=1"
+    },
+    {
+      "route": "POST /api/github/contributions",
+      "command": "github_contributions",
+      "args": ["username", "year", "authMode", "token", "persistUsername"],
+      "headers": { "X-GitHub-Token": "token-placeholder" },
+      "body": { "username": "octocat", "year": "2025", "authMode": "pat", "persistUsername": false }
+    },
+    { "route": "GET /api/repo/config", "command": "repo_get_config", "args": [] },
+    {
+      "route": "POST /api/repo/config",
+      "command": "repo_save_config",
+      "args": ["repoPath", "githubUsername", "startHour", "endHour", "messageTemplates"],
+      "body": {
+        "repoPath": "C:\\Repo",
+        "githubUsername": "octocat",
+        "startHour": 9,
+        "endHour": 18,
+        "messageTemplates": ["x"]
+      }
+    },
+    {
+      "route": "GET /api/repo/status",
+      "command": "repo_status",
+      "args": ["path"],
+      "query": "?path=C%3A%5CRepo"
+    },
+    {
+      "route": "POST /api/repo/init",
+      "command": "repo_init",
+      "args": ["repoPath"],
+      "body": { "repoPath": "C:\\Repo" }
+    },
+    {
+      "route": "POST /api/repo/author",
+      "command": "repo_author",
+      "args": ["repoPath", "name", "email"],
+      "body": { "repoPath": "C:\\Repo", "name": "Octo", "email": "octo@example.com" }
+    },
+    {
+      "route": "POST /api/repo/remote",
+      "command": "repo_remote",
+      "args": ["repoPath", "remoteUrl"],
+      "body": { "repoPath": "C:\\Repo", "remoteUrl": "https://github.com/octo/repo.git" }
+    },
+    {
+      "route": "POST /api/repo/push",
+      "command": "repo_push",
+      "args": ["repoPath"],
+      "body": { "repoPath": "C:\\Repo" }
+    }
+  ],
+  "commandsWithoutRoute": [
+    "pick_repo_folder",
+    "show_main_window"
+  ],
   "remoteUrlValid": [
-    {
-      "url": "https://github.com/octocat/hello-world.git",
-      "expectedLabel": "octocat/hello-world"
-    },
-    {
-      "url": "https://github.com/octocat/hello-world",
-      "expectedLabel": "octocat/hello-world"
-    },
+    { "url": "https://github.com/octocat/hello-world.git", "expectedLabel": "octocat/hello-world" },
+    { "url": "https://github.com/octocat/hello-world", "expectedLabel": "octocat/hello-world" },
     {
       "url": "https://github.com/ThuanTran260/my_repo.v2.git",
       "expectedLabel": "ThuanTran260/my_repo.v2"
     },
-    {
-      "url": "git@github.com:octocat/hello-world.git",
-      "expectedLabel": "octocat/hello-world"
-    },
+    { "url": "git@github.com:octocat/hello-world.git", "expectedLabel": "octocat/hello-world" },
     {
       "url": "git@github.com:ThuanTran260/contrib-log",
       "expectedLabel": "ThuanTran260/contrib-log"
     }
   ],
   "remoteUrlInvalid": [
-    "",
-    "   ",
-    "-oProxyCommand=calc",
-    "https://github.com/octocat/repo\n.git",
-    "https://github.com/octo cat/repo.git",
-    "https://github.com/octocat/../evil.git",
-    "https://user:pass@github.com/octocat/repo.git",
-    "https://gitlab.com/octocat/repo.git",
-    "http://github.com/octocat/repo.git",
-    "https://github.com/./repo.git",
-    "https://github.com/octocat/.",
-    "git@gitlab.com:octocat/repo.git"
+    { "url": "", "expectedError": "không được để trống" },
+    { "url": "   ", "expectedError": "không được để trống" },
+    { "url": "-oProxyCommand=calc", "expectedError": "bắt đầu bằng \"-\"" },
+    { "url": "https://github.com/octocat/repo\n.git", "expectedError": "ký tự điều khiển" },
+    { "url": "https://github.com/octo cat/repo.git", "expectedError": "khoảng trắng" },
+    { "url": "https://github.com/octocat/../evil.git", "expectedError": "chứa \"..\"" },
+    {
+      "url": "https://user:pass@github.com/octocat/repo.git",
+      "expectedError": "thông tin xác thực"
+    },
+    { "url": "https://gitlab.com/octocat/repo.git", "expectedError": "địa chỉ GitHub hợp lệ" },
+    { "url": "http://github.com/octocat/repo.git", "expectedError": "địa chỉ GitHub hợp lệ" },
+    { "url": "https://github.com/./repo.git", "expectedError": "Tên owner hoặc repository" },
+    { "url": "https://github.com/octocat/.", "expectedError": "Tên owner hoặc repository" },
+    { "url": "git@gitlab.com:octocat/repo.git", "expectedError": "địa chỉ GitHub hợp lệ" }
   ],
   "redactSecrets": [
     {
@@ -55,63 +141,569 @@
       "expected": "clean message without credentials"
     }
   ],
+  "plannedCommitValid": [
+    {
+      "date": "2026-11-28",
+      "isoTimestamp": "2026-11-28T10:00:00+07:00",
+      "unixSeconds": 1795834800,
+      "tzOffsetNoColon": "+0700",
+      "message": "chore: update activity log",
+      "expectedMessage": "chore: update activity log"
+    },
+    {
+      "date": "2026-11-29",
+      "isoTimestamp": "2026-11-29T23:00:00+07:00",
+      "unixSeconds": 1795968000,
+      "tzOffsetNoColon": "+0700",
+      "message": "chore: exactly at referenceUnixNow",
+      "expectedMessage": "chore: exactly at referenceUnixNow"
+    },
+    {
+      "date": "2026-11-28",
+      "isoTimestamp": "2026-11-28T10:00:00+07:00",
+      "unixSeconds": 1795834800,
+      "tzOffsetNoColon": "+0700",
+      "message": "  chore: update\r\nlog\u0000entry  ",
+      "expectedMessage": "chore: update log entry"
+    },
+    {
+      "date": "2026-11-28",
+      "isoTimestamp": "2026-11-28T10:00:00+07:00",
+      "unixSeconds": 1795834800,
+      "tzOffsetNoColon": "+0700",
+      "message": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expectedMessage": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "date": "2026-11-28",
+      "isoTimestamp": "2026-11-28T10:00:00-05:00",
+      "unixSeconds": 1795878000,
+      "tzOffsetNoColon": "-0500",
+      "message": "chore: negative offset",
+      "expectedMessage": "chore: negative offset"
+    }
+  ],
   "plannedCommitInvalid": [
     {
       "date": "2099-01-01",
       "isoTimestamp": "2099-01-01T10:00:00+07:00",
-      "unixSeconds": 1795968000,
+      "unixSeconds": 1795834800,
       "tzOffsetNoColon": "+0700",
-      "message": "chore: future date"
+      "message": "chore: future date",
+      "expectedError": "Ngày commit ở tương lai"
     },
     {
       "date": "2025-02-30",
       "isoTimestamp": "2025-02-30T10:00:00+07:00",
-      "unixSeconds": 1795968000,
+      "unixSeconds": 1795834800,
       "tzOffsetNoColon": "+0700",
-      "message": "chore: invalid calendar date"
+      "message": "chore: invalid calendar date",
+      "expectedError": "Ngày commit không hợp lệ"
     },
     {
       "date": "2026-11-28",
       "isoTimestamp": "2026-11-28T10:00:00+07:00",
-      "unixSeconds": 1795968000,
+      "unixSeconds": 1795834800,
       "tzOffsetNoColon": "UTC+7",
-      "message": "chore: bad timezone"
+      "message": "chore: bad timezone",
+      "expectedError": "Múi giờ commit không hợp lệ"
     },
     {
       "date": "2026-11-28",
       "isoTimestamp": "2026-11-28T10:00:00+07:00",
-      "unixSeconds": 1795968000,
+      "unixSeconds": 1795834800,
       "tzOffsetNoColon": "+0700\ndeleteall",
-      "message": "chore: newline in tz"
+      "message": "chore: newline in tz",
+      "expectedError": "Múi giờ commit không hợp lệ"
     },
     {
       "date": "2026-11-28",
       "isoTimestamp": "2026-11-28T10:00:00+07:00",
-      "unixSeconds": 1795968000,
+      "unixSeconds": 1795834800,
       "tzOffsetNoColon": "+0700",
-      "message": "   \r\n\t  "
+      "message": "   \r\n\t  ",
+      "expectedError": "độ dài từ 1 đến 200"
     },
     {
       "date": "2026-11-28",
       "isoTimestamp": "2026-11-28T10:00:00+07:00",
-      "unixSeconds": 1795968000,
+      "unixSeconds": 1795834800,
       "tzOffsetNoColon": "+0700",
-      "message": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "message": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expectedError": "độ dài từ 1 đến 200"
     },
     {
       "date": "2026-11-28",
       "isoTimestamp": "2026-11-28T10:00:00+07:00",
       "unixSeconds": -1,
       "tzOffsetNoColon": "+0700",
-      "message": "chore: negative unixSeconds"
+      "message": "chore: negative unixSeconds",
+      "expectedError": "Timestamp unixSeconds của commit không hợp lệ."
     },
     {
       "date": "2026-11-28",
       "isoTimestamp": "2026-11-28T10:00:00+07:00",
       "unixSeconds": 4102444800,
       "tzOffsetNoColon": "+0700",
-      "message": "chore: future unixSeconds year 2100"
+      "message": "chore: future unixSeconds year 2100",
+      "expectedError": "Timestamp unixSeconds của commit không hợp lệ."
+    },
+    {
+      "date": "2026-11-28",
+      "isoTimestamp": "2026-11-28T10:00:00+07:00",
+      "unixSeconds": 1796054401,
+      "tzOffsetNoColon": "+0700",
+      "message": "chore: beyond tolerance",
+      "expectedError": "Timestamp unixSeconds của commit không hợp lệ."
+    },
+    {
+      "date": "2026-11-28",
+      "isoTimestamp": "2026-11-28T10:00:00+07:00",
+      "unixSeconds": 1795748400,
+      "tzOffsetNoColon": "+0700",
+      "message": "chore: wrong day",
+      "expectedError": "không khớp ngày"
     }
+  ],
+  "plannedCommitKeys": [
+    "date",
+    "isoTimestamp",
+    "message",
+    "tzOffsetNoColon",
+    "unixSeconds"
+  ],
+  "buildCommitPlanCases": [
+    {
+      "name": "two templates alternate across a 3-day plan, ignoring a blank one",
+      "entries": [
+        { "date": "2025-06-02", "count": 3 },
+        { "date": "2025-06-03", "count": 1 },
+        { "date": "2025-06-04", "count": 2 }
+      ],
+      "startHour": 9,
+      "endHour": 18,
+      "messageTemplates": ["alpha {date} #{index}", "   ", "beta {date} #{index}"],
+      "expectedHourRange": [9, 18],
+      "expectedCommits": [
+        { "date": "2025-06-02", "message": "alpha 2025-06-02 #1" },
+        { "date": "2025-06-02", "message": "beta 2025-06-02 #2" },
+        { "date": "2025-06-02", "message": "alpha 2025-06-02 #3" },
+        { "date": "2025-06-03", "message": "beta 2025-06-03 #1" },
+        { "date": "2025-06-04", "message": "alpha 2025-06-04 #1" },
+        { "date": "2025-06-04", "message": "beta 2025-06-04 #2" }
+      ]
+    },
+    {
+      "name": "templates follow entry order while the output is chronological",
+      "entries": [{ "date": "2025-06-03", "count": 1 }, { "date": "2025-06-02", "count": 1 }],
+      "startHour": 9,
+      "endHour": 18,
+      "messageTemplates": ["first", "second"],
+      "expectedHourRange": [9, 18],
+      "expectedCommits": [
+        { "date": "2025-06-02", "message": "second" },
+        { "date": "2025-06-03", "message": "first" }
+      ]
+    },
+    {
+      "name": "zero and negative days consume no template, fractional counts truncate",
+      "entries": [
+        { "date": "2025-06-02", "count": 0 },
+        { "date": "2025-06-03", "count": 2.9 },
+        { "date": "2025-06-04", "count": -1 }
+      ],
+      "startHour": 9,
+      "endHour": 18,
+      "messageTemplates": ["one", "two"],
+      "expectedHourRange": [9, 18],
+      "expectedCommits": [
+        { "date": "2025-06-03", "message": "one" },
+        { "date": "2025-06-03", "message": "two" }
+      ]
+    },
+    {
+      "name": "only blank templates fall back to the default",
+      "entries": [{ "date": "2025-06-02", "count": 1 }],
+      "startHour": 9,
+      "endHour": 18,
+      "messageTemplates": ["", " \r\n "],
+      "expectedHourRange": [9, 18],
+      "expectedCommits": [
+        { "date": "2025-06-02", "message": "chore: update activity log (2025-06-02)" }
+      ]
+    },
+    {
+      "name": "no templates fall back to the default",
+      "entries": [{ "date": "2025-06-02", "count": 1 }],
+      "startHour": 9,
+      "endHour": 18,
+      "messageTemplates": [],
+      "expectedHourRange": [9, 18],
+      "expectedCommits": [
+        { "date": "2025-06-02", "message": "chore: update activity log (2025-06-02)" }
+      ]
+    },
+    {
+      "name": "newlines inside a template collapse to a space",
+      "entries": [{ "date": "2025-06-02", "count": 1 }],
+      "startHour": 9,
+      "endHour": 18,
+      "messageTemplates": ["line\r\nbreak"],
+      "expectedHourRange": [9, 18],
+      "expectedCommits": [{ "date": "2025-06-02", "message": "line break" }]
+    },
+    {
+      "name": "long messages are cut at 200 characters",
+      "entries": [{ "date": "2025-06-02", "count": 1 }],
+      "startHour": 9,
+      "endHour": 18,
+      "messageTemplates": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      "expectedHourRange": [9, 18],
+      "expectedCommits": [
+        {
+          "date": "2025-06-02",
+          "message": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ]
+    },
+    {
+      "name": "hours outside 0-23 are clamped",
+      "entries": [{ "date": "2025-06-02", "count": 20 }],
+      "startHour": -3,
+      "endHour": 99,
+      "messageTemplates": ["x"],
+      "expectedHourRange": [0, 23],
+      "expectedCommits": [
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" }
+      ]
+    },
+    {
+      "name": "start above 23 pins the plan to hour 23",
+      "entries": [{ "date": "2025-06-02", "count": 5 }],
+      "startHour": 25,
+      "endHour": 5,
+      "messageTemplates": ["x"],
+      "expectedHourRange": [23, 23],
+      "expectedCommits": [
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" }
+      ]
+    },
+    {
+      "name": "end before start collapses to the start hour",
+      "entries": [{ "date": "2025-06-02", "count": 5 }],
+      "startHour": 15,
+      "endHour": 8,
+      "messageTemplates": ["x"],
+      "expectedHourRange": [15, 15],
+      "expectedCommits": [
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" }
+      ]
+    },
+    {
+      "name": "fractional preview hours truncate",
+      "entries": [{ "date": "2025-06-02", "count": 20 }],
+      "startHour": 9.7,
+      "endHour": 10.2,
+      "messageTemplates": ["x"],
+      "expectedHourRange": [9, 10],
+      "expectedCommits": [
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" },
+        { "date": "2025-06-02", "message": "x" }
+      ]
+    }
+  ],
+  "buildCommitPlanInvalid": [
+    {
+      "name": "impossible calendar date",
+      "entries": [{ "date": "2025-02-30", "count": 1 }],
+      "startHour": 9,
+      "endHour": 18,
+      "messageTemplates": ["x"],
+      "expectedError": "Ngày không hợp lệ: 2025-02-30"
+    },
+    {
+      "name": "future date",
+      "entries": [{ "date": "2099-01-01", "count": 1 }],
+      "startHour": 9,
+      "endHour": 18,
+      "messageTemplates": ["x"],
+      "expectedError": "ngày trong tương lai: 2099-01-01"
+    },
+    {
+      "name": "one day above the batch limit",
+      "entries": [{ "date": "2025-06-02", "count": 5001 }],
+      "startHour": 9,
+      "endHour": 18,
+      "messageTemplates": ["x"],
+      "expectedError": "giới hạn tối đa 5000 commit"
+    },
+    {
+      "name": "days adding up above the batch limit",
+      "entries": [{ "date": "2025-06-02", "count": 3000 }, { "date": "2025-06-03", "count": 2001 }],
+      "startHour": 9,
+      "endHour": 18,
+      "messageTemplates": ["x"],
+      "expectedError": "giới hạn tối đa 5000 commit"
+    },
+    {
+      "name": "more than 400 days",
+      "entries": [{ "date": "2025-06-02", "count": 1 }],
+      "startHour": 9,
+      "endHour": 18,
+      "messageTemplates": ["x"],
+      "entryRepeat": 401,
+      "expectedError": "(401) vượt quá giới hạn tối đa 400 ngày"
+    }
+  ],
+  "configReadCases": [
+    {
+      "name": "empty object yields defaults",
+      "stored": {},
+      "expected": {
+        "githubUsername": "",
+        "startHour": 9,
+        "endHour": 22,
+        "messageTemplates": [
+          "chore: update activity log ({date})",
+          "docs: daily progress notes ({date})",
+          "chore: sync contribution entry ({date})"
+        ]
+      }
+    },
+    {
+      "name": "valid values are kept",
+      "stored": {
+        "githubUsername": "octocat",
+        "startHour": 8,
+        "endHour": 17,
+        "messageTemplates": ["feat: {date}"]
+      },
+      "expected": {
+        "githubUsername": "octocat",
+        "startHour": 8,
+        "endHour": 17,
+        "messageTemplates": ["feat: {date}"]
+      }
+    },
+    {
+      "name": "hours are clamped to 0-23",
+      "stored": { "startHour": -5, "endHour": 99 },
+      "expected": {
+        "githubUsername": "",
+        "startHour": 0,
+        "endHour": 23,
+        "messageTemplates": [
+          "chore: update activity log ({date})",
+          "docs: daily progress notes ({date})",
+          "chore: sync contribution entry ({date})"
+        ]
+      }
+    },
+    {
+      "name": "end hour is raised to the start hour",
+      "stored": { "startHour": 25, "endHour": 5 },
+      "expected": {
+        "githubUsername": "",
+        "startHour": 23,
+        "endHour": 23,
+        "messageTemplates": [
+          "chore: update activity log ({date})",
+          "docs: daily progress notes ({date})",
+          "chore: sync contribution entry ({date})"
+        ]
+      }
+    },
+    {
+      "name": "missing end hour never precedes the start",
+      "stored": { "startHour": 23 },
+      "expected": {
+        "githubUsername": "",
+        "startHour": 23,
+        "endHour": 23,
+        "messageTemplates": [
+          "chore: update activity log ({date})",
+          "docs: daily progress notes ({date})",
+          "chore: sync contribution entry ({date})"
+        ]
+      }
+    },
+    {
+      "name": "fractional hours fall back to defaults",
+      "stored": { "startHour": 9.5, "endHour": 18.5 },
+      "expected": {
+        "githubUsername": "",
+        "startHour": 9,
+        "endHour": 22,
+        "messageTemplates": [
+          "chore: update activity log ({date})",
+          "docs: daily progress notes ({date})",
+          "chore: sync contribution entry ({date})"
+        ]
+      }
+    },
+    {
+      "name": "non-numeric hours fall back to defaults",
+      "stored": { "startHour": "10", "endHour": null },
+      "expected": {
+        "githubUsername": "",
+        "startHour": 9,
+        "endHour": 22,
+        "messageTemplates": [
+          "chore: update activity log ({date})",
+          "docs: daily progress notes ({date})",
+          "chore: sync contribution entry ({date})"
+        ]
+      }
+    },
+    {
+      "name": "username is trimmed and templates are cleaned",
+      "stored": { "githubUsername": "  octocat  ", "messageTemplates": ["   ", "a\r\nb", 7] },
+      "expected": {
+        "githubUsername": "octocat",
+        "startHour": 9,
+        "endHour": 22,
+        "messageTemplates": ["a b"]
+      }
+    },
+    {
+      "name": "only blank templates yield defaults",
+      "stored": { "messageTemplates": ["", " \n "] },
+      "expected": {
+        "githubUsername": "",
+        "startHour": 9,
+        "endHour": 22,
+        "messageTemplates": [
+          "chore: update activity log ({date})",
+          "docs: daily progress notes ({date})",
+          "chore: sync contribution entry ({date})"
+        ]
+      }
+    },
+    {
+      "name": "wrong field types yield defaults",
+      "stored": { "githubUsername": 5, "messageTemplates": "x" },
+      "expected": {
+        "githubUsername": "",
+        "startHour": 9,
+        "endHour": 22,
+        "messageTemplates": [
+          "chore: update activity log ({date})",
+          "docs: daily progress notes ({date})",
+          "chore: sync contribution entry ({date})"
+        ]
+      }
+    }
+  ],
+  "configSaveCases": [
+    {
+      "name": "saved hours are clamped",
+      "patch": { "startHour": -5, "endHour": 99 },
+      "expected": { "startHour": 0, "endHour": 23 }
+    },
+    {
+      "name": "saved end hour is raised",
+      "patch": { "startHour": 20, "endHour": 8 },
+      "expected": { "startHour": 20, "endHour": 20 }
+    },
+    {
+      "name": "fractional start hour is rejected",
+      "patch": { "startHour": 10.5 },
+      "expectedError": "Giá trị startHour phải là số nguyên."
+    },
+    {
+      "name": "fractional end hour is rejected",
+      "patch": { "endHour": 20.99 },
+      "expectedError": "Giá trị endHour phải là số nguyên."
+    }
+  ],
+  "branchNameCases": [
+    { "value": "main", "valid": true },
+    { "value": "feature/gh-1", "valid": true },
+    { "value": "release/v1.2.3", "valid": true },
+    { "value": "snake_case", "valid": true },
+    {
+      "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "valid": true
+    },
+    { "value": "", "valid": false },
+    {
+      "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "valid": false
+    },
+    { "value": "-evil", "valid": false },
+    { "value": "/leading", "valid": false },
+    { "value": "trailing/", "valid": false },
+    { "value": "trailing.", "valid": false },
+    { "value": "refs.lock", "valid": false },
+    { "value": "main..bad", "valid": false },
+    { "value": "a//b", "valid": false },
+    { "value": "a@{1}", "valid": false },
+    { "value": "has space", "valid": false },
+    { "value": "nhánh", "valid": false },
+    { "value": "a~1", "valid": false },
+    { "value": "a^", "valid": false },
+    { "value": "a:b", "valid": false },
+    { "value": "a\\b", "valid": false },
+    { "value": "main\n", "valid": false }
+  ],
+  "gitShaCases": [
+    { "value": "0123456789abcdef0123456789abcdef01234567", "valid": true },
+    { "value": "ABCDEF0123456789ABCDEF0123456789ABCDEF01", "valid": true },
+    { "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "valid": true },
+    { "value": "", "valid": false },
+    { "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "valid": false },
+    { "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "valid": false },
+    { "value": "gggggggggggggggggggggggggggggggggggggggg", "valid": false },
+    { "value": "HEAD", "valid": false },
+    { "value": " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "valid": false },
+    { "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", "valid": false }
   ],
   "porcelainCases": [
     {
@@ -180,29 +772,36 @@
       }
     }
   ],
+  "safeRepoPaths": [
+    "C:\\ContribVectors\\contrib-repo",
+    "D:\\Dữ liệu\\repo test"
+  ],
   "unsafeRepoPaths": [
-    "",
-    "   ",
-    "C:\\Windows\\System32",
-    "\\\\server\\share\\repo",
-    "C:\\temp\\repo:stream",
-    "C:\\temp\\CON",
-    "C:\\temp\\trailing.",
-    "C:\\",
-    "C:\\Users",
-    "//server/share/repo",
-    "C:\\temp\\bad\nrepo",
-    "C:\\temp\\aux.txt"
+    { "path": "", "expectedError": "không được để trống" },
+    { "path": "   ", "expectedError": "không được để trống" },
+    { "path": "C:\\Windows\\System32", "expectedError": "Thư mục hệ thống (Windows)" },
+    { "path": "\\\\server\\share\\repo", "expectedError": "UNC" },
+    { "path": "C:\\temp\\repo:stream", "expectedError": "Alternate Data Stream" },
+    { "path": "C:\\temp\\CON", "expectedError": "Tên thiết bị dành riêng" },
+    { "path": "C:\\temp\\trailing.", "expectedError": "Tên thiết bị dành riêng" },
+    { "path": "C:\\", "expectedError": "thư mục gốc ổ đĩa" },
+    { "path": "C:\\Users", "expectedError": "Thư mục Users gốc" },
+    { "path": "//server/share/repo", "expectedError": "UNC" },
+    { "path": "C:\\temp\\bad\nrepo", "expectedError": "ký tự điều khiển" },
+    { "path": "C:\\temp\\aux.txt", "expectedError": "Tên thiết bị dành riêng" }
+  ],
+  "safeWorkspaceSubdirs": [
+    "contribution-repo"
   ],
   "unsafeWorkspaceSubdirs": [
-    "src",
-    "src-tauri",
-    "server",
-    "node_modules",
-    "dist",
-    "tests",
-    ".agents",
-    "docs"
+    { "subdir": "src", "expectedError": "Thư mục nội bộ của công cụ (src)" },
+    { "subdir": "src-tauri", "expectedError": "Thư mục nội bộ của công cụ (src-tauri)" },
+    { "subdir": "server", "expectedError": "Thư mục nội bộ của công cụ (server)" },
+    { "subdir": "node_modules", "expectedError": "Thư mục nội bộ của công cụ (node_modules)" },
+    { "subdir": "dist", "expectedError": "Thư mục nội bộ của công cụ (dist)" },
+    { "subdir": "tests", "expectedError": "Thư mục nội bộ của công cụ (tests)" },
+    { "subdir": ".agents", "expectedError": "Thư mục nội bộ của công cụ (.agents)" },
+    { "subdir": "docs", "expectedError": "Thư mục nội bộ của công cụ (docs)" }
   ],
   "emailMatchCases": [
     {

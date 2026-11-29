@@ -517,9 +517,33 @@ mod tests {
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
+    struct UnsafePathCase {
+        path: String,
+        expected_error: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct UnsafeSubdirCase {
+        subdir: String,
+        expected_error: String,
+    }
+
+    #[derive(Deserialize)]
+    struct ValidityCase {
+        value: String,
+        valid: bool,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct ContractVectors {
-        unsafe_repo_paths: Vec<String>,
-        unsafe_workspace_subdirs: Vec<String>,
+        safe_repo_paths: Vec<String>,
+        unsafe_repo_paths: Vec<UnsafePathCase>,
+        safe_workspace_subdirs: Vec<String>,
+        unsafe_workspace_subdirs: Vec<UnsafeSubdirCase>,
+        branch_name_cases: Vec<ValidityCase>,
+        git_sha_cases: Vec<ValidityCase>,
         redact_secrets: Vec<RedactCase>,
     }
 
@@ -542,25 +566,37 @@ mod tests {
             .expect("workspace parent")
             .to_path_buf();
 
-        for raw_path in &vectors.unsafe_repo_paths {
+        for raw_path in &vectors.safe_repo_paths {
             let res = validate_safe_repo_path(raw_path, &workspace_root, &[]);
-            assert!(
-                res.is_err(),
-                "Expected unsafeRepoPath {:?} to be rejected, got {:?}",
-                raw_path,
-                res
-            );
+            assert!(res.is_ok(), "safeRepoPath {raw_path:?} rejected: {res:?}");
         }
-
-        for subdir in &vectors.unsafe_workspace_subdirs {
+        for subdir in &vectors.safe_workspace_subdirs {
             let candidate = workspace_root.join(subdir);
             let res = validate_safe_repo_path(&candidate.to_string_lossy(), &workspace_root, &[]);
+            assert!(res.is_ok(), "safeWorkspaceSubdir {subdir:?} rejected: {res:?}");
+        }
+
+        let assert_rejected = |raw: &str, expected_error: &str| {
+            let err = validate_safe_repo_path(raw, &workspace_root, &[])
+                .expect_err(&format!("Expected path {raw:?} to be rejected"));
             assert!(
-                res.is_err(),
-                "Expected unsafeWorkspaceSubdir {:?} to be rejected, got {:?}",
-                candidate,
-                res
+                !expected_error.is_empty() && err.contains(expected_error),
+                "path {raw:?}: unexpected error {err:?}"
             );
+        };
+        for tc in &vectors.unsafe_repo_paths {
+            assert_rejected(&tc.path, &tc.expected_error);
+        }
+        for tc in &vectors.unsafe_workspace_subdirs {
+            let candidate = workspace_root.join(&tc.subdir);
+            assert_rejected(&candidate.to_string_lossy(), &tc.expected_error);
+        }
+
+        for tc in &vectors.branch_name_cases {
+            assert_eq!(is_valid_branch_name(&tc.value), tc.valid, "branch {:?}", tc.value);
+        }
+        for tc in &vectors.git_sha_cases {
+            assert_eq!(is_valid_git_sha(&tc.value), tc.valid, "sha {:?}", tc.value);
         }
 
         // Workspace root itself and extra_roots must be rejected, while contribution-repo is allowed

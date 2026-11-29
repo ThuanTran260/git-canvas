@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { describe, it } from 'node:test';
 
 import * as apiModule from '../src/utils/api.js';
@@ -117,7 +118,7 @@ describe('Task 6 — Dual-Transport Adapter (Tauri IPC + Express HTTP)', () => {
       method: 'POST',
       body: JSON.stringify({
         repoPath: 'C:\\Repo',
-        commits: [{ date: '2026-01-10', timestampIso: '2026-01-10T10:00:00Z', message: 'chore' }],
+        commits: [{ date: '2026-01-10', isoTimestamp: '2026-01-10T10:00:00Z', message: 'chore' }],
         confirmLargeBatch: true,
       }),
     }, invoker);
@@ -197,7 +198,7 @@ describe('Task 6 — Dual-Transport Adapter (Tauri IPC + Express HTTP)', () => {
         cmd: 'commits_execute',
         args: {
           repoPath: 'C:\\Repo',
-          commits: [{ date: '2026-01-10', timestampIso: '2026-01-10T10:00:00Z', message: 'chore' }],
+          commits: [{ date: '2026-01-10', isoTimestamp: '2026-01-10T10:00:00Z', message: 'chore' }],
           confirmLargeBatch: true,
         },
       },
@@ -550,5 +551,103 @@ describe('Task 6 — Dual-Transport Adapter (Tauri IPC + Express HTTP)', () => {
         message: /phản hồi rỗng/,
       });
     });
+  });
+});
+
+interface RouteCommandRow {
+  route: string;
+  command: string;
+  args: string[];
+  query?: string;
+  body?: Record<string, unknown>;
+  headers?: Record<string, string>;
+}
+
+interface RouteContract {
+  routeCommandMap: RouteCommandRow[];
+  commandsWithoutRoute: string[];
+}
+
+const readSource = (file: string): string => fs.readFileSync(file, 'utf8');
+
+/** Command name -> sorted IPC argument names, as the frontend must spell them (camelCase). */
+function parseTauriCommands(): Map<string, string[]> {
+  const source = readSource('src-tauri/src/commands.rs');
+  const pattern = /#\[tauri::command\]\s*pub\s+(?:async\s+)?fn\s+(\w+)\s*\(([^)]*)\)/g;
+  const commands = new Map<string, string[]>();
+  for (const [, name, params] of source.matchAll(pattern)) {
+    const args = params
+      // Commas inside generics such as State<'_, AppState> do not separate parameters
+      .split(/,(?![^<]*>)/)
+      .map((param) => param.trim())
+      .filter(Boolean)
+      .map((param) => param.split(/:\s+/))
+      // Injected by Tauri itself, never sent by the caller
+      .filter(([, type]) => !/^(?:State<|AppHandle|WebviewWindow)/.test(type))
+      .map(([param]) => param.replace(/_(\w)/g, (_, c: string) => c.toUpperCase()));
+    commands.set(name, args.sort());
+  }
+  // A command this parser cannot read must fail the test instead of silently dropping out.
+  assert.equal(commands.size, source.match(/#\[tauri::command/g)?.length);
+  return commands;
+}
+
+/** "METHOD /full/path" of every route in server/routes, prefixed as server/index.ts mounts it. */
+function parseExpressRoutes(): string[] {
+  const mounts = new Map(
+    [...readSource('server/index.ts').matchAll(/app\.use\('([^']+)',\s*(\w+Router)\)/g)].map(
+      ([, prefix, router]) => [router, prefix]
+    )
+  );
+  const pattern = /(\w+Router)\.(get|post|put|patch|delete|all)\(\s*['"`]([^'"`]+)/g;
+  const routes: string[] = [];
+  for (const file of fs.readdirSync('server/routes')) {
+    for (const [, router, method, route] of readSource(`server/routes/${file}`).matchAll(pattern)) {
+      const prefix = mounts.get(router);
+      assert.ok(prefix, `${router} is not mounted in server/index.ts`);
+      routes.push(`${method.toUpperCase()} ${prefix}${route}`);
+    }
+  }
+  return routes;
+}
+
+describe('Express route <-> Tauri command contract', () => {
+  const contract = JSON.parse(
+    readSource('tests/fixtures/contract-vectors.json')
+  ) as RouteContract;
+
+  it('maps every route registered in server/routes exactly once', () => {
+    const mapped = contract.routeCommandMap.map((row) => row.route);
+    assert.deepEqual([...mapped].sort(), parseExpressRoutes().sort());
+  });
+
+  it('maps every #[tauri::command] with its exact argument names', () => {
+    const commands = parseTauriCommands();
+    const mapped = contract.routeCommandMap.map((row) => row.command);
+    assert.deepEqual(
+      [...mapped, ...contract.commandsWithoutRoute].sort(),
+      [...commands.keys()].sort()
+    );
+    for (const row of contract.routeCommandMap) {
+      assert.deepEqual([...row.args].sort(), commands.get(row.command), row.command);
+    }
+  });
+
+  it('sends each mapped route to its command with every argument', async () => {
+    for (const row of contract.routeCommandMap) {
+      const [method, pathname] = row.route.split(' ');
+      const { invoker, calls } = createSpyInvoker();
+      await apiModule.apiJson(
+        `${pathname}${row.query ?? ''}`,
+        {
+          method,
+          headers: row.headers,
+          body: row.body ? JSON.stringify(row.body) : undefined,
+        },
+        invoker
+      );
+      assert.equal(calls[0].cmd, row.command, row.route);
+      assert.deepEqual(Object.keys(calls[0].args ?? {}).sort(), [...row.args].sort(), row.route);
+    }
   });
 });
