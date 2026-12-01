@@ -449,12 +449,17 @@ pub async fn repo_status_service(
         .map_err(|e| redact_secrets(&e))
 }
 
-/// Persists the target repository path and initializes a dedicated Git repo if needed.
+/// Initializes a dedicated Git repo if needed, then persists it as the target repository.
+/// A failed initialization leaves the previously bound repository in place.
 pub async fn repo_init_service(
     state: &AppServices,
     repo_path: Option<String>,
 ) -> Result<ConfigAndStatusResponse, String> {
     let target = resolve_target_repo(&state.storage, repo_path)
+        .await
+        .map_err(|e| redact_secrets(&e))?;
+
+    let status = git::init_dedicated_repo(&state.storage, &target)
         .await
         .map_err(|e| redact_secrets(&e))?;
 
@@ -464,10 +469,6 @@ pub async fn repo_init_service(
             repo_path: Some(target),
             ..Default::default()
         })
-        .await
-        .map_err(|e| redact_secrets(&e))?;
-
-    let status = git::init_dedicated_repo(&state.storage, &updated_config.repo_path)
         .await
         .map_err(|e| redact_secrets(&e))?;
 
@@ -1064,6 +1065,48 @@ mod tests {
             persist_username,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn init_failure_does_not_persist_config() {
+        let tmp = test_tempdir();
+        let (state, _, custom_repo) = make_test_state(&tmp);
+        let bound = repo_init_service(&state, Some(custom_repo.to_string_lossy().into_owned()))
+            .await
+            .expect("bind first repo");
+        let not_a_dir = tmp.path().join("not-a-dir");
+        std::fs::write(&not_a_dir, "file").expect("write file");
+
+        repo_init_service(&state, Some(not_a_dir.to_string_lossy().into_owned()))
+            .await
+            .expect_err("a file cannot become a repository");
+
+        assert_eq!(
+            state.storage.read_config().await.repo_path,
+            bound.config.repo_path
+        );
+    }
+
+    #[tokio::test]
+    async fn unsafe_repo_status_is_ok_with_key() {
+        let tmp = test_tempdir();
+        let (state, _, custom_repo) = make_test_state(&tmp);
+        repo_init_service(&state, Some(custom_repo.to_string_lossy().into_owned()))
+            .await
+            .expect("bind repo");
+        let config = custom_repo.join(".git").join("config");
+        let mut text = std::fs::read_to_string(&config).expect("read git config");
+        text.push_str("[filter \"x\"]\n\tclean = cat\n");
+        std::fs::write(&config, text).expect("write git config");
+
+        let loaded = repo_get_config_service(&state)
+            .await
+            .expect("startup must not be blocked by a refused repository");
+
+        assert_eq!(
+            loaded.status.unsafe_config_key.as_deref(),
+            Some("filter.x.clean")
+        );
     }
 
     #[tokio::test]
