@@ -34,6 +34,7 @@ pub enum Message {
     HeatmapPaint(String),
     HeatmapErase(String),
     HeatmapFocusDate(String),
+    HeatmapBlur,
     ToggleOnlyEmptyCells,
     ClearHeatmapDraft,
     HoldStart,
@@ -155,6 +156,7 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::SelectStep(step) => {
+                self.heatmap_focus_active = false;
                 let prev_step = self.session.selected_step_id;
                 self.session.select_step(step);
                 if step != prev_step {
@@ -163,15 +165,18 @@ impl App {
                 }
             }
             Message::ToggleReducedMotion => {
+                self.heatmap_focus_active = false;
                 self.anim.set_reduced_motion(!self.anim.reduced_motion);
             }
             Message::TriggerPulse => {
+                self.heatmap_focus_active = false;
                 let next_total = self.anim.commits_display().saturating_add(1);
                 let next_ahead = self.anim.ahead_display().saturating_add(1);
                 self.anim.set_repo_counters(next_total, next_ahead);
                 self.anim.trigger_push_glow();
             }
             Message::ResetCounters => {
+                self.heatmap_focus_active = false;
                 self.anim.set_repo_counters(0, 0);
             }
             Message::HeatmapPaint(date) => {
@@ -198,11 +203,16 @@ impl App {
                 self.heatmap_focus_active = true;
                 self.focused_date = Some(date);
             }
+            Message::HeatmapBlur => {
+                self.heatmap_focus_active = false;
+            }
             Message::ToggleOnlyEmptyCells => {
+                self.heatmap_focus_active = false;
                 self.only_empty_cells = !self.only_empty_cells;
                 self.rebuild_heatmap_grid();
             }
             Message::ClearHeatmapDraft => {
+                self.heatmap_focus_active = false;
                 if !self.draft_counts.is_empty() {
                     self.draft_counts.clear();
                     self.rebuild_heatmap_grid();
@@ -212,12 +222,14 @@ impl App {
                 }
             }
             Message::HoldStart => {
+                self.heatmap_focus_active = false;
                 self.hold_confirm.start(Instant::now());
             }
             Message::CancelAllHolds => {
                 self.hold_confirm.cancel();
             }
             Message::ToggleDemoRunning => {
+                self.heatmap_focus_active = false;
                 if self.session.running_activity().is_some() {
                     self.session.activity_end(ActivityKind::Execute, true);
                 } else {
@@ -225,6 +237,7 @@ impl App {
                 }
             }
             Message::PushDemoToast(kind) => {
+                self.heatmap_focus_active = false;
                 let msg = match kind {
                     ToastKind::Info => "Đã cập nhật trạng thái phiên làm việc.",
                     ToastKind::Success => "Thao tác hoàn tất an toàn.",
@@ -233,6 +246,7 @@ impl App {
                 self.toasts.push(kind, msg, Instant::now());
             }
             Message::DismissToast(id) => {
+                self.heatmap_focus_active = false;
                 self.toasts.dismiss(id);
             }
             Message::AnimationTick(now) => {
@@ -362,6 +376,7 @@ impl App {
                 on_paint: Box::new(Message::HeatmapPaint),
                 on_erase: Box::new(Message::HeatmapErase),
                 on_focus_date: Box::new(Message::HeatmapFocusDate),
+                on_blur: Box::new(|| Message::HeatmapBlur),
             },
             168.0,
         );
@@ -591,5 +606,30 @@ mod tests {
         assert!(!app.toasts.has_active());
         assert!(!app.anim.is_active());
         assert!(!app.needs_animation_frames());
+    }
+
+    #[test]
+    fn heatmap_blur_and_non_heatmap_actions_clear_focus() {
+        let (mut app, _) = App::boot(test_services());
+        assert!(!app.heatmap_focus_active);
+
+        let _ = app.update(Message::HeatmapFocusDate("2026-05-01".to_string()));
+        assert!(app.heatmap_focus_active);
+
+        let _ = app.update(Message::HeatmapBlur);
+        assert!(!app.heatmap_focus_active);
+
+        let _ = app.update(Message::HeatmapPaint("2026-05-02".to_string()));
+        assert!(app.heatmap_focus_active);
+
+        let _ = app.update(Message::SelectStep(StepId::Repo));
+        assert!(!app.heatmap_focus_active);
+
+        let _ = app.update(Message::HeatmapFocusDate("2026-05-03".to_string()));
+        assert!(app.heatmap_focus_active);
+
+        let _ = app.update(Message::HoldStart);
+        assert!(!app.heatmap_focus_active);
+        let _ = app.update(Message::CancelAllHolds);
     }
 }

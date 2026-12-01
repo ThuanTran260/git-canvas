@@ -172,6 +172,7 @@ pub struct HeatmapCanvas<'a, Message> {
     pub on_paint: Box<dyn Fn(String) -> Message + 'a>,
     pub on_erase: Box<dyn Fn(String) -> Message + 'a>,
     pub on_focus_date: Box<dyn Fn(String) -> Message + 'a>,
+    pub on_blur: Box<dyn Fn() -> Message + 'a>,
 }
 
 impl<'a, Message> HeatmapCanvas<'a, Message> {
@@ -203,6 +204,12 @@ impl<'a, Message> HeatmapCanvas<'a, Message> {
             .find(|c| c.in_range)
             .map(|c| c.date.as_str())
     }
+
+    fn effective_focused_date(&self) -> Option<&'a str> {
+        self.focused_date
+            .filter(|date| self.find_cell_by_date(date).is_some_and(|c| c.in_range))
+            .or_else(|| self.first_in_range_date())
+    }
 }
 
 pub fn heatmap_canvas<'a, Message: 'a>(
@@ -229,42 +236,59 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
 
         match event {
             canvas::Event::Mouse(mouse::Event::ButtonPressed(button)) => {
-                let rel_pos = cursor.position_in(bounds)?;
-                let (col, row) = hit_test_cell(rel_pos, layout, self.grid.weeks.len())?;
-                let cell = self.cell_at(col, row)?;
-
-                if self.busy {
-                    if cell.in_range {
-                        return Some(
-                            canvas::Action::publish((self.on_focus_date)(cell.date.clone()))
-                                .and_capture(),
-                        );
+                let Some(rel_pos) = cursor.position_in(bounds) else {
+                    if self.focus_active {
+                        return Some(canvas::Action::publish((self.on_blur)()));
                     }
                     return None;
+                };
+                let Some((col, row)) = hit_test_cell(rel_pos, layout, self.grid.weeks.len()) else {
+                    if self.focus_active {
+                        return Some(canvas::Action::publish((self.on_blur)()));
+                    }
+                    return None;
+                };
+                let Some(cell) = self.cell_at(col, row) else {
+                    if self.focus_active {
+                        return Some(canvas::Action::publish((self.on_blur)()));
+                    }
+                    return None;
+                };
+
+                if !cell.in_range {
+                    if self.focus_active {
+                        return Some(canvas::Action::publish((self.on_blur)()));
+                    }
+                    return None;
+                }
+
+                if self.busy {
+                    return Some(
+                        canvas::Action::publish((self.on_focus_date)(cell.date.clone()))
+                            .and_capture(),
+                    );
                 }
 
                 match button {
                     mouse::Button::Left => {
                         state.drag_mode = Some(DragMode::Paint);
-                        if cell.in_range && !cell.locked {
+                        if !cell.locked {
                             state.last_painted_date = Some(cell.date.clone());
                             self.caches.overlay_cache.clear();
                             Some(
                                 canvas::Action::publish((self.on_paint)(cell.date.clone()))
                                     .and_capture(),
                             )
-                        } else if cell.in_range {
+                        } else {
                             Some(
                                 canvas::Action::publish((self.on_focus_date)(cell.date.clone()))
                                     .and_capture(),
                             )
-                        } else {
-                            None
                         }
                     }
                     mouse::Button::Right => {
                         state.drag_mode = Some(DragMode::Erase);
-                        if cell.in_range && !cell.locked {
+                        if !cell.locked {
                             state.last_painted_date = Some(cell.date.clone());
                             self.caches.overlay_cache.clear();
                             Some(
@@ -329,9 +353,25 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
                     None
                 }
             }
+            canvas::Event::Window(iced::window::Event::Unfocused) => {
+                state.drag_mode = None;
+                state.last_painted_date = None;
+                if self.focus_active {
+                    Some(canvas::Action::publish((self.on_blur)()))
+                } else {
+                    None
+                }
+            }
             canvas::Event::Keyboard(keyboard::Event::KeyPressed { key, .. })
                 if self.focus_active =>
             {
+                if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
+                    return Some(canvas::Action::publish((self.on_blur)()).and_capture());
+                }
+                if matches!(key, keyboard::Key::Named(keyboard::key::Named::Tab)) {
+                    return Some(canvas::Action::publish((self.on_blur)()));
+                }
+
                 let direction = match key {
                     keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
                         Some(GridDirection::Up)
@@ -349,7 +389,7 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
                 };
 
                 if let Some(dir) = direction {
-                    if let Some(anchor) = self.focused_date.or_else(|| self.first_in_range_date()) {
+                    if let Some(anchor) = self.effective_focused_date() {
                         if let Some(next) = find_adjacent_grid_cell(&self.grid.weeks, anchor, dir) {
                             return Some(
                                 canvas::Action::publish((self.on_focus_date)(next.date.clone()))
@@ -369,7 +409,7 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
 
                 if is_activate {
                     if !self.busy {
-                        if let Some(date) = self.focused_date {
+                        if let Some(date) = self.effective_focused_date() {
                             if self
                                 .find_cell_by_date(date)
                                 .is_some_and(|c| c.in_range && !c.locked)
@@ -513,13 +553,17 @@ fn draw_grid_layer(frame: &mut canvas::Frame, grid: &CalendarGrid, layout: Heatm
                     1.6,
                 );
                 frame.fill(&dot, colors::ACCENT_BLUE);
-            } else if cell.locked {
+            } else {
+                let border_alpha = if cell.locked { 0.5 } else { 0.45 };
                 frame.stroke(
                     &rect_path,
                     canvas::Stroke::default()
-                        .with_color(colors::BORDER.scale_alpha(0.5))
+                        .with_color(colors::BORDER.scale_alpha(border_alpha))
                         .with_width(1.0),
                 );
+            }
+
+            if cell.locked {
                 let inset = 2.5_f32.min(layout.cell_size * 0.25);
                 let hatch = canvas::Path::line(
                     Point::new(top_left.x + inset, top_left.y + layout.cell_size - inset),
@@ -529,13 +573,6 @@ fn draw_grid_layer(frame: &mut canvas::Frame, grid: &CalendarGrid, layout: Heatm
                     &hatch,
                     canvas::Stroke::default()
                         .with_color(colors::TEXT_MUTED.scale_alpha(0.28))
-                        .with_width(1.0),
-                );
-            } else {
-                frame.stroke(
-                    &rect_path,
-                    canvas::Stroke::default()
-                        .with_color(colors::BORDER.scale_alpha(0.45))
                         .with_width(1.0),
                 );
             }
@@ -551,7 +588,7 @@ fn draw_overlay_layer<Message>(
     bounds_size: Size,
 ) {
     if program.focus_active {
-        if let Some(date) = program.focused_date {
+        if let Some(date) = program.effective_focused_date() {
             if let Some((col, row)) = program.find_cell_coords(date) {
                 let top_left = layout.cell_top_left(col, row);
                 let focus_rect = canvas::Path::rounded_rectangle(
@@ -721,5 +758,172 @@ mod tests {
             ..editable
         };
         assert!(format_cell_tooltip(&out_of_range).ends_with("(Ngoài phạm vi)"));
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum TestMsg {
+        Paint(String),
+        Erase(String),
+        Focus(String),
+        Blur,
+    }
+
+    fn test_grid_2025() -> CalendarGrid {
+        use std::collections::BTreeMap;
+        use chrono::NaiveDate;
+        use git_canvas_core::calendar::{build_calendar_grid, YearOption};
+
+        build_calendar_grid(
+            YearOption::Specific(2025),
+            NaiveDate::from_ymd_opt(2026, 1, 1).expect("valid test date"),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            false,
+        )
+    }
+
+    fn key_pressed_event(named: keyboard::key::Named) -> canvas::Event {
+        let code = match named {
+            keyboard::key::Named::Tab => keyboard::key::Code::Tab,
+            keyboard::key::Named::Escape => keyboard::key::Code::Escape,
+            keyboard::key::Named::ArrowDown => keyboard::key::Code::ArrowDown,
+            _ => keyboard::key::Code::Space,
+        };
+        canvas::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(named),
+            modified_key: keyboard::Key::Named(named),
+            physical_key: keyboard::key::Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    }
+
+    #[test]
+    fn outside_click_unfocused_tab_and_escape_clear_focus_without_swallowing_clicks() {
+        use iced::widget::canvas::Program;
+
+        let grid = test_grid_2025();
+        let caches = HeatmapCaches::new();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(860.0, 168.0));
+
+        let make_program = |focus_active: bool, focused_date: Option<&'static str>| HeatmapCanvas {
+            grid: &grid,
+            grid_revision: 1,
+            only_empty_cells: false,
+            busy: false,
+            focus_active,
+            focused_date,
+            caches: &caches,
+            on_paint: Box::new(TestMsg::Paint),
+            on_erase: Box::new(TestMsg::Erase),
+            on_focus_date: Box::new(TestMsg::Focus),
+            on_blur: Box::new(|| TestMsg::Blur),
+        };
+
+        let mut state = HeatmapState::default();
+
+        // Outside click while unfocused does nothing
+        assert!(make_program(false, Some("2025-01-01"))
+            .update(
+                &mut state,
+                &canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                bounds,
+                mouse::Cursor::Available(Point::new(900.0, 220.0)),
+            )
+            .is_none());
+
+        // Outside click while focused publishes Blur WITHOUT capturing so sibling widgets receive click
+        let action = make_program(true, Some("2025-01-01"))
+            .update(
+                &mut state,
+                &canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                bounds,
+                mouse::Cursor::Available(Point::new(900.0, 220.0)),
+            )
+            .expect("outside click must emit blur");
+        let (msg, _, status) = action.into_inner();
+        assert_eq!(msg, Some(TestMsg::Blur));
+        assert_eq!(status, iced::event::Status::Ignored);
+
+        // Tab blurs without capturing so focus traversal advances
+        let tab_action = make_program(true, Some("2025-01-01"))
+            .update(
+                &mut state,
+                &key_pressed_event(keyboard::key::Named::Tab),
+                bounds,
+                mouse::Cursor::Unavailable,
+            )
+            .expect("tab must emit blur");
+        let (tab_msg, _, tab_status) = tab_action.into_inner();
+        assert_eq!(tab_msg, Some(TestMsg::Blur));
+        assert_eq!(tab_status, iced::event::Status::Ignored);
+
+        // Escape blurs and captures
+        let esc_action = make_program(true, Some("2025-01-01"))
+            .update(
+                &mut state,
+                &key_pressed_event(keyboard::key::Named::Escape),
+                bounds,
+                mouse::Cursor::Unavailable,
+            )
+            .expect("escape must emit blur");
+        let (esc_msg, _, esc_status) = esc_action.into_inner();
+        assert_eq!(esc_msg, Some(TestMsg::Blur));
+        assert_eq!(esc_status, iced::event::Status::Captured);
+
+        // Window unfocused resets drag state and emits blur
+        state.drag_mode = Some(DragMode::Paint);
+        state.last_painted_date = Some("2025-01-01".to_string());
+        let blur_action = make_program(true, Some("2025-01-01"))
+            .update(
+                &mut state,
+                &canvas::Event::Window(iced::window::Event::Unfocused),
+                bounds,
+                mouse::Cursor::Unavailable,
+            )
+            .expect("window unfocused must emit blur");
+        let (blur_msg, _, _) = blur_action.into_inner();
+        assert_eq!(blur_msg, Some(TestMsg::Blur));
+        assert!(state.drag_mode.is_none());
+        assert!(state.last_painted_date.is_none());
+    }
+
+    #[test]
+    fn stale_focused_date_from_other_year_falls_back_to_first_in_range_on_arrow_nav() {
+        use iced::widget::canvas::Program;
+
+        let grid = test_grid_2025();
+        let caches = HeatmapCaches::new();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(860.0, 168.0));
+        let mut state = HeatmapState::default();
+
+        let program = HeatmapCanvas {
+            grid: &grid,
+            grid_revision: 1,
+            only_empty_cells: false,
+            busy: false,
+            focus_active: true,
+            focused_date: Some("2024-06-15"),
+            caches: &caches,
+            on_paint: Box::new(TestMsg::Paint),
+            on_erase: Box::new(TestMsg::Erase),
+            on_focus_date: Box::new(TestMsg::Focus),
+            on_blur: Box::new(|| TestMsg::Blur),
+        };
+
+        // 2025-01-01 is the first in-range cell; ArrowDown moves to 2025-01-02
+        let action = program
+            .update(
+                &mut state,
+                &key_pressed_event(keyboard::key::Named::ArrowDown),
+                bounds,
+                mouse::Cursor::Unavailable,
+            )
+            .expect("arrow down should navigate from fallback first_in_range_date");
+        let (msg, _, status) = action.into_inner();
+        assert_eq!(msg, Some(TestMsg::Focus("2025-01-02".to_string())));
+        assert_eq!(status, iced::event::Status::Captured);
     }
 }
