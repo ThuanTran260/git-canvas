@@ -39,7 +39,11 @@ pub fn commit_action_gating(
             p.total_commits > 0 && (!p.exceeds_safe_threshold || confirmed_large_batch)
         });
     let can_undo_batch = repo_status
-        .is_some_and(|status| status.latest_batch.is_some() && !is_batch_pushed(Some(status)));
+        .is_some_and(|status| {
+        status.unsafe_config_key.is_none()
+            && status.latest_batch.is_some()
+            && !is_batch_pushed(Some(status))
+    });
     let can_undo = !busy && !status_unconfirmed && can_undo_batch;
 
     CommitActionGating {
@@ -586,6 +590,15 @@ mod tests {
             cap_large.as_deref(),
             Some("Hiển thị 250/260 commit đầu tiên.")
         );
+    }
+
+    #[test]
+    fn refused_repo_cannot_undo() {
+        let mut refused = sample_repo_status(true, false);
+        refused.unsafe_config_key = Some("filter.x.clean".to_string());
+        let gating =
+            commit_action_gating(false, false, true, false, false, None, false, Some(&refused));
+        assert!(!gating.can_undo);
     }
 
     #[test]

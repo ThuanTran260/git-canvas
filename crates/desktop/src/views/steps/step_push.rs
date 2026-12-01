@@ -25,6 +25,8 @@ pub struct PushCheckItem {
 }
 
 pub fn build_push_checklist(status: Option<&RepoStatus>, just_pushed: bool) -> Vec<PushCheckItem> {
+    // A repository refused by the config allowlist is treated as unusable for every check.
+    let status = status.filter(|s| s.unsafe_config_key.is_none());
     let is_git_repo = status.is_some_and(|s| s.is_git_repo);
 
     let item1 = if let Some(s) = status.filter(|s| s.is_git_repo && !s.is_detached_head) {
@@ -394,6 +396,15 @@ mod tests {
             unsafe_config_key: None,
             latest_batch: None,
         }
+    }
+
+    #[test]
+    fn refused_repo_has_no_ok_checks() {
+        let mut refused =
+            status_with(true, true, Some("https://github.com/octo/repo.git"), 1, false);
+        refused.unsafe_config_key = Some("filter.x.clean".to_string());
+        let checklist = build_push_checklist(Some(&refused), false);
+        assert!(checklist.iter().all(|item| item.state != PushCheckState::Ok));
     }
 
     #[test]

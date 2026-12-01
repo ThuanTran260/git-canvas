@@ -1762,7 +1762,11 @@ impl App {
                 let can_undo = self
                     .repo_status
                     .as_ref()
-                    .is_some_and(|s| s.latest_batch.is_some() && !is_batch_pushed(Some(s)));
+                    .is_some_and(|s| {
+                        s.unsafe_config_key.is_none()
+                            && s.latest_batch.is_some()
+                            && !is_batch_pushed(Some(s))
+                    });
                 if !self.session.is_repo_busy() && !self.status_unconfirmed && can_undo {
                     self.clear_draft_hold.cancel();
                     self.action_hold.cancel();
