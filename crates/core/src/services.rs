@@ -390,17 +390,39 @@ pub async fn github_contributions_service(
 }
 
 /// Reads the current persisted configuration together with live repository status.
+/// App startup depends on this call, so it succeeds even when the status cannot be read.
 pub async fn repo_get_config_service(
     state: &AppServices,
 ) -> Result<ConfigAndStatusResponse, String> {
     let config = state.storage.read_config().await;
-    let status = git::get_repo_status(&state.storage, &config.repo_path)
-        .await
-        .map_err(|e| redact_secrets(&e))?;
+    let status = status_or_unreadable(&state.storage, &config.repo_path).await;
     Ok(ConfigAndStatusResponse { config, status })
 }
 
+/// A status that cannot be read is shown as "not a Git repository", so the user can still pick
+/// another folder; later actions report the cause.
+async fn status_or_unreadable(storage: &StorageService, repo_path: &str) -> RepoStatus {
+    match git::get_repo_status(storage, repo_path).await {
+        Ok(status) => status,
+        Err(err) => {
+            eprintln!("Failed to read repository status: {}", redact_secrets(&err));
+            unreadable_repo_status(storage, repo_path).await
+        }
+    }
+}
+
+async fn unreadable_repo_status(storage: &StorageService, repo_path: &str) -> RepoStatus {
+    // A path the guard rejects is not touched at all.
+    let exists = match storage.validate_path_async(repo_path).await {
+        Ok(path) => tokio::fs::metadata(path).await.is_ok_and(|m| m.is_dir()),
+        Err(_) => false,
+    };
+    git::empty_repo_status(repo_path.to_string(), exists, None)
+}
+
 /// Validates and persists configuration changes, returning the updated config and repo status.
+/// A new repository path is only saved once its status can be read. Without one, an unreadable
+/// status does not turn a completed save into a failure.
 pub async fn repo_save_config_service(
     state: &AppServices,
     repo_path: Option<String>,
@@ -417,6 +439,14 @@ pub async fn repo_save_config_service(
         ),
         _ => None,
     };
+    let new_path_status = match &safe_repo_path {
+        Some(path) => Some(
+            git::get_repo_status(&state.storage, path)
+                .await
+                .map_err(|e| redact_secrets(&e))?,
+        ),
+        None => None,
+    };
 
     let config = state
         .storage
@@ -430,9 +460,10 @@ pub async fn repo_save_config_service(
         .await
         .map_err(|e| redact_secrets(&e))?;
 
-    let status = git::get_repo_status(&state.storage, &config.repo_path)
-        .await
-        .map_err(|e| redact_secrets(&e))?;
+    let status = match new_path_status {
+        Some(status) => status,
+        None => status_or_unreadable(&state.storage, &config.repo_path).await,
+    };
     Ok(ConfigAndStatusResponse { config, status })
 }
 
@@ -449,12 +480,17 @@ pub async fn repo_status_service(
         .map_err(|e| redact_secrets(&e))
 }
 
-/// Persists the target repository path and initializes a dedicated Git repo if needed.
+/// Initializes a dedicated Git repo if needed, then persists it as the target repository.
+/// A failed initialization leaves the previously bound repository in place.
 pub async fn repo_init_service(
     state: &AppServices,
     repo_path: Option<String>,
 ) -> Result<ConfigAndStatusResponse, String> {
     let target = resolve_target_repo(&state.storage, repo_path)
+        .await
+        .map_err(|e| redact_secrets(&e))?;
+
+    let status = git::init_dedicated_repo(&state.storage, &target)
         .await
         .map_err(|e| redact_secrets(&e))?;
 
@@ -464,10 +500,6 @@ pub async fn repo_init_service(
             repo_path: Some(target),
             ..Default::default()
         })
-        .await
-        .map_err(|e| redact_secrets(&e))?;
-
-    let status = git::init_dedicated_repo(&state.storage, &updated_config.repo_path)
         .await
         .map_err(|e| redact_secrets(&e))?;
 
@@ -1064,6 +1096,151 @@ mod tests {
             persist_username,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn init_failure_does_not_persist_config() {
+        let tmp = test_tempdir();
+        let (state, _, custom_repo) = make_test_state(&tmp);
+        let bound = repo_init_service(&state, Some(custom_repo.to_string_lossy().into_owned()))
+            .await
+            .expect("bind first repo");
+        let not_a_dir = tmp.path().join("not-a-dir");
+        std::fs::write(&not_a_dir, "file").expect("write file");
+
+        repo_init_service(&state, Some(not_a_dir.to_string_lossy().into_owned()))
+            .await
+            .expect_err("a file cannot become a repository");
+
+        assert_eq!(
+            state.storage.read_config().await.repo_path,
+            bound.config.repo_path
+        );
+    }
+
+    #[tokio::test]
+    async fn init_refused_after_git_init_does_not_persist_config() {
+        let tmp = test_tempdir();
+        let (state, _, custom_repo) = make_test_state(&tmp);
+        let bound = repo_init_service(&state, Some(custom_repo.to_string_lossy().into_owned()))
+            .await
+            .expect("bind first repo");
+        // Inside a repository, with a `.git` that has a config but no HEAD yet.
+        let child = custom_repo.join("child");
+        std::fs::create_dir_all(child.join(".git")).expect("create .git");
+        std::fs::write(
+            child.join(".git").join("config"),
+            "[filter \"evil\"]\n\tclean = cat\n",
+        )
+        .expect("write config");
+
+        repo_init_service(&state, Some(child.to_string_lossy().into_owned()))
+            .await
+            .expect_err("refused repository");
+
+        assert_eq!(
+            state.storage.read_config().await.repo_path,
+            bound.config.repo_path
+        );
+    }
+
+    #[tokio::test]
+    async fn unsafe_repo_status_is_ok_with_key() {
+        let tmp = test_tempdir();
+        let (state, _, custom_repo) = make_test_state(&tmp);
+        repo_init_service(&state, Some(custom_repo.to_string_lossy().into_owned()))
+            .await
+            .expect("bind repo");
+        let config = custom_repo.join(".git").join("config");
+        let mut text = std::fs::read_to_string(&config).expect("read git config");
+        text.push_str("[filter \"x\"]\n\tclean = cat\n");
+        std::fs::write(&config, text).expect("write git config");
+
+        let loaded = repo_get_config_service(&state)
+            .await
+            .expect("startup must not be blocked by a refused repository");
+
+        assert_eq!(
+            loaded.status.unsafe_config_key.as_deref(),
+            Some("filter.x.clean")
+        );
+    }
+
+    #[tokio::test]
+    async fn boot_config_survives_status_error() {
+        let tmp = test_tempdir();
+        let (state, _, custom_repo) = make_test_state(&tmp);
+        let path = custom_repo.to_string_lossy().into_owned();
+        let bound = repo_init_service(&state, Some(path.clone()))
+            .await
+            .expect("bind repo");
+        std::fs::remove_file(custom_repo.join(".git").join("config")).expect("remove config");
+
+        let loaded = repo_get_config_service(&state)
+            .await
+            .expect("startup must not be blocked by a status error");
+
+        assert_eq!(loaded.config, bound.config);
+        assert_eq!(loaded.status.repo_path, bound.config.repo_path);
+        assert!(loaded.status.exists);
+        assert!(!loaded.status.is_git_repo);
+        assert_eq!(loaded.status.unsafe_config_key, None);
+        assert_eq!(loaded.status.latest_batch, None);
+        // The real error still reaches the user from every other call.
+        let status_err = repo_status_service(&state, Some(path.clone()))
+            .await
+            .expect_err("status");
+        assert!(status_err.contains("unable to read config file"), "{status_err}");
+        let write_err = repo_author_service(
+            &state,
+            Some(path),
+            "Thuan Test".to_string(),
+            "test@example.com".to_string(),
+        )
+        .await
+        .expect_err("write");
+        assert!(write_err.contains("unable to read config file"), "{write_err}");
+    }
+
+    #[tokio::test]
+    async fn save_config_writes_nothing_when_the_new_path_status_fails() {
+        let tmp = test_tempdir();
+        let (state, _, custom_repo) = make_test_state(&tmp);
+        let bound = repo_init_service(&state, Some(custom_repo.to_string_lossy().into_owned()))
+            .await
+            .expect("bind first repo");
+        let broken = tmp.path().join("broken-repo");
+        let broken_str = broken.to_string_lossy().into_owned();
+        git::init_dedicated_repo(&state.storage, &broken_str)
+            .await
+            .expect("init second repo");
+        std::fs::remove_file(broken.join(".git").join("config")).expect("remove config");
+
+        let err = repo_save_config_service(&state, Some(broken_str), None, Some(3), None, None)
+            .await
+            .expect_err("the new path cannot be inspected");
+
+        assert!(err.contains("unable to read config file"), "{err}");
+        assert_eq!(state.storage.read_config().await, bound.config);
+    }
+
+    #[tokio::test]
+    async fn save_config_succeeds_when_the_bound_repo_status_fails() {
+        let tmp = test_tempdir();
+        let (state, _, custom_repo) = make_test_state(&tmp);
+        let bound = repo_init_service(&state, Some(custom_repo.to_string_lossy().into_owned()))
+            .await
+            .expect("bind repo");
+        std::fs::remove_file(custom_repo.join(".git").join("config")).expect("remove config");
+
+        let saved = repo_save_config_service(&state, None, None, Some(3), None, None)
+            .await
+            .expect("settings are saved, so the call must not report a failure");
+
+        assert_eq!(saved.config.start_hour, 3);
+        assert_eq!(saved.config.repo_path, bound.config.repo_path);
+        assert_eq!(state.storage.read_config().await, saved.config);
+        assert!(saved.status.exists && !saved.status.is_git_repo);
     }
 
     #[tokio::test]
