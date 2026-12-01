@@ -2,21 +2,41 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
+use git_canvas_core::autofill::{generate_auto_fill_draft, AutoFillParams};
 use git_canvas_core::calendar::{build_calendar_grid, CalendarGrid, YearOption};
-use git_canvas_core::draft::paint_cell;
-use git_canvas_core::models::{AuthMode, DayContribution, GitHubAccountStatus, GitHubRepoSummary, RepoStatus};
-use git_canvas_core::services::{is_allowed_external_url, AppServices};
-use git_canvas_core::workflow::{
-    compute_workflow_state, resolve_target_repo_meta, RepoFocusTarget, StepId, WorkflowInput,
-    WorkflowSession,
+use git_canvas_core::draft::{
+    auto_fill_changed_nothing, boot_fetch_request, contribution_lock_from, form_value,
+    is_author_save_disabled, is_origin_save_disabled, paint_cell, startup_identity,
+    visible_plan_from,
 };
-use iced::widget::{button, column, container, image, responsive, row, space, svg, text, Stack};
+use git_canvas_core::gh_cli::evaluate_email_match;
+use git_canvas_core::models::{
+    AuthMode, ConfigAndStatusResponse, ContributionsResponse, DayContribution, EmailMatchStatus,
+    GitHubAccountStatus, GitHubRepoSummary, PickFolderResponse, RepoStatus, ToolConfig,
+};
+use git_canvas_core::services::{
+    fetch_avatar_bytes, github_account_service, github_contributions_service, github_repos_service,
+    is_allowed_avatar_url, is_allowed_external_url, repo_author_service, repo_get_config_service,
+    repo_init_service, repo_remote_service, repo_save_config_service, validate_picked_folder_path,
+    AppServices,
+};
+use git_canvas_core::workflow::{
+    compute_workflow_state, resolve_target_repo_meta, ActivityKind, ComputedWorkflow,
+    RepoFocusTarget, StepId, StepState, WorkflowInput, WorkflowSession,
+};
+use iced::widget::{
+    column, container, image, operation, responsive, row, scrollable, space, svg, text, Stack,
+};
 use iced::{Alignment, Border, Element, Length, Subscription, Task};
 
 use crate::anim::AnimState;
 use crate::icons;
 use crate::theme::{self, colors};
+use crate::views::autofill_modal::{
+    autofill_modal_overlay, default_modal_state, parse_autofill_form, AutoFillModalProps,
+    AutoFillModalState,
+};
 use crate::views::guide_zone::{
     apply_window_resize, guide_zone_layout, responsive_chrome_state, should_use_drawer,
     GuideZoneProps,
@@ -25,6 +45,11 @@ use crate::views::paint_toolbar::{
     paint_toolbar, step_brush_count, PaintToolbarProps, MAX_BRUSH_COUNT, MIN_BRUSH_COUNT,
 };
 use crate::views::slim_header::{slim_header, SlimHeaderProps};
+use crate::views::steps::step_paint::{step_paint, StepPaintProps};
+use crate::views::steps::step_repo::{
+    focus_target_id, step_repo, RepoPickOption, StepRepoProps,
+};
+use crate::views::steps::step_sync::{step_sync, StepSyncProps, YearChoice};
 use crate::widgets::heatmap::{heatmap_canvas, HeatmapCaches, HeatmapCanvas};
 use crate::widgets::hold_button::{
     hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone,
@@ -52,6 +77,44 @@ pub enum Message {
     StepBrushCount(i32),
     ToggleOnlyEmptyCells,
     OpenAutoFillModal,
+    CloseAutoFillModal,
+    AutoFillModalAbsorbClick,
+    AutoFillFromDateInput(String),
+    AutoFillToDateInput(String),
+    AutoFillMinCommitsInput(String),
+    AutoFillMaxCommitsInput(String),
+    AutoFillDensityInput(String),
+    AutoFillToggleReduceWeekends(bool),
+    ApplyAutoFill,
+    SetAuthMode(AuthMode),
+    RefreshGhAccount,
+    AccountStatusLoaded(GitHubAccountStatus),
+    AvatarBytesLoaded(String, Result<Vec<u8>, String>),
+    SyncUsernameInput(String),
+    PatInput(String),
+    SelectYear(YearChoice),
+    SubmitFetch,
+    SyncCompleted(Result<ContributionsResponse, String>),
+    RetryLoadConfig,
+    RepoConfigLoaded(Result<ConfigAndStatusResponse, String>),
+    RepoPathInput(String),
+    PickRepoFolder,
+    FolderPicked(PickFolderResponse),
+    BindRepoPath,
+    InitDedicatedRepo,
+    RepoConfigUpdated(Result<ConfigAndStatusResponse, String>),
+    AuthorNameInput(String),
+    AuthorEmailInput(String),
+    UseNoreplyEmail(String),
+    SaveLocalAuthor,
+    RepoStatusUpdated(Result<RepoStatus, String>),
+    RemoteUrlInput(String),
+    StartEditOrigin,
+    CancelEditOrigin,
+    SaveOrigin,
+    SelectGhRepo(RepoPickOption),
+    RefreshGhRepos,
+    ReposLoaded(Result<Vec<GitHubRepoSummary>, String>),
     OpenExternalUrl(String),
     ClearDraftHoldStart,
     ActionHoldStart,
@@ -68,9 +131,30 @@ pub struct App {
     pub today: NaiveDate,
     pub year_option: YearOption,
     pub auth_mode: AuthMode,
+    pub sync_username_input: String,
+    pub pat_input: String,
+    pub sync_result: Option<ContributionsResponse>,
+    pub sync_error: Option<String>,
+    pub sync_loading: bool,
+    pub account_loading: bool,
+    pub identity_touched: bool,
+    pub user_interacted_sync: bool,
+    pub boot_fetch_dispatched: bool,
     pub account_status: Option<GitHubAccountStatus>,
+    pub avatar_url_loaded: Option<String>,
     pub avatar_handle: Option<image::Handle>,
     pub repos: Vec<GitHubRepoSummary>,
+    pub repos_loading: bool,
+    pub repos_error: Option<String>,
+    pub config_loaded: bool,
+    pub config_loading: bool,
+    pub config_error: Option<String>,
+    pub saved_config: Option<ToolConfig>,
+    pub repo_path_draft: Option<String>,
+    pub author_name_draft: Option<String>,
+    pub author_email_draft: Option<String>,
+    pub remote_url_draft: Option<String>,
+    pub editing_origin: bool,
     pub repo_status: Option<RepoStatus>,
     pub fetched_days: BTreeMap<String, DayContribution>,
     pub draft_counts: BTreeMap<String, u32>,
@@ -81,6 +165,7 @@ pub struct App {
     pub heatmap_caches: HeatmapCaches,
     pub heatmap_focus_active: bool,
     pub focused_date: Option<String>,
+    pub autofill_modal: AutoFillModalState,
     pub clear_draft_hold: HoldConfirmState,
     pub action_hold: HoldConfirmState,
     pub window_width: f32,
@@ -128,6 +213,12 @@ impl App {
             .find(|c| c.in_range && !c.locked)
             .map(|c| c.date.clone());
 
+        let startup_task = Task::batch([
+            Self::load_config_task(&services),
+            Self::load_account_task(&services, false),
+            Self::load_repos_task(&services, false),
+        ]);
+
         let app = Self {
             services,
             session: WorkflowSession::default(),
@@ -135,9 +226,30 @@ impl App {
             today,
             year_option,
             auth_mode: AuthMode::Gh,
+            sync_username_input: String::new(),
+            pat_input: String::new(),
+            sync_result: None,
+            sync_error: None,
+            sync_loading: false,
+            account_loading: true,
+            identity_touched: false,
+            user_interacted_sync: false,
+            boot_fetch_dispatched: false,
             account_status: None,
+            avatar_url_loaded: None,
             avatar_handle: None,
             repos: Vec::new(),
+            repos_loading: true,
+            repos_error: None,
+            config_loaded: false,
+            config_loading: true,
+            config_error: None,
+            saved_config: None,
+            repo_path_draft: None,
+            author_name_draft: None,
+            author_email_draft: None,
+            remote_url_draft: None,
+            editing_origin: false,
             repo_status: None,
             fetched_days,
             draft_counts,
@@ -148,16 +260,208 @@ impl App {
             heatmap_caches: HeatmapCaches::new(),
             heatmap_focus_active: false,
             focused_date,
+            autofill_modal: AutoFillModalState::default(),
             clear_draft_hold: HoldConfirmState::new(CLEAR_DRAFT_HOLD_DURATION),
             action_hold: HoldConfirmState::new(ACTION_HOLD_DURATION),
             window_width: DEFAULT_WINDOW_WIDTH,
             guide_drawer_open: false,
             toasts: ToastStack::default(),
         };
-        (app, Task::none())
+        (app, startup_task)
+    }
+
+    fn load_config_task(services: &Arc<AppServices>) -> Task<Message> {
+        let services = Arc::clone(services);
+        Task::perform(
+            async move { repo_get_config_service(&services).await },
+            Message::RepoConfigLoaded,
+        )
+    }
+
+    fn load_account_task(services: &Arc<AppServices>, force_refresh: bool) -> Task<Message> {
+        let services = Arc::clone(services);
+        Task::perform(
+            async move { github_account_service(&services, force_refresh).await },
+            Message::AccountStatusLoaded,
+        )
+    }
+
+    fn load_repos_task(services: &Arc<AppServices>, force_refresh: bool) -> Task<Message> {
+        let services = Arc::clone(services);
+        Task::perform(
+            async move { github_repos_service(&services, None, force_refresh).await },
+            Message::ReposLoaded,
+        )
+    }
+
+    fn fetch_contributions_task(
+        services: &Arc<AppServices>,
+        username: String,
+        year: YearOption,
+        auth_mode: AuthMode,
+        token: Option<String>,
+        persist_username: bool,
+    ) -> Task<Message> {
+        let services = Arc::clone(services);
+        let auth_mode_str = match auth_mode {
+            AuthMode::Gh => "gh",
+            AuthMode::Public => "public",
+            AuthMode::Pat => "pat",
+        }
+        .to_string();
+        let year_str = year.as_api_string();
+        Task::perform(
+            async move {
+                github_contributions_service(
+                    &services,
+                    username,
+                    Some(year_str),
+                    Some(auth_mode_str),
+                    token,
+                    persist_username,
+                )
+                .await
+            },
+            Message::SyncCompleted,
+        )
+    }
+
+    fn matched_sync(&self) -> Option<&ContributionsResponse> {
+        let year_api = self.year_option.as_api_string();
+        contribution_lock_from(
+            self.sync_result.as_ref(),
+            &self.sync_username_input,
+            &year_api,
+            self.only_empty_cells,
+        )
+        .matched_sync
+    }
+
+    fn bound_repo_path(&self) -> &str {
+        self.saved_config
+            .as_ref()
+            .map_or("", |cfg| cfg.repo_path.as_str())
+    }
+
+    fn current_repo_path(&self) -> &str {
+        form_value(self.repo_path_draft.as_deref(), self.bound_repo_path())
+    }
+
+    fn current_author_name(&self) -> &str {
+        let saved = self
+            .repo_status
+            .as_ref()
+            .map_or("", |s| s.author_name.as_str());
+        form_value(self.author_name_draft.as_deref(), saved)
+    }
+
+    fn current_author_email(&self) -> &str {
+        let saved = self
+            .repo_status
+            .as_ref()
+            .map_or("", |s| s.author_email.as_str());
+        form_value(self.author_email_draft.as_deref(), saved)
+    }
+
+    fn current_remote_url(&self) -> &str {
+        let saved = self
+            .repo_status
+            .as_ref()
+            .and_then(|s| s.remote_url.as_deref())
+            .unwrap_or("");
+        form_value(self.remote_url_draft.as_deref(), saved)
+    }
+
+    fn compute_workflow(&self) -> ComputedWorkflow {
+        let matched = self.matched_sync();
+        let matched_sync_username = matched.map(|s| s.username.as_str());
+        let matched_sync_total_contributions = matched.map_or(0, |s| s.total_contributions);
+        let is_git_repo = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
+        let account_authenticated = self
+            .account_status
+            .as_ref()
+            .is_some_and(|a| a.authenticated);
+
+        let is_repo_healthy = match (
+            self.repo_status.as_ref().filter(|s| s.is_git_repo),
+            self.account_status.as_ref().filter(|a| a.authenticated),
+        ) {
+            (Some(status), Some(acc)) => matches!(
+                evaluate_email_match(&status.author_email, acc).status,
+                EmailMatchStatus::Matched | EmailMatchStatus::NoreplyMatched
+            ),
+            _ => false,
+        };
+
+        compute_workflow_state(&WorkflowInput {
+            matched_sync_username,
+            matched_sync_total_contributions,
+            repo_status: self.repo_status.as_ref(),
+            repo_ready: is_git_repo,
+            is_repo_healthy,
+            account_authenticated,
+            planned_commit_total: self.heatmap_grid.total_planned,
+            preview_total_commits: None,
+            last_created_batch_count: None,
+        })
+    }
+
+    fn maybe_settle_startup(&mut self) {
+        if self.config_loaded && !self.account_loading && !self.sync_loading {
+            let wf = self.compute_workflow();
+            self.session.settle_startup(wf.computed_next_step_id);
+        }
+    }
+
+    fn apply_config_and_status(&mut self, resp: ConfigAndStatusResponse, clear_drafts: bool) {
+        self.config_loaded = true;
+        self.config_loading = false;
+        self.config_error = None;
+        self.anim
+            .set_repo_counters(resp.status.total_commit_count, resp.status.ahead_count);
+        let saved_username = resp.config.github_username.clone();
+        self.saved_config = Some(resp.config);
+        self.repo_status = Some(resp.status);
+
+        if clear_drafts {
+            self.repo_path_draft = None;
+            self.author_name_draft = None;
+            self.author_email_draft = None;
+            self.remote_url_draft = None;
+            self.editing_origin = false;
+        }
+
+        let identity = startup_identity(
+            self.identity_touched,
+            &saved_username,
+            None,
+            self.account_status.as_ref(),
+        );
+        if let Some(username) = identity.username {
+            self.sync_username_input = username;
+            self.rebuild_heatmap_grid();
+        }
+        self.maybe_settle_startup();
     }
 
     fn rebuild_heatmap_grid(&mut self) {
+        let year_api = self.year_option.as_api_string();
+        let matched_days = self
+            .sync_result
+            .as_ref()
+            .filter(|s| {
+                contribution_lock_from(
+                    Some(s),
+                    &self.sync_username_input,
+                    &year_api,
+                    self.only_empty_cells,
+                )
+                .matched_sync
+                .is_some()
+            })
+            .map(|s| s.days.clone())
+            .unwrap_or_default();
+        self.fetched_days = matched_days;
         self.heatmap_grid = build_calendar_grid(
             self.year_option,
             self.today,
@@ -192,7 +496,7 @@ impl App {
         if self.needs_animation_frames() {
             subs.push(iced::window::frames().map(Message::AnimationTick));
         }
-        if self.is_any_holding() || self.guide_drawer_open {
+        if self.is_any_holding() || self.guide_drawer_open || self.autofill_modal.open {
             subs.push(iced::event::listen_with(active_overlay_or_hold_event));
         }
         Subscription::batch(subs)
@@ -214,10 +518,14 @@ impl App {
                 self.guide_drawer_open = false;
                 let prev_step = self.session.selected_step_id;
                 self.session.focus_repo_step(target);
+                if target == RepoFocusTarget::Origin {
+                    self.editing_origin = true;
+                }
                 if prev_step != StepId::Repo {
                     self.anim
                         .start_stage_transition(StepId::Repo.index(), self.session.direction);
                 }
+                return operation::focus(focus_target_id(target));
             }
             Message::ToggleReducedMotion => {
                 self.heatmap_focus_active = false;
@@ -281,11 +589,534 @@ impl App {
             }
             Message::OpenAutoFillModal => {
                 self.heatmap_focus_active = false;
-                self.toasts.push(
-                    ToastKind::Info,
-                    "Hộp thoại Auto-fill ô trống sẽ được mở ở bước hoàn thiện Stage 3.",
-                    Instant::now(),
+                if !self.session.is_repo_busy() {
+                    let year_api = self.year_option.as_api_string();
+                    let lock = contribution_lock_from(
+                        self.sync_result.as_ref(),
+                        &self.sync_username_input,
+                        &year_api,
+                        self.only_empty_cells,
+                    );
+                    if lock.lock_unverified {
+                        self.toasts.push(
+                            ToastKind::Info,
+                            "Đang bật 'Chỉ tô ô trống' — hãy Fetch ở Bước 1 trước khi Auto-fill.",
+                            Instant::now(),
+                        );
+                    } else {
+                        self.autofill_modal = default_modal_state(self.year_option, self.today);
+                    }
+                }
+            }
+            Message::CloseAutoFillModal => {
+                self.heatmap_focus_active = false;
+                self.autofill_modal.open = false;
+            }
+            Message::AutoFillModalAbsorbClick => {
+                self.heatmap_focus_active = false;
+            }
+            Message::AutoFillFromDateInput(val) => {
+                self.heatmap_focus_active = false;
+                self.autofill_modal.from_date = val;
+                self.autofill_modal.validation_error = None;
+            }
+            Message::AutoFillToDateInput(val) => {
+                self.heatmap_focus_active = false;
+                self.autofill_modal.to_date = val;
+                self.autofill_modal.validation_error = None;
+            }
+            Message::AutoFillMinCommitsInput(val) => {
+                self.heatmap_focus_active = false;
+                self.autofill_modal.min_commits = val;
+                self.autofill_modal.validation_error = None;
+            }
+            Message::AutoFillMaxCommitsInput(val) => {
+                self.heatmap_focus_active = false;
+                self.autofill_modal.max_commits = val;
+                self.autofill_modal.validation_error = None;
+            }
+            Message::AutoFillDensityInput(val) => {
+                self.heatmap_focus_active = false;
+                self.autofill_modal.density_percent = val;
+                self.autofill_modal.validation_error = None;
+            }
+            Message::AutoFillToggleReduceWeekends(val) => {
+                self.heatmap_focus_active = false;
+                self.autofill_modal.reduce_weekends = val;
+            }
+            Message::ApplyAutoFill => {
+                self.heatmap_focus_active = false;
+                if self.session.is_repo_busy() {
+                    return Task::none();
+                }
+                match parse_autofill_form(&self.autofill_modal) {
+                    Err(err) => {
+                        self.autofill_modal.validation_error = Some(err);
+                    }
+                    Ok(config) => {
+                        let year_api = self.year_option.as_api_string();
+                        let lock = contribution_lock_from(
+                            self.sync_result.as_ref(),
+                            &self.sync_username_input,
+                            &year_api,
+                            self.only_empty_cells,
+                        );
+                        let mut rng = fastrand::Rng::new();
+                        let next_draft = generate_auto_fill_draft(
+                            AutoFillParams {
+                                config: &config,
+                                fetched_days: &self.fetched_days,
+                                current_draft: &self.draft_counts,
+                                only_empty_cells: self.only_empty_cells,
+                                range_start: Some(&self.heatmap_grid.range_start),
+                                range_end: Some(&self.heatmap_grid.range_end),
+                                today: self.today,
+                            },
+                            &mut || rng.f64(),
+                        );
+
+                        if auto_fill_changed_nothing(
+                            &self.draft_counts,
+                            &next_draft,
+                            &lock.locked_dates,
+                            self.year_option,
+                            self.today,
+                        ) {
+                            self.toasts.push(
+                                ToastKind::Info,
+                                "Không có ô hợp lệ nào thay đổi.",
+                                Instant::now(),
+                            );
+                        } else {
+                            self.draft_counts = next_draft;
+                            self.rebuild_heatmap_grid();
+                            self.autofill_modal.open = false;
+                            self.autofill_modal.validation_error = None;
+                            self.toasts.push(
+                                ToastKind::Success,
+                                "Đã áp dụng Auto-fill lên biểu đồ nháp.",
+                                Instant::now(),
+                            );
+                        }
+                    }
+                }
+            }
+            Message::SetAuthMode(mode) => {
+                self.heatmap_focus_active = false;
+                self.identity_touched = true;
+                self.user_interacted_sync = true;
+                self.auth_mode = mode;
+                if mode != AuthMode::Pat {
+                    self.pat_input.clear();
+                }
+            }
+            Message::RefreshGhAccount => {
+                self.heatmap_focus_active = false;
+                if !(self.sync_loading || self.account_loading) {
+                    self.account_loading = true;
+                    return Self::load_account_task(&self.services, true);
+                }
+            }
+            Message::AccountStatusLoaded(account) => {
+                self.account_loading = false;
+                self.account_status = Some(account.clone());
+
+                let saved_username = self
+                    .saved_config
+                    .as_ref()
+                    .map_or("", |c| c.github_username.as_str());
+                let identity = startup_identity(
+                    self.identity_touched,
+                    saved_username,
+                    Some(&account),
+                    Some(&account),
                 );
+                if let Some(mode) = identity.auth_mode {
+                    self.auth_mode = mode;
+                    if mode != AuthMode::Pat {
+                        self.pat_input.clear();
+                    }
+                }
+                if let Some(username) = identity.username {
+                    self.sync_username_input = username;
+                    self.rebuild_heatmap_grid();
+                }
+
+                let mut tasks = Vec::new();
+                if let Some(avatar_url) = account
+                    .avatar_url
+                    .as_deref()
+                    .filter(|u| is_allowed_avatar_url(u))
+                {
+                    if self.avatar_url_loaded.as_deref() != Some(avatar_url) {
+                        let url_owned = avatar_url.to_string();
+                        let client = self.services.http_client.clone();
+                        tasks.push(Task::perform(
+                            async move {
+                                let res = fetch_avatar_bytes(&client, &url_owned).await;
+                                (url_owned, res)
+                            },
+                            |(url, res)| Message::AvatarBytesLoaded(url, res),
+                        ));
+                    }
+                }
+
+                if !self.boot_fetch_dispatched && !self.sync_loading {
+                    if let Some(params) =
+                        boot_fetch_request(Some(&account), self.user_interacted_sync)
+                    {
+                        self.boot_fetch_dispatched = true;
+                        self.sync_loading = true;
+                        self.session.activity_start(ActivityKind::Sync);
+                        tasks.push(Self::fetch_contributions_task(
+                            &self.services,
+                            params.target_username,
+                            params.target_year,
+                            params.target_auth_mode,
+                            None,
+                            params.persist_username,
+                        ));
+                    }
+                }
+
+                self.maybe_settle_startup();
+                if !tasks.is_empty() {
+                    return Task::batch(tasks);
+                }
+            }
+            Message::AvatarBytesLoaded(url, Ok(bytes)) => {
+                self.avatar_url_loaded = Some(url);
+                self.avatar_handle = Some(image::Handle::from_bytes(bytes));
+            }
+            Message::AvatarBytesLoaded(_, Err(_)) => {}
+            Message::SyncUsernameInput(val) => {
+                self.heatmap_focus_active = false;
+                self.identity_touched = true;
+                self.user_interacted_sync = true;
+                self.sync_username_input = val;
+                self.rebuild_heatmap_grid();
+            }
+            Message::PatInput(val) => {
+                self.heatmap_focus_active = false;
+                self.user_interacted_sync = true;
+                self.pat_input = val;
+            }
+            Message::SelectYear(choice) => {
+                self.heatmap_focus_active = false;
+                self.user_interacted_sync = true;
+                self.year_option = choice.option;
+                self.rebuild_heatmap_grid();
+            }
+            Message::SubmitFetch => {
+                self.heatmap_focus_active = false;
+                self.user_interacted_sync = true;
+                let username = self.sync_username_input.trim().to_string();
+                if self.sync_loading || username.is_empty() {
+                    return Task::none();
+                }
+                let token = if self.auth_mode == AuthMode::Pat {
+                    let trimmed = self.pat_input.trim().to_string();
+                    if trimmed.is_empty() {
+                        self.sync_error = Some("Vui lòng nhập PAT trước khi Fetch.".to_string());
+                        return Task::none();
+                    }
+                    Some(trimmed)
+                } else {
+                    None
+                };
+
+                self.sync_loading = true;
+                self.sync_error = None;
+                self.session.activity_start(ActivityKind::Sync);
+                return Self::fetch_contributions_task(
+                    &self.services,
+                    username,
+                    self.year_option,
+                    self.auth_mode,
+                    token,
+                    true,
+                );
+            }
+            Message::SyncCompleted(result) => {
+                // RAM-only PAT invariant: clear immediately on completion regardless of outcome.
+                self.pat_input.clear();
+                self.sync_loading = false;
+                match result {
+                    Ok(resp) => {
+                        self.session.activity_end(ActivityKind::Sync, true);
+                        self.sync_error = None;
+                        if self.sync_username_input.trim().is_empty()
+                            || self
+                                .sync_username_input
+                                .trim()
+                                .eq_ignore_ascii_case(&resp.username)
+                        {
+                            self.sync_username_input = resp.username.clone();
+                        }
+                        let msg = format!(
+                            "Đã đồng bộ {} contributions cho @{}.",
+                            resp.total_contributions, resp.username
+                        );
+                        self.sync_result = Some(resp);
+                        self.rebuild_heatmap_grid();
+                        self.toasts.push(ToastKind::Success, msg, Instant::now());
+                    }
+                    Err(err) => {
+                        self.session.activity_end(ActivityKind::Sync, false);
+                        self.sync_error = Some(err.clone());
+                        self.toasts.push(ToastKind::Error, err, Instant::now());
+                    }
+                }
+                self.maybe_settle_startup();
+            }
+            Message::RetryLoadConfig => {
+                self.heatmap_focus_active = false;
+                if !self.config_loading {
+                    self.config_loading = true;
+                    self.config_error = None;
+                    return Self::load_config_task(&self.services);
+                }
+            }
+            Message::RepoConfigLoaded(result) => {
+                self.config_loading = false;
+                match result {
+                    Ok(resp) => {
+                        self.apply_config_and_status(resp, false);
+                    }
+                    Err(err) => {
+                        self.config_loaded = false;
+                        self.config_error = Some(err);
+                    }
+                }
+            }
+            Message::RepoPathInput(val) => {
+                self.heatmap_focus_active = false;
+                self.repo_path_draft = Some(val);
+            }
+            Message::PickRepoFolder => {
+                self.heatmap_focus_active = false;
+                if !self.config_loaded || self.session.is_repo_busy() {
+                    return Task::none();
+                }
+                let services = Arc::clone(&self.services);
+                return Task::perform(
+                    async move {
+                        let chosen = rfd::AsyncFileDialog::new()
+                            .pick_folder()
+                            .await
+                            .map(|handle| handle.path().to_path_buf());
+                        let storage = services.storage.clone();
+                        tokio::task::spawn_blocking(move || {
+                            validate_picked_folder_path(&storage, chosen)
+                        })
+                        .await
+                        .unwrap_or_else(|e| PickFolderResponse {
+                            path: None,
+                            error: Some(format!("Không thể kiểm tra thư mục đã chọn: {e}")),
+                        })
+                    },
+                    Message::FolderPicked,
+                );
+            }
+            Message::FolderPicked(resp) => {
+                if let Some(path) = resp.path {
+                    self.repo_path_draft = Some(path);
+                } else if let Some(err) = resp.error {
+                    self.toasts.push(ToastKind::Error, err, Instant::now());
+                }
+            }
+            Message::BindRepoPath => {
+                self.heatmap_focus_active = false;
+                let path = self.current_repo_path().trim().to_string();
+                if !self.config_loaded || self.session.is_repo_busy() || path.is_empty() {
+                    return Task::none();
+                }
+                self.session.activity_start(ActivityKind::Repo);
+                let services = Arc::clone(&self.services);
+                return Task::perform(
+                    async move {
+                        repo_save_config_service(&services, Some(path), None, None, None, None)
+                            .await
+                    },
+                    Message::RepoConfigUpdated,
+                );
+            }
+            Message::InitDedicatedRepo => {
+                self.heatmap_focus_active = false;
+                let path = self.current_repo_path().trim().to_string();
+                if !self.config_loaded || self.session.is_repo_busy() || path.is_empty() {
+                    return Task::none();
+                }
+                self.session.activity_start(ActivityKind::Repo);
+                let services = Arc::clone(&self.services);
+                return Task::perform(
+                    async move { repo_init_service(&services, Some(path)).await },
+                    Message::RepoConfigUpdated,
+                );
+            }
+            Message::RepoConfigUpdated(result) => match result {
+                Ok(resp) => {
+                    self.session.activity_end(ActivityKind::Repo, true);
+                    self.apply_config_and_status(resp, true);
+                    self.toasts.push(
+                        ToastKind::Success,
+                        "Đã cập nhật repository đích.",
+                        Instant::now(),
+                    );
+                }
+                Err(err) => {
+                    self.session.activity_end(ActivityKind::Repo, false);
+                    self.toasts.push(ToastKind::Error, err, Instant::now());
+                }
+            },
+            Message::AuthorNameInput(val) => {
+                self.heatmap_focus_active = false;
+                self.author_name_draft = Some(val);
+            }
+            Message::AuthorEmailInput(val) => {
+                self.heatmap_focus_active = false;
+                self.author_email_draft = Some(val);
+            }
+            Message::UseNoreplyEmail(noreply) => {
+                self.heatmap_focus_active = false;
+                self.author_email_draft = Some(noreply.clone());
+                if self.current_author_name().trim().is_empty() {
+                    if let Some(fallback_name) = self
+                        .account_status
+                        .as_ref()
+                        .and_then(|a| a.name.as_deref().or(a.login.as_deref()))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.author_name_draft = Some(fallback_name.to_string());
+                    }
+                }
+                let is_git_repo = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
+                let disabled = is_author_save_disabled(
+                    self.config_loaded,
+                    self.session.is_repo_busy(),
+                    is_git_repo,
+                    self.current_repo_path(),
+                    self.bound_repo_path(),
+                );
+                let name = self.current_author_name().trim().to_string();
+                if !disabled && !name.is_empty() {
+                    let repo_path = self.bound_repo_path().to_string();
+                    self.session.activity_start(ActivityKind::Repo);
+                    let services = Arc::clone(&self.services);
+                    return Task::perform(
+                        async move {
+                            repo_author_service(&services, Some(repo_path), name, noreply).await
+                        },
+                        Message::RepoStatusUpdated,
+                    );
+                }
+            }
+            Message::SaveLocalAuthor => {
+                self.heatmap_focus_active = false;
+                let is_git_repo = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
+                if is_author_save_disabled(
+                    self.config_loaded,
+                    self.session.is_repo_busy(),
+                    is_git_repo,
+                    self.current_repo_path(),
+                    self.bound_repo_path(),
+                ) {
+                    return Task::none();
+                }
+                let repo_path = self.bound_repo_path().to_string();
+                let name = self.current_author_name().trim().to_string();
+                let email = self.current_author_email().trim().to_string();
+                self.session.activity_start(ActivityKind::Repo);
+                let services = Arc::clone(&self.services);
+                return Task::perform(
+                    async move {
+                        repo_author_service(&services, Some(repo_path), name, email).await
+                    },
+                    Message::RepoStatusUpdated,
+                );
+            }
+            Message::RemoteUrlInput(val) => {
+                self.heatmap_focus_active = false;
+                self.remote_url_draft = Some(val);
+            }
+            Message::StartEditOrigin => {
+                self.heatmap_focus_active = false;
+                self.editing_origin = true;
+                return operation::focus(focus_target_id(RepoFocusTarget::Origin));
+            }
+            Message::CancelEditOrigin => {
+                self.heatmap_focus_active = false;
+                self.editing_origin = false;
+                self.remote_url_draft = None;
+            }
+            Message::SaveOrigin => {
+                self.heatmap_focus_active = false;
+                let is_git_repo = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
+                let remote_url = self.current_remote_url().trim().to_string();
+                if is_origin_save_disabled(
+                    self.config_loaded,
+                    self.session.is_repo_busy(),
+                    is_git_repo,
+                    self.current_repo_path(),
+                    self.bound_repo_path(),
+                    &remote_url,
+                ) {
+                    return Task::none();
+                }
+                let repo_path = self.bound_repo_path().to_string();
+                self.session.activity_start(ActivityKind::Repo);
+                let services = Arc::clone(&self.services);
+                return Task::perform(
+                    async move { repo_remote_service(&services, Some(repo_path), remote_url).await },
+                    Message::RepoStatusUpdated,
+                );
+            }
+            Message::RepoStatusUpdated(result) => match result {
+                Ok(status) => {
+                    self.session.activity_end(ActivityKind::Repo, true);
+                    self.anim
+                        .set_repo_counters(status.total_commit_count, status.ahead_count);
+                    self.repo_status = Some(status);
+                    self.author_name_draft = None;
+                    self.author_email_draft = None;
+                    self.remote_url_draft = None;
+                    self.editing_origin = false;
+                    self.toasts.push(
+                        ToastKind::Success,
+                        "Đã lưu cấu hình repository.",
+                        Instant::now(),
+                    );
+                }
+                Err(err) => {
+                    self.session.activity_end(ActivityKind::Repo, false);
+                    self.toasts.push(ToastKind::Error, err, Instant::now());
+                }
+            },
+            Message::SelectGhRepo(option) => {
+                self.heatmap_focus_active = false;
+                self.editing_origin = true;
+                self.remote_url_draft = Some(option.clone_url);
+            }
+            Message::RefreshGhRepos => {
+                self.heatmap_focus_active = false;
+                if !self.repos_loading {
+                    self.repos_loading = true;
+                    self.repos_error = None;
+                    return Self::load_repos_task(&self.services, true);
+                }
+            }
+            Message::ReposLoaded(result) => {
+                self.repos_loading = false;
+                match result {
+                    Ok(repos) => {
+                        self.repos = repos;
+                        self.repos_error = None;
+                    }
+                    Err(err) => {
+                        self.repos_error = Some(err);
+                    }
+                }
             }
             Message::OpenExternalUrl(url) => {
                 self.heatmap_focus_active = false;
@@ -324,6 +1155,7 @@ impl App {
                 self.heatmap_focus_active = false;
                 self.cancel_all_holds();
                 self.guide_drawer_open = false;
+                self.autofill_modal.open = false;
             }
             Message::DismissToast(id) => {
                 self.heatmap_focus_active = false;
@@ -462,21 +1294,111 @@ impl App {
         .into()
     }
 
+    fn view_stage_card(&self, computed_wf: &ComputedWorkflow) -> Element<'_, Message> {
+        let step = self.session.selected_step_id;
+        let year_api = self.year_option.as_api_string();
+        let lock = contribution_lock_from(
+            self.sync_result.as_ref(),
+            &self.sync_username_input,
+            &year_api,
+            self.only_empty_cells,
+        );
+
+        let inner: Element<'_, Message> = match step {
+            StepId::Sync => step_sync(StepSyncProps {
+                auth_mode: self.auth_mode,
+                username_input: &self.sync_username_input,
+                pat_input: &self.pat_input,
+                year_option: self.year_option,
+                current_year: self.today.year(),
+                sync_loading: self.sync_loading,
+                account_loading: self.account_loading,
+                account: self.account_status.as_ref(),
+                matched_sync: lock.matched_sync,
+                sync_error: self.sync_error.as_deref(),
+                on_set_auth_mode: Message::SetAuthMode,
+                on_refresh_gh: Message::RefreshGhAccount,
+                on_username_input: Message::SyncUsernameInput,
+                on_pat_input: Message::PatInput,
+                on_select_year: Message::SelectYear,
+                on_submit_fetch: Message::SubmitFetch,
+                on_select_step: Message::SelectStep,
+            }),
+            StepId::Repo => {
+                let step2_done = computed_wf
+                    .steps
+                    .get(StepId::Repo.index())
+                    .is_some_and(|s| s.state == StepState::Done);
+                step_repo(StepRepoProps {
+                    config_loaded: self.config_loaded,
+                    config_loading: self.config_loading,
+                    config_error: self.config_error.as_deref(),
+                    busy: self.session.is_repo_busy(),
+                    bound_repo_path: self.bound_repo_path(),
+                    repo_path_draft: self.repo_path_draft.as_deref(),
+                    author_name_draft: self.author_name_draft.as_deref(),
+                    author_email_draft: self.author_email_draft.as_deref(),
+                    remote_url_draft: self.remote_url_draft.as_deref(),
+                    editing_origin: self.editing_origin,
+                    repo_status: self.repo_status.as_ref(),
+                    account: self.account_status.as_ref(),
+                    repos: &self.repos,
+                    repos_loading: self.repos_loading,
+                    repos_error: self.repos_error.as_deref(),
+                    step2_done,
+                    on_retry_config: Message::RetryLoadConfig,
+                    on_repo_path_input: Message::RepoPathInput,
+                    on_pick_folder: Message::PickRepoFolder,
+                    on_bind_repo: Message::BindRepoPath,
+                    on_init_repo: Message::InitDedicatedRepo,
+                    on_author_name_input: Message::AuthorNameInput,
+                    on_author_email_input: Message::AuthorEmailInput,
+                    on_use_noreply: Message::UseNoreplyEmail,
+                    on_save_author: Message::SaveLocalAuthor,
+                    on_remote_url_input: Message::RemoteUrlInput,
+                    on_start_edit_origin: Message::StartEditOrigin,
+                    on_cancel_edit_origin: Message::CancelEditOrigin,
+                    on_save_origin: Message::SaveOrigin,
+                    on_select_gh_repo: Message::SelectGhRepo,
+                    on_refresh_repos: Message::RefreshGhRepos,
+                    on_select_step: Message::SelectStep,
+                })
+            }
+            StepId::Paint => {
+                let planned_entries = visible_plan_from(
+                    &self.draft_counts,
+                    &lock.locked_dates,
+                    self.year_option,
+                    self.today,
+                );
+                let planned_day_count = planned_entries.len();
+                let planned_commit_total: u32 = planned_entries
+                    .iter()
+                    .map(|e| u32::try_from(e.count.max(0)).unwrap_or(u32::MAX))
+                    .fold(0u32, u32::saturating_add);
+                step_paint(StepPaintProps {
+                    planned_commit_total,
+                    planned_day_count,
+                    lock_unverified: lock.lock_unverified,
+                    busy: self.session.is_repo_busy(),
+                    on_open_autofill: Message::OpenAutoFillModal,
+                    on_select_step: Message::SelectStep,
+                })
+            }
+            StepId::Commits | StepId::Push => self.view_stage_placeholder(),
+        };
+
+        container(scrollable(inner).width(Length::Fill))
+            .padding([14, 18])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::card_style)
+            .into()
+    }
+
     fn view_stage_placeholder(&self) -> Element<'_, Message> {
         let step = self.session.selected_step_id;
         let (title, summary) = match step {
-            StepId::Sync => (
-                "Bước 1/5 · Đồng bộ biểu đồ GitHub",
-                "Khu vực cấu hình phương thức xác thực (GitHub CLI / Public / PAT RAM) và tải lịch sử đóng góp.",
-            ),
-            StepId::Repo => (
-                "Bước 2/5 · Thiết lập Repo đích",
-                "Khu vực chọn thư mục repository riêng, kiểm tra email tác giả và liên kết remote origin.",
-            ),
-            StepId::Paint => (
-                "Bước 3/5 · Tô & Auto-fill trên Heatmap",
-                "Sử dụng lưới heatmap và thanh công cụ tô phía trên để lên kế hoạch commit nháp theo từng ngày.",
-            ),
             StepId::Commits => (
                 "Bước 4/5 · Cấu hình giờ & Tạo Commit cục bộ",
                 "Khu vực chọn khung giờ, mẫu message, xem trước dry-run, tạo commit cục bộ và hoàn tác đợt gần nhất.",
@@ -485,6 +1407,7 @@ impl App {
                 "Bước 5/5 · Kiểm tra & Push lên GitHub",
                 "Khu vực kiểm tra an toàn 4 lớp và giữ nút xác nhận để đẩy commit lên GitHub.",
             ),
+            _ => ("", ""),
         };
 
         let mut footer = row![
@@ -507,27 +1430,7 @@ impl App {
         .spacing(8)
         .align_y(Alignment::Center);
 
-        if step == StepId::Repo {
-            let default_repo = self
-                .services
-                .storage
-                .paths()
-                .default_repo_path
-                .to_string_lossy();
-            footer = footer
-                .push(
-                    text(format!("Mặc định: {default_repo}"))
-                        .font(theme::MONO_FONT)
-                        .size(11)
-                        .color(colors::TEXT_MUTED),
-                )
-                .push(
-                    button(text("Kiểm tra bước 2").size(12))
-                        .padding([5, 10])
-                        .style(theme::secondary_button_style)
-                        .on_press(Message::FocusRepoStep(RepoFocusTarget::Repo)),
-                );
-        } else if step == StepId::Push {
+        if step == StepId::Push {
             let can_push = self
                 .repo_status
                 .as_ref()
@@ -546,40 +1449,21 @@ impl App {
             ));
         }
 
-        container(
-            column![
-                text(format!("STEP {}/5", step.as_u8()))
-                    .font(theme::MONO_FONT)
-                    .size(11)
-                    .color(colors::ACCENT_BLUE),
-                text(title).size(15).color(colors::TEXT_PRIMARY),
-                text(summary).size(12).color(colors::TEXT_MUTED),
-                footer,
-            ]
-            .spacing(8),
-        )
-        .padding([14, 18])
-        .width(Length::Fill)
-        .style(theme::card_style)
+        column![
+            text(format!("STEP {}/5", step.as_u8()))
+                .font(theme::MONO_FONT)
+                .size(11)
+                .color(colors::ACCENT_BLUE),
+            text(title).size(15).color(colors::TEXT_PRIMARY),
+            text(summary).size(12).color(colors::TEXT_MUTED),
+            footer,
+        ]
+        .spacing(8)
         .into()
     }
 
     fn view_left_column(&self, matched_sync_username: Option<&str>) -> Element<'_, Message> {
-        let is_git_repo = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
-        let computed_wf = compute_workflow_state(&WorkflowInput {
-            matched_sync_username,
-            matched_sync_total_contributions: 0,
-            repo_status: self.repo_status.as_ref(),
-            repo_ready: is_git_repo,
-            is_repo_healthy: false,
-            account_authenticated: self
-                .account_status
-                .as_ref()
-                .is_some_and(|a| a.authenticated),
-            planned_commit_total: self.heatmap_grid.total_planned,
-            preview_total_commits: None,
-            last_created_batch_count: None,
-        });
+        let computed_wf = self.compute_workflow();
 
         let contributor_zone = self.view_contributor_zone(matched_sync_username);
         let timeline_card = container(progress_timeline(
@@ -591,7 +1475,7 @@ impl App {
         .padding([14, 18])
         .width(Length::Fill)
         .style(theme::card_style);
-        let stage_card = self.view_stage_placeholder();
+        let stage_card = self.view_stage_card(&computed_wf);
 
         column![contributor_zone, timeline_card, stage_card]
             .spacing(14)
@@ -604,11 +1488,7 @@ impl App {
         let target_meta = resolve_target_repo_meta(self.repo_status.as_ref(), &self.repos);
         let is_git_repo = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
         let ahead_count = self.repo_status.as_ref().map_or(0, |s| s.ahead_count);
-        let matched_sync_username = self
-            .account_status
-            .as_ref()
-            .filter(|a| a.authenticated)
-            .and_then(|a| a.login.as_deref());
+        let matched_sync_username = self.matched_sync().map(|s| s.username.as_str());
 
         let main_layout = responsive(move |size| {
             let chrome = responsive_chrome_state(size.width);
@@ -669,6 +1549,21 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill)
             .push(main_layout);
+        if self.autofill_modal.open {
+            root = root.push(autofill_modal_overlay(AutoFillModalProps {
+                state: &self.autofill_modal,
+                busy: self.session.is_repo_busy(),
+                on_close: Message::CloseAutoFillModal,
+                on_absorb_click: Message::AutoFillModalAbsorbClick,
+                on_from_date_change: Message::AutoFillFromDateInput,
+                on_to_date_change: Message::AutoFillToDateInput,
+                on_min_commits_change: Message::AutoFillMinCommitsInput,
+                on_max_commits_change: Message::AutoFillMaxCommitsInput,
+                on_density_change: Message::AutoFillDensityInput,
+                on_toggle_reduce_weekends: Message::AutoFillToggleReduceWeekends,
+                on_apply: Message::ApplyAutoFill,
+            }));
+        }
         if self.toasts.has_active() {
             root = root.push(toast_stack(&self.toasts, Message::DismissToast));
         }
@@ -683,6 +1578,7 @@ mod tests {
 
     use git_canvas_core::gh_cli::GhService;
     use git_canvas_core::github::build_http_client;
+    use git_canvas_core::models::ContributionsSource;
     use git_canvas_core::storage::{StoragePaths, StorageService};
 
     fn test_services() -> Arc<AppServices> {
@@ -733,7 +1629,7 @@ mod tests {
     }
 
     #[test]
-    fn hold_confirm_and_toast_expiry_activate_and_settle_to_idle() {
+    fn hold_confirm_and_toast_expiry_activate_and_settles_to_idle() {
         let (mut app, _) = App::boot(test_services());
         let _ = app.update(Message::ActionHoldStart);
         assert!(app.action_hold.is_holding());
@@ -779,7 +1675,11 @@ mod tests {
 
         let _ = app.update(Message::HeatmapFocusDate("2026-05-03".to_string()));
         assert!(app.heatmap_focus_active);
+        let _ = app.update(Message::RepoPathInput("C:\\Temp\\repo".to_string()));
+        assert!(!app.heatmap_focus_active);
 
+        let _ = app.update(Message::HeatmapFocusDate("2026-05-04".to_string()));
+        assert!(app.heatmap_focus_active);
         let _ = app.update(Message::ActionHoldStart);
         assert!(!app.heatmap_focus_active);
         let _ = app.update(Message::CancelAllHolds);
@@ -799,12 +1699,14 @@ mod tests {
         let _ = app.update(Message::WindowResized(1120.0));
         assert!(!app.guide_drawer_open);
 
-        // FocusRepoStep clears guide_drawer_open BEFORE jumping to Step 2
+        // FocusRepoStep clears guide_drawer_open BEFORE jumping to Step 2 and auto-expands origin editor
         let _ = app.update(Message::WindowResized(980.0));
         let _ = app.update(Message::ToggleGuideDrawer);
         assert!(app.guide_drawer_open);
+        assert!(!app.editing_origin);
         let _ = app.update(Message::FocusRepoStep(RepoFocusTarget::Origin));
         assert!(!app.guide_drawer_open);
+        assert!(app.editing_origin);
         assert_eq!(app.session.selected_step_id, StepId::Repo);
         assert_eq!(
             app.session.repo_focus.map(|f| f.target),
@@ -819,6 +1721,61 @@ mod tests {
         let _ = app.update(Message::EscapePressed);
         assert!(!app.guide_drawer_open);
         assert!(!app.action_hold.is_holding());
+    }
+
+    #[test]
+    fn pat_buffer_clears_on_auth_mode_switch_and_sync_completion() {
+        let (mut app, _) = App::boot(test_services());
+
+        let _ = app.update(Message::SetAuthMode(AuthMode::Pat));
+        let _ = app.update(Message::PatInput("ghp_secret_ram_token".to_string()));
+        assert_eq!(app.pat_input, "ghp_secret_ram_token");
+
+        // Switching away from AuthMode::Pat immediately clears pat_input
+        let _ = app.update(Message::SetAuthMode(AuthMode::Public));
+        assert!(app.pat_input.is_empty());
+
+        // Staying on AuthMode::Pat preserves typing, and SyncCompleted clears on both Err and Ok
+        let _ = app.update(Message::SetAuthMode(AuthMode::Pat));
+        let _ = app.update(Message::PatInput("ghp_another_token".to_string()));
+        let _ = app.update(Message::SyncCompleted(Err("network error".to_string())));
+        assert!(app.pat_input.is_empty());
+
+        let _ = app.update(Message::PatInput("ghp_ok_token".to_string()));
+        let _ = app.update(Message::SyncCompleted(Ok(ContributionsResponse {
+            username: "octocat".to_string(),
+            year: "last-year".to_string(),
+            source: ContributionsSource::Graphql,
+            includes_private: true,
+            is_estimated_count: false,
+            total_contributions: 12,
+            days: BTreeMap::new(),
+        })));
+        assert!(app.pat_input.is_empty());
+    }
+
+    #[test]
+    fn autofill_modal_applies_and_reports_no_change_cleanly() {
+        let (mut app, _) = App::boot(test_services());
+        app.only_empty_cells = false;
+        app.rebuild_heatmap_grid();
+
+        let _ = app.update(Message::OpenAutoFillModal);
+        assert!(app.autofill_modal.open);
+
+        // Density 0% changes nothing -> keeps modal open and pushes Info toast
+        let _ = app.update(Message::AutoFillDensityInput("0".to_string()));
+        let _ = app.update(Message::ApplyAutoFill);
+        assert!(app.autofill_modal.open);
+        assert!(app.draft_counts.is_empty());
+        assert!(app.toasts.has_active());
+
+        // Density 100% populates draft_counts, closes modal, and updates heatmap total
+        let _ = app.update(Message::AutoFillDensityInput("100".to_string()));
+        let _ = app.update(Message::AutoFillToggleReduceWeekends(false));
+        let _ = app.update(Message::ApplyAutoFill);
+        assert!(!app.autofill_modal.open);
+        assert!(app.heatmap_grid.total_planned > 0);
     }
 
     #[test]

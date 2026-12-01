@@ -1,0 +1,247 @@
+use git_canvas_core::calendar::{get_year_options, YearOption};
+use git_canvas_core::models::{
+    AuthMode, ContributionsResponse, ContributionsSource, GitHubAccountStatus,
+};
+use git_canvas_core::workflow::StepId;
+use iced::widget::{button, column, pick_list, row, space, text, text_input};
+use iced::{Alignment, Element, Length};
+
+use crate::theme::{self, colors};
+use crate::views::steps::{
+    banner, input_style, pick_list_menu_style, pick_list_style, segmented_button_style,
+    status_pill, sub_card,
+};
+
+pub const SYNC_USERNAME_INPUT_ID: &str = "sync-username-input";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct YearChoice {
+    pub option: YearOption,
+}
+
+impl std::fmt::Display for YearChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.option.label())
+    }
+}
+
+pub struct StepSyncProps<'a, Message> {
+    pub auth_mode: AuthMode,
+    pub username_input: &'a str,
+    pub pat_input: &'a str,
+    pub year_option: YearOption,
+    pub current_year: i32,
+    pub sync_loading: bool,
+    pub account_loading: bool,
+    pub account: Option<&'a GitHubAccountStatus>,
+    pub matched_sync: Option<&'a ContributionsResponse>,
+    pub sync_error: Option<&'a str>,
+    pub on_set_auth_mode: fn(AuthMode) -> Message,
+    pub on_refresh_gh: Message,
+    pub on_username_input: fn(String) -> Message,
+    pub on_pat_input: fn(String) -> Message,
+    pub on_select_year: fn(YearChoice) -> Message,
+    pub on_submit_fetch: Message,
+    pub on_select_step: fn(StepId) -> Message,
+}
+
+fn source_label(source: ContributionsSource) -> &'static str {
+    match source {
+        ContributionsSource::GhCli => "gh-cli",
+        ContributionsSource::Graphql => "graphql",
+        ContributionsSource::PublicHtml => "public-html",
+    }
+}
+
+pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> Element<'a, Message> {
+    let modes = [
+        (AuthMode::Gh, "gh Keyring"),
+        (AuthMode::Public, "Public"),
+        (AuthMode::Pat, "PAT (RAM)"),
+    ];
+
+    let mut mode_row = row![text("Nguồn:").size(12).color(colors::TEXT_MUTED)]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+    for (mode, label) in modes {
+        let active = props.auth_mode == mode;
+        let mut btn = button(text(label).size(12))
+            .padding([6, 11])
+            .style(segmented_button_style(active));
+        if !props.sync_loading {
+            btn = btn.on_press((props.on_set_auth_mode)(mode));
+        }
+        mode_row = mode_row.push(btn);
+    }
+
+    let refresh_label = if props.account_loading {
+        "Đang kiểm tra gh…"
+    } else {
+        "Làm mới gh"
+    };
+    let mut refresh_btn = button(text(refresh_label).size(12))
+        .padding([6, 11])
+        .style(theme::secondary_button_style);
+    if !(props.sync_loading || props.account_loading) {
+        refresh_btn = refresh_btn.on_press(props.on_refresh_gh);
+    }
+
+    let gh_pill: Element<'a, Message> = match props.account {
+        Some(acc) if acc.authenticated => status_pill(
+            format!("gh: @{}", acc.login.as_deref().unwrap_or("user")),
+            colors::ACCENT_GREEN,
+        ),
+        Some(acc) if !acc.gh_installed => status_pill("Chưa cài gh", colors::WARNING),
+        Some(_) => status_pill("gh chưa đăng nhập", colors::TEXT_MUTED),
+        None => status_pill("Đang kiểm tra gh", colors::TEXT_MUTED),
+    };
+
+    let source_bar = row![mode_row, space::horizontal(), gh_pill, refresh_btn]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+    let can_submit = !props.sync_loading
+        && !props.username_input.trim().is_empty()
+        && (props.auth_mode != AuthMode::Pat || !props.pat_input.trim().is_empty());
+
+    let year_choices: Vec<YearChoice> = get_year_options(props.current_year)
+        .into_iter()
+        .map(|(option, _label)| YearChoice { option })
+        .collect();
+
+    let mut username_field = text_input("GitHub username (vd: octocat)", props.username_input)
+        .id(SYNC_USERNAME_INPUT_ID)
+        .on_input(props.on_username_input)
+        .padding([8, 10])
+        .size(13)
+        .width(Length::FillPortion(3))
+        .style(input_style);
+    if can_submit {
+        username_field = username_field.on_submit(props.on_submit_fetch.clone());
+    }
+
+    let year_picker = pick_list(
+        year_choices,
+        Some(YearChoice {
+            option: props.year_option,
+        }),
+        props.on_select_year,
+    )
+    .padding([8, 10])
+    .text_size(13)
+    .width(Length::Fixed(130.0))
+    .style(pick_list_style)
+    .menu_style(pick_list_menu_style);
+
+    let fetch_label = if props.sync_loading {
+        "Đang tải…"
+    } else {
+        "Fetch GitHub"
+    };
+    let mut fetch_btn = button(text(fetch_label).size(13))
+        .padding([8, 14])
+        .style(theme::primary_button_style);
+    if can_submit {
+        fetch_btn = fetch_btn.on_press(props.on_submit_fetch.clone());
+    }
+
+    let query_row = row![username_field, year_picker, fetch_btn]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+    let mut content = column![
+        text("Bước 1 — Đồng bộ GitHub")
+            .size(16)
+            .color(colors::TEXT_PRIMARY),
+        source_bar,
+        query_row,
+    ]
+    .spacing(10);
+
+    if props.auth_mode == AuthMode::Pat {
+        let mut pat_field = text_input("ghp_...", props.pat_input)
+            .secure(true)
+            .on_input(props.on_pat_input)
+            .padding([8, 10])
+            .size(13)
+            .font(theme::MONO_FONT)
+            .width(Length::Fill)
+            .style(input_style);
+        if can_submit {
+            pat_field = pat_field.on_submit(props.on_submit_fetch);
+        }
+
+        let pat_box = sub_card(
+            column![
+                text("Personal Access Token (chỉ đọc contribution)")
+                    .size(12)
+                    .color(colors::TEXT_PRIMARY),
+                pat_field,
+                banner(
+                    "PAT chỉ giữ tạm trong RAM, tự xóa khi đổi chế độ hoặc hoàn tất tải dữ liệu và không bao giờ ghi ra đĩa.",
+                    colors::WARNING,
+                ),
+            ]
+            .spacing(8),
+        );
+        content = content.push(pat_box);
+    }
+
+    if let Some(err) = props.sync_error {
+        content = content.push(banner(err, colors::DANGER));
+    }
+
+    if let Some(sync) = props.matched_sync {
+        let private_label = if sync.includes_private {
+            "Bao gồm private: Có"
+        } else {
+            "Bao gồm private: Không"
+        };
+        let estimate_label = if sync.is_estimated_count {
+            "Số liệu ước lượng (HTML)"
+        } else {
+            "Số liệu chính xác"
+        };
+
+        let readout = sub_card(
+            row![
+                column![
+                    row![
+                        text(format!(
+                            "@{} · {} contributions",
+                            sync.username, sync.total_contributions
+                        ))
+                        .size(13)
+                        .color(colors::TEXT_PRIMARY),
+                        status_pill(source_label(sync.source), colors::ACCENT_BLUE),
+                        status_pill(
+                            estimate_label,
+                            if sync.is_estimated_count {
+                                colors::WARNING
+                            } else {
+                                colors::ACCENT_GREEN
+                            },
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    text(format!("Khoảng: {} · {private_label}", sync.year))
+                        .size(11)
+                        .color(colors::TEXT_MUTED),
+                ]
+                .spacing(4),
+                space::horizontal(),
+                button(text("Tiếp sang Bước 2 →").size(12))
+                    .padding([7, 12])
+                    .style(theme::primary_button_style)
+                    .on_press((props.on_select_step)(StepId::Repo)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
+        content = content.push(readout);
+    }
+
+    content.into()
+}

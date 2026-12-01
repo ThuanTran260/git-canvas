@@ -1,0 +1,519 @@
+use git_canvas_core::draft::{
+    form_value, is_author_save_disabled, is_origin_save_disabled, is_repo_path_unbound,
+};
+use git_canvas_core::gh_cli::evaluate_email_match;
+use git_canvas_core::models::{
+    EmailMatchStatus, GitHubAccountStatus, GitHubRepoSummary, RepoStatus,
+};
+use git_canvas_core::workflow::{RepoFocusTarget, StepId};
+use iced::widget::{button, column, pick_list, row, space, text, text_input};
+use iced::{Alignment, Element, Length};
+
+use crate::theme::{self, colors};
+use crate::views::steps::{
+    banner, input_style, pick_list_menu_style, pick_list_style, status_pill, sub_card,
+};
+
+pub const REPO_PATH_INPUT_ID: &str = "repo-path-input";
+pub const ORIGIN_URL_INPUT_ID: &str = "origin-url-input";
+
+const UNBOUND_REPO_HINT: &str =
+    "Bạn đã thay đổi đường dẫn — hãy bấm 'Gắn Repo này' hoặc 'Khởi tạo Repo mới' trước khi lưu Author / Origin.";
+
+pub fn focus_target_id(target: RepoFocusTarget) -> &'static str {
+    match target {
+        RepoFocusTarget::Repo => REPO_PATH_INPUT_ID,
+        RepoFocusTarget::Origin => ORIGIN_URL_INPUT_ID,
+    }
+}
+
+pub fn should_show_origin_editor(remote_url: Option<&str>, editing_origin: bool) -> bool {
+    editing_origin || remote_url.is_none_or(|url| url.trim().is_empty())
+}
+
+fn unauthenticated_account() -> GitHubAccountStatus {
+    GitHubAccountStatus {
+        gh_installed: false,
+        authenticated: false,
+        login: None,
+        name: None,
+        avatar_url: None,
+        html_url: None,
+        user_id: None,
+        noreply_email: None,
+        verified_emails: Vec::new(),
+        email_scope_missing: false,
+        error: None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoPickOption {
+    pub full_name: String,
+    pub private: bool,
+    pub clone_url: String,
+}
+
+impl std::fmt::Display for RepoPickOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.private {
+            write!(f, "{} (Private)", self.full_name)
+        } else {
+            f.write_str(&self.full_name)
+        }
+    }
+}
+
+pub struct StepRepoProps<'a, Message> {
+    pub config_loaded: bool,
+    pub config_loading: bool,
+    pub config_error: Option<&'a str>,
+    pub busy: bool,
+    pub bound_repo_path: &'a str,
+    pub repo_path_draft: Option<&'a str>,
+    pub author_name_draft: Option<&'a str>,
+    pub author_email_draft: Option<&'a str>,
+    pub remote_url_draft: Option<&'a str>,
+    pub editing_origin: bool,
+    pub repo_status: Option<&'a RepoStatus>,
+    pub account: Option<&'a GitHubAccountStatus>,
+    pub repos: &'a [GitHubRepoSummary],
+    pub repos_loading: bool,
+    pub repos_error: Option<&'a str>,
+    pub step2_done: bool,
+    pub on_retry_config: Message,
+    pub on_repo_path_input: fn(String) -> Message,
+    pub on_pick_folder: Message,
+    pub on_bind_repo: Message,
+    pub on_init_repo: Message,
+    pub on_author_name_input: fn(String) -> Message,
+    pub on_author_email_input: fn(String) -> Message,
+    pub on_use_noreply: fn(String) -> Message,
+    pub on_save_author: Message,
+    pub on_remote_url_input: fn(String) -> Message,
+    pub on_start_edit_origin: Message,
+    pub on_cancel_edit_origin: Message,
+    pub on_save_origin: Message,
+    pub on_select_gh_repo: fn(RepoPickOption) -> Message,
+    pub on_refresh_repos: Message,
+    pub on_select_step: fn(StepId) -> Message,
+}
+
+pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> Element<'a, Message> {
+    let is_git_repo = props.repo_status.is_some_and(|s| s.is_git_repo);
+    let current_repo_path = form_value(props.repo_path_draft, props.bound_repo_path);
+    let repo_unbound = is_repo_path_unbound(current_repo_path, props.bound_repo_path);
+
+    let saved_author_name = props
+        .repo_status
+        .map_or("", |s| s.author_name.as_str());
+    let saved_author_email = props
+        .repo_status
+        .map_or("", |s| s.author_email.as_str());
+    let current_author_name = form_value(props.author_name_draft, saved_author_name);
+    let current_author_email = form_value(props.author_email_draft, saved_author_email);
+
+    let saved_remote_url = props
+        .repo_status
+        .and_then(|s| s.remote_url.as_deref())
+        .unwrap_or("");
+    let current_remote_url = form_value(props.remote_url_draft, saved_remote_url);
+
+    let mut content = column![
+        text("Bước 2 — Repo đích & Email")
+            .size(16)
+            .color(colors::TEXT_PRIMARY),
+    ]
+    .spacing(12);
+
+    if !props.config_loaded {
+        let error_msg = props
+            .config_error
+            .unwrap_or("Không thể tải cấu hình repository cục bộ.");
+        let mut retry_btn = button(
+            text(if props.config_loading {
+                "Đang tải…"
+            } else {
+                "Thử lại"
+            })
+            .size(12),
+        )
+        .padding([6, 12])
+        .style(theme::secondary_button_style);
+        if !props.config_loading {
+            retry_btn = retry_btn.on_press(props.on_retry_config);
+        }
+
+        content = content.push(sub_card(
+            row![
+                text(error_msg).size(12).color(colors::DANGER),
+                space::horizontal(),
+                retry_btn,
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        ));
+    }
+
+    // Block 1: Repo Path
+    let can_modify_repo_path =
+        props.config_loaded && !props.busy && !current_repo_path.trim().is_empty();
+
+    let mut pick_btn = button(text("Chọn thư mục…").size(12))
+        .padding([6, 11])
+        .style(theme::secondary_button_style);
+    if props.config_loaded && !props.busy {
+        pick_btn = pick_btn.on_press(props.on_pick_folder);
+    }
+
+    let mut bind_btn = button(text("Gắn Repo này").size(12))
+        .padding([6, 11])
+        .style(theme::secondary_button_style);
+    if can_modify_repo_path {
+        bind_btn = bind_btn.on_press(props.on_bind_repo);
+    }
+
+    let mut init_btn = button(text("Khởi tạo Repo mới").size(12))
+        .padding([6, 11])
+        .style(theme::primary_button_style);
+    if can_modify_repo_path {
+        init_btn = init_btn.on_press(props.on_init_repo);
+    }
+
+    let path_badge = match props.repo_status {
+        Some(s) if s.is_git_repo => status_pill("Git repo hợp lệ", colors::ACCENT_GREEN),
+        Some(s) if s.exists => status_pill("Thư mục chưa init git", colors::WARNING),
+        Some(_) => status_pill("Chưa tồn tại (sẽ tạo khi init)", colors::TEXT_MUTED),
+        None => status_pill("Chưa kiểm tra", colors::TEXT_MUTED),
+    };
+
+    let mut repo_block = column![
+        row![
+            text("Thư mục Repository riêng")
+                .size(13)
+                .color(colors::TEXT_PRIMARY),
+            space::horizontal(),
+            path_badge,
+        ]
+        .align_y(Alignment::Center),
+        text_input("Đường dẫn thư mục git repo riêng…", current_repo_path)
+            .id(REPO_PATH_INPUT_ID)
+            .on_input(props.on_repo_path_input)
+            .padding([8, 10])
+            .size(12)
+            .font(theme::MONO_FONT)
+            .style(input_style),
+        row![pick_btn, bind_btn, init_btn]
+            .spacing(8)
+            .align_y(Alignment::Center),
+    ]
+    .spacing(8);
+
+    if repo_unbound {
+        repo_block = repo_block.push(banner(UNBOUND_REPO_HINT, colors::WARNING));
+    }
+    content = content.push(sub_card(repo_block));
+
+    // Block 2: Author & Email
+    let fallback_acc = unauthenticated_account();
+    let acc_ref = props.account.unwrap_or(&fallback_acc);
+    let eval = evaluate_email_match(current_author_email, acc_ref);
+    let (badge_label, badge_color) = match eval.status {
+        EmailMatchStatus::Matched => ("Matched", colors::ACCENT_GREEN),
+        EmailMatchStatus::NoreplyMatched => ("NoreplyMatched", colors::ACCENT_GREEN),
+        EmailMatchStatus::Mismatch => ("Mismatch", colors::WARNING),
+        EmailMatchStatus::Unknown => ("Unknown", colors::TEXT_MUTED),
+    };
+
+    let author_disabled = is_author_save_disabled(
+        props.config_loaded,
+        props.busy,
+        is_git_repo,
+        current_repo_path,
+        props.bound_repo_path,
+    );
+
+    let mut save_author_btn = button(text("Lưu Author Local").size(12))
+        .padding([6, 12])
+        .style(theme::primary_button_style);
+    if !author_disabled {
+        save_author_btn = save_author_btn.on_press(props.on_save_author);
+    }
+
+    let mut author_actions = row![save_author_btn]
+        .spacing(8)
+        .align_y(Alignment::Center);
+    if let Some(noreply) = eval.suggested_noreply {
+        if !author_disabled {
+            author_actions = author_actions.push(
+                button(text("Dùng GitHub noreply").size(12))
+                    .padding([6, 11])
+                    .style(theme::secondary_button_style)
+                    .on_press((props.on_use_noreply)(noreply)),
+            );
+        }
+    }
+
+    let mut author_block = column![
+        row![
+            text("Author & Email cục bộ")
+                .size(13)
+                .color(colors::TEXT_PRIMARY),
+            space::horizontal(),
+            status_pill(badge_label, badge_color),
+        ]
+        .align_y(Alignment::Center),
+        row![
+            text_input("git user.name", current_author_name)
+                .on_input(props.on_author_name_input)
+                .padding([8, 10])
+                .size(12)
+                .width(Length::Fill)
+                .style(input_style),
+            text_input("git user.email", current_author_email)
+                .on_input(props.on_author_email_input)
+                .padding([8, 10])
+                .size(12)
+                .font(theme::MONO_FONT)
+                .width(Length::Fill)
+                .style(input_style),
+        ]
+        .spacing(8),
+        banner(eval.hint, badge_color),
+        author_actions,
+    ]
+    .spacing(8);
+
+    if repo_unbound {
+        author_block = author_block.push(banner(UNBOUND_REPO_HINT, colors::WARNING));
+    }
+    content = content.push(sub_card(author_block));
+
+    // Block 3: Integrated GitHub Origin
+    let existing_remote = props
+        .repo_status
+        .and_then(|s| s.remote_url.as_deref())
+        .filter(|s| !s.trim().is_empty());
+    let show_origin_editor = should_show_origin_editor(existing_remote, props.editing_origin);
+
+    let mut origin_header = row![
+        text("GitHub Remote (origin)")
+            .size(13)
+            .color(colors::TEXT_PRIMARY),
+        space::horizontal(),
+    ]
+    .align_y(Alignment::Center);
+
+    if let Some(remote) = existing_remote {
+        origin_header = origin_header.push(status_pill(
+            props
+                .repo_status
+                .and_then(|s| s.remote_repo_label.as_deref())
+                .unwrap_or(remote),
+            colors::ACCENT_BLUE,
+        ));
+    } else {
+        origin_header = origin_header.push(status_pill("Chưa gắn origin", colors::WARNING));
+    }
+
+    let mut origin_block = column![origin_header].spacing(8);
+
+    if show_origin_editor {
+        let origin_disabled = is_origin_save_disabled(
+            props.config_loaded,
+            props.busy,
+            is_git_repo,
+            current_repo_path,
+            props.bound_repo_path,
+            current_remote_url,
+        );
+
+        let mut save_origin_btn = button(text("Lưu Origin").size(12))
+            .padding([6, 12])
+            .style(theme::primary_button_style);
+        if !origin_disabled {
+            save_origin_btn = save_origin_btn.on_press(props.on_save_origin);
+        }
+
+        let mut origin_actions = row![save_origin_btn]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+        if existing_remote.is_some() {
+            origin_actions = origin_actions.push(
+                button(text("Hủy").size(12))
+                    .padding([6, 11])
+                    .style(theme::secondary_button_style)
+                    .on_press(props.on_cancel_edit_origin),
+            );
+        }
+
+        let repo_options: Vec<RepoPickOption> = props
+            .repos
+            .iter()
+            .map(|r| RepoPickOption {
+                full_name: r.full_name.clone(),
+                private: r.private,
+                clone_url: r.clone_url.clone(),
+            })
+            .collect();
+        let selected_option = repo_options
+            .iter()
+            .find(|opt| opt.clone_url == current_remote_url.trim())
+            .cloned();
+
+        let refresh_repos_label = if props.repos_loading {
+            "Đang tải DS…"
+        } else {
+            "Tải lại DS repo"
+        };
+        let mut refresh_repos_btn = button(text(refresh_repos_label).size(12))
+            .padding([6, 11])
+            .style(theme::secondary_button_style);
+        if !props.repos_loading {
+            refresh_repos_btn = refresh_repos_btn.on_press(props.on_refresh_repos);
+        }
+
+        let mut quick_pick_row = row![text("Chọn nhanh từ gh:").size(12).color(colors::TEXT_MUTED)]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+        if repo_options.is_empty() {
+            quick_pick_row = quick_pick_row.push(
+                text(if props.repos_loading {
+                    "Đang tải danh sách repo…"
+                } else {
+                    "Chưa có repo nào từ gh"
+                })
+                .size(12)
+                .color(colors::TEXT_MUTED),
+            );
+        } else {
+            quick_pick_row = quick_pick_row.push(
+                pick_list(repo_options, selected_option, props.on_select_gh_repo)
+                    .placeholder("Chọn repository GitHub…")
+                    .padding([6, 10])
+                    .text_size(12)
+                    .width(Length::Fill)
+                    .style(pick_list_style)
+                    .menu_style(pick_list_menu_style),
+            );
+        }
+        quick_pick_row = quick_pick_row.push(refresh_repos_btn);
+
+        origin_block = origin_block
+            .push(
+                text_input("https://github.com/<user>/<repo>.git", current_remote_url)
+                    .id(ORIGIN_URL_INPUT_ID)
+                    .on_input(props.on_remote_url_input)
+                    .padding([8, 10])
+                    .size(12)
+                    .font(theme::MONO_FONT)
+                    .style(input_style),
+            )
+            .push(quick_pick_row);
+
+        if let Some(repos_err) = props.repos_error {
+            origin_block = origin_block.push(banner(repos_err, colors::DANGER));
+        }
+
+        origin_block = origin_block.push(origin_actions);
+    } else if let Some(remote) = existing_remote {
+        origin_block = origin_block.push(
+            row![
+                text(remote.to_string())
+                    .font(theme::MONO_FONT)
+                    .size(12)
+                    .color(colors::TEXT_PRIMARY)
+                    .wrapping(text::Wrapping::Glyph),
+                space::horizontal(),
+                button(text("Đổi Origin").size(12))
+                    .padding([6, 11])
+                    .style(theme::secondary_button_style)
+                    .on_press(props.on_start_edit_origin),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    if repo_unbound {
+        origin_block = origin_block.push(banner(UNBOUND_REPO_HINT, colors::WARNING));
+    }
+    content = content.push(sub_card(origin_block));
+
+    if props.step2_done {
+        content = content.push(
+            row![
+                space::horizontal(),
+                button(text("Tiếp sang Bước 3: Tô biểu đồ →").size(12))
+                    .padding([7, 13])
+                    .style(theme::primary_button_style)
+                    .on_press((props.on_select_step)(StepId::Paint)),
+            ]
+            .align_y(Alignment::Center),
+        );
+    }
+
+    content.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_target_id_maps_repo_and_origin_inputs() {
+        assert_eq!(focus_target_id(RepoFocusTarget::Repo), "repo-path-input");
+        assert_eq!(focus_target_id(RepoFocusTarget::Origin), "origin-url-input");
+    }
+
+    #[test]
+    fn should_show_origin_editor_expands_when_missing_or_editing() {
+        assert!(should_show_origin_editor(None, false));
+        assert!(should_show_origin_editor(Some("   "), false));
+        assert!(!should_show_origin_editor(
+            Some("https://github.com/octo/repo.git"),
+            false
+        ));
+        assert!(should_show_origin_editor(
+            Some("https://github.com/octo/repo.git"),
+            true
+        ));
+    }
+
+    #[test]
+    fn step_repo_guards_lock_author_and_origin_when_repo_path_unbound() {
+        assert!(is_repo_path_unbound("C:\\Other", "C:\\Bound"));
+        assert!(is_author_save_disabled(
+            true,
+            false,
+            true,
+            "C:\\Other",
+            "C:\\Bound"
+        ));
+        assert!(is_origin_save_disabled(
+            true,
+            false,
+            true,
+            "C:\\Other",
+            "C:\\Bound",
+            "https://github.com/octo/repo.git"
+        ));
+        assert!(!is_author_save_disabled(
+            true,
+            false,
+            true,
+            "C:\\Bound",
+            "C:\\Bound"
+        ));
+        assert!(!is_origin_save_disabled(
+            true,
+            false,
+            true,
+            "C:\\Bound",
+            "C:\\Bound",
+            "https://github.com/octo/repo.git"
+        ));
+    }
+}
