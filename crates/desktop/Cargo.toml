@@ -13,7 +13,6 @@ rfd = "0.15"
 open = "5"
 single-instance = "0.3"
 dirs = "6"
-url = "2"
 chrono = { version = "0.4", features = ["clock"] }
 fastrand = "2"
 

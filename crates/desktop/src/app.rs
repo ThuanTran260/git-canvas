@@ -136,7 +136,11 @@ pub enum Message {
     UndoHoldStart,
     UndoCommitsCompleted(Result<UndoResponse, String>),
     ReloadRepoStatus,
-    ReloadRepoStatusCompleted(Result<RepoStatus, String>),
+    ReloadRepoStatusCompleted {
+        seq: u64,
+        target_repo: String,
+        result: Result<RepoStatus, String>,
+    },
     PushCompleted(Result<PushRepoResponse, String>),
     RefetchAfterPush,
     ClearDraftHoldStart,
@@ -183,6 +187,8 @@ pub struct App {
     pub confirmed_large_batch: Option<(String, usize)>,
     pub status_unconfirmed: bool,
     pub reloading_status: bool,
+    pub reload_seq: u64,
+    pub reload_target_repo: Option<String>,
     pub last_created_batch: Option<BatchRecord>,
     pub just_pushed: bool,
     pub last_push_summary: Option<PushRepoResponse>,
@@ -207,6 +213,25 @@ pub struct App {
     pub window_width: f32,
     pub guide_drawer_open: bool,
     pub toasts: ToastStack,
+}
+
+fn normalize_repo_path_str(p: &str) -> String {
+    let trimmed = p.trim();
+    let normalized_seps = if cfg!(windows) {
+        trimmed.replace('/', "\\")
+    } else {
+        trimmed.to_string()
+    };
+    let trimmed_end = normalized_seps.trim_end_matches(['\\', '/']);
+    if cfg!(windows) {
+        trimmed_end.to_ascii_lowercase()
+    } else {
+        trimmed_end.to_string()
+    }
+}
+
+fn same_repo_path(a: &str, b: &str) -> bool {
+    normalize_repo_path_str(a) == normalize_repo_path_str(b)
 }
 
 fn active_overlay_or_hold_event(
@@ -291,6 +316,8 @@ impl App {
             confirmed_large_batch: None,
             status_unconfirmed: false,
             reloading_status: false,
+            reload_seq: 0,
+            reload_target_repo: None,
             last_created_batch: None,
             just_pushed: false,
             last_push_summary: None,
@@ -495,21 +522,43 @@ impl App {
         )
     }
 
-    fn reload_repo_status_task(services: &Arc<AppServices>, repo_path: String) -> Task<Message> {
+    fn reload_repo_status_task(
+        services: &Arc<AppServices>,
+        seq: u64,
+        repo_path: String,
+    ) -> Task<Message> {
         let services = Arc::clone(services);
-        let target = (!repo_path.trim().is_empty()).then_some(repo_path);
+        let target = (!repo_path.trim().is_empty()).then_some(repo_path.clone());
         Task::perform(
             async move { repo_status_service(&services, target).await },
-            Message::ReloadRepoStatusCompleted,
+            move |result| Message::ReloadRepoStatusCompleted {
+                seq,
+                target_repo: repo_path,
+                result,
+            },
         )
+    }
+
+    fn start_reload_repo_status(&mut self) -> Task<Message> {
+        let target_repo = self.bound_repo_path().to_string();
+        self.reload_seq = self.reload_seq.wrapping_add(1);
+        let seq = self.reload_seq;
+        self.reloading_status = true;
+        self.reload_target_repo = Some(target_repo.clone());
+        Self::reload_repo_status_task(&self.services, seq, target_repo)
+    }
+
+    fn cancel_pending_repo_reload(&mut self) {
+        self.reload_seq = self.reload_seq.wrapping_add(1);
+        self.reloading_status = false;
+        self.reload_target_repo = None;
     }
 
     fn recover_failed_mutation(&mut self, err: String) -> Task<Message> {
         self.invalidate_preview();
         self.status_unconfirmed = true;
-        self.reloading_status = true;
         self.toasts.push(ToastKind::Error, err, Instant::now());
-        Self::reload_repo_status_task(&self.services, self.bound_repo_path().to_string())
+        self.start_reload_repo_status()
     }
 
     fn email_mismatch(&self) -> bool {
@@ -573,6 +622,7 @@ impl App {
     }
 
     fn apply_config_and_status(&mut self, resp: ConfigAndStatusResponse, clear_drafts: bool) {
+        let was_unconfigured = self.saved_config.is_none();
         let prev_repo_path = self.bound_repo_path().to_string();
         let schedule_changed = self.saved_config.as_ref().is_some_and(|prev| {
             prev.repo_path != resp.config.repo_path
@@ -592,8 +642,12 @@ impl App {
         self.saved_config = Some(resp.config);
         self.repo_status = Some(resp.status);
 
-        if schedule_changed || prev_repo_path != next_repo_path {
+        if was_unconfigured || prev_repo_path != next_repo_path || schedule_changed {
             self.invalidate_preview();
+        }
+        if !same_repo_path(&prev_repo_path, &next_repo_path) {
+            self.status_unconfirmed = false;
+            self.cancel_pending_repo_reload();
         }
         self.last_created_batch = keep_for_repo(
             self.last_created_batch.take(),
@@ -1167,6 +1221,8 @@ impl App {
             Message::RepoConfigUpdated(result) => match result {
                 Ok(resp) => {
                     self.session.activity_end(ActivityKind::Repo, true);
+                    self.status_unconfirmed = false;
+                    self.cancel_pending_repo_reload();
                     self.apply_config_and_status(resp, true);
                     self.toasts.push(
                         ToastKind::Success,
@@ -1526,6 +1582,7 @@ impl App {
                     self.just_pushed = false;
                     self.last_push_summary = None;
                     self.status_unconfirmed = false;
+                    self.cancel_pending_repo_reload();
                     self.last_created_batch = Some(resp.batch);
                     self.anim
                         .set_repo_counters(resp.status.total_commit_count, resp.status.ahead_count);
@@ -1570,6 +1627,7 @@ impl App {
                     self.just_pushed = false;
                     self.last_push_summary = None;
                     self.status_unconfirmed = false;
+                    self.cancel_pending_repo_reload();
                     self.anim
                         .set_repo_counters(resp.status.total_commit_count, resp.status.ahead_count);
                     self.repo_status = Some(resp.status);
@@ -1587,15 +1645,32 @@ impl App {
             Message::ReloadRepoStatus => {
                 self.heatmap_focus_active = false;
                 if !self.session.is_repo_busy() && !self.reloading_status {
-                    self.reloading_status = true;
-                    return Self::reload_repo_status_task(
-                        &self.services,
-                        self.bound_repo_path().to_string(),
-                    );
+                    return self.start_reload_repo_status();
                 }
             }
-            Message::ReloadRepoStatusCompleted(result) => {
+            Message::ReloadRepoStatusCompleted {
+                seq,
+                target_repo,
+                result,
+            } => {
+                let matches_active_seq = self.reloading_status && seq == self.reload_seq;
+                let matches_target = self
+                    .reload_target_repo
+                    .as_deref()
+                    .is_some_and(|active| same_repo_path(active, &target_repo))
+                    && same_repo_path(&target_repo, self.bound_repo_path());
+                let matches_status_repo = match &result {
+                    Ok(status) => {
+                        self.bound_repo_path().trim().is_empty()
+                            || same_repo_path(&status.repo_path, self.bound_repo_path())
+                    }
+                    Err(_) => true,
+                };
+                if !matches_active_seq || !matches_target || !matches_status_repo {
+                    return Task::none();
+                }
                 self.reloading_status = false;
+                self.reload_target_repo = None;
                 match result {
                     Ok(status) => {
                         self.status_unconfirmed = false;
@@ -1958,6 +2033,7 @@ impl App {
                     config_loaded: self.config_loaded,
                     busy: self.session.is_repo_busy(),
                     status_unconfirmed: self.status_unconfirmed,
+                    reloading_status: self.reloading_status,
                     repo_ready,
                     email_mismatch: self.email_mismatch(),
                     lock_unverified: lock.lock_unverified,
@@ -2427,6 +2503,26 @@ mod tests {
         }
     }
 
+    fn sample_repo_status_for_path(repo_path: &str, ahead_count: u32) -> RepoStatus {
+        RepoStatus {
+            repo_path: repo_path.to_string(),
+            ..sample_repo_status_for_app(ahead_count)
+        }
+    }
+
+    fn sample_config_and_status(repo_path: &str, ahead_count: u32) -> ConfigAndStatusResponse {
+        ConfigAndStatusResponse {
+            config: ToolConfig {
+                repo_path: repo_path.to_string(),
+                github_username: "octocat".to_string(),
+                start_hour: 9,
+                end_hour: 22,
+                message_templates: vec!["chore: log ({date})".to_string()],
+            },
+            status: sample_repo_status_for_path(repo_path, ahead_count),
+        }
+    }
+
     #[test]
     fn execute_commits_error_sets_status_unconfirmed_clears_preview_and_reload_recovers() {
         let (mut app, _) = App::boot(test_services());
@@ -2437,20 +2533,161 @@ mod tests {
 
         let _ = app.update(Message::ExecuteCommitsCompleted(Err("git error".to_string())));
         assert!(app.status_unconfirmed);
+        assert!(app.reloading_status);
         assert!(app.preview.is_none());
         assert!(app.confirmed_large_batch.is_none());
         assert!(app.toasts.has_active());
         assert_eq!(app.session.failed_step_id, Some(StepId::Commits));
+        let first_seq = app.reload_seq;
 
-        // Failed reload MUST preserve status_unconfirmed = true
-        let _ = app.update(Message::ReloadRepoStatusCompleted(Err("still broken".to_string())));
+        // Failed reload MUST preserve status_unconfirmed = true and clear reloading_status
+        let _ = app.update(Message::ReloadRepoStatusCompleted {
+            seq: first_seq,
+            target_repo: app.bound_repo_path().to_string(),
+            result: Err("still broken".to_string()),
+        });
         assert!(app.status_unconfirmed);
+        assert!(!app.reloading_status);
 
-        // Successful reload clears status_unconfirmed
+        // User retries reload and succeeds -> clears status_unconfirmed
+        let _ = app.update(Message::ReloadRepoStatus);
+        assert!(app.reloading_status);
+        let second_seq = app.reload_seq;
         let reloaded = sample_repo_status_for_app(1);
-        let _ = app.update(Message::ReloadRepoStatusCompleted(Ok(reloaded.clone())));
+        let _ = app.update(Message::ReloadRepoStatusCompleted {
+            seq: second_seq,
+            target_repo: app.bound_repo_path().to_string(),
+            result: Ok(reloaded.clone()),
+        });
         assert!(!app.status_unconfirmed);
+        assert!(!app.reloading_status);
         assert_eq!(app.repo_status, Some(reloaded));
+    }
+
+    #[test]
+    fn failed_mutation_sets_status_unconfirmed_and_repo_config_updated_clears_and_cancels_reload() {
+        let repo_a = r"C:\ContribFillerTests\repo-a";
+        let repo_b = r"C:\ContribFillerTests\repo-b";
+        let (mut app, _) = App::boot(test_services());
+        let _ = app.update(Message::RepoConfigLoaded(Ok(sample_config_and_status(
+            repo_a, 1,
+        ))));
+        assert!(!app.status_unconfirmed);
+
+        // Failed Execute sets status_unconfirmed + starts reload; switching to repo_b clears both
+        app.session.activity_start(ActivityKind::Execute);
+        let _ = app.update(Message::ExecuteCommitsCompleted(Err("execute fail".to_string())));
+        assert!(app.status_unconfirmed);
+        assert!(app.reloading_status);
+        let stale_seq_a = app.reload_seq;
+
+        app.session.activity_start(ActivityKind::Repo);
+        let resp_b = sample_config_and_status(repo_b, 4);
+        let _ = app.update(Message::RepoConfigUpdated(Ok(resp_b.clone())));
+        assert!(!app.status_unconfirmed);
+        assert!(!app.reloading_status);
+        assert!(app.reload_target_repo.is_none());
+        assert!(app.reload_seq > stale_seq_a);
+        assert_eq!(app.repo_status, Some(resp_b.status));
+
+        // Failed Undo on repo_b sets status_unconfirmed + starts reload; re-binding repo_b clears both
+        app.session.activity_start(ActivityKind::Undo);
+        let _ = app.update(Message::UndoCommitsCompleted(Err("undo fail".to_string())));
+        assert!(app.status_unconfirmed);
+        assert!(app.reloading_status);
+        let stale_seq_b = app.reload_seq;
+
+        app.session.activity_start(ActivityKind::Repo);
+        let resp_b_reinit = sample_config_and_status(repo_b, 0);
+        let _ = app.update(Message::RepoConfigUpdated(Ok(resp_b_reinit.clone())));
+        assert!(!app.status_unconfirmed);
+        assert!(!app.reloading_status);
+        assert!(app.reload_target_repo.is_none());
+        assert!(app.reload_seq > stale_seq_b);
+        assert_eq!(app.repo_status, Some(resp_b_reinit.status));
+    }
+
+    #[test]
+    fn stale_reload_from_repo_a_after_switching_to_repo_b_is_ignored() {
+        let repo_a = r"C:\ContribFillerTests\repo-a";
+        let repo_b = r"C:\ContribFillerTests\repo-b";
+        let (mut app, _) = App::boot(test_services());
+        let _ = app.update(Message::RepoConfigLoaded(Ok(sample_config_and_status(
+            repo_a, 1,
+        ))));
+
+        // Start in-flight reload on repo_a via failed execute
+        app.session.activity_start(ActivityKind::Execute);
+        let _ = app.update(Message::ExecuteCommitsCompleted(Err("git error".to_string())));
+        let stale_seq_a = app.reload_seq;
+        assert!(app.status_unconfirmed);
+        assert!(app.reloading_status);
+
+        // Switch to repo_b before repo_a reload completes
+        app.session.activity_start(ActivityKind::Repo);
+        let resp_b = sample_config_and_status(repo_b, 7);
+        let _ = app.update(Message::RepoConfigUpdated(Ok(resp_b.clone())));
+        assert!(!app.status_unconfirmed);
+        assert!(!app.reloading_status);
+        assert_eq!(app.repo_status, Some(resp_b.status.clone()));
+
+        // Late Ok(repo_a_status) from repo_a MUST be ignored cleanly
+        let stale_a_status = sample_repo_status_for_path(repo_a, 99);
+        let _ = app.update(Message::ReloadRepoStatusCompleted {
+            seq: stale_seq_a,
+            target_repo: repo_a.to_string(),
+            result: Ok(stale_a_status),
+        });
+        assert_eq!(app.repo_status, Some(resp_b.status.clone()));
+        assert!(!app.status_unconfirmed);
+        assert!(!app.reloading_status);
+
+        // Even if repo_b now starts its own reload, late Ok/Err from repo_a MUST NOT touch repo_b
+        app.session.activity_start(ActivityKind::Undo);
+        let _ = app.update(Message::UndoCommitsCompleted(Err("repo b error".to_string())));
+        let seq_b = app.reload_seq;
+        assert!(app.status_unconfirmed);
+        assert!(app.reloading_status);
+
+        let _ = app.update(Message::ReloadRepoStatusCompleted {
+            seq: stale_seq_a,
+            target_repo: repo_a.to_string(),
+            result: Ok(sample_repo_status_for_path(repo_a, 42)),
+        });
+        let _ = app.update(Message::ReloadRepoStatusCompleted {
+            seq: stale_seq_a,
+            target_repo: repo_a.to_string(),
+            result: Err("late repo a failure".to_string()),
+        });
+        assert!(app.status_unconfirmed);
+        assert!(app.reloading_status);
+        assert_eq!(app.repo_status, Some(resp_b.status));
+
+        // Active repo_b reload still completes normally
+        let reloaded_b = sample_repo_status_for_path(repo_b, 5);
+        let _ = app.update(Message::ReloadRepoStatusCompleted {
+            seq: seq_b,
+            target_repo: repo_b.to_string(),
+            result: Ok(reloaded_b.clone()),
+        });
+        assert!(!app.status_unconfirmed);
+        assert!(!app.reloading_status);
+        assert_eq!(app.repo_status, Some(reloaded_b));
+    }
+
+    #[test]
+    fn initial_repo_config_loaded_invalidates_pre_config_preview() {
+        let (mut app, _) = App::boot(test_services());
+        assert!(app.saved_config.is_none());
+        app.preview = Some(sample_preview_for_app());
+        app.confirmed_large_batch = Some(("k".to_string(), 2));
+
+        let _ = app.update(Message::RepoConfigLoaded(Ok(sample_config_and_status(
+            r"C:\ContribFillerTests\default-repo",
+            0,
+        ))));
+        assert!(app.preview.is_none());
+        assert!(app.confirmed_large_batch.is_none());
     }
 
     #[test]

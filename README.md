@@ -31,7 +31,7 @@ CI (`.github/workflows/ci.yml`) chạy `cargo test --workspace --locked`, `cargo
 cargo xtask dist-win
 ```
 
-- Kết quả nằm trong `release/`, gồm `GitHub Contribution Filler Portable <version>.exe` và `GitHub Contribution Filler Setup <version>.exe` (`<version>` lấy từ `Cargo.toml`).
+- Kết quả nằm trong `release/`, gồm `GitHub Contribution Filler Portable <version>.exe` và `GitHub Contribution Filler Setup <version>.exe` (`<version>` lấy từ `crates/desktop/Cargo.toml`).
 - Trình đóng gói build vào `release.tmp/` và chỉ thay `release/` khi đóng gói thành công. Nếu báo tệp đang bị khóa, hãy đóng ứng dụng đang chạy từ `release/`, `release.old/` hoặc `release.tmp/` rồi chạy lại.
 - Cuối quá trình, `cargo xtask dist-win` in SHA-256 của từng tệp để đối chiếu khi chia sẻ.
 - Tệp `.exe` chưa được ký số, nên Windows SmartScreen có thể cảnh báo.

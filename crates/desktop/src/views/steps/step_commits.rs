@@ -81,10 +81,21 @@ pub fn schedule_summary_text(start_hour: u8, end_hour: u8, template_count: usize
     format!("{start_hour}:00–{end_hour}:00 · {template_count} mẫu")
 }
 
+pub fn reload_status_button_state(busy: bool, reloading_status: bool) -> (&'static str, bool) {
+    let label = if reloading_status {
+        "Đang tải lại…"
+    } else {
+        "Tải lại trạng thái"
+    };
+    let enabled = !busy && !reloading_status;
+    (label, enabled)
+}
+
 pub struct StepCommitsProps<'a, Message> {
     pub config_loaded: bool,
     pub busy: bool,
     pub status_unconfirmed: bool,
+    pub reloading_status: bool,
     pub repo_ready: bool,
     pub email_mismatch: bool,
     pub lock_unverified: bool,
@@ -167,10 +178,12 @@ pub fn step_commits<'a, Message: Clone + 'a>(
     }
 
     if props.status_unconfirmed {
-        let mut reload_btn = button(text("Tải lại trạng thái").size(11))
+        let (reload_label, reload_enabled) =
+            reload_status_button_state(props.busy, props.reloading_status);
+        let mut reload_btn = button(text(reload_label).size(11))
             .padding([5, 10])
             .style(theme::secondary_button_style);
-        if !props.busy {
+        if reload_enabled {
             reload_btn = reload_btn.on_press(props.on_reload_status);
         }
         content = content.push(
@@ -640,5 +653,13 @@ mod tests {
         assert!(repo_health_warning(false, false).is_some());
         assert!(repo_health_warning(true, true).is_some());
         assert!(repo_health_warning(true, false).is_none());
+    }
+
+    #[test]
+    fn reload_status_button_disables_while_reloading_or_busy() {
+        assert_eq!(reload_status_button_state(false, false), ("Tải lại trạng thái", true));
+        assert_eq!(reload_status_button_state(false, true), ("Đang tải lại…", false));
+        assert_eq!(reload_status_button_state(true, false), ("Tải lại trạng thái", false));
+        assert_eq!(reload_status_button_state(true, true), ("Đang tải lại…", false));
     }
 }
