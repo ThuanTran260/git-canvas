@@ -69,6 +69,10 @@ pub struct RepoStatus {
     pub is_working_tree_clean: bool,
     pub tracked_file_count: u32,
     pub total_commit_count: u32,
+    /// First repository-local Git config key outside the allowlist (or `gitdir` when `.git` is a
+    /// file). When set, the tool refuses to run any other Git command on this repository.
+    #[serde(default)]
+    pub unsafe_config_key: Option<String>,
     pub latest_batch: Option<BatchRecord>,
 }
 

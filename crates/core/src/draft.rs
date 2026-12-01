@@ -382,6 +382,7 @@ mod tests {
             is_working_tree_clean: true,
             tracked_file_count: 0,
             total_commit_count: 10,
+            unsafe_config_key: None,
             latest_batch: commit_count.map(|cc| BatchRecord {
                 id: "b1".to_string(),
                 repo_path: "C:\\Repo".to_string(),

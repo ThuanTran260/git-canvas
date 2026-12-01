@@ -359,6 +359,7 @@ mod tests {
             is_working_tree_clean: clean,
             tracked_file_count: 0,
             total_commit_count: ahead_count,
+            unsafe_config_key: None,
             latest_batch: None,
         }
     }

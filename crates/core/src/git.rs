@@ -48,6 +48,13 @@ const HISTORY_SCAN_LIMIT_NOTE: &str =
 const ALREADY_PUSHED_MESSAGE: &str =
     "Đợt commit này đã được push lên remote; không thể hoàn tác.";
 
+/// User-facing refusal for a repository whose local Git config is outside the allowlist.
+pub fn unsafe_repo_config_message(key: &str) -> String {
+    format!(
+        "Repository có cấu hình Git cục bộ không được hỗ trợ ({key}); tool từ chối chạy Git trên repo này để tránh thực thi lệnh từ cấu hình."
+    )
+}
+
 static SAFE_GITHUB_HTTPS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:\.git)?$")
         .expect("valid GitHub HTTPS regex")
@@ -676,6 +683,7 @@ fn empty_repo_status(
         is_working_tree_clean: true,
         tracked_file_count: 0,
         total_commit_count: 0,
+        unsafe_config_key: None,
         latest_batch,
     }
 }
@@ -836,6 +844,7 @@ async fn inspect_repo(
         is_working_tree_clean: parsed_status.is_working_tree_clean,
         tracked_file_count,
         total_commit_count,
+        unsafe_config_key: None,
         latest_batch,
     };
     Ok((status, failed_queries))
