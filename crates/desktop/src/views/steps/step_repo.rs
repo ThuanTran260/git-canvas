@@ -2,6 +2,7 @@ use git_canvas_core::draft::{
     form_value, is_author_save_disabled, is_origin_save_disabled, is_repo_path_unbound,
 };
 use git_canvas_core::gh_cli::evaluate_email_match;
+use git_canvas_core::git::unsafe_repo_config_message;
 use git_canvas_core::models::{
     EmailMatchStatus, GitHubAccountStatus, GitHubRepoSummary, RepoStatus,
 };
@@ -29,6 +30,14 @@ pub fn focus_target_id(target: RepoFocusTarget) -> &'static str {
 
 pub fn should_show_origin_editor(remote_url: Option<&str>, editing_origin: bool) -> bool {
     editing_origin || remote_url.is_none_or(|url| url.trim().is_empty())
+}
+
+/// Refusal text shown on Step 2 when the bound repository carries config the tool
+/// will not run Git with.
+pub fn unsafe_config_refusal(status: Option<&RepoStatus>) -> Option<String> {
+    status
+        .and_then(|s| s.unsafe_config_key.as_deref())
+        .map(unsafe_repo_config_message)
 }
 
 fn unauthenticated_account() -> GitHubAccountStatus {
@@ -180,8 +189,10 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
         init_btn = init_btn.on_press(props.on_init_repo);
     }
 
+    let refusal = unsafe_config_refusal(props.repo_status);
     let path_badge = match props.repo_status {
-        Some(s) if s.is_git_repo => status_pill("Git repo hợp lệ", colors::ACCENT_GREEN),
+        Some(_) if refusal.is_some() => status_pill("Repo bị từ chối", colors::DANGER),
+        Some(s) if s.is_git_repo =>status_pill("Git repo hợp lệ", colors::ACCENT_GREEN),
         Some(s) if s.exists => status_pill("Thư mục chưa init git", colors::WARNING),
         Some(_) => status_pill("Chưa tồn tại (sẽ tạo khi init)", colors::TEXT_MUTED),
         None => status_pill("Chưa kiểm tra", colors::TEXT_MUTED),
@@ -209,6 +220,9 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
     ]
     .spacing(8);
 
+    if let Some(message) = refusal {
+        repo_block = repo_block.push(banner(message, colors::DANGER));
+    }
     if repo_unbound {
         repo_block = repo_block.push(banner(UNBOUND_REPO_HINT, colors::WARNING));
     }

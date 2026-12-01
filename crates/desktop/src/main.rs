@@ -132,6 +132,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         size: iced::Size::new(1360.0, 900.0),
         min_size: Some(iced::Size::new(960.0, 680.0)),
         icon: load_window_icon(),
+        // The app decides when to close, so a running repository operation can finish.
+        exit_on_close_request: false,
         ..Default::default()
     })
     .run()?;

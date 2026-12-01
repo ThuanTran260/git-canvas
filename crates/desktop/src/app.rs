@@ -9,7 +9,7 @@ use git_canvas_core::draft::{
     auto_fill_changed_nothing, boot_fetch_request, contribution_lock_from, form_value,
     is_author_save_disabled, is_batch_pushed, is_large_batch_confirmed, is_origin_save_disabled,
     keep_for_repo, paint_cell, preview_input_key, startup_identity, validate_schedule,
-    visible_plan_from,
+    visible_plan_from, ContributionLock,
 };
 use git_canvas_core::gh_cli::evaluate_email_match;
 use git_canvas_core::models::{
@@ -26,8 +26,9 @@ use git_canvas_core::services::{
 };
 use git_canvas_core::storage::DEFAULT_TEMPLATES;
 use git_canvas_core::workflow::{
-    compute_workflow_state, resolve_target_repo_meta, ActivityKind, ComputedWorkflow, Direction,
-    RepoFocusTarget, StepId, StepState, WorkflowInput, WorkflowSession,
+    compute_workflow_state, is_repo_ready, resolve_target_repo_meta, ActivityKind,
+    ComputedWorkflow, Direction, RepoFocusTarget, StepId, StepState, WorkflowInput,
+    WorkflowSession,
 };
 use iced::widget::{
     column, container, image, operation, responsive, row, scrollable, space, text, text_editor,
@@ -51,7 +52,7 @@ use crate::views::paint_toolbar::{
 use crate::views::slim_header::{slim_header, SlimHeaderProps};
 use crate::views::steps::step_commits::{step_commits, StepCommitsProps};
 use crate::views::steps::step_paint::{step_paint, StepPaintProps};
-use crate::views::steps::step_push::{can_push_repo, step_push, StepPushProps};
+use crate::views::steps::step_push::{can_push_now, step_push, StepPushProps};
 use crate::views::steps::step_repo::{
     focus_target_id, step_repo, RepoPickOption, StepRepoProps,
 };
@@ -74,6 +75,8 @@ pub enum Message {
     ToggleGuideDrawer,
     CloseGuideDrawer,
     WindowResized(f32),
+    WindowFocused,
+    CloseRequested(iced::window::Id),
     HeatmapPaint(String),
     HeatmapErase(String),
     HeatmapFocusDate(String),
@@ -119,7 +122,7 @@ pub enum Message {
     SaveOrigin,
     SelectGhRepo(RepoPickOption),
     RefreshGhRepos,
-    ReposLoaded(Result<Vec<GitHubRepoSummary>, String>),
+    ReposLoaded(u64, Result<Vec<GitHubRepoSummary>, String>),
     OpenExternalUrl(String),
     ToggleScheduleSettings,
     ScheduleStartInput(String),
@@ -163,6 +166,8 @@ pub struct App {
     pub sync_result: Option<ContributionsResponse>,
     pub sync_error: Option<String>,
     pub sync_loading: bool,
+    /// The year changed while a fetch was in flight; fetch again once it completes.
+    pub year_refetch_pending: bool,
     pub account_loading: bool,
     pub identity_touched: bool,
     pub user_interacted_sync: bool,
@@ -172,6 +177,8 @@ pub struct App {
     pub avatar_handle: Option<image::Handle>,
     pub repos: Vec<GitHubRepoSummary>,
     pub repos_loading: bool,
+    /// Sequence of the latest repo list request; replies to older ones are ignored.
+    pub repos_seq: u64,
     pub repos_error: Option<String>,
     pub config_loaded: bool,
     pub config_loading: bool,
@@ -184,6 +191,9 @@ pub struct App {
     pub editing_origin: bool,
     pub repo_status: Option<RepoStatus>,
     pub preview: Option<PreviewResponse>,
+    /// Input key captured when the current preview was requested; a preview is only
+    /// accepted and executable while the live inputs still produce this key.
+    pub preview_request_key: Option<String>,
     pub confirmed_large_batch: Option<(String, usize)>,
     pub status_unconfirmed: bool,
     pub reloading_status: bool,
@@ -230,6 +240,13 @@ fn normalize_repo_path_str(p: &str) -> String {
     }
 }
 
+fn authenticated_login(account: Option<&GitHubAccountStatus>) -> Option<&str> {
+    account
+        .filter(|a| a.authenticated)
+        .and_then(|a| a.login.as_deref())
+        .filter(|login| !login.is_empty())
+}
+
 fn same_repo_path(a: &str, b: &str) -> bool {
     normalize_repo_path_str(a) == normalize_repo_path_str(b)
 }
@@ -249,6 +266,17 @@ fn active_overlay_or_hold_event(
             key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
             ..
         }) => Some(Message::EscapePressed),
+        _ => None,
+    }
+}
+
+fn window_focus_event(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Window(iced::window::Event::Focused) => Some(Message::WindowFocused),
         _ => None,
     }
 }
@@ -277,7 +305,7 @@ impl App {
         let startup_task = Task::batch([
             Self::load_config_task(&services),
             Self::load_account_task(&services, false),
-            Self::load_repos_task(&services, false),
+            Self::load_repos_task(&services, 0, false),
         ]);
 
         let app = Self {
@@ -292,6 +320,7 @@ impl App {
             sync_result: None,
             sync_error: None,
             sync_loading: false,
+            year_refetch_pending: false,
             account_loading: true,
             identity_touched: false,
             user_interacted_sync: false,
@@ -301,6 +330,7 @@ impl App {
             avatar_handle: None,
             repos: Vec::new(),
             repos_loading: true,
+            repos_seq: 0,
             repos_error: None,
             config_loaded: false,
             config_loading: true,
@@ -313,6 +343,7 @@ impl App {
             editing_origin: false,
             repo_status: None,
             preview: None,
+            preview_request_key: None,
             confirmed_large_batch: None,
             status_unconfirmed: false,
             reloading_status: false,
@@ -362,12 +393,24 @@ impl App {
         )
     }
 
-    fn load_repos_task(services: &Arc<AppServices>, force_refresh: bool) -> Task<Message> {
+    fn load_repos_task(
+        services: &Arc<AppServices>,
+        seq: u64,
+        force_refresh: bool,
+    ) -> Task<Message> {
         let services = Arc::clone(services);
         Task::perform(
             async move { github_repos_service(&services, None, force_refresh).await },
-            Message::ReposLoaded,
+            move |result| Message::ReposLoaded(seq, result),
         )
+    }
+
+    /// Starts a repo list request that supersedes any still in flight.
+    fn start_load_repos(&mut self) -> Task<Message> {
+        self.repos_seq = self.repos_seq.wrapping_add(1);
+        self.repos_loading = true;
+        self.repos_error = None;
+        Self::load_repos_task(&self.services, self.repos_seq, true)
     }
 
     fn fetch_contributions_task(
@@ -402,15 +445,60 @@ impl App {
         )
     }
 
-    fn matched_sync(&self) -> Option<&ContributionsResponse> {
-        let year_api = self.year_option.as_api_string();
-        contribution_lock_from(
-            self.sync_result.as_ref(),
-            &self.sync_username_input,
-            &year_api,
-            self.only_empty_cells,
+    /// The `gh` login that overrides the typed username while the `gh` source is active.
+    fn gh_login(&self) -> Option<&str> {
+        if self.auth_mode != AuthMode::Gh {
+            return None;
+        }
+        authenticated_login(self.account_status.as_ref())
+    }
+
+    /// Username whose contributions drive the lock, the grid and every fetch.
+    fn effective_username(&self) -> &str {
+        self.gh_login().unwrap_or(&self.sync_username_input)
+    }
+
+    /// Starts a contributions fetch for the selected year and auth mode.
+    fn start_fetch(
+        &mut self,
+        username: String,
+        token: Option<String>,
+        persist_username: bool,
+    ) -> Task<Message> {
+        self.sync_loading = true;
+        self.sync_error = None;
+        self.session.activity_start(ActivityKind::Sync);
+        Self::fetch_contributions_task(
+            &self.services,
+            username,
+            self.year_option,
+            self.auth_mode,
+            token,
+            persist_username,
         )
-        .matched_sync
+    }
+
+    /// Fetches the newly selected year without user input. PAT mode cannot: the token
+    /// is dropped after every fetch.
+    fn refetch_selected_year(&mut self) -> Task<Message> {
+        let username = self.effective_username().trim().to_string();
+        if self.auth_mode == AuthMode::Pat || username.is_empty() {
+            return Task::none();
+        }
+        self.start_fetch(username, None, false)
+    }
+
+    /// Moves "today" forward, e.g. when the app was left open past midnight.
+    fn apply_today(&mut self, today: NaiveDate) {
+        if today != self.today {
+            self.today = today;
+            self.invalidate_preview();
+            self.rebuild_heatmap_grid();
+        }
+    }
+
+    fn matched_sync(&self) -> Option<&ContributionsResponse> {
+        self.current_lock().matched_sync
     }
 
     fn bound_repo_path(&self) -> &str {
@@ -487,14 +575,23 @@ impl App {
         self.confirmed_large_batch = None;
     }
 
-    fn current_preview_input_key(&self) -> String {
+    /// "Only empty cells" lock derived from the live username, year and fetched data.
+    fn current_lock(&self) -> ContributionLock<'_> {
         let year_api = self.year_option.as_api_string();
-        let lock = contribution_lock_from(
+        contribution_lock_from(
             self.sync_result.as_ref(),
-            &self.sync_username_input,
+            self.effective_username(),
             &year_api,
             self.only_empty_cells,
-        );
+        )
+    }
+
+    fn preview_matches_inputs(&self) -> bool {
+        self.preview_request_key.as_deref() == Some(self.current_preview_input_key().as_str())
+    }
+
+    fn current_preview_input_key(&self) -> String {
+        let lock = self.current_lock();
         let entries = visible_plan_from(
             &self.draft_counts,
             &lock.locked_dates,
@@ -561,6 +658,10 @@ impl App {
         self.start_reload_repo_status()
     }
 
+    fn repo_ready(&self) -> bool {
+        self.repo_status.as_ref().is_some_and(is_repo_ready)
+    }
+
     fn email_mismatch(&self) -> bool {
         match (
             self.repo_status.as_ref().filter(|s| s.is_git_repo),
@@ -577,7 +678,6 @@ impl App {
         let matched = self.matched_sync();
         let matched_sync_username = matched.map(|s| s.username.as_str());
         let matched_sync_total_contributions = matched.map_or(0, |s| s.total_contributions);
-        let is_git_repo = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
         let account_authenticated = self
             .account_status
             .as_ref()
@@ -605,7 +705,7 @@ impl App {
             matched_sync_username,
             matched_sync_total_contributions,
             repo_status: self.repo_status.as_ref(),
-            repo_ready: is_git_repo,
+            repo_ready: self.repo_ready(),
             is_repo_healthy,
             account_authenticated,
             planned_commit_total: self.heatmap_grid.total_planned,
@@ -677,45 +777,56 @@ impl App {
             self.schedule_templates_editor = text_editor::Content::with_text(&templates_joined);
         }
 
-        let identity = startup_identity(
-            self.identity_touched,
-            &saved_username,
-            None,
-            self.account_status.as_ref(),
-        );
-        if let Some(username) = identity.username {
-            self.sync_username_input = username;
-            self.rebuild_heatmap_grid();
+        if was_unconfigured {
+            let identity = startup_identity(
+                self.identity_touched,
+                &saved_username,
+                None,
+                self.account_status.as_ref(),
+            );
+            if let Some(username) = identity.username {
+                self.sync_username_input = username;
+                self.rebuild_heatmap_grid();
+            }
         }
         self.maybe_settle_startup();
     }
 
     fn rebuild_heatmap_grid(&mut self) {
-        let year_api = self.year_option.as_api_string();
-        let matched_days = self
-            .sync_result
-            .as_ref()
-            .filter(|s| {
-                contribution_lock_from(
-                    Some(s),
-                    &self.sync_username_input,
-                    &year_api,
-                    self.only_empty_cells,
-                )
-                .matched_sync
-                .is_some()
-            })
+        let lock = self.current_lock();
+        let matched_days = lock
+            .matched_sync
             .map(|s| s.days.clone())
             .unwrap_or_default();
+        // The grid shows only what would really be committed: locked and out-of-range
+        // draft cells stay in `draft_counts` but are neither drawn nor counted.
+        let visible_draft: BTreeMap<String, u32> = visible_plan_from(
+            &self.draft_counts,
+            &lock.locked_dates,
+            self.year_option,
+            self.today,
+        )
+        .into_iter()
+        .map(|entry| (entry.date, u32::try_from(entry.count).unwrap_or(u32::MAX)))
+        .collect();
         self.fetched_days = matched_days;
         self.heatmap_grid = build_calendar_grid(
             self.year_option,
             self.today,
             &self.fetched_days,
-            &self.draft_counts,
+            &visible_draft,
             self.only_empty_cells,
         );
         self.grid_revision = self.grid_revision.saturating_add(1);
+    }
+
+    /// Redraws the grid after the effective username may have moved, dropping a preview
+    /// built from inputs that no longer hold.
+    fn refresh_after_identity_change(&mut self, key_before: &str) {
+        self.rebuild_heatmap_grid();
+        if self.current_preview_input_key() != key_before {
+            self.invalidate_preview();
+        }
     }
 
     fn is_any_holding(&self) -> bool {
@@ -738,10 +849,12 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let mut subs = Vec::with_capacity(3);
+        let mut subs = Vec::with_capacity(5);
         subs.push(
             iced::window::resize_events().map(|(_id, size)| Message::WindowResized(size.width)),
         );
+        subs.push(iced::event::listen_with(window_focus_event));
+        subs.push(iced::window::close_requests().map(Message::CloseRequested));
         if self.needs_animation_frames() {
             subs.push(iced::window::frames().map(Message::AnimationTick));
         }
@@ -796,6 +909,21 @@ impl App {
                 self.window_width = width;
                 apply_window_resize(&mut self.guide_drawer_open, width);
             }
+            Message::WindowFocused => {
+                self.apply_today(chrono::Local::now().date_naive());
+            }
+            Message::CloseRequested(id) => {
+                // Quitting mid-operation can leave commits without undo history or kill a push.
+                if self.session.is_repo_busy() {
+                    self.toasts.push(
+                        ToastKind::Warning,
+                        "Đang thực hiện thao tác với repository; vui lòng chờ xong rồi đóng ứng dụng.",
+                        Instant::now(),
+                    );
+                } else {
+                    return iced::window::close(id);
+                }
+            }
             Message::HeatmapPaint(date) => {
                 self.heatmap_focus_active = true;
                 self.focused_date = Some(date.clone());
@@ -842,14 +970,7 @@ impl App {
             Message::OpenAutoFillModal => {
                 self.heatmap_focus_active = false;
                 if !self.session.is_repo_busy() {
-                    let year_api = self.year_option.as_api_string();
-                    let lock = contribution_lock_from(
-                        self.sync_result.as_ref(),
-                        &self.sync_username_input,
-                        &year_api,
-                        self.only_empty_cells,
-                    );
-                    if lock.lock_unverified {
+                    if self.current_lock().lock_unverified {
                         self.toasts.push(
                             ToastKind::Info,
                             "Đang bật 'Chỉ tô ô trống' — hãy Fetch ở Bước 1 trước khi Auto-fill.",
@@ -901,13 +1022,7 @@ impl App {
                 if self.session.is_repo_busy() {
                     return Task::none();
                 }
-                let year_api = self.year_option.as_api_string();
-                let lock = contribution_lock_from(
-                    self.sync_result.as_ref(),
-                    &self.sync_username_input,
-                    &year_api,
-                    self.only_empty_cells,
-                );
+                let lock = self.current_lock();
                 if lock.lock_unverified {
                     self.toasts.push(
                         ToastKind::Warning,
@@ -966,10 +1081,12 @@ impl App {
                 self.heatmap_focus_active = false;
                 self.identity_touched = true;
                 self.user_interacted_sync = true;
+                let key_before = self.current_preview_input_key();
                 self.auth_mode = mode;
                 if mode != AuthMode::Pat {
                     self.pat_input.clear();
                 }
+                self.refresh_after_identity_change(&key_before);
             }
             Message::RefreshGhAccount => {
                 self.heatmap_focus_active = false;
@@ -980,6 +1097,15 @@ impl App {
             }
             Message::AccountStatusLoaded(account) => {
                 self.account_loading = false;
+                let key_before = self.current_preview_input_key();
+                // `None` until a first account status exists: nothing to replace yet.
+                let previous_login = self
+                    .account_status
+                    .as_ref()
+                    .map(|a| authenticated_login(Some(a)).map(str::to_string));
+                let new_login = authenticated_login(Some(&account));
+                let login_changed =
+                    previous_login.is_some_and(|previous| previous.as_deref() != new_login);
                 self.account_status = Some(account.clone());
 
                 let saved_username = self
@@ -1000,10 +1126,24 @@ impl App {
                 }
                 if let Some(username) = identity.username {
                     self.sync_username_input = username;
-                    self.rebuild_heatmap_grid();
                 }
+                if self.auth_mode == AuthMode::Gh && new_login.is_none() {
+                    self.auth_mode = AuthMode::Public;
+                }
+                self.refresh_after_identity_change(&key_before);
 
                 let mut tasks = Vec::new();
+                if login_changed {
+                    // Repositories of the previous account must not survive or arrive late.
+                    self.repos.clear();
+                    if new_login.is_some() {
+                        tasks.push(self.start_load_repos());
+                    } else {
+                        self.repos_seq = self.repos_seq.wrapping_add(1);
+                        self.repos_loading = false;
+                        self.repos_error = None;
+                    }
+                }
                 if let Some(avatar_url) = account
                     .avatar_url
                     .as_deref()
@@ -1069,11 +1209,18 @@ impl App {
                 self.year_option = choice.option;
                 self.invalidate_preview();
                 self.rebuild_heatmap_grid();
+                if self.sync_result.is_some() && self.auth_mode != AuthMode::Pat {
+                    if self.sync_loading {
+                        self.year_refetch_pending = true;
+                    } else {
+                        return self.refetch_selected_year();
+                    }
+                }
             }
             Message::SubmitFetch => {
                 self.heatmap_focus_active = false;
                 self.user_interacted_sync = true;
-                let username = self.sync_username_input.trim().to_string();
+                let username = self.effective_username().trim().to_string();
                 if self.sync_loading || username.is_empty() {
                     return Task::none();
                 }
@@ -1088,17 +1235,7 @@ impl App {
                     None
                 };
 
-                self.sync_loading = true;
-                self.sync_error = None;
-                self.session.activity_start(ActivityKind::Sync);
-                return Self::fetch_contributions_task(
-                    &self.services,
-                    username,
-                    self.year_option,
-                    self.auth_mode,
-                    token,
-                    true,
-                );
+                return self.start_fetch(username, token, true);
             }
             Message::SyncCompleted(result) => {
                 // RAM-only PAT invariant: clear immediately on completion regardless of outcome.
@@ -1131,7 +1268,13 @@ impl App {
                         self.toasts.push(ToastKind::Error, err, Instant::now());
                     }
                 }
+                let follow_up = if std::mem::take(&mut self.year_refetch_pending) {
+                    self.refetch_selected_year()
+                } else {
+                    Task::none()
+                };
                 self.maybe_settle_startup();
+                return follow_up;
             }
             Message::RetryLoadConfig => {
                 self.heatmap_focus_active = false;
@@ -1367,12 +1510,13 @@ impl App {
             Message::RefreshGhRepos => {
                 self.heatmap_focus_active = false;
                 if !self.repos_loading {
-                    self.repos_loading = true;
-                    self.repos_error = None;
-                    return Self::load_repos_task(&self.services, true);
+                    return self.start_load_repos();
                 }
             }
-            Message::ReposLoaded(result) => {
+            Message::ReposLoaded(seq, result) => {
+                if seq != self.repos_seq {
+                    return Task::none();
+                }
                 self.repos_loading = false;
                 match result {
                     Ok(repos) => {
@@ -1478,13 +1622,7 @@ impl App {
                 if self.session.is_repo_busy() {
                     return Task::none();
                 }
-                let year_api = self.year_option.as_api_string();
-                let lock = contribution_lock_from(
-                    self.sync_result.as_ref(),
-                    &self.sync_username_input,
-                    &year_api,
-                    self.only_empty_cells,
-                );
+                let lock = self.current_lock();
                 if lock.lock_unverified {
                     self.toasts.push(
                         ToastKind::Warning,
@@ -1503,6 +1641,7 @@ impl App {
                     return Task::none();
                 }
                 let (start_hour, end_hour, templates) = self.saved_schedule_defaults();
+                self.preview_request_key = Some(self.current_preview_input_key());
                 self.session.activity_start(ActivityKind::Preview);
                 let services = Arc::clone(&self.services);
                 return Task::perform(
@@ -1522,8 +1661,17 @@ impl App {
             Message::PreviewCompleted(result) => match result {
                 Ok(preview) => {
                     self.session.activity_end(ActivityKind::Preview, true);
-                    self.confirmed_large_batch = None;
-                    self.preview = Some(preview);
+                    if self.preview_matches_inputs() {
+                        self.confirmed_large_batch = None;
+                        self.preview = Some(preview);
+                    } else {
+                        self.invalidate_preview();
+                        self.toasts.push(
+                            ToastKind::Info,
+                            "Dữ liệu đã thay đổi trong lúc tạo preview — hãy xem trước lại.",
+                            Instant::now(),
+                        );
+                    }
                 }
                 Err(err) => {
                     self.session.activity_end(ActivityKind::Preview, false);
@@ -1550,8 +1698,10 @@ impl App {
             }
             Message::ExecuteCommits => {
                 self.heatmap_focus_active = false;
-                let repo_ready = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
-                if self.session.is_repo_busy() || self.status_unconfirmed || !repo_ready {
+                if self.session.is_repo_busy() || self.status_unconfirmed || !self.repo_ready() {
+                    return Task::none();
+                }
+                if self.current_lock().lock_unverified || !self.preview_matches_inputs() {
                     return Task::none();
                 }
                 let confirmed = self.is_large_batch_confirmed_now();
@@ -1702,7 +1852,7 @@ impl App {
                 }
                 Err(err) => {
                     self.session.activity_end(ActivityKind::Push, false);
-                    self.toasts.push(ToastKind::Error, err, Instant::now());
+                    return self.recover_failed_mutation(err);
                 }
             },
             Message::RefetchAfterPush => {
@@ -1713,23 +1863,13 @@ impl App {
                     self.anim
                         .start_stage_transition(StepId::Sync.index(), self.session.direction);
                 }
-                let username = self.sync_username_input.trim().to_string();
+                let username = self.effective_username().trim().to_string();
                 let pat_ready =
                     self.auth_mode != AuthMode::Pat || !self.pat_input.trim().is_empty();
                 if !self.sync_loading && !username.is_empty() && pat_ready {
                     let token = (self.auth_mode == AuthMode::Pat)
                         .then(|| self.pat_input.trim().to_string());
-                    self.sync_loading = true;
-                    self.sync_error = None;
-                    self.session.activity_start(ActivityKind::Sync);
-                    return Self::fetch_contributions_task(
-                        &self.services,
-                        username,
-                        self.year_option,
-                        self.auth_mode,
-                        token,
-                        true,
-                    );
+                    return self.start_fetch(username, token, true);
                 }
             }
             Message::ClearDraftHoldStart => {
@@ -1742,7 +1882,7 @@ impl App {
             }
             Message::ActionHoldStart => {
                 self.heatmap_focus_active = false;
-                if !self.session.is_repo_busy() {
+                if !self.session.is_repo_busy() && !self.status_unconfirmed {
                     self.clear_draft_hold.cancel();
                     self.undo_hold.cancel();
                     self.action_hold.start(Instant::now());
@@ -1789,7 +1929,9 @@ impl App {
                     }
                 }
                 if self.action_hold.advance(now) {
-                    if !self.session.is_repo_busy() && can_push_repo(self.repo_status.as_ref()) {
+                    if !self.session.is_repo_busy()
+                        && can_push_now(self.repo_status.as_ref(), self.status_unconfirmed)
+                    {
                         self.session.activity_start(ActivityKind::Push);
                         let services = Arc::clone(&self.services);
                         let repo_path = self.bound_repo_path().to_string();
@@ -1925,18 +2067,13 @@ impl App {
 
     fn view_stage_card(&self, computed_wf: &ComputedWorkflow) -> Element<'_, Message> {
         let step = self.session.selected_step_id;
-        let year_api = self.year_option.as_api_string();
-        let lock = contribution_lock_from(
-            self.sync_result.as_ref(),
-            &self.sync_username_input,
-            &year_api,
-            self.only_empty_cells,
-        );
+        let lock = self.current_lock();
 
         let inner: Element<'_, Message> = match step {
             StepId::Sync => step_sync(StepSyncProps {
                 auth_mode: self.auth_mode,
-                username_input: &self.sync_username_input,
+                username_input: self.effective_username(),
+                username_locked: self.gh_login().is_some(),
                 pat_input: &self.pat_input,
                 year_option: self.year_option,
                 current_year: self.today.year(),
@@ -2025,7 +2162,6 @@ impl App {
                     .iter()
                     .map(|e| u32::try_from(e.count.max(0)).unwrap_or(u32::MAX))
                     .fold(0u32, u32::saturating_add);
-                let repo_ready = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
                 let (saved_start_hour, saved_end_hour, saved_templates) =
                     self.saved_schedule_defaults();
 
@@ -2034,7 +2170,7 @@ impl App {
                     busy: self.session.is_repo_busy(),
                     status_unconfirmed: self.status_unconfirmed,
                     reloading_status: self.reloading_status,
-                    repo_ready,
+                    repo_ready: self.repo_ready(),
                     email_mismatch: self.email_mismatch(),
                     lock_unverified: lock.lock_unverified,
                     planned_entries_empty: planned_entries.is_empty(),
@@ -2068,6 +2204,8 @@ impl App {
             }
             StepId::Push => step_push(StepPushProps {
                 busy: self.session.is_repo_busy(),
+                status_unconfirmed: self.status_unconfirmed,
+                reloading_status: self.reloading_status,
                 repo_status: self.repo_status.as_ref(),
                 just_pushed: self.just_pushed,
                 last_push_summary: self.last_push_summary.as_ref(),
@@ -2076,6 +2214,7 @@ impl App {
                 on_action_hold_cancel: Message::CancelAllHolds,
                 on_select_step: Message::SelectStep,
                 on_refetch_after_push: Message::RefetchAfterPush,
+                on_reload_status: Message::ReloadRepoStatus,
             }),
         };
 
@@ -2228,9 +2367,12 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    use crate::views::steps::step_repo::unsafe_config_refusal;
+
     use git_canvas_core::gh_cli::GhService;
+    use git_canvas_core::git::unsafe_repo_config_message;
     use git_canvas_core::github::build_http_client;
-    use git_canvas_core::models::ContributionsSource;
+    use git_canvas_core::models::{ContributionsSource, PlannedCommit};
     use git_canvas_core::storage::{StoragePaths, StorageService};
 
     fn test_services() -> Arc<AppServices> {
@@ -2761,6 +2903,478 @@ mod tests {
         assert_eq!(app.session.running_activity(), None);
         assert!(app.schedule_start_draft.is_none());
         assert!(app.preview.is_none());
+    }
+
+    fn sample_preview_with_commit() -> PreviewResponse {
+        PreviewResponse {
+            total_commits: 1,
+            commits: vec![PlannedCommit {
+                date: "2026-01-10".to_string(),
+                iso_timestamp: "2026-01-10T10:00:00+07:00".to_string(),
+                unix_seconds: 1_768_014_000,
+                tz_offset_no_colon: "+0700".to_string(),
+                message: "chore: log (2026-01-10)".to_string(),
+            }],
+            ..sample_preview_for_app()
+        }
+    }
+
+    fn sample_sync(username: &str, days: &[(&str, u32)]) -> ContributionsResponse {
+        ContributionsResponse {
+            username: username.to_string(),
+            year: "last-year".to_string(),
+            source: ContributionsSource::Graphql,
+            includes_private: true,
+            is_estimated_count: false,
+            total_contributions: days.iter().map(|(_, count)| count).sum(),
+            days: days
+                .iter()
+                .map(|&(date, count)| {
+                    (
+                        date.to_string(),
+                        DayContribution {
+                            date: date.to_string(),
+                            count,
+                            level: u8::from(count > 0),
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// A bound, ready repo with one drafted day that is inside the "last year" range.
+    fn app_with_ready_repo_and_draft() -> (App, String) {
+        let (mut app, _) = App::boot(test_services());
+        let _ = app.update(Message::RepoConfigLoaded(Ok(sample_config_and_status(
+            r"C:\ContribFillerTests\default-repo",
+            0,
+        ))));
+        let date = (app.today - chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        app.draft_counts.insert(date.clone(), 4);
+        app.rebuild_heatmap_grid();
+        (app, date)
+    }
+
+    #[test]
+    fn stale_preview_is_dropped_and_not_executable() {
+        type Change = fn(&mut App, &str);
+        let changes: [(&str, Change); 3] = [
+            ("only_empty_cells", |app, _| {
+                let _ = app.update(Message::ToggleOnlyEmptyCells);
+            }),
+            ("year", |app, _| {
+                let _ = app.update(Message::SelectYear(YearChoice {
+                    option: YearOption::Specific(2020),
+                }));
+            }),
+            ("sync_username_input", |app, date| {
+                // Lock is verified for "octocat" first, then the username moves away.
+                app.only_empty_cells = true;
+                app.sync_result = Some(sample_sync("octocat", &[(date, 0)]));
+                let key_before = app.current_preview_input_key();
+                app.preview_request_key = Some(key_before);
+                let _ = app.update(Message::SyncUsernameInput("someoneelse".to_string()));
+            }),
+        ];
+
+        for (label, change) in changes {
+            let (mut app, date) = app_with_ready_repo_and_draft();
+            app.only_empty_cells = false;
+            let _ = app.update(Message::GeneratePreview);
+            assert_eq!(
+                app.session.running_activity(),
+                Some(ActivityKind::Preview),
+                "{label}: preview dispatched"
+            );
+
+            change(&mut app, &date);
+            let _ = app.update(Message::PreviewCompleted(Ok(sample_preview_with_commit())));
+            assert!(app.preview.is_none(), "{label}: stale preview kept");
+            assert_eq!(app.session.running_activity(), None, "{label}: activity ended");
+
+            let _ = app.update(Message::ExecuteCommits);
+            assert_eq!(app.session.running_activity(), None, "{label}: executed");
+        }
+
+        // A preview that is still on screen while its inputs moved on is not executable either.
+        let (mut app, date) = app_with_ready_repo_and_draft();
+        app.only_empty_cells = false;
+        app.preview_request_key = Some(app.current_preview_input_key());
+        app.preview = Some(sample_preview_with_commit());
+        app.draft_counts.insert(date, 9);
+        let _ = app.update(Message::ExecuteCommits);
+        assert_eq!(app.session.running_activity(), None);
+    }
+
+    #[test]
+    fn matching_preview_is_accepted_and_executable() {
+        let (mut app, _) = app_with_ready_repo_and_draft();
+        app.only_empty_cells = false;
+        let _ = app.update(Message::GeneratePreview);
+        let _ = app.update(Message::PreviewCompleted(Ok(sample_preview_with_commit())));
+        assert_eq!(app.preview, Some(sample_preview_with_commit()));
+
+        let _ = app.update(Message::ExecuteCommits);
+        assert_eq!(app.session.running_activity(), Some(ActivityKind::Execute));
+    }
+
+    #[test]
+    fn execute_refused_while_lock_unverified() {
+        let (mut app, _) = app_with_ready_repo_and_draft();
+        app.only_empty_cells = true;
+        app.sync_result = None;
+        app.preview_request_key = Some(app.current_preview_input_key());
+        app.preview = Some(sample_preview_with_commit());
+
+        let _ = app.update(Message::ExecuteCommits);
+        assert_eq!(app.session.running_activity(), None);
+    }
+
+    #[test]
+    fn locked_draft_cells_not_counted() {
+        let (mut app, date) = app_with_ready_repo_and_draft();
+        app.only_empty_cells = true;
+        app.sync_username_input = "octocat".to_string();
+        assert_eq!(app.heatmap_grid.total_planned, 4);
+
+        app.session.activity_start(ActivityKind::Sync);
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[(&date, 7)]))));
+
+        assert_eq!(app.heatmap_grid.total_planned, 0);
+        let cell = app
+            .heatmap_grid
+            .weeks
+            .iter()
+            .flatten()
+            .find(|c| c.date == date)
+            .expect("drafted cell");
+        assert_eq!(cell.planned_count, 0);
+        // The draft itself survives, so turning the lock off brings it back.
+        let _ = app.update(Message::ToggleOnlyEmptyCells);
+        assert_eq!(app.heatmap_grid.total_planned, 4);
+    }
+
+    #[test]
+    fn step2_shows_unsafe_config_refusal() {
+        let (mut app, _) = App::boot(test_services());
+        let mut resp = sample_config_and_status(r"C:\ContribFillerTests\default-repo", 0);
+        resp.status.unsafe_config_key = Some("include.path".to_string());
+        let _ = app.update(Message::RepoConfigLoaded(Ok(resp)));
+
+        let step2 = &app.compute_workflow().steps[StepId::Repo.index()];
+        assert_ne!(step2.state, StepState::Done);
+        assert_eq!(
+            unsafe_config_refusal(app.repo_status.as_ref()),
+            Some(unsafe_repo_config_message("include.path"))
+        );
+    }
+
+    #[test]
+    fn unready_repo_blocks_step2_and_execute() {
+        let (mut app, _) = app_with_ready_repo_and_draft();
+        app.only_empty_cells = false;
+        assert_eq!(
+            app.compute_workflow().steps[StepId::Repo.index()].state,
+            StepState::Done
+        );
+        assert_eq!(unsafe_config_refusal(app.repo_status.as_ref()), None);
+
+        if let Some(status) = app.repo_status.as_mut() {
+            status.is_detached_head = true;
+        }
+        assert_ne!(
+            app.compute_workflow().steps[StepId::Repo.index()].state,
+            StepState::Done
+        );
+        app.preview_request_key = Some(app.current_preview_input_key());
+        app.preview = Some(sample_preview_with_commit());
+        let _ = app.update(Message::ExecuteCommits);
+        assert_eq!(app.session.running_activity(), None);
+    }
+
+    fn gh_account(login: Option<&str>) -> GitHubAccountStatus {
+        GitHubAccountStatus {
+            gh_installed: true,
+            authenticated: login.is_some(),
+            login: login.map(str::to_string),
+            name: None,
+            avatar_url: None,
+            html_url: None,
+            user_id: None,
+            noreply_email: None,
+            verified_emails: Vec::new(),
+            email_scope_missing: false,
+            error: None,
+        }
+    }
+
+    fn config_with_saved_username(username: &str) -> ConfigAndStatusResponse {
+        let mut resp = sample_config_and_status(r"C:\ContribFillerTests\default-repo", 0);
+        resp.config.github_username = username.to_string();
+        resp
+    }
+
+    #[test]
+    fn boot_sync_matches_gh_login_when_saved_username_differs() {
+        for config_first in [true, false] {
+            let (mut app, _) = App::boot(test_services());
+            let config = Message::RepoConfigLoaded(Ok(config_with_saved_username("someoneelse")));
+            let account = Message::AccountStatusLoaded(gh_account(Some("me")));
+            let (first, second) = if config_first {
+                (config, account)
+            } else {
+                (account, config)
+            };
+            let _ = app.update(first);
+            let _ = app.update(second);
+            assert!(app.sync_loading, "boot fetch dispatched");
+
+            let date = (app.today - chrono::Duration::days(1))
+                .format("%Y-%m-%d")
+                .to_string();
+            let _ = app.update(Message::SyncCompleted(Ok(sample_sync("me", &[(&date, 3)]))));
+
+            assert_eq!(app.effective_username(), "me");
+            assert!(app.matched_sync().is_some(), "config_first={config_first}");
+            assert_eq!(app.heatmap_grid.total_existing, 3);
+            assert!(!app.current_lock().lock_unverified);
+            assert_eq!(
+                app.compute_workflow().steps[StepId::Sync.index()].state,
+                StepState::Done
+            );
+        }
+    }
+
+    #[test]
+    fn effective_username_follows_auth_mode() {
+        let (mut app, _) = App::boot(test_services());
+        let _ = app.update(Message::RepoConfigLoaded(Ok(config_with_saved_username(
+            "someoneelse",
+        ))));
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(Some("me"))));
+        let date = (app.today - chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("me", &[(&date, 3)]))));
+        app.preview = Some(sample_preview_with_commit());
+
+        // Public mode reads the typed username, so the "me" data no longer applies.
+        let _ = app.update(Message::SetAuthMode(AuthMode::Public));
+        assert_eq!(app.effective_username(), "someoneelse");
+        assert_eq!(app.heatmap_grid.total_existing, 0);
+        assert!(app.preview.is_none());
+
+        let _ = app.update(Message::SetAuthMode(AuthMode::Gh));
+        assert_eq!(app.effective_username(), "me");
+        assert_eq!(app.heatmap_grid.total_existing, 3);
+    }
+
+    #[test]
+    fn later_config_updates_do_not_reapply_startup_identity() {
+        let (mut app, _) = App::boot(test_services());
+        let _ = app.update(Message::RepoConfigLoaded(Ok(config_with_saved_username("first"))));
+        assert_eq!(app.sync_username_input, "first");
+
+        app.session.activity_start(ActivityKind::Schedule);
+        let _ = app.update(Message::ScheduleSaved(Ok(config_with_saved_username("second"))));
+        assert_eq!(app.sync_username_input, "first");
+    }
+
+    #[test]
+    fn push_disabled_while_status_unconfirmed() {
+        let (mut app, _) = app_with_ready_repo_and_draft();
+        if let Some(status) = app.repo_status.as_mut() {
+            status.ahead_count = 2;
+        }
+        app.status_unconfirmed = true;
+
+        let _ = app.update(Message::ActionHoldStart);
+        assert!(!app.action_hold.is_holding());
+
+        // A hold that was already running when the status became unconfirmed must not push.
+        let t0 = Instant::now();
+        app.action_hold.start(t0);
+        let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(1150)));
+        assert_eq!(app.session.running_activity(), None);
+
+        app.status_unconfirmed = false;
+        let t1 = Instant::now();
+        app.action_hold.start(t1);
+        let _ = app.update(Message::AnimationTick(t1 + Duration::from_millis(1150)));
+        assert_eq!(app.session.running_activity(), Some(ActivityKind::Push));
+    }
+
+    #[test]
+    fn push_error_triggers_status_recovery() {
+        let (mut app, _) = app_with_ready_repo_and_draft();
+        app.preview = Some(sample_preview_with_commit());
+        app.session.activity_start(ActivityKind::Push);
+
+        let _ = app.update(Message::PushCompleted(Err("push rejected".to_string())));
+
+        assert!(app.status_unconfirmed);
+        assert!(app.reloading_status);
+        assert!(app.preview.is_none());
+        assert!(app.toasts.has_active());
+        assert_eq!(app.session.failed_step_id, Some(StepId::Push));
+        assert_eq!(app.session.running_activity(), None);
+    }
+
+    #[test]
+    fn select_year_refetches_when_synced() {
+        let choose = |year: i32| {
+            Message::SelectYear(YearChoice {
+                option: YearOption::Specific(year),
+            })
+        };
+        let (mut app, _) = App::boot(test_services());
+        let _ = app.update(Message::SetAuthMode(AuthMode::Public));
+        app.sync_username_input = "octocat".to_string();
+
+        // Nothing synced yet: changing the year only changes the selection.
+        let _ = app.update(choose(2024));
+        assert!(!app.sync_loading);
+
+        app.sync_result = Some(sample_sync("octocat", &[]));
+        let _ = app.update(choose(2025));
+        assert!(app.sync_loading);
+        assert_eq!(app.session.running_activity(), Some(ActivityKind::Sync));
+
+        // A year picked while that fetch is in flight is fetched once it lands.
+        let _ = app.update(choose(2023));
+        assert_eq!(app.session.active_counts.get(&ActivityKind::Sync), Some(&1));
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
+        assert!(app.sync_loading, "follow-up fetch for the newest year");
+        assert_eq!(app.session.active_counts.get(&ActivityKind::Sync), Some(&1));
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
+        assert!(!app.sync_loading, "no refetch loop");
+
+        // PAT mode has already dropped the token, so it cannot refetch by itself.
+        let _ = app.update(Message::SetAuthMode(AuthMode::Pat));
+        let _ = app.update(choose(2022));
+        assert!(!app.sync_loading);
+    }
+
+    #[test]
+    fn today_refreshes_on_window_focus() {
+        let (mut app, _) = App::boot(test_services());
+        let real_today = chrono::Local::now().date_naive();
+
+        app.preview = Some(sample_preview_for_app());
+        let _ = app.update(Message::WindowFocused);
+        assert!(app.preview.is_some(), "same day keeps the preview");
+
+        app.today = NaiveDate::from_ymd_opt(2020, 1, 1).expect("date");
+        app.rebuild_heatmap_grid();
+        let _ = app.update(Message::WindowFocused);
+        assert_eq!(app.today, real_today);
+        assert_eq!(
+            app.heatmap_grid.range_end,
+            real_today.format("%Y-%m-%d").to_string()
+        );
+        assert!(app.preview.is_none());
+    }
+
+    #[test]
+    fn window_focus_event_maps_to_message() {
+        let id = iced::window::Id::unique();
+        let focused = window_focus_event(
+            iced::Event::Window(iced::window::Event::Focused),
+            iced::event::Status::Ignored,
+            id,
+        );
+        assert!(matches!(focused, Some(Message::WindowFocused)));
+        assert!(window_focus_event(
+            iced::Event::Window(iced::window::Event::Unfocused),
+            iced::event::Status::Ignored,
+            id,
+        )
+        .is_none());
+    }
+
+    fn sample_repo_summary(full_name: &str) -> GitHubRepoSummary {
+        GitHubRepoSummary {
+            full_name: full_name.to_string(),
+            name: "repo".to_string(),
+            private: false,
+            default_branch: "main".to_string(),
+            html_url: format!("https://github.com/{full_name}"),
+            clone_url: format!("https://github.com/{full_name}.git"),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn gh_refresh_with_new_login_reloads_repos_and_drops_gh_mode_when_logged_out() {
+        let (mut app, _) = App::boot(test_services());
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(Some("me"))));
+        let first_seq = app.repos_seq;
+        let _ = app.update(Message::ReposLoaded(
+            first_seq,
+            Ok(vec![sample_repo_summary("me/repo")]),
+        ));
+        assert_eq!(app.repos.len(), 1);
+
+        // Same login again keeps the list.
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(Some("me"))));
+        assert_eq!(app.repos.len(), 1);
+        assert!(!app.repos_loading);
+
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(Some("other"))));
+        assert!(app.repos.is_empty());
+        assert!(app.repos_loading);
+
+        // A late reply for the previous account is ignored.
+        let _ = app.update(Message::ReposLoaded(
+            first_seq,
+            Ok(vec![sample_repo_summary("me/repo")]),
+        ));
+        assert!(app.repos.is_empty());
+        assert!(app.repos_loading);
+        let _ = app.update(Message::ReposLoaded(
+            app.repos_seq,
+            Ok(vec![sample_repo_summary("other/repo")]),
+        ));
+        assert_eq!(app.repos.len(), 1);
+
+        // The user picked gh explicitly, then logged out.
+        let _ = app.update(Message::SetAuthMode(AuthMode::Gh));
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(None)));
+        assert_eq!(app.auth_mode, AuthMode::Public);
+        assert!(app.repos.is_empty());
+        assert!(!app.repos_loading);
+    }
+
+    #[test]
+    fn close_request_ignored_while_busy() {
+        let (mut app, _) = App::boot(test_services());
+        let id = iced::window::Id::unique();
+        app.session.activity_start(ActivityKind::Execute);
+
+        let task = app.update(Message::CloseRequested(id));
+        assert_eq!(task.units(), 0, "window stays open");
+        assert!(app.toasts.items().iter().any(|toast| {
+            toast.kind == ToastKind::Warning
+                && toast.message
+                    == "Đang thực hiện thao tác với repository; vui lòng chờ xong rồi đóng ứng dụng."
+        }));
+
+        app.session.activity_end(ActivityKind::Execute, true);
+        let task = app.update(Message::CloseRequested(id));
+        assert_eq!(task.units(), 1, "window is closed");
+    }
+
+    #[test]
+    fn close_request_allowed_while_only_syncing() {
+        let (mut app, _) = App::boot(test_services());
+        app.session.activity_start(ActivityKind::Sync);
+
+        let task = app.update(Message::CloseRequested(iced::window::Id::unique()));
+        assert_eq!(task.units(), 1);
+        assert!(!app.toasts.has_active());
     }
 
     #[test]

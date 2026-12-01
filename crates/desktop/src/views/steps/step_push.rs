@@ -6,6 +6,7 @@ use iced::{Alignment, Background, Border, Color, Element, Length};
 
 use crate::icons;
 use crate::theme::{self, colors};
+use crate::views::steps::step_commits::reload_status_button_state;
 use crate::views::steps::{status_pill, sub_card};
 use crate::widgets::hold_button::{hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone};
 
@@ -136,8 +137,16 @@ pub fn can_push_repo(status: Option<&RepoStatus>) -> bool {
     })
 }
 
+/// Push gating on top of the repo checks: a status left unconfirmed by a failed
+/// operation must be reloaded before anything is pushed.
+pub fn can_push_now(status: Option<&RepoStatus>, status_unconfirmed: bool) -> bool {
+    !status_unconfirmed && can_push_repo(status)
+}
+
 pub struct StepPushProps<'a, Message> {
     pub busy: bool,
+    pub status_unconfirmed: bool,
+    pub reloading_status: bool,
     pub repo_status: Option<&'a RepoStatus>,
     pub just_pushed: bool,
     pub last_push_summary: Option<&'a PushRepoResponse>,
@@ -146,6 +155,7 @@ pub struct StepPushProps<'a, Message> {
     pub on_action_hold_cancel: Message,
     pub on_select_step: fn(StepId) -> Message,
     pub on_refetch_after_push: Message,
+    pub on_reload_status: Message,
 }
 
 fn check_row<'a, Message: 'a>(item: &PushCheckItem) -> Element<'a, Message> {
@@ -192,7 +202,7 @@ fn check_row<'a, Message: 'a>(item: &PushCheckItem) -> Element<'a, Message> {
 
 pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> Element<'a, Message> {
     let checklist = build_push_checklist(props.repo_status, props.just_pushed);
-    let can_push = can_push_repo(props.repo_status);
+    let can_push = can_push_now(props.repo_status, props.status_unconfirmed);
     let is_git_repo = props.repo_status.is_some_and(|s| s.is_git_repo);
     let has_remote = props
         .repo_status
@@ -244,6 +254,28 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
                 },
                 ..container::Style::default()
             }),
+        );
+    }
+
+    if props.status_unconfirmed {
+        let (reload_label, reload_enabled) =
+            reload_status_button_state(props.busy, props.reloading_status);
+        let mut reload_btn = button(text(reload_label).size(11))
+            .padding([5, 10])
+            .style(theme::secondary_button_style);
+        if reload_enabled {
+            reload_btn = reload_btn.on_press(props.on_reload_status);
+        }
+        content = content.push(
+            row![
+                text("Trạng thái repo chưa được xác nhận sau lỗi thao tác gần nhất — hãy tải lại trạng thái trước khi push.")
+                    .size(12)
+                    .color(colors::WARNING)
+                    .width(Length::Fill),
+                reload_btn,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
         );
     }
 
@@ -362,6 +394,13 @@ mod tests {
             unsafe_config_key: None,
             latest_batch: None,
         }
+    }
+
+    #[test]
+    fn push_gating_requires_confirmed_status() {
+        let ahead = status_with(true, true, Some("https://github.com/octo/repo.git"), 2, true);
+        assert!(can_push_now(Some(&ahead), false));
+        assert!(!can_push_now(Some(&ahead), true));
     }
 
     #[test]

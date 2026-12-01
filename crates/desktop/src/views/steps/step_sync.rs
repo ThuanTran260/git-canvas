@@ -28,6 +28,8 @@ impl std::fmt::Display for YearChoice {
 pub struct StepSyncProps<'a, Message> {
     pub auth_mode: AuthMode,
     pub username_input: &'a str,
+    /// True while the `gh` login supplies the username, so the field is read-only.
+    pub username_locked: bool,
     pub pat_input: &'a str,
     pub year_option: YearOption,
     pub current_year: i32,
@@ -112,7 +114,7 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
 
     let mut username_field = text_input("GitHub username (vd: octocat)", props.username_input)
         .id(SYNC_USERNAME_INPUT_ID)
-        .on_input(props.on_username_input)
+        .on_input_maybe((!props.username_locked).then_some(props.on_username_input))
         .padding([8, 10])
         .size(13)
         .width(Length::FillPortion(3))
