@@ -1,4 +1,4 @@
-; Pure-Rust Desktop NSIS Installer (Zero WebView2, Current-User Install)
+﻿; Pure-Rust Desktop NSIS Installer (Zero WebView2, Current-User Install)
 Unicode True
 
 !ifndef PRODUCT_NAME
@@ -26,6 +26,7 @@ SetCompressor /SOLID lzma
 
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
+!include "LogicLib.nsh"
 
 !define MUI_ICON "${ICON_FILE}"
 !define MUI_UNICON "${ICON_FILE}"
@@ -42,6 +43,27 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_UNPAGE_INSTFILES
 
 !insertmacro MUI_LANGUAGE "English"
+
+; Must match SINGLE_INSTANCE_ID in crates/desktop/src/main.rs.
+!define APP_MUTEX "com.thuantran.github-contribution-filler.desktop"
+
+; Abort while the app holds its single-instance mutex: the exe cannot be replaced or deleted.
+!macro AbortIfAppRunning
+  System::Call 'kernel32::OpenMutexW(i 0x00100000, i 0, w "${APP_MUTEX}") p .r0'
+  ${If} $0 P<> 0
+    System::Call 'kernel32::CloseHandle(p r0)'
+    MessageBox MB_OK|MB_ICONEXCLAMATION "GitHub Contribution Filler đang chạy. Hãy đóng ứng dụng rồi thử lại." /SD IDOK
+    Abort
+  ${EndIf}
+!macroend
+
+Function .onInit
+  !insertmacro AbortIfAppRunning
+FunctionEnd
+
+Function un.onInit
+  !insertmacro AbortIfAppRunning
+FunctionEnd
 
 Section "Install" SecInstall
   SetOutPath "$INSTDIR"
