@@ -54,7 +54,7 @@ use crate::views::steps::step_commits::{step_commits, StepCommitsProps};
 use crate::views::steps::step_paint::{step_paint, StepPaintProps};
 use crate::views::steps::step_push::{can_push_now, step_push, StepPushProps};
 use crate::views::steps::step_repo::{
-    focus_target_id, step_repo, unsafe_config_refusal, RepoPickOption, StepRepoProps,
+    focus_target_id, step_repo, RepoPickOption, StepRepoProps,
 };
 use crate::views::steps::step_sync::{step_sync, StepSyncProps, YearChoice};
 use crate::widgets::heatmap::{heatmap_canvas, HeatmapCaches, HeatmapCanvas};
@@ -76,6 +76,7 @@ pub enum Message {
     CloseGuideDrawer,
     WindowResized(f32),
     WindowFocused,
+    CloseRequested(iced::window::Id),
     HeatmapPaint(String),
     HeatmapErase(String),
     HeatmapFocusDate(String),
@@ -848,11 +849,12 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let mut subs = Vec::with_capacity(4);
+        let mut subs = Vec::with_capacity(5);
         subs.push(
             iced::window::resize_events().map(|(_id, size)| Message::WindowResized(size.width)),
         );
         subs.push(iced::event::listen_with(window_focus_event));
+        subs.push(iced::window::close_requests().map(Message::CloseRequested));
         if self.needs_animation_frames() {
             subs.push(iced::window::frames().map(Message::AnimationTick));
         }
@@ -909,6 +911,18 @@ impl App {
             }
             Message::WindowFocused => {
                 self.apply_today(chrono::Local::now().date_naive());
+            }
+            Message::CloseRequested(id) => {
+                // Quitting mid-operation can leave commits without undo history or kill a push.
+                if self.session.is_repo_busy() {
+                    self.toasts.push(
+                        ToastKind::Warning,
+                        "Đang thực hiện thao tác với repository; vui lòng chờ xong rồi đóng ứng dụng.",
+                        Instant::now(),
+                    );
+                } else {
+                    return iced::window::close(id);
+                }
             }
             Message::HeatmapPaint(date) => {
                 self.heatmap_focus_active = true;
@@ -2353,6 +2367,8 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    use crate::views::steps::step_repo::unsafe_config_refusal;
+
     use git_canvas_core::gh_cli::GhService;
     use git_canvas_core::git::unsafe_repo_config_message;
     use git_canvas_core::github::build_http_client;
@@ -2944,7 +2960,8 @@ mod tests {
 
     #[test]
     fn stale_preview_is_dropped_and_not_executable() {
-        let changes: [(&str, fn(&mut App, &str)); 3] = [
+        type Change = fn(&mut App, &str);
+        let changes: [(&str, Change); 3] = [
             ("only_empty_cells", |app, _| {
                 let _ = app.update(Message::ToggleOnlyEmptyCells);
             }),
@@ -3329,6 +3346,35 @@ mod tests {
         assert_eq!(app.auth_mode, AuthMode::Public);
         assert!(app.repos.is_empty());
         assert!(!app.repos_loading);
+    }
+
+    #[test]
+    fn close_request_ignored_while_busy() {
+        let (mut app, _) = App::boot(test_services());
+        let id = iced::window::Id::unique();
+        app.session.activity_start(ActivityKind::Execute);
+
+        let task = app.update(Message::CloseRequested(id));
+        assert_eq!(task.units(), 0, "window stays open");
+        assert!(app.toasts.items().iter().any(|toast| {
+            toast.kind == ToastKind::Warning
+                && toast.message
+                    == "Đang thực hiện thao tác với repository; vui lòng chờ xong rồi đóng ứng dụng."
+        }));
+
+        app.session.activity_end(ActivityKind::Execute, true);
+        let task = app.update(Message::CloseRequested(id));
+        assert_eq!(task.units(), 1, "window is closed");
+    }
+
+    #[test]
+    fn close_request_allowed_while_only_syncing() {
+        let (mut app, _) = App::boot(test_services());
+        app.session.activity_start(ActivityKind::Sync);
+
+        let task = app.update(Message::CloseRequested(iced::window::Id::unique()));
+        assert_eq!(task.units(), 1);
+        assert!(!app.toasts.has_active());
     }
 
     #[test]
