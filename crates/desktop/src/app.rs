@@ -75,6 +75,7 @@ pub enum Message {
     ToggleGuideDrawer,
     CloseGuideDrawer,
     WindowResized(f32),
+    WindowFocused,
     HeatmapPaint(String),
     HeatmapErase(String),
     HeatmapFocusDate(String),
@@ -120,7 +121,7 @@ pub enum Message {
     SaveOrigin,
     SelectGhRepo(RepoPickOption),
     RefreshGhRepos,
-    ReposLoaded(Result<Vec<GitHubRepoSummary>, String>),
+    ReposLoaded(u64, Result<Vec<GitHubRepoSummary>, String>),
     OpenExternalUrl(String),
     ToggleScheduleSettings,
     ScheduleStartInput(String),
@@ -164,6 +165,8 @@ pub struct App {
     pub sync_result: Option<ContributionsResponse>,
     pub sync_error: Option<String>,
     pub sync_loading: bool,
+    /// The year changed while a fetch was in flight; fetch again once it completes.
+    pub year_refetch_pending: bool,
     pub account_loading: bool,
     pub identity_touched: bool,
     pub user_interacted_sync: bool,
@@ -173,6 +176,8 @@ pub struct App {
     pub avatar_handle: Option<image::Handle>,
     pub repos: Vec<GitHubRepoSummary>,
     pub repos_loading: bool,
+    /// Sequence of the latest repo list request; replies to older ones are ignored.
+    pub repos_seq: u64,
     pub repos_error: Option<String>,
     pub config_loaded: bool,
     pub config_loading: bool,
@@ -264,6 +269,17 @@ fn active_overlay_or_hold_event(
     }
 }
 
+fn window_focus_event(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Window(iced::window::Event::Focused) => Some(Message::WindowFocused),
+        _ => None,
+    }
+}
+
 impl App {
     pub fn boot(services: Arc<AppServices>) -> (Self, Task<Message>) {
         let today = chrono::Local::now().date_naive();
@@ -288,7 +304,7 @@ impl App {
         let startup_task = Task::batch([
             Self::load_config_task(&services),
             Self::load_account_task(&services, false),
-            Self::load_repos_task(&services, false),
+            Self::load_repos_task(&services, 0, false),
         ]);
 
         let app = Self {
@@ -303,6 +319,7 @@ impl App {
             sync_result: None,
             sync_error: None,
             sync_loading: false,
+            year_refetch_pending: false,
             account_loading: true,
             identity_touched: false,
             user_interacted_sync: false,
@@ -312,6 +329,7 @@ impl App {
             avatar_handle: None,
             repos: Vec::new(),
             repos_loading: true,
+            repos_seq: 0,
             repos_error: None,
             config_loaded: false,
             config_loading: true,
@@ -374,12 +392,24 @@ impl App {
         )
     }
 
-    fn load_repos_task(services: &Arc<AppServices>, force_refresh: bool) -> Task<Message> {
+    fn load_repos_task(
+        services: &Arc<AppServices>,
+        seq: u64,
+        force_refresh: bool,
+    ) -> Task<Message> {
         let services = Arc::clone(services);
         Task::perform(
             async move { github_repos_service(&services, None, force_refresh).await },
-            Message::ReposLoaded,
+            move |result| Message::ReposLoaded(seq, result),
         )
+    }
+
+    /// Starts a repo list request that supersedes any still in flight.
+    fn start_load_repos(&mut self) -> Task<Message> {
+        self.repos_seq = self.repos_seq.wrapping_add(1);
+        self.repos_loading = true;
+        self.repos_error = None;
+        Self::load_repos_task(&self.services, self.repos_seq, true)
     }
 
     fn fetch_contributions_task(
@@ -425,6 +455,45 @@ impl App {
     /// Username whose contributions drive the lock, the grid and every fetch.
     fn effective_username(&self) -> &str {
         self.gh_login().unwrap_or(&self.sync_username_input)
+    }
+
+    /// Starts a contributions fetch for the selected year and auth mode.
+    fn start_fetch(
+        &mut self,
+        username: String,
+        token: Option<String>,
+        persist_username: bool,
+    ) -> Task<Message> {
+        self.sync_loading = true;
+        self.sync_error = None;
+        self.session.activity_start(ActivityKind::Sync);
+        Self::fetch_contributions_task(
+            &self.services,
+            username,
+            self.year_option,
+            self.auth_mode,
+            token,
+            persist_username,
+        )
+    }
+
+    /// Fetches the newly selected year without user input. PAT mode cannot: the token
+    /// is dropped after every fetch.
+    fn refetch_selected_year(&mut self) -> Task<Message> {
+        let username = self.effective_username().trim().to_string();
+        if self.auth_mode == AuthMode::Pat || username.is_empty() {
+            return Task::none();
+        }
+        self.start_fetch(username, None, false)
+    }
+
+    /// Moves "today" forward, e.g. when the app was left open past midnight.
+    fn apply_today(&mut self, today: NaiveDate) {
+        if today != self.today {
+            self.today = today;
+            self.invalidate_preview();
+            self.rebuild_heatmap_grid();
+        }
     }
 
     fn matched_sync(&self) -> Option<&ContributionsResponse> {
@@ -779,10 +848,11 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let mut subs = Vec::with_capacity(3);
+        let mut subs = Vec::with_capacity(4);
         subs.push(
             iced::window::resize_events().map(|(_id, size)| Message::WindowResized(size.width)),
         );
+        subs.push(iced::event::listen_with(window_focus_event));
         if self.needs_animation_frames() {
             subs.push(iced::window::frames().map(Message::AnimationTick));
         }
@@ -836,6 +906,9 @@ impl App {
             Message::WindowResized(width) => {
                 self.window_width = width;
                 apply_window_resize(&mut self.guide_drawer_open, width);
+            }
+            Message::WindowFocused => {
+                self.apply_today(chrono::Local::now().date_naive());
             }
             Message::HeatmapPaint(date) => {
                 self.heatmap_focus_active = true;
@@ -1011,6 +1084,14 @@ impl App {
             Message::AccountStatusLoaded(account) => {
                 self.account_loading = false;
                 let key_before = self.current_preview_input_key();
+                // `None` until a first account status exists: nothing to replace yet.
+                let previous_login = self
+                    .account_status
+                    .as_ref()
+                    .map(|a| authenticated_login(Some(a)).map(str::to_string));
+                let new_login = authenticated_login(Some(&account));
+                let login_changed =
+                    previous_login.is_some_and(|previous| previous.as_deref() != new_login);
                 self.account_status = Some(account.clone());
 
                 let saved_username = self
@@ -1032,9 +1113,23 @@ impl App {
                 if let Some(username) = identity.username {
                     self.sync_username_input = username;
                 }
+                if self.auth_mode == AuthMode::Gh && new_login.is_none() {
+                    self.auth_mode = AuthMode::Public;
+                }
                 self.refresh_after_identity_change(&key_before);
 
                 let mut tasks = Vec::new();
+                if login_changed {
+                    // Repositories of the previous account must not survive or arrive late.
+                    self.repos.clear();
+                    if new_login.is_some() {
+                        tasks.push(self.start_load_repos());
+                    } else {
+                        self.repos_seq = self.repos_seq.wrapping_add(1);
+                        self.repos_loading = false;
+                        self.repos_error = None;
+                    }
+                }
                 if let Some(avatar_url) = account
                     .avatar_url
                     .as_deref()
@@ -1100,6 +1195,13 @@ impl App {
                 self.year_option = choice.option;
                 self.invalidate_preview();
                 self.rebuild_heatmap_grid();
+                if self.sync_result.is_some() && self.auth_mode != AuthMode::Pat {
+                    if self.sync_loading {
+                        self.year_refetch_pending = true;
+                    } else {
+                        return self.refetch_selected_year();
+                    }
+                }
             }
             Message::SubmitFetch => {
                 self.heatmap_focus_active = false;
@@ -1119,17 +1221,7 @@ impl App {
                     None
                 };
 
-                self.sync_loading = true;
-                self.sync_error = None;
-                self.session.activity_start(ActivityKind::Sync);
-                return Self::fetch_contributions_task(
-                    &self.services,
-                    username,
-                    self.year_option,
-                    self.auth_mode,
-                    token,
-                    true,
-                );
+                return self.start_fetch(username, token, true);
             }
             Message::SyncCompleted(result) => {
                 // RAM-only PAT invariant: clear immediately on completion regardless of outcome.
@@ -1162,7 +1254,13 @@ impl App {
                         self.toasts.push(ToastKind::Error, err, Instant::now());
                     }
                 }
+                let follow_up = if std::mem::take(&mut self.year_refetch_pending) {
+                    self.refetch_selected_year()
+                } else {
+                    Task::none()
+                };
                 self.maybe_settle_startup();
+                return follow_up;
             }
             Message::RetryLoadConfig => {
                 self.heatmap_focus_active = false;
@@ -1398,12 +1496,13 @@ impl App {
             Message::RefreshGhRepos => {
                 self.heatmap_focus_active = false;
                 if !self.repos_loading {
-                    self.repos_loading = true;
-                    self.repos_error = None;
-                    return Self::load_repos_task(&self.services, true);
+                    return self.start_load_repos();
                 }
             }
-            Message::ReposLoaded(result) => {
+            Message::ReposLoaded(seq, result) => {
+                if seq != self.repos_seq {
+                    return Task::none();
+                }
                 self.repos_loading = false;
                 match result {
                     Ok(repos) => {
@@ -1756,17 +1855,7 @@ impl App {
                 if !self.sync_loading && !username.is_empty() && pat_ready {
                     let token = (self.auth_mode == AuthMode::Pat)
                         .then(|| self.pat_input.trim().to_string());
-                    self.sync_loading = true;
-                    self.sync_error = None;
-                    self.session.activity_start(ActivityKind::Sync);
-                    return Self::fetch_contributions_task(
-                        &self.services,
-                        username,
-                        self.year_option,
-                        self.auth_mode,
-                        token,
-                        true,
-                    );
+                    return self.start_fetch(username, token, true);
                 }
             }
             Message::ClearDraftHoldStart => {
@@ -3115,6 +3204,131 @@ mod tests {
         assert!(app.toasts.has_active());
         assert_eq!(app.session.failed_step_id, Some(StepId::Push));
         assert_eq!(app.session.running_activity(), None);
+    }
+
+    #[test]
+    fn select_year_refetches_when_synced() {
+        let choose = |year: i32| {
+            Message::SelectYear(YearChoice {
+                option: YearOption::Specific(year),
+            })
+        };
+        let (mut app, _) = App::boot(test_services());
+        let _ = app.update(Message::SetAuthMode(AuthMode::Public));
+        app.sync_username_input = "octocat".to_string();
+
+        // Nothing synced yet: changing the year only changes the selection.
+        let _ = app.update(choose(2024));
+        assert!(!app.sync_loading);
+
+        app.sync_result = Some(sample_sync("octocat", &[]));
+        let _ = app.update(choose(2025));
+        assert!(app.sync_loading);
+        assert_eq!(app.session.running_activity(), Some(ActivityKind::Sync));
+
+        // A year picked while that fetch is in flight is fetched once it lands.
+        let _ = app.update(choose(2023));
+        assert_eq!(app.session.active_counts.get(&ActivityKind::Sync), Some(&1));
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
+        assert!(app.sync_loading, "follow-up fetch for the newest year");
+        assert_eq!(app.session.active_counts.get(&ActivityKind::Sync), Some(&1));
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
+        assert!(!app.sync_loading, "no refetch loop");
+
+        // PAT mode has already dropped the token, so it cannot refetch by itself.
+        let _ = app.update(Message::SetAuthMode(AuthMode::Pat));
+        let _ = app.update(choose(2022));
+        assert!(!app.sync_loading);
+    }
+
+    #[test]
+    fn today_refreshes_on_window_focus() {
+        let (mut app, _) = App::boot(test_services());
+        let real_today = chrono::Local::now().date_naive();
+
+        app.preview = Some(sample_preview_for_app());
+        let _ = app.update(Message::WindowFocused);
+        assert!(app.preview.is_some(), "same day keeps the preview");
+
+        app.today = NaiveDate::from_ymd_opt(2020, 1, 1).expect("date");
+        app.rebuild_heatmap_grid();
+        let _ = app.update(Message::WindowFocused);
+        assert_eq!(app.today, real_today);
+        assert_eq!(
+            app.heatmap_grid.range_end,
+            real_today.format("%Y-%m-%d").to_string()
+        );
+        assert!(app.preview.is_none());
+    }
+
+    #[test]
+    fn window_focus_event_maps_to_message() {
+        let id = iced::window::Id::unique();
+        let focused = window_focus_event(
+            iced::Event::Window(iced::window::Event::Focused),
+            iced::event::Status::Ignored,
+            id,
+        );
+        assert!(matches!(focused, Some(Message::WindowFocused)));
+        assert!(window_focus_event(
+            iced::Event::Window(iced::window::Event::Unfocused),
+            iced::event::Status::Ignored,
+            id,
+        )
+        .is_none());
+    }
+
+    fn sample_repo_summary(full_name: &str) -> GitHubRepoSummary {
+        GitHubRepoSummary {
+            full_name: full_name.to_string(),
+            name: "repo".to_string(),
+            private: false,
+            default_branch: "main".to_string(),
+            html_url: format!("https://github.com/{full_name}"),
+            clone_url: format!("https://github.com/{full_name}.git"),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn gh_refresh_with_new_login_reloads_repos_and_drops_gh_mode_when_logged_out() {
+        let (mut app, _) = App::boot(test_services());
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(Some("me"))));
+        let first_seq = app.repos_seq;
+        let _ = app.update(Message::ReposLoaded(
+            first_seq,
+            Ok(vec![sample_repo_summary("me/repo")]),
+        ));
+        assert_eq!(app.repos.len(), 1);
+
+        // Same login again keeps the list.
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(Some("me"))));
+        assert_eq!(app.repos.len(), 1);
+        assert!(!app.repos_loading);
+
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(Some("other"))));
+        assert!(app.repos.is_empty());
+        assert!(app.repos_loading);
+
+        // A late reply for the previous account is ignored.
+        let _ = app.update(Message::ReposLoaded(
+            first_seq,
+            Ok(vec![sample_repo_summary("me/repo")]),
+        ));
+        assert!(app.repos.is_empty());
+        assert!(app.repos_loading);
+        let _ = app.update(Message::ReposLoaded(
+            app.repos_seq,
+            Ok(vec![sample_repo_summary("other/repo")]),
+        ));
+        assert_eq!(app.repos.len(), 1);
+
+        // The user picked gh explicitly, then logged out.
+        let _ = app.update(Message::SetAuthMode(AuthMode::Gh));
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(None)));
+        assert_eq!(app.auth_mode, AuthMode::Public);
+        assert!(app.repos.is_empty());
+        assert!(!app.repos_loading);
     }
 
     #[test]
