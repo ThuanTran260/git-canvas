@@ -1,0 +1,252 @@
+use std::time::{Duration, Instant};
+
+use iced::widget::{button, column, container, row, space, text};
+use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Theme, Vector};
+
+use crate::theme::{colors, UI_FONT};
+
+pub const DEFAULT_TOAST_LIFETIME: Duration = Duration::from_millis(3500);
+pub const MAX_VISIBLE_TOASTS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Success,
+    Error,
+}
+
+impl ToastKind {
+    fn accent_color(self) -> Color {
+        match self {
+            Self::Info => colors::ACCENT_BLUE,
+            Self::Success => colors::ACCENT_GREEN,
+            Self::Error => colors::DANGER,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastItem {
+    pub id: u64,
+    pub kind: ToastKind,
+    pub message: String,
+    pub created_at: Instant,
+    pub lifetime: Duration,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ToastStack {
+    items: Vec<ToastItem>,
+    next_id: u64,
+}
+
+impl ToastStack {
+    pub fn push(&mut self, kind: ToastKind, message: impl Into<String>, now: Instant) -> u64 {
+        let message = message.into();
+
+        if let Some(pos) = self
+            .items
+            .iter()
+            .position(|item| item.kind == kind && item.message == message)
+        {
+            let mut existing = self.items.remove(pos);
+            existing.created_at = now;
+            let id = existing.id;
+            self.items.push(existing);
+            return id;
+        }
+
+        self.next_id = self.next_id.saturating_add(1);
+        let id = self.next_id;
+        self.items.push(ToastItem {
+            id,
+            kind,
+            message,
+            created_at: now,
+            lifetime: DEFAULT_TOAST_LIFETIME,
+        });
+
+        while self.items.len() > MAX_VISIBLE_TOASTS {
+            self.items.remove(0);
+        }
+
+        id
+    }
+
+    pub fn dismiss(&mut self, id: u64) -> bool {
+        let before = self.items.len();
+        self.items.retain(|item| item.id != id);
+        self.items.len() != before
+    }
+
+    pub fn tick(&mut self, now: Instant) -> bool {
+        let before = self.items.len();
+        self.items
+            .retain(|item| now.saturating_duration_since(item.created_at) < item.lifetime);
+        self.items.len() != before
+    }
+
+    pub fn has_active(&self) -> bool {
+        !self.items.is_empty()
+    }
+
+    pub fn items(&self) -> &[ToastItem] {
+        &self.items
+    }
+}
+
+fn dismiss_button_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let text_color = match status {
+        button::Status::Hovered | button::Status::Pressed => colors::TEXT_PRIMARY,
+        button::Status::Active | button::Status::Disabled => colors::TEXT_MUTED,
+    };
+    let background = match status {
+        button::Status::Hovered => Some(Background::Color(colors::BG_ELEVATED)),
+        button::Status::Pressed => Some(Background::Color(colors::BORDER)),
+        button::Status::Active | button::Status::Disabled => None,
+    };
+    button::Style {
+        background,
+        text_color,
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 4.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+pub fn toast_stack<'a, Message: Clone + 'a>(
+    stack: &'a ToastStack,
+    on_dismiss: impl Fn(u64) -> Message + 'a,
+) -> Element<'a, Message> {
+    if !stack.has_active() {
+        return space::Space::new().width(0).height(0).into();
+    }
+
+    let mut list = column![].spacing(8).align_x(Alignment::End);
+    for item in stack.items() {
+        let accent = item.kind.accent_color();
+        let accent_bar = container(space::Space::new().width(4).height(20)).style(move |_| {
+            container::Style {
+                background: Some(Background::Color(accent)),
+                border: Border {
+                    radius: 2.0.into(),
+                    ..Border::default()
+                },
+                ..container::Style::default()
+            }
+        });
+
+        let card = container(
+            row![
+                accent_bar,
+                text(&item.message)
+                    .font(UI_FONT)
+                    .size(13)
+                    .color(colors::TEXT_PRIMARY)
+                    .width(Length::Fill),
+                button(text("×").size(15))
+                    .padding([2, 7])
+                    .style(dismiss_button_style)
+                    .on_press(on_dismiss(item.id)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .padding([10, 12])
+        .width(Length::Fixed(360.0))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(colors::BG_SURFACE)),
+            text_color: Some(colors::TEXT_PRIMARY),
+            border: Border {
+                color: colors::BORDER,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            shadow: Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+                offset: Vector::new(0.0, 4.0),
+                blur_radius: 12.0,
+            },
+            snap: true,
+        });
+
+        list = list.push(card);
+    }
+
+    container(list)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_right(Length::Fill)
+        .align_bottom(Length::Fill)
+        .padding(20)
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toast_stack_auto_expires_after_3500ms() {
+        let t0 = Instant::now();
+        let mut stack = ToastStack::default();
+        assert!(!stack.has_active());
+
+        stack.push(ToastKind::Success, "Đã push xong", t0);
+        assert!(stack.has_active());
+        assert_eq!(stack.items().len(), 1);
+
+        // Still active before 3.5s
+        assert!(!stack.tick(t0 + Duration::from_millis(3499)));
+        assert!(stack.has_active());
+
+        // Expired at 3.5s
+        assert!(stack.tick(t0 + Duration::from_millis(3500)));
+        assert!(!stack.has_active());
+        assert!(stack.items().is_empty());
+    }
+
+    #[test]
+    fn toast_stack_explicit_dismiss_and_cap_four() {
+        let t0 = Instant::now();
+        let mut stack = ToastStack::default();
+        let id1 = stack.push(ToastKind::Info, "Msg 1", t0);
+        let id2 = stack.push(ToastKind::Success, "Msg 2", t0 + Duration::from_millis(10));
+        let _id3 = stack.push(ToastKind::Error, "Msg 3", t0 + Duration::from_millis(20));
+        let _id4 = stack.push(ToastKind::Info, "Msg 4", t0 + Duration::from_millis(30));
+        let _id5 = stack.push(ToastKind::Success, "Msg 5", t0 + Duration::from_millis(40));
+
+        // Capped at 4 visible (oldest id1 dropped)
+        assert_eq!(stack.items().len(), 4);
+        assert!(stack.items().iter().all(|item| item.id != id1));
+
+        // Explicit dismissal works
+        assert!(stack.dismiss(id2));
+        assert_eq!(stack.items().len(), 3);
+        assert!(stack.items().iter().all(|item| item.id != id2));
+        assert!(!stack.dismiss(999_999));
+    }
+
+    #[test]
+    fn toast_stack_deduplicates_matching_kind_and_message() {
+        let t0 = Instant::now();
+        let mut stack = ToastStack::default();
+        let id_a = stack.push(ToastKind::Info, "Đang đồng bộ", t0);
+        let id_b = stack.push(
+            ToastKind::Info,
+            "Đang đồng bộ",
+            t0 + Duration::from_millis(2000),
+        );
+        assert_eq!(id_a, id_b);
+        assert_eq!(stack.items().len(), 1);
+        // Should still be alive 1500ms after the refreshed timestamp
+        assert!(!stack.tick(t0 + Duration::from_millis(3600)));
+        assert!(stack.has_active());
+        // Expires 3500ms after the refreshed push (2000 + 3500 = 5500ms)
+        assert!(stack.tick(t0 + Duration::from_millis(5500)));
+        assert!(!stack.has_active());
+    }
+}
