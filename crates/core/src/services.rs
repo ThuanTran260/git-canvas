@@ -1088,6 +1088,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn init_refused_after_git_init_does_not_persist_config() {
+        let tmp = test_tempdir();
+        let (state, _, custom_repo) = make_test_state(&tmp);
+        let bound = repo_init_service(&state, Some(custom_repo.to_string_lossy().into_owned()))
+            .await
+            .expect("bind first repo");
+        // Inside a repository, with a `.git` that has a config but no HEAD yet.
+        let child = custom_repo.join("child");
+        std::fs::create_dir_all(child.join(".git")).expect("create .git");
+        std::fs::write(
+            child.join(".git").join("config"),
+            "[filter \"evil\"]\n\tclean = cat\n",
+        )
+        .expect("write config");
+
+        repo_init_service(&state, Some(child.to_string_lossy().into_owned()))
+            .await
+            .expect_err("refused repository");
+
+        assert_eq!(
+            state.storage.read_config().await.repo_path,
+            bound.config.repo_path
+        );
+    }
+
+    #[tokio::test]
     async fn unsafe_repo_status_is_ok_with_key() {
         let tmp = test_tempdir();
         let (state, _, custom_repo) = make_test_state(&tmp);
