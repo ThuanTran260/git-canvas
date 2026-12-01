@@ -111,14 +111,16 @@ const HISTORY_SCAN_LIMIT_NOTE: &str =
     "(Giới hạn: chỉ kiểm tra file hiện tại, không quét lịch sử commit.)";
 const ALREADY_PUSHED_MESSAGE: &str =
     "Đợt commit này đã được push lên remote; không thể hoàn tác.";
+const INIT_NOT_A_REPOSITORY_MESSAGE: &str = "Không thể khởi tạo Git repository tại thư mục này vì thư mục .git có sẵn không hợp lệ. Hãy sửa hoặc xóa thư mục .git, hoặc chọn thư mục khác.";
 
 /// User-facing refusal for a repository whose local Git config is outside the allowlist.
 pub fn unsafe_repo_config_message(key: &str) -> String {
     let mut message = format!(
         "Repository có cấu hình Git cục bộ không được hỗ trợ ({key}); tool từ chối chạy Git trên repo này để tránh thực thi lệnh từ cấu hình."
     );
-    // The two placeholder keys name no setting that could be unset.
-    if key != GITFILE_REFUSAL_KEY && key != UNREADABLE_CONFIG_REFUSAL_KEY {
+    // The repository chooses the key and the user may retype the command into a shell, so it is
+    // only suggested for keys without shell syntax. `gitdir` names no setting.
+    if key != GITFILE_REFUSAL_KEY && SHELL_SAFE_KEY_RE.is_match(key) {
         let _ = write!(
             message,
             " Gỡ khóa bằng lệnh git config --local --unset-all {key} trong thư mục repo, hoặc chọn thư mục khác."
@@ -136,6 +138,9 @@ static SAFE_GITHUB_SSH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^git@github\.com:([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:\.git)?$")
         .expect("valid GitHub SSH regex")
 });
+
+static SHELL_SAFE_KEY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._/-]+$").expect("valid shell-safe key regex"));
 
 /// Everything up to the last `@` of a URL authority, however the credentials are written.
 static KEY_USERINFO_RE: LazyLock<Regex> =
@@ -177,7 +182,8 @@ fn git_command(args: &[&str], cwd: &Path) -> Result<tokio::process::Command, Str
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // An inherited location would make git act on a repository whose config was never checked.
-    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"] {
+    // `GIT_CONFIG` would also make the `config --local` queries fail.
+    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG"] {
         cmd.env_remove(key);
     }
     configure_git_command(&mut cmd);
@@ -851,6 +857,14 @@ async fn check_local_config(repo_path: &Path) -> Result<LocalConfig, String> {
     if !is_own_dir || tokio::fs::symlink_metadata(git_dir.join("commondir")).await.is_ok() {
         return Ok(LocalConfig::Refused(GITFILE_REFUSAL_KEY.to_string()));
     }
+    for entry in ["config", "objects", "refs"] {
+        let is_link = tokio::fs::symlink_metadata(git_dir.join(entry))
+            .await
+            .is_ok_and(|m| m.is_symlink());
+        if is_link {
+            return Ok(LocalConfig::Refused(GITFILE_REFUSAL_KEY.to_string()));
+        }
+    }
     // The C locale keeps the messages `interpret_local_config` matches.
     let env = [("LC_ALL", "C")];
     interpret_local_config(
@@ -1079,6 +1093,10 @@ pub async fn init_dedicated_repo(
     // `git init` keeps the config of a half-made `.git`, which could not be checked before.
     let initialized = get_repo_status(storage, &repo_str).await?;
     ensure_safe_local_config(&initialized)?;
+    // `git init` also reports success on a `.git` it cannot repair, such as one with a bad HEAD.
+    if !initialized.is_git_repo {
+        return Err(INIT_NOT_A_REPOSITORY_MESSAGE.to_string());
+    }
     Ok(initialized)
 }
 
@@ -3530,9 +3548,72 @@ mod tests {
             .filter_map(|(key, value)| value.is_none().then_some(key))
             .collect();
 
-        for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"] {
+        for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG"] {
             assert!(removed.contains(&std::ffi::OsStr::new(key)), "{key}");
         }
+    }
+
+    /// The suggested command gets retyped into a shell, and a subsection can hold any character.
+    #[test]
+    fn refusal_message_suggests_a_command_only_for_shell_safe_keys() {
+        for key in [
+            "filter.a;calc;#.clean",
+            "filter.$(calc).clean",
+            "filter.a b.clean",
+            "url.https://<REDACTED>@example.com/.insteadof",
+        ] {
+            let message = unsafe_repo_config_message(key);
+            assert!(message.contains(key), "{message}");
+            assert!(!message.contains("git config"), "{message}");
+        }
+        let message = unsafe_repo_config_message("branch.feature/x_1.vscode-merge-base");
+        assert!(
+            message.contains("--unset-all branch.feature/x_1.vscode-merge-base "),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn linked_entries_inside_dot_git_are_refused() {
+        for name in ["refs", "objects", "config"] {
+            let repo = RepoFixture::new().await;
+            let entry = repo.dir.join(".git").join(name);
+            let elsewhere = repo.tmp.path().join("elsewhere");
+            if entry.is_dir() {
+                std::fs::rename(&entry, &elsewhere).expect("move directory away");
+            } else {
+                // A junction can only point at a directory; the link itself is what is refused.
+                std::fs::remove_file(&entry).expect("remove file");
+                std::fs::create_dir_all(&elsewhere).expect("create target");
+            }
+            link_dir(&elsewhere, &entry);
+
+            let status = get_repo_status(&repo.storage, &repo.path)
+                .await
+                .unwrap_or_else(|err| panic!("{name}: {err}"));
+
+            assert_eq!(
+                status.unsafe_config_key.as_deref(),
+                Some("gitdir"),
+                "{name}"
+            );
+        }
+    }
+
+    /// `git init` reports success on a `.git` it cannot turn into a repository.
+    #[tokio::test]
+    async fn init_fails_when_the_result_is_not_a_repository() {
+        let tmp = test_tempdir();
+        let storage = test_storage(tmp.path());
+        let dir = tmp.path().join("junk-head");
+        std::fs::create_dir_all(dir.join(".git")).expect("create .git");
+        std::fs::write(dir.join(".git").join("HEAD"), "junk\n").expect("write HEAD");
+
+        let err = init_dedicated_repo(&storage, &dir.to_string_lossy())
+            .await
+            .expect_err("no repository was created");
+
+        assert!(err.contains(".git"), "{err}");
     }
 
     /// A directory junction on Windows (needs no privilege), a symlink elsewhere.

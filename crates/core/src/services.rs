@@ -390,17 +390,25 @@ pub async fn github_contributions_service(
 }
 
 /// Reads the current persisted configuration together with live repository status.
-/// App startup depends on this call, so a status that cannot be read is shown as "not a Git
-/// repository" and the user can still pick another folder; later actions report the cause.
+/// App startup depends on this call, so it succeeds even when the status cannot be read.
 pub async fn repo_get_config_service(
     state: &AppServices,
 ) -> Result<ConfigAndStatusResponse, String> {
     let config = state.storage.read_config().await;
-    let status = match git::get_repo_status(&state.storage, &config.repo_path).await {
-        Ok(status) => status,
-        Err(_) => unreadable_repo_status(&state.storage, &config.repo_path).await,
-    };
+    let status = status_or_unreadable(&state.storage, &config.repo_path).await;
     Ok(ConfigAndStatusResponse { config, status })
+}
+
+/// A status that cannot be read is shown as "not a Git repository", so the user can still pick
+/// another folder; later actions report the cause.
+async fn status_or_unreadable(storage: &StorageService, repo_path: &str) -> RepoStatus {
+    match git::get_repo_status(storage, repo_path).await {
+        Ok(status) => status,
+        Err(err) => {
+            eprintln!("Failed to read repository status: {}", redact_secrets(&err));
+            unreadable_repo_status(storage, repo_path).await
+        }
+    }
 }
 
 async fn unreadable_repo_status(storage: &StorageService, repo_path: &str) -> RepoStatus {
@@ -413,6 +421,8 @@ async fn unreadable_repo_status(storage: &StorageService, repo_path: &str) -> Re
 }
 
 /// Validates and persists configuration changes, returning the updated config and repo status.
+/// A new repository path is only saved once its status can be read. Without one, an unreadable
+/// status does not turn a completed save into a failure.
 pub async fn repo_save_config_service(
     state: &AppServices,
     repo_path: Option<String>,
@@ -429,6 +439,14 @@ pub async fn repo_save_config_service(
         ),
         _ => None,
     };
+    let new_path_status = match &safe_repo_path {
+        Some(path) => Some(
+            git::get_repo_status(&state.storage, path)
+                .await
+                .map_err(|e| redact_secrets(&e))?,
+        ),
+        None => None,
+    };
 
     let config = state
         .storage
@@ -442,9 +460,10 @@ pub async fn repo_save_config_service(
         .await
         .map_err(|e| redact_secrets(&e))?;
 
-    let status = git::get_repo_status(&state.storage, &config.repo_path)
-        .await
-        .map_err(|e| redact_secrets(&e))?;
+    let status = match new_path_status {
+        Some(status) => status,
+        None => status_or_unreadable(&state.storage, &config.repo_path).await,
+    };
     Ok(ConfigAndStatusResponse { config, status })
 }
 
@@ -1181,6 +1200,47 @@ mod tests {
         .await
         .expect_err("write");
         assert!(write_err.contains("unable to read config file"), "{write_err}");
+    }
+
+    #[tokio::test]
+    async fn save_config_writes_nothing_when_the_new_path_status_fails() {
+        let tmp = test_tempdir();
+        let (state, _, custom_repo) = make_test_state(&tmp);
+        let bound = repo_init_service(&state, Some(custom_repo.to_string_lossy().into_owned()))
+            .await
+            .expect("bind first repo");
+        let broken = tmp.path().join("broken-repo");
+        let broken_str = broken.to_string_lossy().into_owned();
+        git::init_dedicated_repo(&state.storage, &broken_str)
+            .await
+            .expect("init second repo");
+        std::fs::remove_file(broken.join(".git").join("config")).expect("remove config");
+
+        let err = repo_save_config_service(&state, Some(broken_str), None, Some(3), None, None)
+            .await
+            .expect_err("the new path cannot be inspected");
+
+        assert!(err.contains("unable to read config file"), "{err}");
+        assert_eq!(state.storage.read_config().await, bound.config);
+    }
+
+    #[tokio::test]
+    async fn save_config_succeeds_when_the_bound_repo_status_fails() {
+        let tmp = test_tempdir();
+        let (state, _, custom_repo) = make_test_state(&tmp);
+        let bound = repo_init_service(&state, Some(custom_repo.to_string_lossy().into_owned()))
+            .await
+            .expect("bind repo");
+        std::fs::remove_file(custom_repo.join(".git").join("config")).expect("remove config");
+
+        let saved = repo_save_config_service(&state, None, None, Some(3), None, None)
+            .await
+            .expect("settings are saved, so the call must not report a failure");
+
+        assert_eq!(saved.config.start_hour, 3);
+        assert_eq!(saved.config.repo_path, bound.config.repo_path);
+        assert_eq!(state.storage.read_config().await, saved.config);
+        assert!(saved.status.exists && !saved.status.is_git_repo);
     }
 
     #[tokio::test]
