@@ -34,6 +34,7 @@ pub fn commit_action_gating(
     let can_execute = !busy
         && !status_unconfirmed
         && repo_ready
+        && !lock_unverified
         && preview.is_some_and(|p| {
             p.total_commits > 0 && (!p.exceeds_safe_threshold || confirmed_large_batch)
         });
@@ -646,6 +647,24 @@ mod tests {
         assert!(!g_pushed.can_preview);
         assert!(!g_pushed.can_execute);
         assert!(!g_pushed.can_undo);
+    }
+
+    #[test]
+    fn commit_action_gating_blocks_execute_while_lock_unverified() {
+        let status = sample_repo_status(false, false);
+        let preview = sample_preview(5, false);
+
+        let gating = commit_action_gating(
+            false,
+            false,
+            true,
+            true,
+            false,
+            Some(&preview),
+            false,
+            Some(&status),
+        );
+        assert!(!gating.can_execute);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use git_canvas_core::draft::{
     auto_fill_changed_nothing, boot_fetch_request, contribution_lock_from, form_value,
     is_author_save_disabled, is_batch_pushed, is_large_batch_confirmed, is_origin_save_disabled,
     keep_for_repo, paint_cell, preview_input_key, startup_identity, validate_schedule,
-    visible_plan_from,
+    visible_plan_from, ContributionLock,
 };
 use git_canvas_core::gh_cli::evaluate_email_match;
 use git_canvas_core::models::{
@@ -184,6 +184,9 @@ pub struct App {
     pub editing_origin: bool,
     pub repo_status: Option<RepoStatus>,
     pub preview: Option<PreviewResponse>,
+    /// Input key captured when the current preview was requested; a preview is only
+    /// accepted and executable while the live inputs still produce this key.
+    pub preview_request_key: Option<String>,
     pub confirmed_large_batch: Option<(String, usize)>,
     pub status_unconfirmed: bool,
     pub reloading_status: bool,
@@ -313,6 +316,7 @@ impl App {
             editing_origin: false,
             repo_status: None,
             preview: None,
+            preview_request_key: None,
             confirmed_large_batch: None,
             status_unconfirmed: false,
             reloading_status: false,
@@ -403,14 +407,7 @@ impl App {
     }
 
     fn matched_sync(&self) -> Option<&ContributionsResponse> {
-        let year_api = self.year_option.as_api_string();
-        contribution_lock_from(
-            self.sync_result.as_ref(),
-            &self.sync_username_input,
-            &year_api,
-            self.only_empty_cells,
-        )
-        .matched_sync
+        self.current_lock().matched_sync
     }
 
     fn bound_repo_path(&self) -> &str {
@@ -487,14 +484,23 @@ impl App {
         self.confirmed_large_batch = None;
     }
 
-    fn current_preview_input_key(&self) -> String {
+    /// "Only empty cells" lock derived from the live username, year and fetched data.
+    fn current_lock(&self) -> ContributionLock<'_> {
         let year_api = self.year_option.as_api_string();
-        let lock = contribution_lock_from(
+        contribution_lock_from(
             self.sync_result.as_ref(),
             &self.sync_username_input,
             &year_api,
             self.only_empty_cells,
-        );
+        )
+    }
+
+    fn preview_matches_inputs(&self) -> bool {
+        self.preview_request_key.as_deref() == Some(self.current_preview_input_key().as_str())
+    }
+
+    fn current_preview_input_key(&self) -> String {
+        let lock = self.current_lock();
         let entries = visible_plan_from(
             &self.draft_counts,
             &lock.locked_dates,
@@ -842,14 +848,7 @@ impl App {
             Message::OpenAutoFillModal => {
                 self.heatmap_focus_active = false;
                 if !self.session.is_repo_busy() {
-                    let year_api = self.year_option.as_api_string();
-                    let lock = contribution_lock_from(
-                        self.sync_result.as_ref(),
-                        &self.sync_username_input,
-                        &year_api,
-                        self.only_empty_cells,
-                    );
-                    if lock.lock_unverified {
+                    if self.current_lock().lock_unverified {
                         self.toasts.push(
                             ToastKind::Info,
                             "Đang bật 'Chỉ tô ô trống' — hãy Fetch ở Bước 1 trước khi Auto-fill.",
@@ -901,13 +900,7 @@ impl App {
                 if self.session.is_repo_busy() {
                     return Task::none();
                 }
-                let year_api = self.year_option.as_api_string();
-                let lock = contribution_lock_from(
-                    self.sync_result.as_ref(),
-                    &self.sync_username_input,
-                    &year_api,
-                    self.only_empty_cells,
-                );
+                let lock = self.current_lock();
                 if lock.lock_unverified {
                     self.toasts.push(
                         ToastKind::Warning,
@@ -1478,13 +1471,7 @@ impl App {
                 if self.session.is_repo_busy() {
                     return Task::none();
                 }
-                let year_api = self.year_option.as_api_string();
-                let lock = contribution_lock_from(
-                    self.sync_result.as_ref(),
-                    &self.sync_username_input,
-                    &year_api,
-                    self.only_empty_cells,
-                );
+                let lock = self.current_lock();
                 if lock.lock_unverified {
                     self.toasts.push(
                         ToastKind::Warning,
@@ -1503,6 +1490,7 @@ impl App {
                     return Task::none();
                 }
                 let (start_hour, end_hour, templates) = self.saved_schedule_defaults();
+                self.preview_request_key = Some(self.current_preview_input_key());
                 self.session.activity_start(ActivityKind::Preview);
                 let services = Arc::clone(&self.services);
                 return Task::perform(
@@ -1522,8 +1510,17 @@ impl App {
             Message::PreviewCompleted(result) => match result {
                 Ok(preview) => {
                     self.session.activity_end(ActivityKind::Preview, true);
-                    self.confirmed_large_batch = None;
-                    self.preview = Some(preview);
+                    if self.preview_matches_inputs() {
+                        self.confirmed_large_batch = None;
+                        self.preview = Some(preview);
+                    } else {
+                        self.invalidate_preview();
+                        self.toasts.push(
+                            ToastKind::Info,
+                            "Dữ liệu đã thay đổi trong lúc tạo preview — hãy xem trước lại.",
+                            Instant::now(),
+                        );
+                    }
                 }
                 Err(err) => {
                     self.session.activity_end(ActivityKind::Preview, false);
@@ -1552,6 +1549,9 @@ impl App {
                 self.heatmap_focus_active = false;
                 let repo_ready = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
                 if self.session.is_repo_busy() || self.status_unconfirmed || !repo_ready {
+                    return Task::none();
+                }
+                if self.current_lock().lock_unverified || !self.preview_matches_inputs() {
                     return Task::none();
                 }
                 let confirmed = self.is_large_batch_confirmed_now();
@@ -1925,13 +1925,7 @@ impl App {
 
     fn view_stage_card(&self, computed_wf: &ComputedWorkflow) -> Element<'_, Message> {
         let step = self.session.selected_step_id;
-        let year_api = self.year_option.as_api_string();
-        let lock = contribution_lock_from(
-            self.sync_result.as_ref(),
-            &self.sync_username_input,
-            &year_api,
-            self.only_empty_cells,
-        );
+        let lock = self.current_lock();
 
         let inner: Element<'_, Message> = match step {
             StepId::Sync => step_sync(StepSyncProps {
@@ -2230,7 +2224,7 @@ mod tests {
 
     use git_canvas_core::gh_cli::GhService;
     use git_canvas_core::github::build_http_client;
-    use git_canvas_core::models::ContributionsSource;
+    use git_canvas_core::models::{ContributionsSource, PlannedCommit};
     use git_canvas_core::storage::{StoragePaths, StorageService};
 
     fn test_services() -> Arc<AppServices> {
@@ -2761,6 +2755,133 @@ mod tests {
         assert_eq!(app.session.running_activity(), None);
         assert!(app.schedule_start_draft.is_none());
         assert!(app.preview.is_none());
+    }
+
+    fn sample_preview_with_commit() -> PreviewResponse {
+        PreviewResponse {
+            total_commits: 1,
+            commits: vec![PlannedCommit {
+                date: "2026-01-10".to_string(),
+                iso_timestamp: "2026-01-10T10:00:00+07:00".to_string(),
+                unix_seconds: 1_768_014_000,
+                tz_offset_no_colon: "+0700".to_string(),
+                message: "chore: log (2026-01-10)".to_string(),
+            }],
+            ..sample_preview_for_app()
+        }
+    }
+
+    fn sample_sync(username: &str, days: &[(&str, u32)]) -> ContributionsResponse {
+        ContributionsResponse {
+            username: username.to_string(),
+            year: "last-year".to_string(),
+            source: ContributionsSource::Graphql,
+            includes_private: true,
+            is_estimated_count: false,
+            total_contributions: days.iter().map(|(_, count)| count).sum(),
+            days: days
+                .iter()
+                .map(|&(date, count)| {
+                    (
+                        date.to_string(),
+                        DayContribution {
+                            date: date.to_string(),
+                            count,
+                            level: u8::from(count > 0),
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// A bound, ready repo with one drafted day that is inside the "last year" range.
+    fn app_with_ready_repo_and_draft() -> (App, String) {
+        let (mut app, _) = App::boot(test_services());
+        let _ = app.update(Message::RepoConfigLoaded(Ok(sample_config_and_status(
+            r"C:\ContribFillerTests\default-repo",
+            0,
+        ))));
+        let date = (app.today - chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        app.draft_counts.insert(date.clone(), 4);
+        app.rebuild_heatmap_grid();
+        (app, date)
+    }
+
+    #[test]
+    fn stale_preview_is_dropped_and_not_executable() {
+        let changes: [(&str, fn(&mut App, &str)); 3] = [
+            ("only_empty_cells", |app, _| {
+                let _ = app.update(Message::ToggleOnlyEmptyCells);
+            }),
+            ("year", |app, _| {
+                let _ = app.update(Message::SelectYear(YearChoice {
+                    option: YearOption::Specific(2020),
+                }));
+            }),
+            ("sync_username_input", |app, date| {
+                // Lock is verified for "octocat" first, then the username moves away.
+                app.only_empty_cells = true;
+                app.sync_result = Some(sample_sync("octocat", &[(date, 0)]));
+                let key_before = app.current_preview_input_key();
+                app.preview_request_key = Some(key_before);
+                let _ = app.update(Message::SyncUsernameInput("someoneelse".to_string()));
+            }),
+        ];
+
+        for (label, change) in changes {
+            let (mut app, date) = app_with_ready_repo_and_draft();
+            app.only_empty_cells = false;
+            let _ = app.update(Message::GeneratePreview);
+            assert_eq!(
+                app.session.running_activity(),
+                Some(ActivityKind::Preview),
+                "{label}: preview dispatched"
+            );
+
+            change(&mut app, &date);
+            let _ = app.update(Message::PreviewCompleted(Ok(sample_preview_with_commit())));
+            assert!(app.preview.is_none(), "{label}: stale preview kept");
+            assert_eq!(app.session.running_activity(), None, "{label}: activity ended");
+
+            let _ = app.update(Message::ExecuteCommits);
+            assert_eq!(app.session.running_activity(), None, "{label}: executed");
+        }
+
+        // A preview that is still on screen while its inputs moved on is not executable either.
+        let (mut app, date) = app_with_ready_repo_and_draft();
+        app.only_empty_cells = false;
+        app.preview_request_key = Some(app.current_preview_input_key());
+        app.preview = Some(sample_preview_with_commit());
+        app.draft_counts.insert(date, 9);
+        let _ = app.update(Message::ExecuteCommits);
+        assert_eq!(app.session.running_activity(), None);
+    }
+
+    #[test]
+    fn matching_preview_is_accepted_and_executable() {
+        let (mut app, _) = app_with_ready_repo_and_draft();
+        app.only_empty_cells = false;
+        let _ = app.update(Message::GeneratePreview);
+        let _ = app.update(Message::PreviewCompleted(Ok(sample_preview_with_commit())));
+        assert_eq!(app.preview, Some(sample_preview_with_commit()));
+
+        let _ = app.update(Message::ExecuteCommits);
+        assert_eq!(app.session.running_activity(), Some(ActivityKind::Execute));
+    }
+
+    #[test]
+    fn execute_refused_while_lock_unverified() {
+        let (mut app, _) = app_with_ready_repo_and_draft();
+        app.only_empty_cells = true;
+        app.sync_result = None;
+        app.preview_request_key = Some(app.current_preview_input_key());
+        app.preview = Some(sample_preview_with_commit());
+
+        let _ = app.update(Message::ExecuteCommits);
+        assert_eq!(app.session.running_activity(), None);
     }
 
     #[test]
