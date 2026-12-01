@@ -16,6 +16,7 @@ mod anim;
 mod app;
 mod icons;
 mod theme;
+pub mod views;
 pub mod widgets;
 
 const APP_IDENTIFIER: &str = "com.thuantran.github-contribution-filler";

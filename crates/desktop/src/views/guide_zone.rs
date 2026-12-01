@@ -1,0 +1,271 @@
+use git_canvas_core::models::{GitHubAccountStatus, RepoStatus};
+use git_canvas_core::workflow::{RepoFocusTarget, StepId, TargetRepoMeta};
+use iced::widget::{
+    button, column, container, mouse_area, responsive, row, scrollable, space, text, Stack,
+};
+use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Vector};
+
+use crate::anim::AnimState;
+use crate::theme::{self, colors};
+use crate::views::target_repo_card::{target_repo_card, TargetRepoCardProps};
+
+pub const DRAWER_BREAKPOINT_PX: f32 = 1120.0;
+pub const WIDE_SIDEBAR_WIDTH_PX: f32 = 336.0;
+pub const DRAWER_WIDTH_PX: f32 = 348.0;
+
+pub fn should_use_drawer(width: f32) -> bool {
+    width < DRAWER_BREAKPOINT_PX
+}
+
+pub fn apply_window_resize(guide_drawer_open: &mut bool, width: f32) {
+    if !should_use_drawer(width) {
+        *guide_drawer_open = false;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepGuide {
+    pub step_label: &'static str,
+    pub title: &'static str,
+    pub explanation: &'static str,
+    pub next_tip: &'static str,
+}
+
+pub fn step_guide(step: StepId) -> StepGuide {
+    match step {
+        StepId::Sync => StepGuide {
+            step_label: "HƯỚNG DẪN BƯỚC 1/5",
+            title: "Đồng bộ biểu đồ GitHub",
+            explanation: "Tải contribution graph hiện tại từ GitHub để khóa các ô đã có commit thật và tránh tô đè ngoài ý muốn. Bạn có thể dùng GitHub CLI, chế độ Public hoặc PAT chỉ giữ trong RAM.",
+            next_tip: "Tiếp theo: kiểm tra hoặc chọn repository đích ở Bước 2.",
+        },
+        StepId::Repo => StepGuide {
+            step_label: "HƯỚNG DẪN BƯỚC 2/5",
+            title: "Chọn & kiểm tra Repo đích",
+            explanation: "Chọn một git repository riêng biệt chỉ dùng cho contribution để mọi thao tác tạo/hoàn tác commit luôn an toàn. Đối chiếu git user.email trùng với email GitHub để các ô xanh hiển thị đúng.",
+            next_tip: "Tiếp theo: tô trực tiếp trên biểu đồ hoặc dùng Auto-fill ở Bước 3.",
+        },
+        StepId::Paint => StepGuide {
+            step_label: "HƯỚNG DẪN BƯỚC 3/5",
+            title: "Tô heatmap & Auto-fill",
+            explanation: "Nhấp hoặc kéo chuột trái để tô số commit nháp theo mức cọ đang chọn, nhấp chuột phải để xóa ô. Khi focus vào bảng, bạn có thể dùng phím mũi tên và Space/Enter để chỉnh từng ngày.",
+            next_tip: "Tiếp theo: xem trước dry-run và tạo commit cục bộ ở Bước 4.",
+        },
+        StepId::Commits => StepGuide {
+            step_label: "HƯỚNG DẪN BƯỚC 4/5",
+            title: "Tạo Commit cục bộ",
+            explanation: "Thiết lập khung giờ và mẫu message, sau đó chạy dry-run để kiểm tra tổng số commit trước khi ghi vào repo. Mỗi đợt commit đều lưu lịch sử để bạn có thể Undo an toàn nếu chưa push.",
+            next_tip: "Tiếp theo: kiểm tra số commit chờ push và đẩy lên GitHub ở Bước 5.",
+        },
+        StepId::Push => StepGuide {
+            step_label: "HƯỚNG DẪN BƯỚC 5/5",
+            title: "Push lên GitHub",
+            explanation: "Kiểm tra lại remote origin và số commit đang chờ ở thẻ Repo đích bên dưới. Giữ nút xác nhận để push an toàn qua 4 lớp bảo vệ lên GitHub.",
+            next_tip: "Sau khi push xong, quay lại Bước 1 để làm mới và xem biểu đồ mới.",
+        },
+    }
+}
+
+#[derive(Clone)]
+pub struct GuideZoneProps<'a, Message> {
+    pub selected_step_id: StepId,
+    pub status: Option<&'a RepoStatus>,
+    pub meta: TargetRepoMeta,
+    pub account: Option<&'a GitHubAccountStatus>,
+    pub anim: &'a AnimState,
+    pub is_pushing: bool,
+    pub guide_drawer_open: bool,
+    pub on_close_drawer: Message,
+    pub on_focus_repo: fn(RepoFocusTarget) -> Message,
+    pub on_open_external_url: fn(String) -> Message,
+}
+
+fn step_guide_card<'a, Message: Clone + 'a>(
+    step: StepId,
+    show_close: bool,
+    on_close: Message,
+) -> Element<'a, Message> {
+    let guide = step_guide(step);
+
+    let mut header = row![
+        text(guide.step_label).size(11).color(colors::ACCENT_BLUE),
+        space::horizontal(),
+    ]
+    .align_y(Alignment::Center);
+
+    if show_close {
+        header = header.push(
+            button(text("Đóng").size(11))
+                .padding([4, 9])
+                .style(theme::secondary_button_style)
+                .on_press(on_close),
+        );
+    }
+
+    let tip_box = container(
+        text(guide.next_tip)
+            .size(11)
+            .color(colors::ACCENT_BLUE),
+    )
+    .padding([8, 10])
+    .width(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(Background::Color(colors::ACCENT_BLUE.scale_alpha(0.08))),
+        border: Border {
+            color: colors::ACCENT_BLUE.scale_alpha(0.35),
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..container::Style::default()
+    });
+
+    container(
+        column![
+            header,
+            text(guide.title).size(15).color(colors::TEXT_PRIMARY),
+            text(guide.explanation)
+                .size(12)
+                .color(colors::TEXT_MUTED),
+            tip_box,
+        ]
+        .spacing(8),
+    )
+    .padding(14)
+    .width(Length::Fill)
+    .style(theme::card_style)
+    .into()
+}
+
+fn guide_sidebar_content<'a, Message: Clone + 'a>(
+    props: &GuideZoneProps<'a, Message>,
+    show_close: bool,
+) -> Element<'a, Message> {
+    let guide_card = step_guide_card(
+        props.selected_step_id,
+        show_close,
+        props.on_close_drawer.clone(),
+    );
+
+    let repo_card = target_repo_card(TargetRepoCardProps {
+        status: props.status,
+        meta: &props.meta,
+        account: props.account,
+        anim: props.anim,
+        is_pushing: props.is_pushing,
+        on_focus_repo: Box::new(props.on_focus_repo),
+        on_open_external_url: Box::new(props.on_open_external_url),
+    });
+
+    scrollable(
+        column![guide_card, repo_card]
+            .spacing(14)
+            .width(Length::Fill),
+    )
+    .height(Length::Fill)
+    .into()
+}
+
+pub fn guide_zone_layout<'a, Message: Clone + 'a>(
+    render_left: impl Fn() -> Element<'a, Message> + 'a,
+    props: GuideZoneProps<'a, Message>,
+) -> Element<'a, Message> {
+    responsive(move |size| {
+        let left_column = container(render_left())
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        if !should_use_drawer(size.width) {
+            let right_column = container(guide_sidebar_content(&props, false))
+                .width(Length::Fixed(WIDE_SIDEBAR_WIDTH_PX))
+                .height(Length::Fill);
+
+            row![left_column, right_column]
+                .spacing(16)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        } else {
+            let mut stack = Stack::new()
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .push(left_column);
+
+            if props.guide_drawer_open {
+                let backdrop = mouse_area(
+                    container(space::Space::new().width(Length::Fill).height(Length::Fill))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(Color::from_rgba8(0, 0, 0, 0.58))),
+                            ..container::Style::default()
+                        }),
+                )
+                .on_press(props.on_close_drawer.clone());
+
+                let drawer_panel = container(guide_sidebar_content(&props, true))
+                    .padding(14)
+                    .width(Length::Fixed(DRAWER_WIDTH_PX))
+                    .height(Length::Fill)
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(colors::BG_CANVAS)),
+                        border: Border {
+                            color: colors::BORDER,
+                            width: 1.0,
+                            radius: 10.0.into(),
+                        },
+                        shadow: Shadow {
+                            color: Color::from_rgba8(0, 0, 0, 0.55),
+                            offset: Vector::new(-4.0, 0.0),
+                            blur_radius: 20.0,
+                        },
+                        ..container::Style::default()
+                    });
+
+                let overlay = row![backdrop, drawer_panel]
+                    .width(Length::Fill)
+                    .height(Length::Fill);
+
+                stack = stack.push(overlay);
+            }
+
+            stack.into()
+        }
+    })
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drawer_breakpoint_and_resize_auto_close() {
+        assert!(should_use_drawer(1119.0));
+        assert!(!should_use_drawer(1120.0));
+        assert!(!should_use_drawer(1360.0));
+
+        let mut open = true;
+        apply_window_resize(&mut open, 1024.0);
+        assert!(open);
+
+        apply_window_resize(&mut open, 1200.0);
+        assert!(!open);
+
+        let mut open_at_edge = true;
+        apply_window_resize(&mut open_at_edge, 1120.0);
+        assert!(!open_at_edge);
+    }
+
+    #[test]
+    fn step_guide_covers_all_five_steps() {
+        for step in StepId::all() {
+            let guide = step_guide(step);
+            assert!(guide.step_label.contains(&format!("{}/5", step.as_u8())));
+            assert!(!guide.title.is_empty());
+            assert!(!guide.explanation.is_empty());
+            assert!(!guide.next_tip.is_empty());
+        }
+    }
+}
