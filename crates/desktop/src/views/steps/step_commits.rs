@@ -1,0 +1,644 @@
+use git_canvas_core::draft::{is_batch_pushed, validate_schedule};
+use git_canvas_core::models::{PlannedCommit, PreviewResponse, RepoStatus};
+use git_canvas_core::workflow::StepId;
+use iced::widget::{
+    button, checkbox, column, container, row, scrollable, space, text, text_editor, text_input,
+};
+use iced::{Alignment, Background, Border, Element, Length};
+
+use crate::theme::{self, colors};
+use crate::views::steps::{banner, input_style, status_pill, sub_card, text_editor_style};
+use crate::widgets::hold_button::{hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone};
+
+pub const PREVIEW_DISPLAY_LIMIT: usize = 250;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitActionGating {
+    pub can_preview: bool,
+    pub can_execute: bool,
+    pub can_undo: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn commit_action_gating(
+    busy: bool,
+    status_unconfirmed: bool,
+    repo_ready: bool,
+    lock_unverified: bool,
+    planned_entries_empty: bool,
+    preview: Option<&PreviewResponse>,
+    confirmed_large_batch: bool,
+    repo_status: Option<&RepoStatus>,
+) -> CommitActionGating {
+    let can_preview = !busy && !planned_entries_empty && !lock_unverified;
+    let can_execute = !busy
+        && !status_unconfirmed
+        && repo_ready
+        && preview.is_some_and(|p| {
+            p.total_commits > 0 && (!p.exceeds_safe_threshold || confirmed_large_batch)
+        });
+    let can_undo_batch = repo_status
+        .is_some_and(|status| status.latest_batch.is_some() && !is_batch_pushed(Some(status)));
+    let can_undo = !busy && !status_unconfirmed && can_undo_batch;
+
+    CommitActionGating {
+        can_preview,
+        can_execute,
+        can_undo,
+    }
+}
+
+pub fn repo_health_warning(repo_ready: bool, email_mismatch: bool) -> Option<&'static str> {
+    if !repo_ready {
+        Some("Repo đích chưa sẵn sàng — hãy chọn hoặc khởi tạo git repository ở Bước 2.")
+    } else if email_mismatch {
+        Some("Email tác giả git lệch với GitHub — commit có thể không lên ô xanh.")
+    } else {
+        None
+    }
+}
+
+pub fn visible_preview_rows(preview: &PreviewResponse) -> (&[PlannedCommit], Option<String>) {
+    let shown = preview.commits.len().min(PREVIEW_DISPLAY_LIMIT);
+    let caption = (preview.total_commits > PREVIEW_DISPLAY_LIMIT).then(|| {
+        format!(
+            "Hiển thị {PREVIEW_DISPLAY_LIMIT}/{} commit đầu tiên.",
+            preview.total_commits
+        )
+    });
+    (&preview.commits[..shown], caption)
+}
+
+pub fn format_commit_time(iso_timestamp: &str) -> &str {
+    iso_timestamp
+        .split('T')
+        .nth(1)
+        .and_then(|rest| rest.get(..8).filter(|s| s.is_ascii()))
+        .unwrap_or(iso_timestamp)
+}
+
+pub fn schedule_summary_text(start_hour: u8, end_hour: u8, template_count: usize) -> String {
+    format!("{start_hour}:00–{end_hour}:00 · {template_count} mẫu")
+}
+
+pub struct StepCommitsProps<'a, Message> {
+    pub config_loaded: bool,
+    pub busy: bool,
+    pub status_unconfirmed: bool,
+    pub repo_ready: bool,
+    pub email_mismatch: bool,
+    pub lock_unverified: bool,
+    pub planned_entries_empty: bool,
+    pub planned_commit_total: u32,
+    pub repo_status: Option<&'a RepoStatus>,
+    pub preview: Option<&'a PreviewResponse>,
+    pub confirmed_large_batch: bool,
+    pub undo_hold: &'a HoldConfirmState,
+    pub schedule_expanded: bool,
+    pub saved_start_hour: u8,
+    pub saved_end_hour: u8,
+    pub saved_template_count: usize,
+    pub schedule_start_text: String,
+    pub schedule_end_text: String,
+    pub schedule_templates_text: String,
+    pub schedule_templates_editor: &'a text_editor::Content,
+    pub on_select_step: fn(StepId) -> Message,
+    pub on_reload_status: Message,
+    pub on_generate_preview: Message,
+    pub on_clear_preview: Message,
+    pub on_toggle_large_batch_confirm: fn(bool) -> Message,
+    pub on_execute_commits: Message,
+    pub on_undo_hold_start: Message,
+    pub on_undo_hold_cancel: Message,
+    pub on_toggle_schedule: Message,
+    pub on_schedule_start_input: fn(String) -> Message,
+    pub on_schedule_end_input: fn(String) -> Message,
+    pub on_schedule_templates_action: fn(text_editor::Action) -> Message,
+    pub on_save_schedule: Message,
+}
+
+pub fn step_commits<'a, Message: Clone + 'a>(
+    props: StepCommitsProps<'a, Message>,
+) -> Element<'a, Message> {
+    let gating = commit_action_gating(
+        props.busy,
+        props.status_unconfirmed,
+        props.repo_ready,
+        props.lock_unverified,
+        props.planned_entries_empty,
+        props.preview,
+        props.confirmed_large_batch,
+        props.repo_status,
+    );
+
+    let mut content = column![
+        text("Bước 4 — Xem trước & tạo commit")
+            .size(16)
+            .color(colors::TEXT_PRIMARY),
+    ]
+    .spacing(10);
+
+    if let Some(warning) = repo_health_warning(props.repo_ready, props.email_mismatch) {
+        content = content.push(
+            container(
+                row![
+                    text(warning).size(12).color(colors::WARNING),
+                    space::horizontal(),
+                    button(text("Mở Bước 2 →").size(11))
+                        .padding([4, 10])
+                        .style(theme::secondary_button_style)
+                        .on_press((props.on_select_step)(StepId::Repo)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 10])
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(colors::WARNING.scale_alpha(0.10))),
+                border: Border {
+                    color: colors::WARNING.scale_alpha(0.45),
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..container::Style::default()
+            }),
+        );
+    }
+
+    if props.status_unconfirmed {
+        let mut reload_btn = button(text("Tải lại trạng thái").size(11))
+            .padding([5, 10])
+            .style(theme::secondary_button_style);
+        if !props.busy {
+            reload_btn = reload_btn.on_press(props.on_reload_status);
+        }
+        content = content.push(
+            container(
+                row![
+                    text("Trạng thái repo chưa được xác nhận sau lỗi thao tác gần nhất — hãy tải lại trạng thái trước khi tạo/hoàn tác commit.")
+                        .size(12)
+                        .color(colors::WARNING),
+                    space::horizontal(),
+                    reload_btn,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 10])
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(colors::WARNING.scale_alpha(0.12))),
+                border: Border {
+                    color: colors::WARNING.scale_alpha(0.55),
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..container::Style::default()
+            }),
+        );
+    }
+
+    let mut preview_btn = button(text("Tạo Dry-run Preview").size(12))
+        .padding([7, 13])
+        .style(theme::secondary_button_style);
+    if gating.can_preview {
+        preview_btn = preview_btn.on_press(props.on_generate_preview);
+    }
+
+    let mut execute_btn = button(text("Tạo Empty Commits (Local Only)").size(12))
+        .padding([7, 13])
+        .style(theme::primary_button_style);
+    if gating.can_execute {
+        execute_btn = execute_btn.on_press(props.on_execute_commits);
+    }
+
+    let undo_btn = hold_confirm_button(
+        HoldConfirmButton::new(
+            props.undo_hold,
+            "Giữ để Undo",
+            "Đang giữ Undo…",
+            props.on_undo_hold_start,
+            props.on_undo_hold_cancel,
+        )
+        .tone(HoldTone::Danger)
+        .disabled(!gating.can_undo),
+        Length::Fixed(132.0),
+    );
+
+    let action_row = row![
+        preview_btn,
+        execute_btn,
+        space::horizontal(),
+        undo_btn,
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let plan_caption = if props.planned_entries_empty {
+        "Chưa có ô nháp hợp lệ cho năm đang chọn — hãy tô trên biểu đồ hoặc dùng Auto-fill ở Bước 3."
+            .to_string()
+    } else {
+        format!(
+            "Kế hoạch hiện tại: {} commit nháp sẵn sàng xem trước.",
+            props.planned_commit_total
+        )
+    };
+    content = content.push(sub_card(
+        column![
+            text(plan_caption).size(12).color(colors::TEXT_MUTED),
+            action_row,
+        ]
+        .spacing(8),
+    ));
+
+    if let Some(preview) = props.preview {
+        let (rows, truncated_caption) = visible_preview_rows(preview);
+        let mut clear_preview_btn = button(text("Xóa preview").size(11))
+            .padding([4, 9])
+            .style(theme::danger_button_style);
+        if !props.busy {
+            clear_preview_btn = clear_preview_btn.on_press(props.on_clear_preview);
+        }
+
+        let mut preview_block = column![
+            row![
+                text(format!("Bản xem trước: {} commit", preview.total_commits))
+                    .size(13)
+                    .color(colors::TEXT_PRIMARY),
+                status_pill(
+                    format!("Ngưỡng an toàn {}", preview.threshold),
+                    if preview.exceeds_safe_threshold {
+                        colors::WARNING
+                    } else {
+                        colors::ACCENT_GREEN
+                    },
+                ),
+                space::horizontal(),
+                clear_preview_btn,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8);
+
+        if preview.exceeds_safe_threshold {
+            preview_block = preview_block.push(
+                checkbox(props.confirmed_large_batch)
+                    .label("Xác nhận tạo đợt lớn hơn 500 commit cục bộ")
+                    .size(16)
+                    .text_size(12)
+                    .on_toggle(props.on_toggle_large_batch_confirm),
+            );
+        }
+
+        let table_header = row![
+            text("NGÀY")
+                .font(theme::MONO_FONT)
+                .size(11)
+                .color(colors::TEXT_MUTED)
+                .width(Length::Fixed(92.0)),
+            text("THỜI GIAN")
+                .font(theme::MONO_FONT)
+                .size(11)
+                .color(colors::TEXT_MUTED)
+                .width(Length::Fixed(82.0)),
+            text("MESSAGE")
+                .font(theme::MONO_FONT)
+                .size(11)
+                .color(colors::TEXT_MUTED)
+                .width(Length::Fill),
+        ]
+        .spacing(8);
+
+        let mut list = column![].spacing(4).width(Length::Fill);
+        for item in rows {
+            list = list.push(
+                row![
+                    text(&item.date)
+                        .font(theme::MONO_FONT)
+                        .size(11)
+                        .color(colors::TEXT_PRIMARY)
+                        .width(Length::Fixed(92.0)),
+                    text(format_commit_time(&item.iso_timestamp))
+                        .font(theme::MONO_FONT)
+                        .size(11)
+                        .color(colors::ACCENT_BLUE)
+                        .width(Length::Fixed(82.0)),
+                    text(&item.message)
+                        .font(theme::MONO_FONT)
+                        .size(11)
+                        .color(colors::TEXT_MUTED)
+                        .width(Length::Fill),
+                ]
+                .spacing(8),
+            );
+        }
+
+        preview_block = preview_block.push(table_header).push(
+            container(scrollable(list).height(Length::Fixed(190.0)).width(Length::Fill))
+                .padding([6, 8])
+                .width(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(colors::BG_SURFACE)),
+                    border: Border {
+                        color: colors::BORDER,
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..container::Style::default()
+                }),
+        );
+
+        if let Some(caption) = truncated_caption {
+            preview_block = preview_block.push(text(caption).size(11).color(colors::TEXT_MUTED));
+        }
+
+        content = content.push(sub_card(preview_block));
+    }
+
+    // Collapsible ScheduleSettings
+    let summary = schedule_summary_text(
+        props.saved_start_hour,
+        props.saved_end_hour,
+        props.saved_template_count,
+    );
+    let schedule_toggle = button(
+        row![
+            text("Khung giờ Commit & Mẫu Message")
+                .size(13)
+                .color(colors::TEXT_PRIMARY),
+            space::horizontal(),
+            text(summary)
+                .font(theme::MONO_FONT)
+                .size(11)
+                .color(colors::TEXT_MUTED),
+            text(if props.schedule_expanded {
+                "Thu gọn ▲"
+            } else {
+                "Mở rộng ▼"
+            })
+            .size(11)
+            .color(colors::ACCENT_BLUE),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding([4, 6])
+    .width(Length::Fill)
+    .style(theme::secondary_button_style)
+    .on_press(props.on_toggle_schedule);
+
+    let mut schedule_block = column![schedule_toggle].spacing(8);
+    if props.schedule_expanded {
+        let schedule_validation = validate_schedule(
+            &props.schedule_start_text,
+            &props.schedule_end_text,
+            &props.schedule_templates_text,
+        );
+
+        let hours_row = row![
+            column![
+                text("Giờ bắt đầu (0–23)")
+                    .size(11)
+                    .color(colors::TEXT_MUTED),
+                text_input("9", &props.schedule_start_text)
+                    .on_input(props.on_schedule_start_input)
+                    .padding([7, 10])
+                    .size(12)
+                    .font(theme::MONO_FONT)
+                    .style(input_style),
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+            column![
+                text("Giờ kết thúc (0–23)")
+                    .size(11)
+                    .color(colors::TEXT_MUTED),
+                text_input("22", &props.schedule_end_text)
+                    .on_input(props.on_schedule_end_input)
+                    .padding([7, 10])
+                    .size(12)
+                    .font(theme::MONO_FONT)
+                    .style(input_style),
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+        ]
+        .spacing(10);
+
+        let templates_editor = column![
+            text("Mẫu commit message (mỗi dòng một mẫu, hỗ trợ {date})")
+                .size(11)
+                .color(colors::TEXT_MUTED),
+            text_editor(props.schedule_templates_editor)
+                .placeholder("chore: update activity log ({date})")
+                .on_action(props.on_schedule_templates_action)
+                .height(Length::Fixed(86.0))
+                .padding([6, 8])
+                .size(12)
+                .font(theme::MONO_FONT)
+                .style(text_editor_style),
+        ]
+        .spacing(4);
+
+        schedule_block = schedule_block.push(hours_row).push(templates_editor);
+
+        if let Err(ref err) = schedule_validation {
+            schedule_block = schedule_block.push(banner(err.clone(), colors::DANGER));
+        }
+
+        let mut save_schedule_btn = button(text("Lưu khung giờ & message").size(12))
+            .padding([7, 13])
+            .style(theme::primary_button_style);
+        if props.config_loaded && !props.busy && schedule_validation.is_ok() {
+            save_schedule_btn = save_schedule_btn.on_press(props.on_save_schedule);
+        }
+        schedule_block = schedule_block.push(
+            row![space::horizontal(), save_schedule_btn].align_y(Alignment::Center),
+        );
+    }
+    content = content.push(sub_card(schedule_block));
+
+    // Manual inspection commands box
+    content = content.push(sub_card(
+        column![
+            text("Lệnh kiểm tra thủ công (terminal)")
+                .size(12)
+                .color(colors::TEXT_PRIMARY),
+            container(
+                column![
+                    text("git status")
+                        .font(theme::MONO_FONT)
+                        .size(11)
+                        .color(colors::TEXT_MUTED),
+                    text("git log -n 5 --oneline")
+                        .font(theme::MONO_FONT)
+                        .size(11)
+                        .color(colors::TEXT_MUTED),
+                    text("git push -u origin main")
+                        .font(theme::MONO_FONT)
+                        .size(11)
+                        .color(colors::TEXT_MUTED),
+                ]
+                .spacing(3),
+            )
+            .padding([8, 10])
+            .width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(colors::BG_SURFACE)),
+                border: Border {
+                    color: colors::BORDER,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..container::Style::default()
+            }),
+        ]
+        .spacing(6),
+    ));
+
+    content.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::colors;
+    use git_canvas_core::models::BatchRecord;
+
+    fn sample_repo_status(has_batch: bool, pushed: bool) -> RepoStatus {
+        RepoStatus {
+            repo_path: r"E:\Repo".to_string(),
+            exists: true,
+            is_git_repo: true,
+            branch: Some("main".to_string()),
+            is_detached_head: false,
+            head_sha: Some("bbb".to_string()),
+            author_name: "Octo".to_string(),
+            author_email: "octo@example.com".to_string(),
+            remote_url: Some("https://github.com/octo/repo.git".to_string()),
+            remote_repo_label: Some("octo/repo".to_string()),
+            ahead_count: if pushed { 0 } else { 3 },
+            behind_count: 0,
+            has_upstream: pushed || has_batch,
+            is_working_tree_clean: true,
+            tracked_file_count: 0,
+            total_commit_count: 3,
+            latest_batch: has_batch.then(|| BatchRecord {
+                id: "b1".to_string(),
+                repo_path: r"E:\Repo".to_string(),
+                branch_name: "main".to_string(),
+                before_head_sha: Some("aaa".to_string()),
+                after_head_sha: "bbb".to_string(),
+                commit_count: 3,
+                created_at: "2026-01-10T10:00:00Z".to_string(),
+                first_date: "2026-01-10".to_string(),
+                last_date: "2026-01-10".to_string(),
+            }),
+        }
+    }
+
+    fn sample_preview(total: usize, exceeds: bool) -> PreviewResponse {
+        let commits = (0..total)
+            .map(|i| PlannedCommit {
+                date: "2026-01-10".to_string(),
+                iso_timestamp: format!("2026-01-10T10:00:{:02}+07:00", i % 60),
+                unix_seconds: 1_700_000_000 + i as i64,
+                tz_offset_no_colon: "+0700".to_string(),
+                message: format!("chore: #{i}"),
+            })
+            .collect();
+        PreviewResponse {
+            total_commits: total,
+            exceeds_safe_threshold: exceeds,
+            threshold: 500,
+            commits,
+        }
+    }
+
+    #[test]
+    fn visible_preview_rows_truncates_above_250_with_caption() {
+        let small = sample_preview(40, false);
+        let (rows_small, cap_small) = visible_preview_rows(&small);
+        assert_eq!(rows_small.len(), 40);
+        assert!(cap_small.is_none());
+
+        let large = sample_preview(260, false);
+        let (rows_large, cap_large) = visible_preview_rows(&large);
+        assert_eq!(rows_large.len(), 250);
+        assert_eq!(
+            cap_large.as_deref(),
+            Some("Hiển thị 250/260 commit đầu tiên.")
+        );
+    }
+
+    #[test]
+    fn commit_action_gating_enforces_large_batch_status_unconfirmed_and_undo() {
+        let status_unpushed = sample_repo_status(true, false);
+        let status_pushed = sample_repo_status(true, true);
+        let large_preview = sample_preview(501, true);
+        let small_preview = sample_preview(5, false);
+
+        let g_large_unconfirmed = commit_action_gating(
+            false,
+            false,
+            true,
+            false,
+            false,
+            Some(&large_preview),
+            false,
+            Some(&status_unpushed),
+        );
+        assert!(g_large_unconfirmed.can_preview);
+        assert!(!g_large_unconfirmed.can_execute);
+        assert!(g_large_unconfirmed.can_undo);
+
+        let g_large_confirmed = commit_action_gating(
+            false,
+            false,
+            true,
+            false,
+            false,
+            Some(&large_preview),
+            true,
+            Some(&status_unpushed),
+        );
+        assert!(g_large_confirmed.can_execute);
+
+        let g_unconfirmed_status = commit_action_gating(
+            false,
+            true,
+            true,
+            false,
+            false,
+            Some(&small_preview),
+            false,
+            Some(&status_unpushed),
+        );
+        assert!(!g_unconfirmed_status.can_execute);
+        assert!(!g_unconfirmed_status.can_undo);
+
+        let g_pushed = commit_action_gating(
+            false,
+            false,
+            true,
+            true,
+            true,
+            None,
+            false,
+            Some(&status_pushed),
+        );
+        assert!(!g_pushed.can_preview);
+        assert!(!g_pushed.can_execute);
+        assert!(!g_pushed.can_undo);
+    }
+
+    #[test]
+    fn repo_health_warning_triggers_on_unready_repo_or_email_mismatch() {
+        let _ = colors::WARNING;
+        assert!(repo_health_warning(false, false).is_some());
+        assert!(repo_health_warning(true, true).is_some());
+        assert!(repo_health_warning(true, false).is_none());
+    }
+}

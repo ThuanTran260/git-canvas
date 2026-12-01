@@ -7,31 +7,35 @@ use git_canvas_core::autofill::{generate_auto_fill_draft, AutoFillParams};
 use git_canvas_core::calendar::{build_calendar_grid, CalendarGrid, YearOption};
 use git_canvas_core::draft::{
     auto_fill_changed_nothing, boot_fetch_request, contribution_lock_from, form_value,
-    is_author_save_disabled, is_origin_save_disabled, paint_cell, startup_identity,
+    is_author_save_disabled, is_batch_pushed, is_large_batch_confirmed, is_origin_save_disabled,
+    keep_for_repo, paint_cell, preview_input_key, startup_identity, validate_schedule,
     visible_plan_from,
 };
 use git_canvas_core::gh_cli::evaluate_email_match;
 use git_canvas_core::models::{
-    AuthMode, ConfigAndStatusResponse, ContributionsResponse, DayContribution, EmailMatchStatus,
-    GitHubAccountStatus, GitHubRepoSummary, PickFolderResponse, RepoStatus, ToolConfig,
+    AuthMode, BatchRecord, ConfigAndStatusResponse, ContributionsResponse, DayContribution,
+    EmailMatchStatus, ExecuteResponse, GitHubAccountStatus, GitHubRepoSummary, PickFolderResponse,
+    PreviewResponse, PushRepoResponse, RepoStatus, ToolConfig, UndoResponse,
 };
 use git_canvas_core::services::{
-    fetch_avatar_bytes, github_account_service, github_contributions_service, github_repos_service,
+    commits_execute_service, commits_preview_service, commits_undo_service, fetch_avatar_bytes,
+    github_account_service, github_contributions_service, github_repos_service,
     is_allowed_avatar_url, is_allowed_external_url, repo_author_service, repo_get_config_service,
-    repo_init_service, repo_remote_service, repo_save_config_service, validate_picked_folder_path,
-    AppServices,
+    repo_init_service, repo_push_service, repo_remote_service, repo_save_config_service,
+    repo_status_service, validate_picked_folder_path, AppServices,
 };
+use git_canvas_core::storage::DEFAULT_TEMPLATES;
 use git_canvas_core::workflow::{
-    compute_workflow_state, resolve_target_repo_meta, ActivityKind, ComputedWorkflow,
+    compute_workflow_state, resolve_target_repo_meta, ActivityKind, ComputedWorkflow, Direction,
     RepoFocusTarget, StepId, StepState, WorkflowInput, WorkflowSession,
 };
 use iced::widget::{
-    column, container, image, operation, responsive, row, scrollable, space, svg, text, Stack,
+    column, container, image, operation, responsive, row, scrollable, space, text, text_editor,
+    Stack,
 };
 use iced::{Alignment, Border, Element, Length, Subscription, Task};
 
 use crate::anim::AnimState;
-use crate::icons;
 use crate::theme::{self, colors};
 use crate::views::autofill_modal::{
     autofill_modal_overlay, default_modal_state, parse_autofill_form, AutoFillModalProps,
@@ -45,19 +49,20 @@ use crate::views::paint_toolbar::{
     paint_toolbar, step_brush_count, PaintToolbarProps, MAX_BRUSH_COUNT, MIN_BRUSH_COUNT,
 };
 use crate::views::slim_header::{slim_header, SlimHeaderProps};
+use crate::views::steps::step_commits::{step_commits, StepCommitsProps};
 use crate::views::steps::step_paint::{step_paint, StepPaintProps};
+use crate::views::steps::step_push::{can_push_repo, step_push, StepPushProps};
 use crate::views::steps::step_repo::{
     focus_target_id, step_repo, RepoPickOption, StepRepoProps,
 };
 use crate::views::steps::step_sync::{step_sync, StepSyncProps, YearChoice};
 use crate::widgets::heatmap::{heatmap_canvas, HeatmapCaches, HeatmapCanvas};
-use crate::widgets::hold_button::{
-    hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone,
-};
+use crate::widgets::hold_button::HoldConfirmState;
 use crate::widgets::timeline::progress_timeline;
 use crate::widgets::toast::{toast_stack, ToastKind, ToastStack};
 
 const CLEAR_DRAFT_HOLD_DURATION: Duration = Duration::from_millis(900);
+const UNDO_HOLD_DURATION: Duration = Duration::from_millis(900);
 const ACTION_HOLD_DURATION: Duration = Duration::from_millis(1100);
 const DEFAULT_WINDOW_WIDTH: f32 = 1360.0;
 
@@ -116,6 +121,24 @@ pub enum Message {
     RefreshGhRepos,
     ReposLoaded(Result<Vec<GitHubRepoSummary>, String>),
     OpenExternalUrl(String),
+    ToggleScheduleSettings,
+    ScheduleStartInput(String),
+    ScheduleEndInput(String),
+    ScheduleTemplatesAction(text_editor::Action),
+    SaveSchedule,
+    ScheduleSaved(Result<ConfigAndStatusResponse, String>),
+    GeneratePreview,
+    PreviewCompleted(Result<PreviewResponse, String>),
+    ClearPreview,
+    ToggleLargeBatchConfirm(bool),
+    ExecuteCommits,
+    ExecuteCommitsCompleted(Result<ExecuteResponse, String>),
+    UndoHoldStart,
+    UndoCommitsCompleted(Result<UndoResponse, String>),
+    ReloadRepoStatus,
+    ReloadRepoStatusCompleted(Result<RepoStatus, String>),
+    PushCompleted(Result<PushRepoResponse, String>),
+    RefetchAfterPush,
     ClearDraftHoldStart,
     ActionHoldStart,
     CancelAllHolds,
@@ -156,6 +179,18 @@ pub struct App {
     pub remote_url_draft: Option<String>,
     pub editing_origin: bool,
     pub repo_status: Option<RepoStatus>,
+    pub preview: Option<PreviewResponse>,
+    pub confirmed_large_batch: Option<(String, usize)>,
+    pub status_unconfirmed: bool,
+    pub reloading_status: bool,
+    pub last_created_batch: Option<BatchRecord>,
+    pub just_pushed: bool,
+    pub last_push_summary: Option<PushRepoResponse>,
+    pub schedule_expanded: bool,
+    pub schedule_start_draft: Option<String>,
+    pub schedule_end_draft: Option<String>,
+    pub schedule_templates_text: Option<String>,
+    pub schedule_templates_editor: text_editor::Content,
     pub fetched_days: BTreeMap<String, DayContribution>,
     pub draft_counts: BTreeMap<String, u32>,
     pub brush_count: u32,
@@ -167,6 +202,7 @@ pub struct App {
     pub focused_date: Option<String>,
     pub autofill_modal: AutoFillModalState,
     pub clear_draft_hold: HoldConfirmState,
+    pub undo_hold: HoldConfirmState,
     pub action_hold: HoldConfirmState,
     pub window_width: f32,
     pub guide_drawer_open: bool,
@@ -251,6 +287,18 @@ impl App {
             remote_url_draft: None,
             editing_origin: false,
             repo_status: None,
+            preview: None,
+            confirmed_large_batch: None,
+            status_unconfirmed: false,
+            reloading_status: false,
+            last_created_batch: None,
+            just_pushed: false,
+            last_push_summary: None,
+            schedule_expanded: false,
+            schedule_start_draft: None,
+            schedule_end_draft: None,
+            schedule_templates_text: None,
+            schedule_templates_editor: text_editor::Content::with_text(&DEFAULT_TEMPLATES.join("\n")),
             fetched_days,
             draft_counts,
             brush_count: 4,
@@ -262,6 +310,7 @@ impl App {
             focused_date,
             autofill_modal: AutoFillModalState::default(),
             clear_draft_hold: HoldConfirmState::new(CLEAR_DRAFT_HOLD_DURATION),
+            undo_hold: HoldConfirmState::new(UNDO_HOLD_DURATION),
             action_hold: HoldConfirmState::new(ACTION_HOLD_DURATION),
             window_width: DEFAULT_WINDOW_WIDTH,
             guide_drawer_open: false,
@@ -372,6 +421,109 @@ impl App {
         form_value(self.remote_url_draft.as_deref(), saved)
     }
 
+    fn saved_schedule_defaults(&self) -> (u8, u8, Vec<String>) {
+        if let Some(cfg) = &self.saved_config {
+            (
+                cfg.start_hour,
+                cfg.end_hour,
+                cfg.message_templates.clone(),
+            )
+        } else {
+            (
+                9,
+                22,
+                DEFAULT_TEMPLATES.iter().map(|s| (*s).to_string()).collect(),
+            )
+        }
+    }
+
+    fn current_schedule_start(&self) -> String {
+        let (start_hour, _, _) = self.saved_schedule_defaults();
+        let saved = start_hour.to_string();
+        form_value(self.schedule_start_draft.as_deref(), &saved).to_string()
+    }
+
+    fn current_schedule_end(&self) -> String {
+        let (_, end_hour, _) = self.saved_schedule_defaults();
+        let saved = end_hour.to_string();
+        form_value(self.schedule_end_draft.as_deref(), &saved).to_string()
+    }
+
+    fn current_schedule_templates(&self) -> String {
+        self.schedule_templates_text
+            .clone()
+            .unwrap_or_else(|| self.schedule_templates_editor.text())
+    }
+
+    fn invalidate_preview(&mut self) {
+        self.preview = None;
+        self.confirmed_large_batch = None;
+    }
+
+    fn current_preview_input_key(&self) -> String {
+        let year_api = self.year_option.as_api_string();
+        let lock = contribution_lock_from(
+            self.sync_result.as_ref(),
+            &self.sync_username_input,
+            &year_api,
+            self.only_empty_cells,
+        );
+        let entries = visible_plan_from(
+            &self.draft_counts,
+            &lock.locked_dates,
+            self.year_option,
+            self.today,
+        );
+        let (start_hour, end_hour, templates) = self.saved_schedule_defaults();
+        preview_input_key(
+            &entries,
+            start_hour,
+            end_hour,
+            &templates,
+            self.bound_repo_path(),
+            lock.lock_unverified,
+        )
+    }
+
+    fn is_large_batch_confirmed_now(&self) -> bool {
+        let current_key = self.current_preview_input_key();
+        is_large_batch_confirmed(
+            self.confirmed_large_batch.as_ref().map(|(_, t)| *t),
+            self.confirmed_large_batch.as_ref().map(|(k, _)| k.as_str()),
+            self.preview.as_ref(),
+            &current_key,
+        )
+    }
+
+    fn reload_repo_status_task(services: &Arc<AppServices>, repo_path: String) -> Task<Message> {
+        let services = Arc::clone(services);
+        let target = (!repo_path.trim().is_empty()).then_some(repo_path);
+        Task::perform(
+            async move { repo_status_service(&services, target).await },
+            Message::ReloadRepoStatusCompleted,
+        )
+    }
+
+    fn recover_failed_mutation(&mut self, err: String) -> Task<Message> {
+        self.invalidate_preview();
+        self.status_unconfirmed = true;
+        self.reloading_status = true;
+        self.toasts.push(ToastKind::Error, err, Instant::now());
+        Self::reload_repo_status_task(&self.services, self.bound_repo_path().to_string())
+    }
+
+    fn email_mismatch(&self) -> bool {
+        match (
+            self.repo_status.as_ref().filter(|s| s.is_git_repo),
+            self.account_status.as_ref().filter(|a| a.authenticated),
+        ) {
+            (Some(status), Some(acc)) => {
+                evaluate_email_match(&status.author_email, acc).status == EmailMatchStatus::Mismatch
+            }
+            _ => false,
+        }
+    }
+
     fn compute_workflow(&self) -> ComputedWorkflow {
         let matched = self.matched_sync();
         let matched_sync_username = matched.map(|s| s.username.as_str());
@@ -393,6 +545,13 @@ impl App {
             _ => false,
         };
 
+        let preview_total_commits = self.preview.as_ref().map(|p| p.total_commits);
+        let last_created_batch_count = self
+            .last_created_batch
+            .as_ref()
+            .filter(|b| b.repo_path == self.bound_repo_path())
+            .map(|b| b.commit_count);
+
         compute_workflow_state(&WorkflowInput {
             matched_sync_username,
             matched_sync_total_contributions,
@@ -401,8 +560,8 @@ impl App {
             is_repo_healthy,
             account_authenticated,
             planned_commit_total: self.heatmap_grid.total_planned,
-            preview_total_commits: None,
-            last_created_batch_count: None,
+            preview_total_commits,
+            last_created_batch_count,
         })
     }
 
@@ -414,14 +573,41 @@ impl App {
     }
 
     fn apply_config_and_status(&mut self, resp: ConfigAndStatusResponse, clear_drafts: bool) {
+        let prev_repo_path = self.bound_repo_path().to_string();
+        let schedule_changed = self.saved_config.as_ref().is_some_and(|prev| {
+            prev.repo_path != resp.config.repo_path
+                || prev.start_hour != resp.config.start_hour
+                || prev.end_hour != resp.config.end_hour
+                || prev.message_templates != resp.config.message_templates
+        });
+
         self.config_loaded = true;
         self.config_loading = false;
         self.config_error = None;
         self.anim
             .set_repo_counters(resp.status.total_commit_count, resp.status.ahead_count);
         let saved_username = resp.config.github_username.clone();
+        let next_repo_path = resp.config.repo_path.clone();
+        let templates_joined = resp.config.message_templates.join("\n");
         self.saved_config = Some(resp.config);
         self.repo_status = Some(resp.status);
+
+        if schedule_changed || prev_repo_path != next_repo_path {
+            self.invalidate_preview();
+        }
+        self.last_created_batch = keep_for_repo(
+            self.last_created_batch.take(),
+            |b| b.repo_path.as_str(),
+            &next_repo_path,
+        );
+        if self
+            .last_push_summary
+            .as_ref()
+            .is_some_and(|s| s.status.repo_path != next_repo_path)
+        {
+            self.just_pushed = false;
+            self.last_push_summary = None;
+        }
 
         if clear_drafts {
             self.repo_path_draft = None;
@@ -429,6 +615,12 @@ impl App {
             self.author_email_draft = None;
             self.remote_url_draft = None;
             self.editing_origin = false;
+            self.schedule_start_draft = None;
+            self.schedule_end_draft = None;
+            self.schedule_templates_text = None;
+            self.schedule_templates_editor = text_editor::Content::with_text(&templates_joined);
+        } else if self.schedule_templates_text.is_none() {
+            self.schedule_templates_editor = text_editor::Content::with_text(&templates_joined);
         }
 
         let identity = startup_identity(
@@ -473,11 +665,14 @@ impl App {
     }
 
     fn is_any_holding(&self) -> bool {
-        self.clear_draft_hold.is_holding() || self.action_hold.is_holding()
+        self.clear_draft_hold.is_holding()
+            || self.undo_hold.is_holding()
+            || self.action_hold.is_holding()
     }
 
     fn cancel_all_holds(&mut self) {
         self.clear_draft_hold.cancel();
+        self.undo_hold.cancel();
         self.action_hold.cancel();
     }
 
@@ -557,6 +752,7 @@ impl App {
                     brush,
                     self.session.is_repo_busy(),
                 ) {
+                    self.invalidate_preview();
                     self.rebuild_heatmap_grid();
                 }
             }
@@ -564,6 +760,7 @@ impl App {
                 self.heatmap_focus_active = true;
                 self.focused_date = Some(date.clone());
                 if paint_cell(&mut self.draft_counts, &date, 0, self.session.is_repo_busy()) {
+                    self.invalidate_preview();
                     self.rebuild_heatmap_grid();
                 }
             }
@@ -585,6 +782,7 @@ impl App {
             Message::ToggleOnlyEmptyCells => {
                 self.heatmap_focus_active = false;
                 self.only_empty_cells = !self.only_empty_cells;
+                self.invalidate_preview();
                 self.rebuild_heatmap_grid();
             }
             Message::OpenAutoFillModal => {
@@ -649,18 +847,26 @@ impl App {
                 if self.session.is_repo_busy() {
                     return Task::none();
                 }
+                let year_api = self.year_option.as_api_string();
+                let lock = contribution_lock_from(
+                    self.sync_result.as_ref(),
+                    &self.sync_username_input,
+                    &year_api,
+                    self.only_empty_cells,
+                );
+                if lock.lock_unverified {
+                    self.toasts.push(
+                        ToastKind::Warning,
+                        "Chưa thể Auto-fill khi 'Chỉ tô ô trống' chưa có dữ liệu khớp.",
+                        Instant::now(),
+                    );
+                    return Task::none();
+                }
                 match parse_autofill_form(&self.autofill_modal) {
                     Err(err) => {
                         self.autofill_modal.validation_error = Some(err);
                     }
                     Ok(config) => {
-                        let year_api = self.year_option.as_api_string();
-                        let lock = contribution_lock_from(
-                            self.sync_result.as_ref(),
-                            &self.sync_username_input,
-                            &year_api,
-                            self.only_empty_cells,
-                        );
                         let mut rng = fastrand::Rng::new();
                         let next_draft = generate_auto_fill_draft(
                             AutoFillParams {
@@ -689,6 +895,7 @@ impl App {
                             );
                         } else {
                             self.draft_counts = next_draft;
+                            self.invalidate_preview();
                             self.rebuild_heatmap_grid();
                             self.autofill_modal.open = false;
                             self.autofill_modal.validation_error = None;
@@ -794,6 +1001,7 @@ impl App {
                 self.identity_touched = true;
                 self.user_interacted_sync = true;
                 self.sync_username_input = val;
+                self.invalidate_preview();
                 self.rebuild_heatmap_grid();
             }
             Message::PatInput(val) => {
@@ -805,6 +1013,7 @@ impl App {
                 self.heatmap_focus_active = false;
                 self.user_interacted_sync = true;
                 self.year_option = choice.option;
+                self.invalidate_preview();
                 self.rebuild_heatmap_grid();
             }
             Message::SubmitFetch => {
@@ -858,6 +1067,7 @@ impl App {
                             resp.total_contributions, resp.username
                         );
                         self.sync_result = Some(resp);
+                        self.invalidate_preview();
                         self.rebuild_heatmap_grid();
                         self.toasts.push(ToastKind::Success, msg, Instant::now());
                     }
@@ -1134,9 +1344,323 @@ impl App {
                     );
                 }
             }
+            Message::ToggleScheduleSettings => {
+                self.heatmap_focus_active = false;
+                self.schedule_expanded = !self.schedule_expanded;
+            }
+            Message::ScheduleStartInput(val) => {
+                self.heatmap_focus_active = false;
+                self.schedule_start_draft = Some(val);
+            }
+            Message::ScheduleEndInput(val) => {
+                self.heatmap_focus_active = false;
+                self.schedule_end_draft = Some(val);
+            }
+            Message::ScheduleTemplatesAction(action) => {
+                self.heatmap_focus_active = false;
+                let is_edit = action.is_edit();
+                self.schedule_templates_editor.perform(action);
+                if is_edit {
+                    self.schedule_templates_text = Some(self.schedule_templates_editor.text());
+                }
+            }
+            Message::SaveSchedule => {
+                self.heatmap_focus_active = false;
+                if !self.config_loaded || self.session.is_repo_busy() {
+                    return Task::none();
+                }
+                let start_text = self.current_schedule_start();
+                let end_text = self.current_schedule_end();
+                let templates_text = self.current_schedule_templates();
+                let validated = match validate_schedule(&start_text, &end_text, &templates_text) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.toasts.push(ToastKind::Error, err, Instant::now());
+                        return Task::none();
+                    }
+                };
+                self.session.activity_start(ActivityKind::Schedule);
+                let services = Arc::clone(&self.services);
+                return Task::perform(
+                    async move {
+                        repo_save_config_service(
+                            &services,
+                            None,
+                            None,
+                            Some(i32::from(validated.start_hour)),
+                            Some(i32::from(validated.end_hour)),
+                            Some(validated.message_templates),
+                        )
+                        .await
+                    },
+                    Message::ScheduleSaved,
+                );
+            }
+            Message::ScheduleSaved(result) => match result {
+                Ok(resp) => {
+                    self.session.activity_end(ActivityKind::Schedule, true);
+                    self.schedule_start_draft = None;
+                    self.schedule_end_draft = None;
+                    self.schedule_templates_text = None;
+                    let joined = resp.config.message_templates.join("\n");
+                    self.schedule_templates_editor = text_editor::Content::with_text(&joined);
+                    self.invalidate_preview();
+                    self.apply_config_and_status(resp, false);
+                    self.toasts.push(
+                        ToastKind::Success,
+                        "Đã lưu khung giờ & mẫu commit message.",
+                        Instant::now(),
+                    );
+                }
+                Err(err) => {
+                    self.session.activity_end(ActivityKind::Schedule, false);
+                    self.toasts.push(ToastKind::Error, err, Instant::now());
+                }
+            },
+            Message::GeneratePreview => {
+                self.heatmap_focus_active = false;
+                if self.session.is_repo_busy() {
+                    return Task::none();
+                }
+                let year_api = self.year_option.as_api_string();
+                let lock = contribution_lock_from(
+                    self.sync_result.as_ref(),
+                    &self.sync_username_input,
+                    &year_api,
+                    self.only_empty_cells,
+                );
+                if lock.lock_unverified {
+                    self.toasts.push(
+                        ToastKind::Warning,
+                        "Đang bật 'Chỉ tô ô trống' — hãy Fetch ở Bước 1 trước khi xem trước.",
+                        Instant::now(),
+                    );
+                    return Task::none();
+                }
+                let entries = visible_plan_from(
+                    &self.draft_counts,
+                    &lock.locked_dates,
+                    self.year_option,
+                    self.today,
+                );
+                if entries.is_empty() {
+                    return Task::none();
+                }
+                let (start_hour, end_hour, templates) = self.saved_schedule_defaults();
+                self.session.activity_start(ActivityKind::Preview);
+                let services = Arc::clone(&self.services);
+                return Task::perform(
+                    async move {
+                        commits_preview_service(
+                            &services,
+                            entries,
+                            Some(i32::from(start_hour)),
+                            Some(i32::from(end_hour)),
+                            Some(templates),
+                        )
+                        .await
+                    },
+                    Message::PreviewCompleted,
+                );
+            }
+            Message::PreviewCompleted(result) => match result {
+                Ok(preview) => {
+                    self.session.activity_end(ActivityKind::Preview, true);
+                    self.confirmed_large_batch = None;
+                    self.preview = Some(preview);
+                }
+                Err(err) => {
+                    self.session.activity_end(ActivityKind::Preview, false);
+                    self.invalidate_preview();
+                    self.toasts.push(ToastKind::Error, err, Instant::now());
+                }
+            },
+            Message::ClearPreview => {
+                self.heatmap_focus_active = false;
+                if !self.session.is_repo_busy() {
+                    self.invalidate_preview();
+                }
+            }
+            Message::ToggleLargeBatchConfirm(checked) => {
+                self.heatmap_focus_active = false;
+                if checked {
+                    if let Some(preview) = &self.preview {
+                        let key = self.current_preview_input_key();
+                        self.confirmed_large_batch = Some((key, preview.total_commits));
+                    }
+                } else {
+                    self.confirmed_large_batch = None;
+                }
+            }
+            Message::ExecuteCommits => {
+                self.heatmap_focus_active = false;
+                let repo_ready = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
+                if self.session.is_repo_busy() || self.status_unconfirmed || !repo_ready {
+                    return Task::none();
+                }
+                let confirmed = self.is_large_batch_confirmed_now();
+                let Some(preview) = self.preview.as_ref() else {
+                    return Task::none();
+                };
+                if preview.commits.is_empty() || (preview.exceeds_safe_threshold && !confirmed) {
+                    return Task::none();
+                }
+                let commits = preview.commits.clone();
+                let repo_path = self.bound_repo_path().to_string();
+                self.session.activity_start(ActivityKind::Execute);
+                let services = Arc::clone(&self.services);
+                return Task::perform(
+                    async move {
+                        commits_execute_service(&services, Some(repo_path), commits, confirmed)
+                            .await
+                    },
+                    Message::ExecuteCommitsCompleted,
+                );
+            }
+            Message::ExecuteCommitsCompleted(result) => match result {
+                Ok(resp) => {
+                    self.session.activity_end(ActivityKind::Execute, true);
+                    let count = resp.batch.commit_count;
+                    self.draft_counts.clear();
+                    self.invalidate_preview();
+                    self.just_pushed = false;
+                    self.last_push_summary = None;
+                    self.status_unconfirmed = false;
+                    self.last_created_batch = Some(resp.batch);
+                    self.anim
+                        .set_repo_counters(resp.status.total_commit_count, resp.status.ahead_count);
+                    self.repo_status = Some(resp.status);
+                    self.rebuild_heatmap_grid();
+                    let prev_step = self.session.selected_step_id;
+                    self.session.advance_after_execute();
+                    if self.session.selected_step_id != prev_step {
+                        self.anim.start_stage_transition(
+                            self.session.selected_step_id.index(),
+                            Direction::Forward,
+                        );
+                    }
+                    self.toasts.push(
+                        ToastKind::Success,
+                        format!("Đã tạo {count} commit cục bộ (chỉ local, chưa push)."),
+                        Instant::now(),
+                    );
+                }
+                Err(err) => {
+                    self.session.activity_end(ActivityKind::Execute, false);
+                    return self.recover_failed_mutation(err);
+                }
+            },
+            Message::UndoHoldStart => {
+                self.heatmap_focus_active = false;
+                let can_undo = self
+                    .repo_status
+                    .as_ref()
+                    .is_some_and(|s| s.latest_batch.is_some() && !is_batch_pushed(Some(s)));
+                if !self.session.is_repo_busy() && !self.status_unconfirmed && can_undo {
+                    self.clear_draft_hold.cancel();
+                    self.action_hold.cancel();
+                    self.undo_hold.start(Instant::now());
+                }
+            }
+            Message::UndoCommitsCompleted(result) => match result {
+                Ok(resp) => {
+                    self.session.activity_end(ActivityKind::Undo, true);
+                    let count = resp.undone_batch.commit_count;
+                    self.last_created_batch = None;
+                    self.just_pushed = false;
+                    self.last_push_summary = None;
+                    self.status_unconfirmed = false;
+                    self.anim
+                        .set_repo_counters(resp.status.total_commit_count, resp.status.ahead_count);
+                    self.repo_status = Some(resp.status);
+                    self.toasts.push(
+                        ToastKind::Success,
+                        format!("Đã hoàn tác đợt {count} commit gần nhất."),
+                        Instant::now(),
+                    );
+                }
+                Err(err) => {
+                    self.session.activity_end(ActivityKind::Undo, false);
+                    return self.recover_failed_mutation(err);
+                }
+            },
+            Message::ReloadRepoStatus => {
+                self.heatmap_focus_active = false;
+                if !self.session.is_repo_busy() && !self.reloading_status {
+                    self.reloading_status = true;
+                    return Self::reload_repo_status_task(
+                        &self.services,
+                        self.bound_repo_path().to_string(),
+                    );
+                }
+            }
+            Message::ReloadRepoStatusCompleted(result) => {
+                self.reloading_status = false;
+                match result {
+                    Ok(status) => {
+                        self.status_unconfirmed = false;
+                        self.anim
+                            .set_repo_counters(status.total_commit_count, status.ahead_count);
+                        self.repo_status = Some(status);
+                    }
+                    Err(err) => {
+                        self.toasts.push(ToastKind::Error, err, Instant::now());
+                    }
+                }
+            }
+            Message::PushCompleted(result) => match result {
+                Ok(resp) => {
+                    self.session.activity_end(ActivityKind::Push, true);
+                    self.just_pushed = true;
+                    self.anim
+                        .set_repo_counters(resp.status.total_commit_count, resp.status.ahead_count);
+                    self.anim.trigger_push_glow();
+                    self.repo_status = Some(resp.status.clone());
+                    let msg = format!(
+                        "Đã push {} commit lên {} ({}).",
+                        resp.pushed_commit_count,
+                        resp.remote_repo_label.as_deref().unwrap_or("origin"),
+                        resp.pushed_branch
+                    );
+                    self.last_push_summary = Some(resp);
+                    self.toasts.push(ToastKind::Success, msg, Instant::now());
+                }
+                Err(err) => {
+                    self.session.activity_end(ActivityKind::Push, false);
+                    self.toasts.push(ToastKind::Error, err, Instant::now());
+                }
+            },
+            Message::RefetchAfterPush => {
+                self.heatmap_focus_active = false;
+                let prev_step = self.session.selected_step_id;
+                self.session.select_step(StepId::Sync);
+                if prev_step != StepId::Sync {
+                    self.anim
+                        .start_stage_transition(StepId::Sync.index(), self.session.direction);
+                }
+                let username = self.sync_username_input.trim().to_string();
+                let pat_ready =
+                    self.auth_mode != AuthMode::Pat || !self.pat_input.trim().is_empty();
+                if !self.sync_loading && !username.is_empty() && pat_ready {
+                    let token = (self.auth_mode == AuthMode::Pat)
+                        .then(|| self.pat_input.trim().to_string());
+                    self.sync_loading = true;
+                    self.sync_error = None;
+                    self.session.activity_start(ActivityKind::Sync);
+                    return Self::fetch_contributions_task(
+                        &self.services,
+                        username,
+                        self.year_option,
+                        self.auth_mode,
+                        token,
+                        true,
+                    );
+                }
+            }
             Message::ClearDraftHoldStart => {
                 self.heatmap_focus_active = false;
                 if !self.session.is_repo_busy() && !self.draft_counts.is_empty() {
+                    self.undo_hold.cancel();
                     self.action_hold.cancel();
                     self.clear_draft_hold.start(Instant::now());
                 }
@@ -1145,6 +1669,7 @@ impl App {
                 self.heatmap_focus_active = false;
                 if !self.session.is_repo_busy() {
                     self.clear_draft_hold.cancel();
+                    self.undo_hold.cancel();
                     self.action_hold.start(Instant::now());
                 }
             }
@@ -1162,8 +1687,10 @@ impl App {
                 self.toasts.dismiss(id);
             }
             Message::AnimationTick(now) => {
+                let mut tasks = Vec::new();
                 if self.clear_draft_hold.advance(now) && !self.draft_counts.is_empty() {
                     self.draft_counts.clear();
+                    self.invalidate_preview();
                     self.rebuild_heatmap_grid();
                     self.toasts.push(
                         ToastKind::Info,
@@ -1171,17 +1698,44 @@ impl App {
                         now,
                     );
                 }
+                if self.undo_hold.advance(now) {
+                    let can_undo = self
+                        .repo_status
+                        .as_ref()
+                        .is_some_and(|s| s.latest_batch.is_some() && !is_batch_pushed(Some(s)));
+                    if !self.session.is_repo_busy() && !self.status_unconfirmed && can_undo {
+                        self.session.activity_start(ActivityKind::Undo);
+                        let services = Arc::clone(&self.services);
+                        let repo_path = self.bound_repo_path().to_string();
+                        tasks.push(Task::perform(
+                            async move { commits_undo_service(&services, Some(repo_path)).await },
+                            Message::UndoCommitsCompleted,
+                        ));
+                    }
+                }
                 if self.action_hold.advance(now) {
-                    self.anim.trigger_push_glow();
-                    self.toasts.push(
-                        ToastKind::Success,
-                        "Xác nhận giữ nút thành công!",
-                        now,
-                    );
+                    if !self.session.is_repo_busy() && can_push_repo(self.repo_status.as_ref()) {
+                        self.session.activity_start(ActivityKind::Push);
+                        let services = Arc::clone(&self.services);
+                        let repo_path = self.bound_repo_path().to_string();
+                        tasks.push(Task::perform(
+                            async move { repo_push_service(&services, Some(repo_path)).await },
+                            Message::PushCompleted,
+                        ));
+                    } else {
+                        self.toasts.push(
+                            ToastKind::Warning,
+                            "Chưa đủ điều kiện để push lên GitHub.",
+                            now,
+                        );
+                    }
                 }
                 self.toasts.tick(now);
                 self.anim
                     .tick(now, self.session.running_activity().is_some());
+                if !tasks.is_empty() {
+                    return Task::batch(tasks);
+                }
             }
         }
         Task::none()
@@ -1385,81 +1939,103 @@ impl App {
                     on_select_step: Message::SelectStep,
                 })
             }
-            StepId::Commits | StepId::Push => self.view_stage_placeholder(),
+            StepId::Commits => {
+                let planned_entries = visible_plan_from(
+                    &self.draft_counts,
+                    &lock.locked_dates,
+                    self.year_option,
+                    self.today,
+                );
+                let planned_commit_total: u32 = planned_entries
+                    .iter()
+                    .map(|e| u32::try_from(e.count.max(0)).unwrap_or(u32::MAX))
+                    .fold(0u32, u32::saturating_add);
+                let repo_ready = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
+                let (saved_start_hour, saved_end_hour, saved_templates) =
+                    self.saved_schedule_defaults();
+
+                step_commits(StepCommitsProps {
+                    config_loaded: self.config_loaded,
+                    busy: self.session.is_repo_busy(),
+                    status_unconfirmed: self.status_unconfirmed,
+                    repo_ready,
+                    email_mismatch: self.email_mismatch(),
+                    lock_unverified: lock.lock_unverified,
+                    planned_entries_empty: planned_entries.is_empty(),
+                    planned_commit_total,
+                    repo_status: self.repo_status.as_ref(),
+                    preview: self.preview.as_ref(),
+                    confirmed_large_batch: self.is_large_batch_confirmed_now(),
+                    undo_hold: &self.undo_hold,
+                    schedule_expanded: self.schedule_expanded,
+                    saved_start_hour,
+                    saved_end_hour,
+                    saved_template_count: saved_templates.len(),
+                    schedule_start_text: self.current_schedule_start(),
+                    schedule_end_text: self.current_schedule_end(),
+                    schedule_templates_text: self.current_schedule_templates(),
+                    schedule_templates_editor: &self.schedule_templates_editor,
+                    on_select_step: Message::SelectStep,
+                    on_reload_status: Message::ReloadRepoStatus,
+                    on_generate_preview: Message::GeneratePreview,
+                    on_clear_preview: Message::ClearPreview,
+                    on_toggle_large_batch_confirm: Message::ToggleLargeBatchConfirm,
+                    on_execute_commits: Message::ExecuteCommits,
+                    on_undo_hold_start: Message::UndoHoldStart,
+                    on_undo_hold_cancel: Message::CancelAllHolds,
+                    on_toggle_schedule: Message::ToggleScheduleSettings,
+                    on_schedule_start_input: Message::ScheduleStartInput,
+                    on_schedule_end_input: Message::ScheduleEndInput,
+                    on_schedule_templates_action: Message::ScheduleTemplatesAction,
+                    on_save_schedule: Message::SaveSchedule,
+                })
+            }
+            StepId::Push => step_push(StepPushProps {
+                busy: self.session.is_repo_busy(),
+                repo_status: self.repo_status.as_ref(),
+                just_pushed: self.just_pushed,
+                last_push_summary: self.last_push_summary.as_ref(),
+                action_hold: &self.action_hold,
+                on_action_hold_start: Message::ActionHoldStart,
+                on_action_hold_cancel: Message::CancelAllHolds,
+                on_select_step: Message::SelectStep,
+                on_refetch_after_push: Message::RefetchAfterPush,
+            }),
         };
 
-        container(scrollable(inner).width(Length::Fill))
+        let slide_px = self.anim.stage_slide_offset_px();
+        let slide_pad = if slide_px >= 0.0 {
+            iced::Padding {
+                left: slide_px,
+                right: 0.0,
+                top: 0.0,
+                bottom: 0.0,
+            }
+        } else {
+            iced::Padding {
+                left: 0.0,
+                right: -slide_px,
+                top: 0.0,
+                bottom: 0.0,
+            }
+        };
+
+        let stage_viewport = container(
+            container(scrollable(inner).width(Length::Fill))
+                .padding(slide_pad)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true);
+
+        container(stage_viewport)
             .padding([14, 18])
             .width(Length::Fill)
             .height(Length::Fill)
             .style(theme::card_style)
             .into()
-    }
-
-    fn view_stage_placeholder(&self) -> Element<'_, Message> {
-        let step = self.session.selected_step_id;
-        let (title, summary) = match step {
-            StepId::Commits => (
-                "Bước 4/5 · Cấu hình giờ & Tạo Commit cục bộ",
-                "Khu vực chọn khung giờ, mẫu message, xem trước dry-run, tạo commit cục bộ và hoàn tác đợt gần nhất.",
-            ),
-            StepId::Push => (
-                "Bước 5/5 · Kiểm tra & Push lên GitHub",
-                "Khu vực kiểm tra an toàn 4 lớp và giữ nút xác nhận để đẩy commit lên GitHub.",
-            ),
-            _ => ("", ""),
-        };
-
-        let mut footer = row![
-            svg(icons::check_handle())
-                .width(14)
-                .height(14)
-                .style(|_, _| svg::Style {
-                    color: Some(colors::ACCENT_GREEN),
-                }),
-            text(format!(
-                "Stage {} sẵn sàng (slide={:.1}px)",
-                step.as_u8(),
-                self.anim.stage_slide_offset_px()
-            ))
-            .font(theme::MONO_FONT)
-            .size(11)
-            .color(colors::TEXT_MUTED),
-            space::horizontal(),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        if step == StepId::Push {
-            let can_push = self
-                .repo_status
-                .as_ref()
-                .is_some_and(|s| s.is_git_repo && s.ahead_count > 0 && s.remote_url.is_some());
-            footer = footer.push(hold_confirm_button(
-                HoldConfirmButton::new(
-                    &self.action_hold,
-                    "Giữ 1.1s để Push",
-                    "Đang xác nhận Push…",
-                    Message::ActionHoldStart,
-                    Message::CancelAllHolds,
-                )
-                .tone(HoldTone::Primary)
-                .disabled(self.session.is_repo_busy() || !can_push),
-                Length::Fixed(165.0),
-            ));
-        }
-
-        column![
-            text(format!("STEP {}/5", step.as_u8()))
-                .font(theme::MONO_FONT)
-                .size(11)
-                .color(colors::ACCENT_BLUE),
-            text(title).size(15).color(colors::TEXT_PRIMARY),
-            text(summary).size(12).color(colors::TEXT_MUTED),
-            footer,
-        ]
-        .spacing(8)
-        .into()
     }
 
     fn view_left_column(&self, matched_sync_username: Option<&str>) -> Element<'_, Message> {
@@ -1779,6 +2355,21 @@ mod tests {
     }
 
     #[test]
+    fn apply_autofill_rejects_when_lock_unverified() {
+        let (mut app, _) = App::boot(test_services());
+        app.only_empty_cells = true;
+        app.sync_username_input = "octocat".to_string();
+        app.sync_result = None;
+        app.autofill_modal = default_modal_state(app.year_option, app.today);
+        app.autofill_modal.density_percent = "100".to_string();
+
+        let _ = app.update(Message::ApplyAutoFill);
+        assert!(app.draft_counts.is_empty());
+        assert!(app.autofill_modal.open);
+        assert!(app.toasts.has_active());
+    }
+
+    #[test]
     fn open_external_url_rejects_disallowed_urls_with_error_toast() {
         let (mut app, _) = App::boot(test_services());
         let _ = app.update(Message::OpenExternalUrl("https://evil.com/phish".to_string()));
@@ -1803,5 +2394,152 @@ mod tests {
         let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(950)));
         assert!(app.draft_counts.is_empty());
         assert_eq!(app.heatmap_grid.total_planned, 0);
+    }
+
+    fn sample_repo_status_for_app(ahead_count: u32) -> RepoStatus {
+        RepoStatus {
+            repo_path: r"C:\ContribFillerTests\default-repo".to_string(),
+            exists: true,
+            is_git_repo: true,
+            branch: Some("main".to_string()),
+            is_detached_head: false,
+            head_sha: Some("bbb".to_string()),
+            author_name: "Octo".to_string(),
+            author_email: "octo@example.com".to_string(),
+            remote_url: Some("https://github.com/octo/repo.git".to_string()),
+            remote_repo_label: Some("octo/repo".to_string()),
+            ahead_count,
+            behind_count: 0,
+            has_upstream: true,
+            is_working_tree_clean: true,
+            tracked_file_count: 0,
+            total_commit_count: ahead_count,
+            latest_batch: None,
+        }
+    }
+
+    fn sample_preview_for_app() -> PreviewResponse {
+        PreviewResponse {
+            total_commits: 2,
+            exceeds_safe_threshold: false,
+            threshold: 500,
+            commits: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn execute_commits_error_sets_status_unconfirmed_clears_preview_and_reload_recovers() {
+        let (mut app, _) = App::boot(test_services());
+        app.session.select_step(StepId::Commits);
+        app.preview = Some(sample_preview_for_app());
+        app.confirmed_large_batch = Some(("k".to_string(), 2));
+        app.session.activity_start(ActivityKind::Execute);
+
+        let _ = app.update(Message::ExecuteCommitsCompleted(Err("git error".to_string())));
+        assert!(app.status_unconfirmed);
+        assert!(app.preview.is_none());
+        assert!(app.confirmed_large_batch.is_none());
+        assert!(app.toasts.has_active());
+        assert_eq!(app.session.failed_step_id, Some(StepId::Commits));
+
+        // Failed reload MUST preserve status_unconfirmed = true
+        let _ = app.update(Message::ReloadRepoStatusCompleted(Err("still broken".to_string())));
+        assert!(app.status_unconfirmed);
+
+        // Successful reload clears status_unconfirmed
+        let reloaded = sample_repo_status_for_app(1);
+        let _ = app.update(Message::ReloadRepoStatusCompleted(Ok(reloaded.clone())));
+        assert!(!app.status_unconfirmed);
+        assert_eq!(app.repo_status, Some(reloaded));
+    }
+
+    #[test]
+    fn execute_commits_ok_advances_step_4_to_5_and_clears_draft_and_preview() {
+        let (mut app, _) = App::boot(test_services());
+        app.session.select_step(StepId::Commits);
+        app.draft_counts.insert("2026-01-10".to_string(), 2);
+        app.preview = Some(sample_preview_for_app());
+        app.just_pushed = true;
+        app.session.activity_start(ActivityKind::Execute);
+
+        let batch = BatchRecord {
+            id: "b1".to_string(),
+            repo_path: r"C:\ContribFillerTests\default-repo".to_string(),
+            branch_name: "main".to_string(),
+            before_head_sha: Some("aaa".to_string()),
+            after_head_sha: "bbb".to_string(),
+            commit_count: 2,
+            created_at: "2026-01-10T10:00:00Z".to_string(),
+            first_date: "2026-01-10".to_string(),
+            last_date: "2026-01-10".to_string(),
+        };
+        let status = sample_repo_status_for_app(2);
+
+        let _ = app.update(Message::ExecuteCommitsCompleted(Ok(ExecuteResponse {
+            batch: batch.clone(),
+            status: status.clone(),
+        })));
+        assert!(app.draft_counts.is_empty());
+        assert!(app.preview.is_none());
+        assert!(!app.just_pushed);
+        assert_eq!(app.last_created_batch, Some(batch));
+        assert_eq!(app.repo_status, Some(status));
+        assert_eq!(app.session.selected_step_id, StepId::Push);
+        assert!(app.anim.stage_slide > 0.0);
+    }
+
+    #[test]
+    fn save_schedule_tracks_activity_on_step_4_and_clears_focus() {
+        let (mut app, _) = App::boot(test_services());
+        app.config_loaded = true;
+        app.preview = Some(sample_preview_for_app());
+        app.heatmap_focus_active = true;
+
+        let _ = app.update(Message::ToggleScheduleSettings);
+        assert!(app.schedule_expanded);
+        assert!(!app.heatmap_focus_active);
+
+        let _ = app.update(Message::ScheduleStartInput("10".to_string()));
+        let _ = app.update(Message::ScheduleEndInput("18".to_string()));
+        let _ = app.update(Message::SaveSchedule);
+
+        assert_eq!(app.session.running_activity(), Some(ActivityKind::Schedule));
+        assert_eq!(
+            git_canvas_core::workflow::activity_step(ActivityKind::Schedule),
+            StepId::Commits
+        );
+
+        let saved_cfg = ToolConfig {
+            repo_path: r"C:\ContribFillerTests\default-repo".to_string(),
+            github_username: "octocat".to_string(),
+            start_hour: 10,
+            end_hour: 18,
+            message_templates: vec!["chore: log ({date})".to_string()],
+        };
+        let _ = app.update(Message::ScheduleSaved(Ok(ConfigAndStatusResponse {
+            config: saved_cfg,
+            status: sample_repo_status_for_app(0),
+        })));
+        assert_eq!(app.session.running_activity(), None);
+        assert!(app.schedule_start_draft.is_none());
+        assert!(app.preview.is_none());
+    }
+
+    #[test]
+    fn push_completed_sets_just_pushed_summary_and_triggers_glow() {
+        let (mut app, _) = App::boot(test_services());
+        app.session.activity_start(ActivityKind::Push);
+
+        let _ = app.update(Message::PushCompleted(Ok(PushRepoResponse {
+            pushed_branch: "main".to_string(),
+            pushed_commit_count: 3,
+            remote_repo_label: Some("octo/repo".to_string()),
+            status: sample_repo_status_for_app(0),
+        })));
+
+        assert!(app.just_pushed);
+        assert!(app.last_push_summary.is_some());
+        assert!(app.anim.push_glow > 0.0);
+        assert_eq!(app.session.running_activity(), None);
     }
 }

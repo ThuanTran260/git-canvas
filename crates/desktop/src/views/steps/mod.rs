@@ -1,10 +1,12 @@
 use iced::overlay::menu;
-use iced::widget::{button, container, pick_list, text, text_input};
+use iced::widget::{button, container, pick_list, text, text_editor, text_input};
 use iced::{Background, Border, Color, Element, Length, Shadow, Theme, Vector};
 
 use crate::theme::colors;
 
+pub mod step_commits;
 pub mod step_paint;
+pub mod step_push;
 pub mod step_repo;
 pub mod step_sync;
 
@@ -31,6 +33,34 @@ pub(crate) fn input_style(_theme: &Theme, status: text_input::Status) -> text_in
             radius: 6.0.into(),
         },
         icon: colors::TEXT_MUTED,
+        placeholder: colors::TEXT_MUTED,
+        value: value_color,
+        selection: colors::ACCENT_BLUE.scale_alpha(0.35),
+    }
+}
+
+pub(crate) fn text_editor_style(_theme: &Theme, status: text_editor::Status) -> text_editor::Style {
+    let border_color = match status {
+        text_editor::Status::Focused { .. } => colors::ACCENT_BLUE,
+        text_editor::Status::Hovered => colors::TEXT_MUTED,
+        text_editor::Status::Active | text_editor::Status::Disabled => colors::BORDER,
+    };
+    let background = match status {
+        text_editor::Status::Disabled => colors::BG_SURFACE,
+        _ => colors::BG_CANVAS,
+    };
+    let value_color = match status {
+        text_editor::Status::Disabled => colors::TEXT_MUTED,
+        _ => colors::TEXT_PRIMARY,
+    };
+
+    text_editor::Style {
+        background: Background::Color(background),
+        border: Border {
+            color: border_color,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
         placeholder: colors::TEXT_MUTED,
         value: value_color,
         selection: colors::ACCENT_BLUE.scale_alpha(0.35),

@@ -130,7 +130,6 @@ pub fn secondary_button_style(_theme: &Theme, status: button::Status) -> button:
     }
 }
 
-#[allow(dead_code)] // Used by Task 7 destructive actions (Undo/Reset)
 pub fn danger_button_style(_theme: &Theme, status: button::Status) -> button::Style {
     let base = button::Style {
         background: Some(Background::Color(colors::BG_ELEVATED)),

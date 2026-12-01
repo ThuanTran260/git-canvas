@@ -12,6 +12,7 @@ pub const MAX_VISIBLE_TOASTS: usize = 4;
 pub enum ToastKind {
     Info,
     Success,
+    Warning,
     Error,
 }
 
@@ -20,6 +21,7 @@ impl ToastKind {
         match self {
             Self::Info => colors::ACCENT_BLUE,
             Self::Success => colors::ACCENT_GREEN,
+            Self::Warning => colors::WARNING,
             Self::Error => colors::DANGER,
         }
     }
