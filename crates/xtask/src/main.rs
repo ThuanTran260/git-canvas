@@ -11,9 +11,6 @@ use std::process::{Command, ExitCode};
 use sha2::{Digest, Sha256};
 
 const PRODUCT_NAME: &str = "GitHub Contribution Filler";
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-const PORTABLE_EXE_NAME: &str = "GitHub Contribution Filler Portable 1.0.0.exe";
-const SETUP_EXE_NAME: &str = "GitHub Contribution Filler Setup 1.0.0.exe";
 const MAX_PORTABLE_EXE_BYTES: u64 = 35 * 1024 * 1024;
 const MAX_SETUP_EXE_BYTES: u64 = 25 * 1024 * 1024;
 
@@ -23,6 +20,14 @@ struct ReleaseArtifacts {
     portable_bytes: u64,
     setup_path: PathBuf,
     setup_bytes: u64,
+}
+
+fn portable_exe_name(version: &str) -> String {
+    format!("{PRODUCT_NAME} Portable {version}.exe")
+}
+
+fn setup_exe_name(version: &str) -> String {
+    format!("{PRODUCT_NAME} Setup {version}.exe")
 }
 
 /// Formats the lowercase SHA-256 hex digest of an in-memory byte slice.
@@ -51,7 +56,8 @@ fn find_makensis_with(
     let mut searched = Vec::new();
 
     if let Some(raw_path) = path_env {
-        for dir in env::split_paths(raw_path) {
+        // Empty and relative entries would resolve against the current directory.
+        for dir in env::split_paths(raw_path).filter(|dir| dir.is_absolute()) {
             let candidate = dir.join("makensis.exe");
             if candidate.is_file() {
                 return Ok(candidate);
@@ -137,13 +143,16 @@ fn assert_safe_output_dir(
 }
 
 /// Verifies `dir` contains strictly the expected Portable and Setup executables within size bounds.
-fn verify_release_dir(dir: &Path) -> Result<ReleaseArtifacts, String> {
+fn verify_release_dir(dir: &Path, version: &str) -> Result<ReleaseArtifacts, String> {
     if !dir.is_dir() {
         return Err(format!(
             "Thư mục phát hành không tồn tại hoặc không phải thư mục: {}",
             dir.display()
         ));
     }
+
+    let expected_portable = portable_exe_name(version);
+    let expected_setup = setup_exe_name(version);
 
     let entries = fs::read_dir(dir)
         .map_err(|err| format!("Không thể đọc thư mục {}: {err}", dir.display()))?;
@@ -173,9 +182,9 @@ fn verify_release_dir(dir: &Path) -> Result<ReleaseArtifacts, String> {
             .map_err(|err| format!("Không thể đọc kích thước {}: {err}", path.display()))?
             .len();
 
-        if name_str == PORTABLE_EXE_NAME {
+        if name_str == expected_portable.as_str() {
             portable = Some((path, size));
-        } else if name_str == SETUP_EXE_NAME {
+        } else if name_str == expected_setup.as_str() {
             setup = Some((path, size));
         } else {
             return Err(format!(
@@ -186,10 +195,10 @@ fn verify_release_dir(dir: &Path) -> Result<ReleaseArtifacts, String> {
     }
 
     let (portable_path, portable_bytes) = portable.ok_or_else(|| {
-        format!("Thiếu tệp Portable dự kiến trong {}: {PORTABLE_EXE_NAME}", dir.display())
+        format!("Thiếu tệp Portable dự kiến trong {}: {expected_portable}", dir.display())
     })?;
     let (setup_path, setup_bytes) = setup.ok_or_else(|| {
-        format!("Thiếu tệp Setup dự kiến trong {}: {SETUP_EXE_NAME}", dir.display())
+        format!("Thiếu tệp Setup dự kiến trong {}: {expected_setup}", dir.display())
     })?;
 
     if portable_bytes == 0 || portable_bytes >= MAX_PORTABLE_EXE_BYTES {
@@ -266,10 +275,62 @@ where
     Ok(())
 }
 
-fn resolve_target_dir(workspace_root: &Path) -> PathBuf {
-    env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace_root.join("target"))
+/// Output directory forced on cargo, so the packaged exe is always the one just built.
+fn release_target_dir(workspace_root: &Path) -> PathBuf {
+    workspace_root.join("target")
+}
+
+fn release_exe_path(workspace_root: &Path) -> PathBuf {
+    release_target_dir(workspace_root)
+        .join("release")
+        .join("git-canvas-desktop.exe")
+}
+
+fn release_build_command(cargo: &OsStr, workspace_root: &Path) -> Command {
+    let mut command = Command::new(cargo);
+    command
+        .current_dir(workspace_root)
+        .args(["build", "--release", "-p", "git-canvas-desktop", "--target-dir"])
+        .arg(release_target_dir(workspace_root))
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET");
+    command
+}
+
+/// A leftover exe must never be packaged if cargo writes elsewhere (e.g. `build.target` config).
+fn remove_stale_exe(exe: &Path) -> Result<(), String> {
+    match fs::remove_file(exe) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format_lock_error("xóa tệp build cũ", exe, &err)),
+    }
+}
+
+/// Reads the literal `[package] version` of the desktop crate.
+fn desktop_version(workspace_root: &Path) -> Result<String, String> {
+    let manifest = workspace_root
+        .join("crates")
+        .join("desktop")
+        .join("Cargo.toml");
+    let text = fs::read_to_string(&manifest)
+        .map_err(|err| format!("Không thể đọc {}: {err}", manifest.display()))?;
+
+    text.lines()
+        .map(str::trim)
+        .skip_while(|line| *line != "[package]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .filter_map(|line| line.split_once('='))
+        .find(|(key, _)| key.trim() == "version")
+        .and_then(|(_, value)| value.trim().strip_prefix('"')?.split_once('"'))
+        .map(|(version, _)| version.to_string())
+        .ok_or_else(|| {
+            format!(
+                "Không tìm thấy [package] version trong {}",
+                manifest.display()
+            )
+        })
 }
 
 fn run_dist_win() -> Result<(), String> {
@@ -279,6 +340,7 @@ fn run_dist_win() -> Result<(), String> {
     assert_safe_output_dir(&workspace_root, &release_dir, "release")?;
     assert_safe_output_dir(&workspace_root, &staging_dir, "release.tmp")?;
 
+    let version = desktop_version(&workspace_root)?;
     let makensis = find_makensis()?;
     let nsi_script = workspace_root.join("packaging").join("installer.nsi");
     if !nsi_script.is_file() {
@@ -296,9 +358,9 @@ fn run_dist_win() -> Result<(), String> {
             .map_err(|err| format!("Không thể tạo thư mục tạm {}: {err}", stage.display()))?;
 
         let cargo = env::var_os("CARGO").unwrap_or_else(|| OsStr::new("cargo").to_os_string());
-        let build_status = Command::new(cargo)
-            .current_dir(&workspace_root)
-            .args(["build", "--release", "-p", "git-canvas-desktop"])
+        let built_exe = release_exe_path(&workspace_root);
+        remove_stale_exe(&built_exe)?;
+        let build_status = release_build_command(&cargo, &workspace_root)
             .status()
             .map_err(|err| format!("Không thể chạy cargo build --release: {err}"))?;
         if !build_status.success() {
@@ -307,9 +369,6 @@ fn run_dist_win() -> Result<(), String> {
             ));
         }
 
-        let built_exe = resolve_target_dir(&workspace_root)
-            .join("release")
-            .join("git-canvas-desktop.exe");
         if !built_exe.is_file() {
             return Err(format!(
                 "Không tìm thấy tệp thực thi sau khi build: {}",
@@ -317,7 +376,7 @@ fn run_dist_win() -> Result<(), String> {
             ));
         }
 
-        let portable_dst = stage.join(PORTABLE_EXE_NAME);
+        let portable_dst = stage.join(portable_exe_name(&version));
         fs::copy(&built_exe, &portable_dst).map_err(|err| {
             format!(
                 "Không thể sao chép {} sang {}: {err}",
@@ -326,12 +385,12 @@ fn run_dist_win() -> Result<(), String> {
             )
         })?;
 
-        let setup_dst = stage.join(SETUP_EXE_NAME);
+        let setup_dst = stage.join(setup_exe_name(&version));
         let nsis_status = Command::new(&makensis)
             .current_dir(&workspace_root)
             .arg("/V3")
             .arg(format!("/DPRODUCT_NAME={PRODUCT_NAME}"))
-            .arg(format!("/DVERSION={VERSION}"))
+            .arg(format!("/DVERSION={version}"))
             .arg(format!("/DPORTABLE_SRC={}", portable_dst.display()))
             .arg(format!("/DOUT_SETUP={}", setup_dst.display()))
             .arg(format!("/DICON_FILE={}", icon_file.display()))
@@ -343,11 +402,11 @@ fn run_dist_win() -> Result<(), String> {
             return Err(format!("makensis.exe thất bại với mã {nsis_status}"));
         }
 
-        verify_release_dir(stage)?;
+        verify_release_dir(stage, &version)?;
         Ok(())
     })?;
 
-    let artifacts = verify_release_dir(&release_dir)?;
+    let artifacts = verify_release_dir(&release_dir, &version)?;
     let portable_sha = sha256_file_hex(&artifacts.portable_path)?;
     let setup_sha = sha256_file_hex(&artifacts.setup_path)?;
 
@@ -355,14 +414,14 @@ fn run_dist_win() -> Result<(), String> {
     println!("Release artifacts verified in {}:", release_dir.display());
     println!(
         "  Portable: {} ({} bytes | {:.2} MiB) SHA-256: {}",
-        PORTABLE_EXE_NAME,
+        portable_exe_name(&version),
         artifacts.portable_bytes,
         artifacts.portable_bytes as f64 / (1024.0 * 1024.0),
         portable_sha
     );
     println!(
         "  Setup:    {} ({} bytes | {:.2} MiB) SHA-256: {}",
-        SETUP_EXE_NAME,
+        setup_exe_name(&version),
         artifacts.setup_bytes,
         artifacts.setup_bytes as f64 / (1024.0 * 1024.0),
         setup_sha
@@ -486,52 +545,54 @@ mod tests {
     #[test]
     fn verify_release_dir_enforces_exact_two_file_layout_and_size_bounds() {
         let tmp = TempDir::new().expect("temp dir");
+        let portable_name = portable_exe_name("1.0.0");
+        let setup_name = setup_exe_name("1.0.0");
         let missing = tmp.path().join("does-not-exist");
-        assert!(verify_release_dir(&missing).is_err());
+        assert!(verify_release_dir(&missing, "1.0.0").is_err());
 
         let valid_dir = tmp.path().join("valid");
         fs::create_dir_all(&valid_dir).expect("mkdir");
-        create_sized_file(&valid_dir.join(PORTABLE_EXE_NAME), 1024);
-        create_sized_file(&valid_dir.join(SETUP_EXE_NAME), 512);
-        let verified = verify_release_dir(&valid_dir).expect("valid 2-file layout");
+        create_sized_file(&valid_dir.join(&portable_name), 1024);
+        create_sized_file(&valid_dir.join(&setup_name), 512);
+        let verified = verify_release_dir(&valid_dir, "1.0.0").expect("valid 2-file layout");
         assert_eq!(verified.portable_bytes, 1024);
         assert_eq!(verified.setup_bytes, 512);
 
         // Rejects leaked config/history files
         create_sized_file(&valid_dir.join(".tool-config.json"), 10);
-        assert!(verify_release_dir(&valid_dir).is_err());
+        assert!(verify_release_dir(&valid_dir, "1.0.0").is_err());
         fs::remove_file(valid_dir.join(".tool-config.json")).expect("cleanup");
 
         create_sized_file(&valid_dir.join(".tool-history.json"), 10);
-        assert!(verify_release_dir(&valid_dir).is_err());
+        assert!(verify_release_dir(&valid_dir, "1.0.0").is_err());
         fs::remove_file(valid_dir.join(".tool-history.json")).expect("cleanup");
 
         // Rejects extra file
         create_sized_file(&valid_dir.join("extra.exe"), 10);
-        assert!(verify_release_dir(&valid_dir).is_err());
+        assert!(verify_release_dir(&valid_dir, "1.0.0").is_err());
         fs::remove_file(valid_dir.join("extra.exe")).expect("cleanup");
 
         // Rejects subdirectory
         fs::create_dir_all(valid_dir.join("subdir")).expect("mkdir sub");
-        assert!(verify_release_dir(&valid_dir).is_err());
+        assert!(verify_release_dir(&valid_dir, "1.0.0").is_err());
         fs::remove_dir(valid_dir.join("subdir")).expect("rmdir sub");
 
         // Rejects 0-byte exe
-        create_sized_file(&valid_dir.join(PORTABLE_EXE_NAME), 0);
-        assert!(verify_release_dir(&valid_dir).is_err());
+        create_sized_file(&valid_dir.join(&portable_name), 0);
+        assert!(verify_release_dir(&valid_dir, "1.0.0").is_err());
 
         // Rejects oversized portable (>= MAX_PORTABLE_EXE_BYTES)
-        create_sized_file(&valid_dir.join(PORTABLE_EXE_NAME), MAX_PORTABLE_EXE_BYTES);
-        assert!(verify_release_dir(&valid_dir).is_err());
+        create_sized_file(&valid_dir.join(&portable_name), MAX_PORTABLE_EXE_BYTES);
+        assert!(verify_release_dir(&valid_dir, "1.0.0").is_err());
 
         // Restore valid portable, test oversized setup (>= MAX_SETUP_EXE_BYTES)
-        create_sized_file(&valid_dir.join(PORTABLE_EXE_NAME), 1024);
-        create_sized_file(&valid_dir.join(SETUP_EXE_NAME), MAX_SETUP_EXE_BYTES);
-        assert!(verify_release_dir(&valid_dir).is_err());
+        create_sized_file(&valid_dir.join(&portable_name), 1024);
+        create_sized_file(&valid_dir.join(&setup_name), MAX_SETUP_EXE_BYTES);
+        assert!(verify_release_dir(&valid_dir, "1.0.0").is_err());
 
         // Rejects missing setup
-        fs::remove_file(valid_dir.join(SETUP_EXE_NAME)).expect("rm setup");
-        assert!(verify_release_dir(&valid_dir).is_err());
+        fs::remove_file(valid_dir.join(&setup_name)).expect("rm setup");
+        assert!(verify_release_dir(&valid_dir, "1.0.0").is_err());
     }
 
     #[test]
@@ -584,5 +645,103 @@ mod tests {
         assert!(assert_safe_output_dir(tmp.path(), &tmp.path().join("release"), "release").is_ok());
         assert!(assert_safe_output_dir(tmp.path(), &tmp.path().join("other"), "release").is_err());
         assert!(assert_safe_output_dir(tmp.path(), Path::new(r"C:\release"), "release").is_err());
+    }
+
+    #[test]
+    fn find_makensis_skips_relative_and_empty_path_entries() {
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
+        // An empty entry resolves against the current directory.
+        let planted = PathBuf::from("makensis.exe");
+        create_sized_file(&planted, 16);
+        let _planted_guard = RemoveOnDrop(planted);
+        assert!(find_makensis_with(Some(OsStr::new("")), None, None, None).is_err());
+
+        let relative_root = tempfile::Builder::new()
+            .prefix("relative-path-entry")
+            .tempdir_in(".")
+            .expect("temp dir in cwd");
+        let relative = PathBuf::from(relative_root.path().file_name().expect("dir name"));
+        create_sized_file(&relative.join("makensis.exe"), 16);
+        assert!(find_makensis_with(Some(relative.as_os_str()), None, None, None).is_err());
+
+        let tmp = TempDir::new().expect("temp dir");
+        let absolute_exe = tmp.path().join("makensis.exe");
+        create_sized_file(&absolute_exe, 16);
+        let path_env = env::join_paths([relative.as_path(), tmp.path()]).expect("join PATH");
+        assert_eq!(
+            find_makensis_with(Some(&path_env), None, None, None).unwrap(),
+            absolute_exe
+        );
+    }
+
+    #[test]
+    fn release_exe_path_uses_workspace_target_dir() {
+        let root = Path::new(r"C:\workspace");
+        let target = root.join("target");
+
+        // Run with CARGO_TARGET_DIR set to prove it is ignored.
+        env::set_var("CARGO_TARGET_DIR", r"C:\elsewhere");
+        let exe = release_exe_path(root);
+        env::remove_var("CARGO_TARGET_DIR");
+        assert_eq!(exe, target.join("release").join("git-canvas-desktop.exe"));
+
+        let command = release_build_command(OsStr::new("cargo"), root);
+        let args: Vec<&OsStr> = command.get_args().collect();
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "--target-dir" && pair[1] == target.as_os_str()));
+        for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_TARGET"] {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(key, value)| key == name && value.is_none()),
+                "{name} must be removed from the build environment"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_release_exe_is_removed_before_build() {
+        let tmp = TempDir::new().expect("temp dir");
+        let exe = tmp.path().join("git-canvas-desktop.exe");
+        assert!(remove_stale_exe(&exe).is_ok());
+        create_sized_file(&exe, 16);
+        remove_stale_exe(&exe).expect("remove stale exe");
+        assert!(!exe.exists());
+    }
+
+    #[test]
+    fn desktop_version_is_read_from_manifest() {
+        let tmp = TempDir::new().expect("temp dir");
+        let manifest = tmp.path().join("crates").join("desktop").join("Cargo.toml");
+        fs::create_dir_all(manifest.parent().expect("parent")).expect("mkdir");
+
+        let with_version = [
+            "[package]",
+            r#"name = "git-canvas-desktop""#,
+            r#"version = "2.3.4" # release"#,
+            "",
+            "[dependencies]",
+            r#"open = { version = "5" }"#,
+        ];
+        fs::write(&manifest, with_version.join("\r\n")).expect("write manifest");
+        assert_eq!(desktop_version(tmp.path()).unwrap(), "2.3.4");
+
+        let without_version = [
+            "[package]",
+            r#"name = "x""#,
+            "",
+            "[dependencies.open]",
+            r#"version = "5""#,
+        ];
+        fs::write(&manifest, without_version.join("\n"))
+            .expect("write manifest without package version");
+        assert!(desktop_version(tmp.path()).is_err());
     }
 }

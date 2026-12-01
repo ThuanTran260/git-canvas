@@ -79,7 +79,31 @@ fn build_app_services() -> Result<Arc<AppServices>, String> {
     }))
 }
 
+/// Release builds have no console, so a startup error is only visible if shown to the user.
+fn report_startup_error<E: std::fmt::Display>(
+    result: Result<(), E>,
+    show: impl FnOnce(&str),
+) -> Result<(), E> {
+    if let Err(err) = &result {
+        show(&err.to_string());
+    }
+    result
+}
+
+fn show_startup_error_dialog(description: &str) {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("GitHub Contribution Filler")
+        .set_description(description)
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    report_startup_error(run(), show_startup_error_dialog)
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let instance = acquire_single_instance(SINGLE_INSTANCE_ID)
         .map_err(std::io::Error::other)?;
     if !instance.is_single() {
@@ -140,6 +164,22 @@ mod tests {
         let third = acquire_single_instance(&unique_name)
             .expect("re-acquire after dropping first guard");
         assert!(third.is_single());
+    }
+
+    #[test]
+    fn startup_error_is_shown_and_returned() {
+        let mut shown = None;
+        let result = report_startup_error(Err("renderer unavailable".to_string()), |text| {
+            shown = Some(text.to_string());
+        });
+        assert_eq!(result, Err("renderer unavailable".to_string()));
+        assert_eq!(shown.as_deref(), Some("renderer unavailable"));
+    }
+
+    #[test]
+    fn successful_startup_shows_no_dialog() {
+        let result = report_startup_error(Ok::<(), String>(()), |_| panic!("no dialog expected"));
+        assert!(result.is_ok());
     }
 
     #[test]
