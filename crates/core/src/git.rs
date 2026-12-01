@@ -74,6 +74,13 @@ const PUSH_ENV: [(&str, &str); 2] = [
     ("GIT_TERMINAL_PROMPT", "0"),
     ("GIT_SSH_COMMAND", "ssh -o BatchMode=yes"),
 ];
+
+/// `--no-recurse-submodules` beats a global `push.recurseSubmodules` or `submodule.recurse`,
+/// which would run git inside a submodule under that submodule's own, unchecked config.
+fn push_args(refspec: &str) -> [&str; 5] {
+    ["push", "--no-recurse-submodules", "-u", "origin", refspec]
+}
+
 const PUSH_TIMEOUT_MESSAGE: &str = "Push quá thời gian chờ (120 giây). Kiểm tra mạng hoặc đăng nhập Git Credential Manager rồi thử lại.";
 const PUSH_REFUSED_MESSAGE: &str = "Tool chỉ cho phép push repository trống chuyên dụng (không có file tracked, staged hay untracked). Phát hiện có file trong working tree nên đã từ chối push.";
 const EXECUTE_REFUSED_MESSAGE: &str = "Tool chỉ cho phép tạo commit trên repository chuyên dụng không có file nào được track; đã từ chối tạo commit.";
@@ -1534,14 +1541,8 @@ async fn push_with_timeout(
     };
 
     let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-    let output = match spawn_git(
-        &["push", "-u", "origin", &refspec],
-        &repo_path,
-        push_timeout,
-        &PUSH_ENV,
-    )
-    .await
-    {
+    let args = push_args(&refspec);
+    let output = match spawn_git(&args, &repo_path, push_timeout, &PUSH_ENV).await {
         Ok(output) => output,
         Err(GitRunError::TimedOut) => return Err(PUSH_TIMEOUT_MESSAGE.to_string()),
         Err(GitRunError::Failed(message)) => return Err(message),
@@ -3487,6 +3488,73 @@ mod tests {
         assert_eq!(status.unsafe_config_key, None);
         assert!(!marker.exists(), "submodule filter was executed");
         assert_eq!(status.tracked_file_count, 1, "the gitlink still blocks writes");
+    }
+
+    /// A global config may ask `push` to recurse, which would run git inside a submodule under
+    /// the submodule's own, unchecked config.
+    #[tokio::test]
+    async fn push_never_recurses_into_submodules() {
+        const AS_SUB: [&str; 4] = ["-c", "user.name=Sub", "-c", "user.email=sub@example.com"];
+        for (key, value) in [
+            ("push.recurseSubmodules", "on-demand"),
+            ("submodule.recurse", "true"),
+        ] {
+            let repo = RepoFixture::new().await;
+            let bare = repo.add_bare_origin().await;
+            let sub_bare = repo.tmp.path().join("sub-remote.git");
+            std::fs::create_dir_all(&sub_bare).expect("create sub remote dir");
+            run_test_git(&["init", "--bare", "-b", "main"], &sub_bare).await;
+
+            // A submodule that has been pushed once and is now one commit ahead of its remote.
+            let sub = repo.dir.join("sub");
+            std::fs::create_dir_all(&sub).expect("create sub dir");
+            run_test_git(&["init", "-b", "main"], &sub).await;
+            let commit =
+                |message| [&AS_SUB[..], &["commit", "--allow-empty", "-m", message]].concat();
+            run_test_git(&commit("pushed"), &sub).await;
+            run_test_git(
+                &["remote", "add", "origin", &sub_bare.to_string_lossy()],
+                &sub,
+            )
+            .await;
+            run_test_git(&["push", "-u", "origin", "main"], &sub).await;
+            let sub_remote_before = run_test_git(&["rev-parse", "main"], &sub_bare).await;
+            run_test_git(&commit("local only"), &sub).await;
+            // Git only looks for submodule changes in commits that have a parent.
+            repo.git(&["commit", "--allow-empty", "-m", "base"]).await;
+            repo.git(&["add", "sub"]).await;
+            repo.git(&["commit", "-m", "add gitlink"]).await;
+
+            // The setting reaches only this command, standing in for the user's global config.
+            let mut env = PUSH_ENV.to_vec();
+            env.extend([
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", key),
+                ("GIT_CONFIG_VALUE_0", value),
+            ]);
+            let Ok(output) = spawn_git(
+                &push_args("refs/heads/main:refs/heads/main"),
+                &repo.dir,
+                GIT_COMMAND_TIMEOUT,
+                &env,
+            )
+            .await
+            else {
+                panic!("git push did not run");
+            };
+
+            assert!(output.status.success(), "{}", git_failure_message(&output));
+            assert_eq!(
+                run_test_git(&["rev-parse", "main"], &bare).await,
+                repo.main_sha().await,
+                "{key}: the repository itself is still pushed"
+            );
+            assert_eq!(
+                run_test_git(&["rev-parse", "main"], &sub_bare).await,
+                sub_remote_before,
+                "{key}: push ran inside the submodule"
+            );
+        }
     }
 
     #[tokio::test]
