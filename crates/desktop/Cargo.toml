@@ -10,7 +10,7 @@ git-canvas-core = { path = "../core" }
 iced = { version = "0.14", features = ["tokio", "canvas", "svg", "image", "wgpu", "tiny-skia"] }
 tokio = { version = "1", features = ["sync", "time", "rt-multi-thread"] }
 rfd = "0.15"
-open = "5"
+open = { version = "5", features = ["shellexecute-on-windows"] }
 single-instance = "0.3"
 dirs = "6"
 chrono = { version = "0.4", features = ["clock"] }
