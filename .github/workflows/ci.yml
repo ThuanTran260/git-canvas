@@ -15,32 +15,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
-      - run: npm audit --omit=dev
-
       - name: Install Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
 
       - name: cargo test
-        working-directory: src-tauri
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
       - name: cargo clippy
-        working-directory: src-tauri
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
 
       - name: cargo audit
-        working-directory: src-tauri
         run: cargo audit

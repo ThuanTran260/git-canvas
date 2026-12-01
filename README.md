@@ -1,87 +1,63 @@
 # GitHub Contribution Filler
 
-Ứng dụng Windows (Tauri v2 + React) để xem biểu đồ contribution của GitHub, vẽ các ngày cần bổ sung và tạo commit tương ứng trong một repository riêng. Có thêm chế độ web chạy bằng Express trên máy local.
+Ứng dụng Windows thuần Rust (`iced 0.14`) giúp xem biểu đồ contribution của GitHub, vẽ các ngày cần bổ sung trực quan trên canvas và tạo commit tương ứng trong một repository riêng biệt (`0` WebView2, `0` Node.js, `0` cổng TCP mở).
 
 ## Yêu cầu
 
-- Windows 10/11.
-- [Node.js](https://nodejs.org/) 22 trở lên (kèm npm).
+- Windows 10/11 (x64).
 - [Git for Windows](https://git-scm.com/download/win), gọi được `git` từ `PATH`.
 - [GitHub CLI](https://cli.github.com/) `gh`, đã chạy `gh auth login`. Nếu app báo thiếu quyền đọc email: `gh auth refresh -h github.com -s read:user,user:email`.
-- Chỉ khi chạy hoặc build bản desktop từ source: [Rust](https://rustup.rs/) (toolchain `stable-x86_64-pc-windows-msvc`) và Visual Studio Build Tools với workload "Desktop development with C++" (MSVC + Windows SDK).
-- [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) cho bản desktop. Windows 11 thường có sẵn.
-
-## Cài đặt
-
-```bat
-npm ci
-```
+- Chỉ khi chạy hoặc build từ source: [Rust](https://rustup.rs/) (toolchain `stable-x86_64-pc-windows-msvc`) và Visual Studio Build Tools với workload "Desktop development with C++" (MSVC + Windows SDK).
+- Chỉ khi đóng gói bộ cài Setup: [NSIS 3](https://nsis.sourceforge.io/) (`makensis.exe`).
 
 ## Chạy khi phát triển
 
-- `npm run tauri:dev`: app desktop (Tauri) chạy từ source.
-- `npm run dev`: chế độ web, gồm API tại `http://127.0.0.1:3001` và Vite tại `http://127.0.0.1:5173`. Mở địa chỉ Vite trong trình duyệt.
-- `npm run app`: build UI rồi chạy một server Express duy nhất và mở app trong cửa sổ Edge/Chrome.
+```bat
+cargo run -p git-canvas-desktop
+```
 
 ## Kiểm tra
 
 ```bat
-npm run typecheck
-npm test
-cd src-tauri
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-CI (`.github/workflows/ci.yml`) chạy các bước trên cùng `npm audit --omit=dev` và `cargo audit`.
+CI (`.github/workflows/ci.yml`) chạy `cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings` và `cargo audit` trên `Cargo.lock` ở root workspace.
 
 ## Đóng gói bản phát hành
 
 ```bat
-npm run dist:win
+cargo xtask dist-win
 ```
 
-- Kết quả nằm trong `release/`, gồm `GitHub Contribution Filler Setup <version>.exe` và `GitHub Contribution Filler Portable <version>.exe`. `<version>` lấy từ `package.json`.
-- Script build vào `release.tmp/` và chỉ thay `release/` khi build thành công. Nếu báo file bị khoá, hãy đóng app đang chạy từ `release/`, `release.old/` hoặc `release.tmp/` rồi chạy lại.
-- Cuối quá trình, script in SHA-256 của từng file để đối chiếu khi chia sẻ.
-- File `.exe` chưa được ký số, nên Windows SmartScreen có thể cảnh báo.
-- `npm run tauri:build` chỉ build, không tạo `release/`; kết quả nằm trong `src-tauri/target/release/`.
-
-## Hạn chế của bản Portable
-
-Bản "Portable" chỉ là file `.exe` không cần cài đặt, chưa phải bản tự chứa hoàn toàn:
-
-- Máy phải có sẵn WebView2 Runtime. Chỉ bộ cài Setup mới tự tải WebView2 khi thiếu.
-- Cấu hình và lịch sử vẫn ghi vào `%APPDATA%`, không nằm cạnh file `.exe`.
-- Vẫn cần `git` và `gh` cài trên máy.
+- Kết quả nằm trong `release/`, gồm `GitHub Contribution Filler Portable <version>.exe` và `GitHub Contribution Filler Setup <version>.exe` (`<version>` lấy từ `Cargo.toml`).
+- Trình đóng gói build vào `release.tmp/` và chỉ thay `release/` khi đóng gói thành công. Nếu báo tệp đang bị khóa, hãy đóng ứng dụng đang chạy từ `release/`, `release.old/` hoặc `release.tmp/` rồi chạy lại.
+- Cuối quá trình, `cargo xtask dist-win` in SHA-256 của từng tệp để đối chiếu khi chia sẻ.
+- Tệp `.exe` chưa được ký số, nên Windows SmartScreen có thể cảnh báo.
+- Bản Portable chạy độc lập hoàn toàn (`0` WebView2, `0` Node.js); chỉ cần `git` và `gh` cài trên máy.
 
 ## `start-app.bat`
 
-File này mở bản đầu tiên tìm được, theo thứ tự:
+File này mở bản đầu tiên tìm được, theo thứ tự ưu tiên:
 
-1. `release\GitHub Contribution Filler Portable <version>.exe`
-2. Bản đã cài: `%LOCALAPPDATA%\GitHub Contribution Filler\github-contribution-filler.exe`
-3. `src-tauri\target\release\github-contribution-filler.exe`
-4. Nếu không có file nào: chạy `npm run tauri:dev`. Cần chạy `npm ci` trước, nếu chưa sẽ báo `Chạy npm ci trước.`
+1. `release\GitHub Contribution Filler Portable *.exe`
+2. Bản đã cài đặt: `%LOCALAPPDATA%\Programs\GitHub Contribution Filler\GitHub Contribution Filler.exe`
+3. `target\release\git-canvas-desktop.exe`
+4. Nếu chưa có tệp `.exe` nào: chạy `cargo run --release -p git-canvas-desktop`.
 
-Lưu ý:
-
-- File `.exe` có sẵn luôn được ưu tiên, kể cả khi source đã thay đổi. Muốn chạy đúng source hiện tại, dùng `npm run tauri:dev`.
-- Nếu `npm run tauri:dev` kết thúc với mã lỗi (kể cả khi bạn ngắt nó giữa chừng bằng Ctrl+C mà không dừng cả batch), script tự chuyển sang chế độ web (`npm run app`). Muốn dừng hẳn thì đóng cửa sổ.
+Lưu ý: Bản `.exe` có sẵn luôn được ưu tiên, kể cả khi source đã thay đổi. Muốn chạy trực tiếp từ source hiện tại, dùng `cargo run -p git-canvas-desktop`.
 
 ## Dữ liệu được lưu ở đâu
 
 Cấu hình nằm trong `.tool-config.json`, lịch sử (dùng để hoàn tác) nằm trong `.tool-history.json`.
 
-- Bản desktop đã cài hoặc Portable: `%APPDATA%\com.thuantran.github-contribution-filler\`
-- `npm run tauri:dev`: `%APPDATA%\com.thuantran.github-contribution-filler-dev\`
-- Chế độ web: thư mục đang chạy lệnh (đổi bằng biến môi trường `TOOL_DATA_DIR`).
-- Repository mặc định được gợi ý: `Documents\ContributionFiller\contribution-repo` (desktop), `.\contribution-repo` (web, đổi bằng `TOOL_DEFAULT_REPO_DIR`).
+- Bản Portable hoặc đã cài đặt: `%APPDATA%\com.thuantran.github-contribution-filler\`
+- Bản debug (`cargo run -p git-canvas-desktop`): `%APPDATA%\com.thuantran.github-contribution-filler-dev\`
+- Repository mặc định được gợi ý: `Documents\ContributionFiller\contribution-repo`.
 
-## Mô hình mối đe doạ
+## Mô hình bảo mật
 
-Chế độ web chỉ lắng nghe trên `127.0.0.1`, kiểm tra header `Host`, `Origin`, `Sec-Fetch-Site` và yêu cầu mã phiên `X-App-Session` cho các lệnh API (trừ `/api/health` và `/api/session`).
-
-- Mã phiên **bảo vệ trước trình duyệt**: một trang web lạ không đọc được mã nên không điều khiển được app (chống CSRF, DNS rebinding).
-- Mã phiên **không bảo vệ trước tiến trình khác trên cùng máy**. Bất kỳ chương trình nào (kể cả của người dùng Windows khác) gọi được tới cổng loopback đều có thể lấy mã từ `GET /` (hoặc `/api/session` khi chạy `npm run dev`), rồi tạo commit hoặc push bằng thông tin đăng nhập Git của bạn.
-- Vì vậy, không chạy chế độ web trên máy dùng chung hoặc máy không tin cậy, và tắt server khi dùng xong. Bản desktop gọi backend qua IPC của Tauri, không mở cổng API.
+- **Không mở cổng TCP/HTTP**: toàn bộ giao diện `iced` gọi trực tiếp `git-canvas-core` trong cùng tiến trình Rust (`0` Express/loopback server, `0` IPC bridge WebView, `#![forbid(unsafe_code)]` trên toàn bộ workspace).
+- **Bảo vệ đường dẫn (`path_guard`)**: từ chối đường dẫn tương đối, ký tự điều khiển, UNC/device path (`\\?\UNC\`, `\\.\`), NTFS ADS (`:`), tên thiết bị Windows dành riêng (`CON`, `NUL`, ...), thư mục hệ thống/người dùng nhạy cảm và các thư mục nội bộ của source checkout (`crates`, `.cargo`, `packaging`, `docs`, ...).
+- **Cô lập Git & xác thực đầu vào**: toàn bộ lệnh `git`/`gh` chạy bằng `Command` với danh sách tham số tường minh (không qua shell), kiểm tra tên nhánh/SHA trước khi `undo`, chỉ cho phép fast-forward push không dùng `--force` trên repo chuyên dụng, và ẩn token/URL credentials (`<REDACTED>`) trong mọi thông báo lỗi.

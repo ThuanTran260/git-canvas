@@ -31,7 +31,7 @@ const BLOCKED_HOME_SUBDIRS: [&str; 14] = [
     "AppData",
 ];
 
-const BLOCKED_WORKSPACE_SUBDIRS: [&str; 13] = [
+const BLOCKED_WORKSPACE_SUBDIRS: [&str; 16] = [
     "src",
     "src-tauri",
     "server",
@@ -45,6 +45,9 @@ const BLOCKED_WORKSPACE_SUBDIRS: [&str; 13] = [
     "public",
     "build",
     "release",
+    "crates",
+    ".cargo",
+    "packaging",
 ];
 
 static RESERVED_WINDOWS_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -253,7 +256,8 @@ fn resolve_home_dir() -> Option<PathBuf> {
 }
 
 fn is_source_checkout(root: &Path) -> bool {
-    root.join("src-tauri").join("tauri.conf.json").is_file()
+    root.join("crates").join("desktop").join("Cargo.toml").is_file()
+        || root.join("src-tauri").join("tauri.conf.json").is_file()
 }
 
 /// Validates that a user-supplied repository path is safe for local git operations.
@@ -870,5 +874,62 @@ mod tests {
         );
         assert_eq!(resolve_cli_binary(tool, Some(&shim)), None);
         assert_eq!(resolve_cli_binary(&format!("{tool}.cmd"), Some(&shim)), None);
+    }
+
+    #[test]
+    fn pure_rust_source_checkout_blocks_workspace_subdirs_without_src_tauri() {
+        let real_workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace parent");
+        let base = real_workspace_root
+            .join("target")
+            .join("tmp-path-guard-tests");
+        std::fs::create_dir_all(&base).expect("create test base");
+        let tmp = tempfile::tempdir_in(&base).expect("tempdir");
+        let checkout = tmp.path().join("pure-rust-checkout");
+        let desktop_dir = checkout.join("crates").join("desktop");
+        std::fs::create_dir_all(&desktop_dir).expect("create crates/desktop");
+        std::fs::write(desktop_dir.join("Cargo.toml"), "[package]\nname = \"test\"\n")
+            .expect("write Cargo.toml");
+
+        assert!(
+            is_source_checkout(&checkout),
+            "Pure Rust workspace with crates/desktop/Cargo.toml must be detected as source checkout"
+        );
+
+        for blocked in [
+            checkout.join("crates"),
+            checkout.join("crates").join("core"),
+            checkout.join(".cargo"),
+            checkout.join("packaging"),
+            checkout.join("docs"),
+        ] {
+            let err = validate_safe_repo_path(&blocked.to_string_lossy(), &checkout, &[])
+                .expect_err(&format!("{blocked:?} must be blocked in Pure Rust checkout"));
+            assert!(
+                err.contains("Thư mục nội bộ của công cụ"),
+                "Unexpected error for {blocked:?}: {err}"
+            );
+        }
+
+        let allowed = checkout.join("contribution-repo");
+        assert!(
+            validate_safe_repo_path(&allowed.to_string_lossy(), &checkout, &[]).is_ok(),
+            "contribution-repo inside Pure Rust checkout must remain allowed"
+        );
+
+        let non_checkout = tmp.path().join("portable-release-dir");
+        std::fs::create_dir_all(&non_checkout).expect("create portable dir");
+        assert!(!is_source_checkout(&non_checkout));
+        assert!(
+            validate_safe_repo_path(
+                &non_checkout.join("crates").to_string_lossy(),
+                &non_checkout,
+                &[],
+            )
+            .is_ok(),
+            "user folders next to release exe must not be treated as internal tool subdirs"
+        );
     }
 }
