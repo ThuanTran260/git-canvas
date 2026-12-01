@@ -11,14 +11,15 @@ use git_canvas_core::workflow::{
     compute_workflow_state, resolve_target_repo_meta, RepoFocusTarget, StepId, WorkflowInput,
     WorkflowSession,
 };
-use iced::widget::{button, column, container, image, row, space, svg, text, Stack};
+use iced::widget::{button, column, container, image, responsive, row, space, svg, text, Stack};
 use iced::{Alignment, Border, Element, Length, Subscription, Task};
 
 use crate::anim::AnimState;
 use crate::icons;
 use crate::theme::{self, colors};
 use crate::views::guide_zone::{
-    apply_window_resize, guide_zone_layout, should_use_drawer, GuideZoneProps,
+    apply_window_resize, guide_zone_layout, responsive_chrome_state, should_use_drawer,
+    GuideZoneProps,
 };
 use crate::views::paint_toolbar::{
     paint_toolbar, step_brush_count, PaintToolbarProps, MAX_BRUSH_COUNT, MIN_BRUSH_COUNT,
@@ -609,51 +610,60 @@ impl App {
             .filter(|a| a.authenticated)
             .and_then(|a| a.login.as_deref());
 
-        let header = slim_header(SlimHeaderProps {
-            auth_mode: self.auth_mode,
-            account: self.account_status.as_ref(),
-            avatar_handle: self.avatar_handle.as_ref(),
-            reduced_motion: self.anim.reduced_motion,
-            is_narrow: should_use_drawer(self.window_width),
-            target_meta: &target_meta,
-            is_git_repo,
-            ahead_count,
-            selected_step_id: self.session.selected_step_id,
-            guide_drawer_open: self.guide_drawer_open,
-            on_toggle_reduced_motion: Message::ToggleReducedMotion,
-            on_toggle_guide_drawer: Message::ToggleGuideDrawer,
-        });
+        let main_layout = responsive(move |size| {
+            let chrome = responsive_chrome_state(size.width);
 
-        let workspace_body = guide_zone_layout(
-            move || self.view_left_column(matched_sync_username),
-            GuideZoneProps {
-                selected_step_id: self.session.selected_step_id,
-                status: self.repo_status.as_ref(),
-                meta: target_meta,
+            let header = slim_header(SlimHeaderProps {
+                auth_mode: self.auth_mode,
                 account: self.account_status.as_ref(),
-                anim: &self.anim,
-                is_pushing: self.session.is_pushing(),
+                avatar_handle: self.avatar_handle.as_ref(),
+                reduced_motion: self.anim.reduced_motion,
+                is_narrow: chrome.show_drawer_chip,
+                target_meta: target_meta.clone(),
+                is_git_repo,
+                ahead_count,
+                selected_step_id: self.session.selected_step_id,
                 guide_drawer_open: self.guide_drawer_open,
-                on_close_drawer: Message::CloseGuideDrawer,
-                on_focus_repo: Message::FocusRepoStep,
-                on_open_external_url: Message::OpenExternalUrl,
-            },
-        );
+                on_toggle_reduced_motion: Message::ToggleReducedMotion,
+                on_toggle_guide_drawer: Message::ToggleGuideDrawer,
+            });
 
-        let main_layout = container(
-            column![header, workspace_body]
-                .spacing(14)
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        .padding([12, 18])
+            let left_column = self.view_left_column(matched_sync_username);
+            let workspace_body = guide_zone_layout(
+                left_column,
+                chrome.guide_mode,
+                GuideZoneProps {
+                    selected_step_id: self.session.selected_step_id,
+                    status: self.repo_status.as_ref(),
+                    meta: target_meta.clone(),
+                    account: self.account_status.as_ref(),
+                    anim: &self.anim,
+                    is_pushing: self.session.is_pushing(),
+                    guide_drawer_open: self.guide_drawer_open,
+                    on_close_drawer: Message::CloseGuideDrawer,
+                    on_focus_repo: Message::FocusRepoStep,
+                    on_open_external_url: Message::OpenExternalUrl,
+                },
+            );
+
+            container(
+                column![header, workspace_body]
+                    .spacing(14)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .padding([12, 18])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(iced::Background::Color(colors::BG_CANVAS)),
+                text_color: Some(colors::TEXT_PRIMARY),
+                ..container::Style::default()
+            })
+            .into()
+        })
         .width(Length::Fill)
-        .height(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(iced::Background::Color(colors::BG_CANVAS)),
-            text_color: Some(colors::TEXT_PRIMARY),
-            ..container::Style::default()
-        });
+        .height(Length::Fill);
 
         let mut root = Stack::new()
             .width(Length::Fill)

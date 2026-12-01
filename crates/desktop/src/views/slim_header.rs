@@ -24,13 +24,13 @@ pub fn repo_chip_label(meta: &TargetRepoMeta, is_git_repo: bool) -> String {
         .to_string()
 }
 
-pub struct SlimHeaderProps<'a, 'b, Message> {
+pub struct SlimHeaderProps<'a, Message> {
     pub auth_mode: AuthMode,
     pub account: Option<&'a GitHubAccountStatus>,
     pub avatar_handle: Option<&'a image::Handle>,
     pub reduced_motion: bool,
     pub is_narrow: bool,
-    pub target_meta: &'b TargetRepoMeta,
+    pub target_meta: TargetRepoMeta,
     pub is_git_repo: bool,
     pub ahead_count: u32,
     pub selected_step_id: StepId,
@@ -68,8 +68,8 @@ fn pill_container<'a, Message: 'a>(
         .into()
 }
 
-pub fn slim_header<'a, 'b, Message: Clone + 'a>(
-    props: SlimHeaderProps<'a, 'b, Message>,
+pub fn slim_header<'a, Message: Clone + 'a>(
+    props: SlimHeaderProps<'a, Message>,
 ) -> Element<'a, Message> {
     let auth_chip: Element<'a, Message> = match props.auth_mode {
         AuthMode::Gh => {
@@ -192,7 +192,7 @@ pub fn slim_header<'a, 'b, Message: Clone + 'a>(
     let mut right_row = row![].spacing(8).align_y(Alignment::Center);
 
     if props.is_narrow {
-        let chip_repo = repo_chip_label(props.target_meta, props.is_git_repo);
+        let chip_repo = repo_chip_label(&props.target_meta, props.is_git_repo);
         let drawer_text = format!(
             "{chip_repo} · ↑{} · Hướng dẫn {}/5",
             props.ahead_count,

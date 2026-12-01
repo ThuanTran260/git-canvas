@@ -1,7 +1,7 @@
 use git_canvas_core::models::{GitHubAccountStatus, RepoStatus};
 use git_canvas_core::workflow::{RepoFocusTarget, StepId, TargetRepoMeta};
 use iced::widget::{
-    button, column, container, mouse_area, responsive, row, scrollable, space, text, Stack,
+    button, column, container, mouse_area, row, scrollable, space, text, Stack,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Vector};
 
@@ -20,6 +20,34 @@ pub fn should_use_drawer(width: f32) -> bool {
 pub fn apply_window_resize(guide_drawer_open: &mut bool, width: f32) {
     if !should_use_drawer(width) {
         *guide_drawer_open = false;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuideLayoutMode {
+    WideSidebar,
+    NarrowDrawer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResponsiveChromeState {
+    pub show_drawer_chip: bool,
+    pub guide_mode: GuideLayoutMode,
+}
+
+pub fn resolve_guide_layout_mode(viewport_width: f32) -> GuideLayoutMode {
+    if should_use_drawer(viewport_width) {
+        GuideLayoutMode::NarrowDrawer
+    } else {
+        GuideLayoutMode::WideSidebar
+    }
+}
+
+pub fn responsive_chrome_state(viewport_width: f32) -> ResponsiveChromeState {
+    let guide_mode = resolve_guide_layout_mode(viewport_width);
+    ResponsiveChromeState {
+        show_drawer_chip: guide_mode == GuideLayoutMode::NarrowDrawer,
+        guide_mode,
     }
 }
 
@@ -166,15 +194,16 @@ fn guide_sidebar_content<'a, Message: Clone + 'a>(
 }
 
 pub fn guide_zone_layout<'a, Message: Clone + 'a>(
-    render_left: impl Fn() -> Element<'a, Message> + 'a,
+    left_view: Element<'a, Message>,
+    mode: GuideLayoutMode,
     props: GuideZoneProps<'a, Message>,
 ) -> Element<'a, Message> {
-    responsive(move |size| {
-        let left_column = container(render_left())
-            .width(Length::Fill)
-            .height(Length::Fill);
+    let left_column = container(left_view)
+        .width(Length::Fill)
+        .height(Length::Fill);
 
-        if !should_use_drawer(size.width) {
+    match mode {
+        GuideLayoutMode::WideSidebar => {
             let right_column = container(guide_sidebar_content(&props, false))
                 .width(Length::Fixed(WIDE_SIDEBAR_WIDTH_PX))
                 .height(Length::Fill);
@@ -184,7 +213,8 @@ pub fn guide_zone_layout<'a, Message: Clone + 'a>(
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
-        } else {
+        }
+        GuideLayoutMode::NarrowDrawer => {
             let mut stack = Stack::new()
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -230,10 +260,7 @@ pub fn guide_zone_layout<'a, Message: Clone + 'a>(
 
             stack.into()
         }
-    })
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
+    }
 }
 
 #[cfg(test)]
@@ -266,6 +293,21 @@ mod tests {
             assert!(!guide.title.is_empty());
             assert!(!guide.explanation.is_empty());
             assert!(!guide.next_tip.is_empty());
+        }
+    }
+
+    #[test]
+    fn responsive_chrome_state_has_zero_dead_zone_across_breakpoint() {
+        let narrow = responsive_chrome_state(1119.0);
+        assert!(narrow.show_drawer_chip);
+        assert_eq!(narrow.guide_mode, GuideLayoutMode::NarrowDrawer);
+
+        // Previously [1120.0, 1156.0) had a 36px dead zone where SlimHeader hid the drawer
+        // chip while inner padded responsive(< 1120.0) hid the sidebar.
+        for width in [1120.0_f32, 1138.0, 1155.0, 1156.0] {
+            let wide = responsive_chrome_state(width);
+            assert!(!wide.show_drawer_chip, "width={width}");
+            assert_eq!(wide.guide_mode, GuideLayoutMode::WideSidebar, "width={width}");
         }
     }
 }
