@@ -101,6 +101,13 @@ impl ToastStack {
         !self.items.is_empty()
     }
 
+    /// True when some toast will expire on its own, so ticks are still needed.
+    // Remove the allow once `App::needs_animation_frames` calls this.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn has_expiring(&self) -> bool {
+        self.items.iter().any(|item| item.lifetime.is_some())
+    }
+
     pub fn items(&self) -> &[ToastItem] {
         &self.items
     }
@@ -258,6 +265,23 @@ mod tests {
 
         assert!(stack.dismiss(error_id));
         assert!(!stack.has_active());
+    }
+
+    #[test]
+    fn has_expiring_ignores_sticky_errors() {
+        let t0 = Instant::now();
+        let mut stack = ToastStack::default();
+        assert!(!stack.has_expiring());
+
+        stack.push(ToastKind::Error, "Push failed", t0);
+        assert!(!stack.has_expiring());
+
+        stack.push(ToastKind::Info, "Info", t0);
+        assert!(stack.has_expiring());
+
+        stack.tick(t0 + Duration::from_secs(10));
+        assert!(stack.has_active());
+        assert!(!stack.has_expiring());
     }
 
     #[test]
