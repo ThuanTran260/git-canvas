@@ -26,8 +26,9 @@ use git_canvas_core::services::{
 };
 use git_canvas_core::storage::DEFAULT_TEMPLATES;
 use git_canvas_core::workflow::{
-    compute_workflow_state, resolve_target_repo_meta, ActivityKind, ComputedWorkflow, Direction,
-    RepoFocusTarget, StepId, StepState, WorkflowInput, WorkflowSession,
+    compute_workflow_state, is_repo_ready, resolve_target_repo_meta, ActivityKind,
+    ComputedWorkflow, Direction, RepoFocusTarget, StepId, StepState, WorkflowInput,
+    WorkflowSession,
 };
 use iced::widget::{
     column, container, image, operation, responsive, row, scrollable, space, text, text_editor,
@@ -53,7 +54,7 @@ use crate::views::steps::step_commits::{step_commits, StepCommitsProps};
 use crate::views::steps::step_paint::{step_paint, StepPaintProps};
 use crate::views::steps::step_push::{can_push_repo, step_push, StepPushProps};
 use crate::views::steps::step_repo::{
-    focus_target_id, step_repo, RepoPickOption, StepRepoProps,
+    focus_target_id, step_repo, unsafe_config_refusal, RepoPickOption, StepRepoProps,
 };
 use crate::views::steps::step_sync::{step_sync, StepSyncProps, YearChoice};
 use crate::widgets::heatmap::{heatmap_canvas, HeatmapCaches, HeatmapCanvas};
@@ -567,6 +568,10 @@ impl App {
         self.start_reload_repo_status()
     }
 
+    fn repo_ready(&self) -> bool {
+        self.repo_status.as_ref().is_some_and(is_repo_ready)
+    }
+
     fn email_mismatch(&self) -> bool {
         match (
             self.repo_status.as_ref().filter(|s| s.is_git_repo),
@@ -583,7 +588,6 @@ impl App {
         let matched = self.matched_sync();
         let matched_sync_username = matched.map(|s| s.username.as_str());
         let matched_sync_total_contributions = matched.map_or(0, |s| s.total_contributions);
-        let is_git_repo = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
         let account_authenticated = self
             .account_status
             .as_ref()
@@ -611,7 +615,7 @@ impl App {
             matched_sync_username,
             matched_sync_total_contributions,
             repo_status: self.repo_status.as_ref(),
-            repo_ready: is_git_repo,
+            repo_ready: self.repo_ready(),
             is_repo_healthy,
             account_authenticated,
             planned_commit_total: self.heatmap_grid.total_planned,
@@ -1547,8 +1551,7 @@ impl App {
             }
             Message::ExecuteCommits => {
                 self.heatmap_focus_active = false;
-                let repo_ready = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
-                if self.session.is_repo_busy() || self.status_unconfirmed || !repo_ready {
+                if self.session.is_repo_busy() || self.status_unconfirmed || !self.repo_ready() {
                     return Task::none();
                 }
                 if self.current_lock().lock_unverified || !self.preview_matches_inputs() {
@@ -2019,7 +2022,6 @@ impl App {
                     .iter()
                     .map(|e| u32::try_from(e.count.max(0)).unwrap_or(u32::MAX))
                     .fold(0u32, u32::saturating_add);
-                let repo_ready = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
                 let (saved_start_hour, saved_end_hour, saved_templates) =
                     self.saved_schedule_defaults();
 
@@ -2028,7 +2030,7 @@ impl App {
                     busy: self.session.is_repo_busy(),
                     status_unconfirmed: self.status_unconfirmed,
                     reloading_status: self.reloading_status,
-                    repo_ready,
+                    repo_ready: self.repo_ready(),
                     email_mismatch: self.email_mismatch(),
                     lock_unverified: lock.lock_unverified,
                     planned_entries_empty: planned_entries.is_empty(),
@@ -2223,6 +2225,7 @@ mod tests {
     use std::path::PathBuf;
 
     use git_canvas_core::gh_cli::GhService;
+    use git_canvas_core::git::unsafe_repo_config_message;
     use git_canvas_core::github::build_http_client;
     use git_canvas_core::models::{ContributionsSource, PlannedCommit};
     use git_canvas_core::storage::{StoragePaths, StorageService};
@@ -2906,6 +2909,44 @@ mod tests {
         // The draft itself survives, so turning the lock off brings it back.
         let _ = app.update(Message::ToggleOnlyEmptyCells);
         assert_eq!(app.heatmap_grid.total_planned, 4);
+    }
+
+    #[test]
+    fn step2_shows_unsafe_config_refusal() {
+        let (mut app, _) = App::boot(test_services());
+        let mut resp = sample_config_and_status(r"C:\ContribFillerTests\default-repo", 0);
+        resp.status.unsafe_config_key = Some("include.path".to_string());
+        let _ = app.update(Message::RepoConfigLoaded(Ok(resp)));
+
+        let step2 = &app.compute_workflow().steps[StepId::Repo.index()];
+        assert_ne!(step2.state, StepState::Done);
+        assert_eq!(
+            unsafe_config_refusal(app.repo_status.as_ref()),
+            Some(unsafe_repo_config_message("include.path"))
+        );
+    }
+
+    #[test]
+    fn unready_repo_blocks_step2_and_execute() {
+        let (mut app, _) = app_with_ready_repo_and_draft();
+        app.only_empty_cells = false;
+        assert_eq!(
+            app.compute_workflow().steps[StepId::Repo.index()].state,
+            StepState::Done
+        );
+        assert_eq!(unsafe_config_refusal(app.repo_status.as_ref()), None);
+
+        if let Some(status) = app.repo_status.as_mut() {
+            status.is_detached_head = true;
+        }
+        assert_ne!(
+            app.compute_workflow().steps[StepId::Repo.index()].state,
+            StepState::Done
+        );
+        app.preview_request_key = Some(app.current_preview_input_key());
+        app.preview = Some(sample_preview_with_commit());
+        let _ = app.update(Message::ExecuteCommits);
+        assert_eq!(app.session.running_activity(), None);
     }
 
     #[test]

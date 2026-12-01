@@ -224,6 +224,16 @@ impl WorkflowSession {
     }
 }
 
+/// Whether commits may be created in this repository: a git repo on a branch, with a
+/// local author and no repo-local config that the tool refuses to run Git with.
+pub fn is_repo_ready(status: &RepoStatus) -> bool {
+    status.is_git_repo
+        && !status.is_detached_head
+        && !status.author_name.trim().is_empty()
+        && !status.author_email.trim().is_empty()
+        && status.unsafe_config_key.is_none()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepState {
     Done,
@@ -547,6 +557,28 @@ mod tests {
             html_url: format!("https://github.com/{full_name}"),
             clone_url: format!("https://github.com/{full_name}.git"),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn repo_ready_requires_branch_author_and_safe_config() {
+        let ready = status_with("E:\\Repo", None, 0);
+        assert!(is_repo_ready(&ready));
+
+        let broken: [(&str, fn(&mut RepoStatus)); 6] = [
+            ("not a git repo", |s| s.is_git_repo = false),
+            ("detached head", |s| s.is_detached_head = true),
+            ("empty author name", |s| s.author_name = String::new()),
+            ("blank author name", |s| s.author_name = "  ".to_string()),
+            ("empty author email", |s| s.author_email = String::new()),
+            ("unsafe config key", |s| {
+                s.unsafe_config_key = Some("include.path".to_string());
+            }),
+        ];
+        for (label, break_it) in broken {
+            let mut status = ready.clone();
+            break_it(&mut status);
+            assert!(!is_repo_ready(&status), "{label}");
         }
     }
 
