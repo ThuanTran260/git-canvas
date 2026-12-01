@@ -2,6 +2,15 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthMode {
+    #[default]
+    Gh,
+    Public,
+    Pat,
+}
+
 /// Accepts any JSON number and truncates it toward zero, matching the Express backend.
 fn deserialize_truncated_i64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
     f64::deserialize(deserializer).map(|n| n.trunc() as i64)
