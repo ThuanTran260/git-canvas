@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use iced::widget::{button, column, container, row, space, text};
+use iced::widget::{button, column, container, opaque, row, space, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Theme, Vector};
 
 use crate::theme::{colors, UI_FONT};
@@ -70,11 +70,12 @@ impl ToastStack {
         });
 
         while self.items.len() > MAX_VISIBLE_TOASTS {
-            // Errors are only evicted once nothing else is left to drop.
+            // Older non-errors go first, then the oldest error, so the toast
+            // being pushed always stays visible.
             let oldest = self
                 .items
                 .iter()
-                .position(|item| item.kind != ToastKind::Error)
+                .position(|item| item.kind != ToastKind::Error && item.id != id)
                 .unwrap_or(0);
             self.items.remove(oldest);
         }
@@ -191,7 +192,8 @@ pub fn toast_stack<'a, Message: Clone + 'a>(
             snap: true,
         });
 
-        list = list.push(card);
+        // Only the card blocks the pointer; the area around it stays click-through.
+        list = list.push(opaque(card));
     }
 
     container(list)
@@ -206,6 +208,9 @@ pub fn toast_stack<'a, Message: Clone + 'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::views::guide_zone::overlay_harness;
+    use iced::widget::{mouse_area, Stack};
+    use iced::{Point, Size};
 
     #[test]
     fn toast_stack_auto_expires_after_3500ms() {
@@ -304,6 +309,76 @@ mod tests {
             .collect();
         let visible: Vec<u64> = stack.items().iter().map(|item| item.id).collect();
         assert_eq!(visible, ids[1..]);
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum TestMsg {
+        Under,
+        Dismiss(u64),
+    }
+
+    const SIZE: Size = Size::new(1000.0, 800.0);
+    // One short toast occupies x 620..980 and ends at y 780.
+    const TOAST_BODY: Point = Point::new(760.0, 758.0);
+    const DISMISS_BUTTON: Point = Point::new(958.0, 758.0);
+
+    /// The toast stack over a layer that reports every press as `Under`.
+    fn toasts_over_workspace(stack: &ToastStack) -> Element<'_, TestMsg> {
+        let under = mouse_area(space::Space::new().width(Length::Fill).height(Length::Fill))
+            .on_press(TestMsg::Under)
+            .on_right_press(TestMsg::Under)
+            .on_middle_press(TestMsg::Under);
+        Stack::new()
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .push(under)
+            .push(toast_stack(stack, TestMsg::Dismiss))
+            .into()
+    }
+
+    #[test]
+    fn toast_body_swallows_clicks_and_dismiss_still_works() {
+        let mut stack = ToastStack::default();
+        let id = stack.push(ToastKind::Error, "Push failed", Instant::now());
+
+        for button in overlay_harness::BUTTONS {
+            let messages = overlay_harness::press(
+                toasts_over_workspace(&stack),
+                SIZE,
+                TOAST_BODY,
+                button,
+            );
+            assert!(messages.is_empty(), "{button:?} on the toast: {messages:?}");
+        }
+
+        let dismissed = overlay_harness::click_each(
+            toasts_over_workspace(&stack),
+            SIZE,
+            [DISMISS_BUTTON],
+        );
+        assert_eq!(dismissed, vec![TestMsg::Dismiss(id)]);
+
+        // The area around the cards stays click-through.
+        let outside = overlay_harness::click_each(
+            toasts_over_workspace(&stack),
+            SIZE,
+            [Point::new(100.0, 100.0)],
+        );
+        assert_eq!(outside, vec![TestMsg::Under]);
+    }
+
+    #[test]
+    fn new_toast_replaces_oldest_error_when_stack_is_full_of_errors() {
+        let t0 = Instant::now();
+        for kind in [ToastKind::Info, ToastKind::Success, ToastKind::Warning] {
+            let mut stack = ToastStack::default();
+            let errors: Vec<u64> = (0..MAX_VISIBLE_TOASTS)
+                .map(|i| stack.push(ToastKind::Error, format!("Error {i}"), t0))
+                .collect();
+            let new_id = stack.push(kind, "Done", t0);
+            let visible: Vec<u64> = stack.items().iter().map(|item| item.id).collect();
+            assert_eq!(visible, [&errors[1..], &[new_id]].concat(), "{kind:?}");
+        }
     }
 
     #[test]
