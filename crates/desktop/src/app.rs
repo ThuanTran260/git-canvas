@@ -52,7 +52,7 @@ use crate::views::paint_toolbar::{
 use crate::views::slim_header::{slim_header, SlimHeaderProps};
 use crate::views::steps::step_commits::{step_commits, StepCommitsProps};
 use crate::views::steps::step_paint::{step_paint, StepPaintProps};
-use crate::views::steps::step_push::{can_push_repo, step_push, StepPushProps};
+use crate::views::steps::step_push::{can_push_now, step_push, StepPushProps};
 use crate::views::steps::step_repo::{
     focus_target_id, step_repo, unsafe_config_refusal, RepoPickOption, StepRepoProps,
 };
@@ -1739,7 +1739,7 @@ impl App {
                 }
                 Err(err) => {
                     self.session.activity_end(ActivityKind::Push, false);
-                    self.toasts.push(ToastKind::Error, err, Instant::now());
+                    return self.recover_failed_mutation(err);
                 }
             },
             Message::RefetchAfterPush => {
@@ -1779,7 +1779,7 @@ impl App {
             }
             Message::ActionHoldStart => {
                 self.heatmap_focus_active = false;
-                if !self.session.is_repo_busy() {
+                if !self.session.is_repo_busy() && !self.status_unconfirmed {
                     self.clear_draft_hold.cancel();
                     self.undo_hold.cancel();
                     self.action_hold.start(Instant::now());
@@ -1826,7 +1826,9 @@ impl App {
                     }
                 }
                 if self.action_hold.advance(now) {
-                    if !self.session.is_repo_busy() && can_push_repo(self.repo_status.as_ref()) {
+                    if !self.session.is_repo_busy()
+                        && can_push_now(self.repo_status.as_ref(), self.status_unconfirmed)
+                    {
                         self.session.activity_start(ActivityKind::Push);
                         let services = Arc::clone(&self.services);
                         let repo_path = self.bound_repo_path().to_string();
@@ -2099,6 +2101,8 @@ impl App {
             }
             StepId::Push => step_push(StepPushProps {
                 busy: self.session.is_repo_busy(),
+                status_unconfirmed: self.status_unconfirmed,
+                reloading_status: self.reloading_status,
                 repo_status: self.repo_status.as_ref(),
                 just_pushed: self.just_pushed,
                 last_push_summary: self.last_push_summary.as_ref(),
@@ -2107,6 +2111,7 @@ impl App {
                 on_action_hold_cancel: Message::CancelAllHolds,
                 on_select_step: Message::SelectStep,
                 on_refetch_after_push: Message::RefetchAfterPush,
+                on_reload_status: Message::ReloadRepoStatus,
             }),
         };
 
@@ -3070,6 +3075,46 @@ mod tests {
         app.session.activity_start(ActivityKind::Schedule);
         let _ = app.update(Message::ScheduleSaved(Ok(config_with_saved_username("second"))));
         assert_eq!(app.sync_username_input, "first");
+    }
+
+    #[test]
+    fn push_disabled_while_status_unconfirmed() {
+        let (mut app, _) = app_with_ready_repo_and_draft();
+        if let Some(status) = app.repo_status.as_mut() {
+            status.ahead_count = 2;
+        }
+        app.status_unconfirmed = true;
+
+        let _ = app.update(Message::ActionHoldStart);
+        assert!(!app.action_hold.is_holding());
+
+        // A hold that was already running when the status became unconfirmed must not push.
+        let t0 = Instant::now();
+        app.action_hold.start(t0);
+        let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(1150)));
+        assert_eq!(app.session.running_activity(), None);
+
+        app.status_unconfirmed = false;
+        let t1 = Instant::now();
+        app.action_hold.start(t1);
+        let _ = app.update(Message::AnimationTick(t1 + Duration::from_millis(1150)));
+        assert_eq!(app.session.running_activity(), Some(ActivityKind::Push));
+    }
+
+    #[test]
+    fn push_error_triggers_status_recovery() {
+        let (mut app, _) = app_with_ready_repo_and_draft();
+        app.preview = Some(sample_preview_with_commit());
+        app.session.activity_start(ActivityKind::Push);
+
+        let _ = app.update(Message::PushCompleted(Err("push rejected".to_string())));
+
+        assert!(app.status_unconfirmed);
+        assert!(app.reloading_status);
+        assert!(app.preview.is_none());
+        assert!(app.toasts.has_active());
+        assert_eq!(app.session.failed_step_id, Some(StepId::Push));
+        assert_eq!(app.session.running_activity(), None);
     }
 
     #[test]
