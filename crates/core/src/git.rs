@@ -1,0 +1,3058 @@
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use chrono::{DateTime, Local, NaiveDate, TimeZone};
+use regex::Regex;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Child;
+use tokio::sync::{Mutex, MutexGuard};
+
+use crate::models::{
+    BatchRecord, CommitEntryInput, ParsedPorcelainBranchStatus, PlannedCommit, PushRepoResponse,
+    RepoStatus,
+};
+pub use crate::path_guard::{is_valid_branch_name, is_valid_git_sha};
+use crate::path_guard::{canonicalize_clean, redact_secrets, resolve_cli_binary};
+use crate::storage::StorageService;
+
+pub const SAFE_BATCH_WARNING_THRESHOLD: usize = 500;
+pub const MAX_COMMITS_PER_BATCH: usize = 5000;
+pub const MAX_ENTRIES_PER_PLAN: usize = 400;
+
+const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+const FAST_IMPORT_TIMEOUT: Duration = Duration::from_secs(30);
+const PUSH_TIMEOUT: Duration = Duration::from_secs(120);
+const KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// A repository picked by the user must not run programs through its own config or hooks.
+const HOOKS_PATH_OVERRIDE: &str = if cfg!(windows) {
+    "core.hooksPath=NUL"
+} else {
+    "core.hooksPath=/dev/null"
+};
+
+const PUSH_ENV: [(&str, &str); 2] = [
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_SSH_COMMAND", "ssh -o BatchMode=yes"),
+];
+const PUSH_TIMEOUT_MESSAGE: &str = "Push quá thời gian chờ (120 giây). Kiểm tra mạng hoặc đăng nhập Git Credential Manager rồi thử lại.";
+const PUSH_REFUSED_MESSAGE: &str = "Tool chỉ cho phép push repository trống chuyên dụng (không có file tracked, staged hay untracked). Phát hiện có file trong working tree nên đã từ chối push.";
+const EXECUTE_REFUSED_MESSAGE: &str = "Tool chỉ cho phép tạo commit trên repository chuyên dụng không có file nào được track; đã từ chối tạo commit.";
+const HISTORY_SCAN_LIMIT_NOTE: &str =
+    "(Giới hạn: chỉ kiểm tra file hiện tại, không quét lịch sử commit.)";
+const ALREADY_PUSHED_MESSAGE: &str =
+    "Đợt commit này đã được push lên remote; không thể hoàn tác.";
+
+static SAFE_GITHUB_HTTPS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:\.git)?$")
+        .expect("valid GitHub HTTPS regex")
+});
+
+static SAFE_GITHUB_SSH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^git@github\.com:([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:\.git)?$")
+        .expect("valid GitHub SSH regex")
+});
+
+static BRANCH_AB_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\+([0-9]+)\s+-([0-9]+)$").expect("valid branch.ab regex")
+});
+
+static NEWLINE_RUNS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\r\n]+").expect("valid newline regex"));
+
+static CONTROL_NEWLINE_NUL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\r\n\x00]+").expect("valid control newline/nul regex"));
+
+static NON_FAST_FORWARD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)non-fast-forward|fetch first|\[rejected\]")
+        .expect("valid non-fast-forward regex")
+});
+
+fn configure_git_command(cmd: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.kill_on_drop(true);
+}
+
+fn resolve_git_binary() -> Result<PathBuf, String> {
+    resolve_cli_binary("git", None).ok_or_else(|| {
+        "Không tìm thấy Git CLI (git.exe) trên hệ thống. Vui lòng cài đặt Git.".to_string()
+    })
+}
+
+/// Builds a hardened, shell-free git invocation using the absolute executable path.
+fn git_command(args: &[&str], cwd: &Path) -> Result<tokio::process::Command, String> {
+    let mut cmd = tokio::process::Command::new(resolve_git_binary()?);
+    cmd.args(["-c", "core.fsmonitor=false", "-c", HOOKS_PATH_OVERRIDE])
+        .args(args)
+        .current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_git_command(&mut cmd);
+    Ok(cmd)
+}
+
+/// Kills a process and its descendants. The parent must still be alive, otherwise the
+/// descendants can no longer be found.
+async fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    let mut cmd = {
+        let system_root =
+            std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let taskkill = Path::new(&system_root).join("System32").join("taskkill.exe");
+        let mut cmd = tokio::process::Command::new(taskkill);
+        cmd.args(["/T", "/F", "/PID"]).arg(pid.to_string());
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut cmd = tokio::process::Command::new("/bin/kill");
+        cmd.arg("-KILL").arg(pid.to_string());
+        cmd
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let _ = tokio::time::timeout(KILL_WAIT_TIMEOUT, cmd.status()).await;
+}
+
+enum GitRunError {
+    TimedOut,
+    Failed(String),
+}
+
+/// Feeds `input` to a spawned git process and waits for it. On timeout the whole process tree
+/// is killed and its exit awaited before returning.
+async fn wait_for_git(
+    child: Child,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Result<(Output, std::io::Result<()>), GitRunError> {
+    wait_for_git_with_kill(child, input, timeout, kill_process_tree).await
+}
+
+async fn wait_for_git_with_kill<K: std::future::Future<Output = ()>>(
+    mut child: Child,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+    kill: impl FnOnce(u32) -> K,
+) -> Result<(Output, std::io::Result<()>), GitRunError> {
+    let pid = child.id();
+    let stdin = child.stdin.take();
+    let run = async move {
+        let write = async move {
+            match (stdin, input) {
+                // `pipe` is dropped when this arm ends, which closes git's stdin.
+                (Some(mut pipe), Some(bytes)) => pipe.write_all(&bytes).await,
+                _ => Ok(()),
+            }
+        };
+        tokio::join!(write, child.wait_with_output())
+    };
+    tokio::pin!(run);
+
+    match tokio::time::timeout(timeout, &mut run).await {
+        Ok((write_res, Ok(output))) => Ok((output, write_res)),
+        Ok((_, Err(e))) => Err(GitRunError::Failed(redact_secrets(&format!(
+            "Lỗi khi thực thi lệnh git: {e}"
+        )))),
+        Err(_) => {
+            if let Some(pid) = pid {
+                kill(pid).await;
+            }
+            match tokio::time::timeout(KILL_WAIT_TIMEOUT, &mut run).await {
+                // Exit code 0 means git completed its work before the kill took effect.
+                Ok((write_res, Ok(output))) if output.status.success() => Ok((output, write_res)),
+                _ => Err(GitRunError::TimedOut),
+            }
+        }
+    }
+}
+
+async fn spawn_git(
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    extra_env: &[(&str, &str)],
+) -> Result<Output, GitRunError> {
+    let mut cmd = git_command(args, cwd).map_err(GitRunError::Failed)?;
+    cmd.stdin(Stdio::null());
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
+    let child = cmd.spawn().map_err(|e| {
+        GitRunError::Failed(redact_secrets(&format!(
+            "Không thể khởi chạy lệnh git: {e}"
+        )))
+    })?;
+    let (output, _) = wait_for_git(child, None, timeout).await?;
+    Ok(output)
+}
+
+fn git_failure_message(output: &Output) -> String {
+    let stderr_text = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout_text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let combined = match (stderr_text.is_empty(), stdout_text.is_empty()) {
+        (false, false) => format!("{stderr_text}\n{stdout_text}"),
+        (false, true) => stderr_text,
+        (true, false) => stdout_text,
+        (true, true) => format!("Lệnh git thoát với mã lỗi {:?}.", output.status.code()),
+    };
+    redact_secrets(&combined)
+}
+
+fn git_timeout_message(timeout: Duration) -> String {
+    format!(
+        "Lệnh git vượt quá thời gian chờ ({} giây).",
+        timeout.as_secs()
+    )
+}
+
+async fn run_git_with_timeout(
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    extra_env: &[(&str, &str)],
+) -> Result<String, String> {
+    match spawn_git(args, cwd, timeout, extra_env).await {
+        Ok(output) if output.status.success() => {
+            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        }
+        Ok(output) => Err(git_failure_message(&output)),
+        Err(GitRunError::TimedOut) => Err(git_timeout_message(timeout)),
+        Err(GitRunError::Failed(message)) => Err(message),
+    }
+}
+
+async fn run_git(args: &[&str], cwd: &Path) -> Result<String, String> {
+    run_git_with_timeout(args, cwd, GIT_COMMAND_TIMEOUT, &[]).await
+}
+
+async fn try_run_git(args: &[&str], cwd: &Path) -> Option<String> {
+    run_git(args, cwd).await.ok()
+}
+
+/// Returns today's local date formatted as `YYYY-MM-DD`.
+pub fn get_local_today_string() -> String {
+    Local::now().format("%Y-%m-%d").to_string()
+}
+
+fn sanitize_git_identity(value: &str) -> String {
+    let stripped_end = value.trim_end_matches(['<', '>', ' ', '\r', '\n', '\0']);
+    let no_angles = stripped_end.replace(['<', '>'], "");
+    CONTROL_NEWLINE_NUL_RE
+        .replace_all(&no_angles, " ")
+        .trim()
+        .to_string()
+}
+
+/// Validates a strict `YYYY-MM-DD` real Gregorian calendar date.
+pub fn is_valid_calendar_date(date_str: &str) -> bool {
+    let bytes = date_str.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    if !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let Ok(y) = date_str[0..4].parse::<i32>() else {
+        return false;
+    };
+    let Ok(m) = date_str[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(d) = date_str[8..10].parse::<u32>() else {
+        return false;
+    };
+    NaiveDate::from_ymd_opt(y, m, d).is_some()
+}
+
+/// Validates that a remote URL is a safe GitHub HTTPS or SSH endpoint without embedded credentials,
+/// traversal, control chars, whitespace, or leading `-` flags.
+pub fn validate_safe_remote_url(raw_url: &str) -> Result<String, String> {
+    if raw_url.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        return Err("Remote URL chứa ký tự điều khiển không hợp lệ.".to_string());
+    }
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("Remote URL không được để trống (không hợp lệ).".to_string());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("Remote URL không được chứa khoảng trắng (không hợp lệ).".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("Remote URL bắt đầu bằng \"-\" không an toàn.".to_string());
+    }
+    if trimmed.contains("..") {
+        return Err("Remote URL chứa \"..\" không hợp lệ.".to_string());
+    }
+    if trimmed.starts_with("https://") && trimmed.contains('@') {
+        return Err(
+            "Remote URL HTTPS không được nhúng thông tin xác thực (@) vì không an toàn."
+                .to_string(),
+        );
+    }
+
+    let caps = SAFE_GITHUB_HTTPS_RE
+        .captures(trimmed)
+        .or_else(|| SAFE_GITHUB_SSH_RE.captures(trimmed))
+        .ok_or_else(|| {
+            "Remote URL phải là địa chỉ GitHub hợp lệ (https://github.com/owner/repo.git hoặc git@github.com:owner/repo.git)."
+                .to_string()
+        })?;
+
+    let owner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+    let raw_repo = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+    let repo_without_git = raw_repo.strip_suffix(".git").unwrap_or(raw_repo);
+
+    if owner.is_empty() || owner == "." || repo_without_git.is_empty() || repo_without_git == "." {
+        return Err("Tên owner hoặc repository trong GitHub Remote URL không hợp lệ.".to_string());
+    }
+
+    Ok(trimmed.to_string())
+}
+
+/// Extracts `owner/repo` from a validated GitHub HTTPS or SSH remote URL.
+pub fn extract_github_repo_label(remote_url: Option<&str>) -> Option<String> {
+    let raw = remote_url?;
+    let safe_url = validate_safe_remote_url(raw).ok()?;
+    let caps = SAFE_GITHUB_HTTPS_RE
+        .captures(&safe_url)
+        .or_else(|| SAFE_GITHUB_SSH_RE.captures(&safe_url))?;
+    let owner = caps.get(1)?.as_str();
+    let raw_repo = caps.get(2)?.as_str();
+    let repo = raw_repo.strip_suffix(".git").unwrap_or(raw_repo);
+    Some(format!("{owner}/{repo}"))
+}
+
+/// Parses `git status --porcelain=v2 --branch` output into structured branch/ahead/dirty state.
+pub fn parse_porcelain_branch_status(output: Option<&str>) -> ParsedPorcelainBranchStatus {
+    let mut head_sha: Option<String> = None;
+    let mut branch: Option<String> = None;
+    let mut is_detached_head = false;
+    let mut has_upstream = false;
+    let mut ahead_count: u32 = 0;
+    let mut behind_count: u32 = 0;
+    let mut is_working_tree_clean = true;
+
+    let Some(raw) = output else {
+        return ParsedPorcelainBranchStatus {
+            head_sha,
+            branch,
+            is_detached_head,
+            has_upstream,
+            ahead_count,
+            behind_count,
+            is_working_tree_clean,
+        };
+    };
+
+    for raw_line in raw.lines() {
+        if raw_line.trim().is_empty() {
+            continue;
+        }
+        let Some(header) = raw_line.strip_prefix("# ") else {
+            is_working_tree_clean = false;
+            continue;
+        };
+
+        if let Some(rest) = header.strip_prefix("branch.oid ") {
+            let oid = rest.trim();
+            head_sha = if !oid.is_empty() && oid != "(initial)" {
+                Some(oid.to_string())
+            } else {
+                None
+            };
+        } else if let Some(rest) = header.strip_prefix("branch.head ") {
+            let head_name = rest.trim();
+            if head_name == "(detached)" {
+                branch = None;
+                is_detached_head = true;
+            } else {
+                branch = if head_name.is_empty() {
+                    None
+                } else {
+                    Some(head_name.to_string())
+                };
+                is_detached_head = false;
+            }
+        } else if let Some(rest) = header.strip_prefix("branch.upstream ") {
+            if !rest.trim().is_empty() {
+                has_upstream = true;
+            }
+        } else if let Some(rest) = header.strip_prefix("branch.ab ") {
+            if let Some(caps) = BRANCH_AB_RE.captures(rest.trim()) {
+                ahead_count = caps
+                    .get(1)
+                    .and_then(|m| m.as_str().parse::<u32>().ok())
+                    .unwrap_or(0);
+                behind_count = caps
+                    .get(2)
+                    .and_then(|m| m.as_str().parse::<u32>().ok())
+                    .unwrap_or(0);
+            }
+        }
+    }
+
+    ParsedPorcelainBranchStatus {
+        head_sha,
+        branch,
+        is_detached_head,
+        has_upstream,
+        ahead_count,
+        behind_count,
+        is_working_tree_clean,
+    }
+}
+
+fn parse_git_config_output(output: Option<&str>) -> (String, String, Option<String>) {
+    let mut author_name = String::new();
+    let mut author_email = String::new();
+    let mut remote_url: Option<String> = None;
+
+    let Some(raw) = output else {
+        return (author_name, author_email, remote_url);
+    };
+
+    for line in raw.lines() {
+        let Some((k, v)) = line.split_once(' ') else {
+            continue;
+        };
+        let key = k.trim();
+        let value = v.trim();
+        if key.is_empty() {
+            continue;
+        }
+        match key {
+            "user.name" => author_name = value.to_string(),
+            "user.email" => author_email = value.to_string(),
+            "remote.origin.url" => {
+                remote_url = if value.is_empty() {
+                    None
+                } else {
+                    Some(redact_secrets(value))
+                };
+            }
+            _ => {}
+        }
+    }
+
+    (author_name, author_email, remote_url)
+}
+
+/// Calendar date (`YYYY-MM-DD`) of `unix_seconds` as seen at a `+HHMM` / `-HHMM` offset.
+fn date_at_offset(unix_seconds: i64, tz_offset: &str) -> Option<String> {
+    let hours: i64 = tz_offset.get(1..3)?.parse().ok()?;
+    let minutes: i64 = tz_offset.get(3..5)?.parse().ok()?;
+    let sign = if tz_offset.starts_with('-') { -1 } else { 1 };
+    let local_seconds = unix_seconds.checked_add(sign * (hours * 3600 + minutes * 60))?;
+    let local = DateTime::from_timestamp(local_seconds, 0)?;
+    Some(local.format("%Y-%m-%d").to_string())
+}
+
+/// Validates and sanitizes a planned commit against `today_str` and deterministic `now_unix_seconds`.
+pub fn validate_planned_commit(
+    commit: &PlannedCommit,
+    today_str: &str,
+    now_unix_seconds: i64,
+) -> Result<PlannedCommit, String> {
+    if !is_valid_calendar_date(&commit.date) {
+        return Err(format!("Ngày commit không hợp lệ: {}", commit.date));
+    }
+
+    if commit.date.as_str() > today_str {
+        return Err(format!(
+            "Ngày commit ở tương lai không hợp lệ: {}",
+            commit.date
+        ));
+    }
+
+    let tz_bytes = commit.tz_offset_no_colon.as_bytes();
+    let valid_tz = tz_bytes.len() == 5
+        && matches!(tz_bytes[0], b'+' | b'-')
+        && tz_bytes[1..].iter().all(u8::is_ascii_digit);
+    if !valid_tz {
+        return Err("Múi giờ commit không hợp lệ.".to_string());
+    }
+
+    let max_allowed_unix = now_unix_seconds.saturating_add(86_400);
+    if commit.unix_seconds <= 0 || commit.unix_seconds > max_allowed_unix {
+        return Err("Timestamp unixSeconds của commit không hợp lệ.".to_string());
+    }
+
+    let cleaned = CONTROL_NEWLINE_NUL_RE.replace_all(&commit.message, " ");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 200 {
+        return Err("Commit message phải có độ dài từ 1 đến 200 ký tự.".to_string());
+    }
+
+    if date_at_offset(commit.unix_seconds, &commit.tz_offset_no_colon).as_deref()
+        != Some(commit.date.as_str())
+    {
+        return Err(format!(
+            "Timestamp unixSeconds của commit không hợp lệ: không khớp ngày {} theo múi giờ {}.",
+            commit.date, commit.tz_offset_no_colon
+        ));
+    }
+
+    Ok(PlannedCommit {
+        date: commit.date.clone(),
+        iso_timestamp: commit.iso_timestamp.clone(),
+        unix_seconds: commit.unix_seconds,
+        tz_offset_no_colon: commit.tz_offset_no_colon.clone(),
+        message: trimmed.to_string(),
+    })
+}
+
+fn resolve_local_datetime(
+    y: i32,
+    m: u32,
+    d: u32,
+    hh: u32,
+    mm: u32,
+    ss: u32,
+) -> Result<DateTime<Local>, String> {
+    let res = Local.with_ymd_and_hms(y, m, d, hh, mm, ss);
+    if let Some(dt) = res.single().or_else(|| res.earliest()).or_else(|| res.latest()) {
+        return Ok(dt);
+    }
+
+    // Spring-forward DST gap: shift forward 1 hour to the nearest valid local wall-clock instant.
+    let naive = NaiveDate::from_ymd_opt(y, m, d)
+        .and_then(|date| date.and_hms_opt(hh, mm, ss))
+        .ok_or_else(|| {
+            format!("Ngày giờ không hợp lệ: {y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}")
+        })?;
+    let shifted = naive + chrono::TimeDelta::hours(1);
+    let shifted_res = Local.from_local_datetime(&shifted);
+    shifted_res
+        .single()
+        .or_else(|| shifted_res.earliest())
+        .or_else(|| shifted_res.latest())
+        .ok_or_else(|| format!("Không thể phân giải thời gian cục bộ cho {y:04}-{m:02}-{d:02}"))
+}
+
+/// Builds a chronologically sorted batch of randomized local-time `PlannedCommit` entries.
+pub fn build_commit_plan(
+    entries: &[CommitEntryInput],
+    start_hour: u8,
+    end_hour: u8,
+    templates: &[String],
+    today_str: &str,
+) -> Result<Vec<PlannedCommit>, String> {
+    if entries.len() > MAX_ENTRIES_PER_PLAN {
+        return Err(format!(
+            "Số lượng ngày ({}) vượt quá giới hạn tối đa {MAX_ENTRIES_PER_PLAN} ngày mỗi đợt.",
+            entries.len()
+        ));
+    }
+
+    let min_h = u32::from(start_hour.min(23));
+    let max_h = u32::from(end_hour.min(23)).max(min_h);
+
+    let cleaned_templates: Vec<String> = templates
+        .iter()
+        .map(|t| NEWLINE_RUNS_RE.replace_all(t, " ").trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let effective_templates: Vec<String> = if cleaned_templates.is_empty() {
+        vec!["chore: update activity log ({date})".to_string()]
+    } else {
+        cleaned_templates
+    };
+
+    let mut planned: Vec<PlannedCommit> = Vec::new();
+
+    for entry in entries {
+        if !is_valid_calendar_date(&entry.date) {
+            return Err(format!("Ngày không hợp lệ: {}", entry.date));
+        }
+        if entry.date.as_str() > today_str {
+            return Err(format!(
+                "Không thể tạo commit cho ngày trong tương lai: {}",
+                entry.date
+            ));
+        }
+        if entry.count <= 0 {
+            continue;
+        }
+
+        let count_usize = usize::try_from(entry.count).unwrap_or(usize::MAX);
+        if count_usize > MAX_COMMITS_PER_BATCH
+            || planned.len().saturating_add(count_usize) > MAX_COMMITS_PER_BATCH
+        {
+            return Err(format!(
+                "Tổng số lượng commit vượt quá giới hạn tối đa {MAX_COMMITS_PER_BATCH} commit mỗi đợt."
+            ));
+        }
+
+        let y = entry.date[0..4]
+            .parse::<i32>()
+            .map_err(|_| format!("Ngày không hợp lệ: {}", entry.date))?;
+        let m = entry.date[5..7]
+            .parse::<u32>()
+            .map_err(|_| format!("Ngày không hợp lệ: {}", entry.date))?;
+        let d = entry.date[8..10]
+            .parse::<u32>()
+            .map_err(|_| format!("Ngày không hợp lệ: {}", entry.date))?;
+
+        let min_sec_of_day = min_h * 3600;
+        let max_sec_of_day = max_h * 3600 + 3599;
+        let span = u128::from(max_sec_of_day - min_sec_of_day + 1);
+
+        let mut seconds_list = Vec::with_capacity(count_usize);
+        for _ in 0..count_usize {
+            let offset = (uuid::Uuid::new_v4().as_u128() % span) as u32;
+            seconds_list.push(min_sec_of_day + offset);
+        }
+        seconds_list.sort_unstable();
+
+        for (i, &sec_of_day) in seconds_list.iter().enumerate() {
+            let hh = sec_of_day / 3600;
+            let mm = (sec_of_day % 3600) / 60;
+            let ss = sec_of_day % 60;
+
+            let local_dt = resolve_local_datetime(y, m, d, hh, mm, ss)?;
+            let unix_seconds = local_dt.timestamp();
+            let iso_timestamp = local_dt.format("%Y-%m-%dT%H:%M:%S%:z").to_string();
+            let tz_offset_no_colon = local_dt.format("%z").to_string();
+
+            // `planned.len()` is this commit's 0-based position in the whole plan.
+            let tpl = &effective_templates[planned.len() % effective_templates.len()];
+            let replaced = tpl
+                .replace("{date}", &entry.date)
+                .replace("{index}", &(i + 1).to_string());
+            let cleaned = CONTROL_NEWLINE_NUL_RE.replace_all(&replaced, " ");
+            let truncated: String = cleaned.trim().chars().take(200).collect();
+            let message = if truncated.is_empty() {
+                format!("chore: update activity log ({})", entry.date)
+            } else {
+                truncated
+            };
+
+            planned.push(PlannedCommit {
+                date: entry.date.clone(),
+                iso_timestamp,
+                unix_seconds,
+                tz_offset_no_colon,
+                message,
+            });
+        }
+    }
+
+    planned.sort_by_key(|c| c.unix_seconds);
+    Ok(planned)
+}
+
+fn empty_repo_status(
+    repo_path: String,
+    exists: bool,
+    latest_batch: Option<BatchRecord>,
+) -> RepoStatus {
+    RepoStatus {
+        repo_path,
+        exists,
+        is_git_repo: false,
+        branch: None,
+        is_detached_head: false,
+        head_sha: None,
+        author_name: String::new(),
+        author_email: String::new(),
+        remote_url: None,
+        remote_repo_label: None,
+        ahead_count: 0,
+        behind_count: 0,
+        has_upstream: false,
+        is_working_tree_clean: true,
+        tracked_file_count: 0,
+        total_commit_count: 0,
+        latest_batch,
+    }
+}
+
+/// Names the status queries that failed. `rev-list` only counts when there is a HEAD.
+fn failed_status_queries(
+    status_ok: bool,
+    ls_files_ok: bool,
+    commit_count_ok: bool,
+    has_head: bool,
+) -> Vec<&'static str> {
+    [
+        ("status", !status_ok),
+        ("ls-files", !ls_files_ok),
+        ("rev-list", has_head && !commit_count_ok),
+    ]
+    .into_iter()
+    .filter_map(|(name, failed)| failed.then_some(name))
+    .collect()
+}
+
+/// Write operations fail closed: an unknown repository state is never treated as empty.
+fn ensure_status_queries_succeeded(failed_queries: &[&str]) -> Result<(), String> {
+    if failed_queries.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "Không thể kiểm tra trạng thái repository (git {} thất bại). Đã từ chối thao tác để bảo vệ dữ liệu.",
+        failed_queries.join(", ")
+    ))
+}
+
+/// Execute and push only touch a dedicated repository without tracked, staged or untracked files.
+/// Known limit: only the current files are checked. A history that once contained files
+/// (since deleted) still passes, because past commits are not scanned.
+fn is_dedicated_empty_repo(status: &RepoStatus) -> bool {
+    status.tracked_file_count == 0 && status.is_working_tree_clean
+}
+
+async fn is_same_directory(left: PathBuf, right: PathBuf) -> bool {
+    tokio::task::spawn_blocking(move || {
+        let (Ok(left), Ok(right)) = (canonicalize_clean(&left), canonicalize_clean(&right)) else {
+            return false;
+        };
+        if cfg!(windows) {
+            left.to_string_lossy().to_lowercase() == right.to_string_lossy().to_lowercase()
+        } else {
+            left == right
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Inspects repository status using canonical `SA-01` toplevel verification and concurrent git queries.
+/// Failed queries fall back to empty values, which is only acceptable for display.
+pub async fn get_repo_status(
+    storage: &StorageService,
+    raw_repo_path: &str,
+) -> Result<RepoStatus, String> {
+    Ok(inspect_repo(storage, raw_repo_path).await?.0)
+}
+
+/// [`get_repo_status`] plus the names of the status queries that failed, so that write
+/// operations can refuse instead of trusting a fallback value.
+async fn inspect_repo(
+    storage: &StorageService,
+    raw_repo_path: &str,
+) -> Result<(RepoStatus, Vec<&'static str>), String> {
+    let repo_path = storage.validate_path_async(raw_repo_path).await?;
+    let repo_path_str = repo_path.to_string_lossy().into_owned();
+    let latest_batch = storage.get_latest_batch_for_repo(&repo_path).await;
+
+    let exists = tokio::fs::metadata(&repo_path)
+        .await
+        .map(|m| m.is_dir())
+        .unwrap_or(false);
+    if !exists {
+        return Ok((empty_repo_status(repo_path_str, false, latest_batch), Vec::new()));
+    }
+
+    let has_local_dot_git = tokio::fs::metadata(repo_path.join(".git")).await.is_ok();
+    if !has_local_dot_git {
+        return Ok((empty_repo_status(repo_path_str, true, latest_batch), Vec::new()));
+    }
+
+    let Some(toplevel) = try_run_git(&["rev-parse", "--show-toplevel"], &repo_path).await else {
+        return Ok((empty_repo_status(repo_path_str, true, latest_batch), Vec::new()));
+    };
+    let toplevel_trimmed = toplevel.trim();
+    if toplevel_trimmed.is_empty()
+        || !is_same_directory(PathBuf::from(toplevel_trimmed), repo_path.clone()).await
+    {
+        return Ok((empty_repo_status(repo_path_str, true, latest_batch), Vec::new()));
+    }
+
+    let (porcelain_out, config_out, tracked_out, count_str) = tokio::join!(
+        try_run_git(&["status", "--porcelain=v2", "--branch"], &repo_path),
+        try_run_git(
+            &[
+                "config",
+                "--get-regexp",
+                r"^(user\.(name|email)|remote\.origin\.url)$",
+            ],
+            &repo_path
+        ),
+        try_run_git(&["ls-files"], &repo_path),
+        try_run_git(&["rev-list", "--count", "HEAD"], &repo_path),
+    );
+
+    let parsed_status = parse_porcelain_branch_status(porcelain_out.as_deref());
+    let (author_name, author_email, remote_url) = parse_git_config_output(config_out.as_deref());
+
+    let tracked_file_count: u32 = tracked_out
+        .as_deref()
+        .map(|s| s.lines().filter(|line| !line.trim().is_empty()).count() as u32)
+        .unwrap_or(0);
+
+    let total_commit_count: u32 = if parsed_status.head_sha.is_some() {
+        count_str
+            .as_deref()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let ahead_count = if !parsed_status.has_upstream && total_commit_count > 0 {
+        total_commit_count
+    } else {
+        parsed_status.ahead_count
+    };
+
+    let remote_repo_label = extract_github_repo_label(remote_url.as_deref());
+    let failed_queries = failed_status_queries(
+        porcelain_out.is_some(),
+        tracked_out.is_some(),
+        count_str
+            .as_deref()
+            .is_some_and(|s| s.trim().parse::<u32>().is_ok()),
+        parsed_status.head_sha.is_some(),
+    );
+
+    let status = RepoStatus {
+        repo_path: repo_path_str,
+        exists: true,
+        is_git_repo: true,
+        branch: parsed_status.branch,
+        is_detached_head: parsed_status.is_detached_head,
+        head_sha: parsed_status.head_sha,
+        author_name,
+        author_email,
+        remote_url,
+        remote_repo_label,
+        ahead_count,
+        behind_count: parsed_status.behind_count,
+        has_upstream: parsed_status.has_upstream,
+        is_working_tree_clean: parsed_status.is_working_tree_clean,
+        tracked_file_count,
+        total_commit_count,
+        latest_batch,
+    };
+    Ok((status, failed_queries))
+}
+
+/// Holds both repository locks for a mutating operation: the caller's `repo_mutex`, then the
+/// storage-wide lock shared with `init` and `author`. Always acquired in this order.
+async fn lock_repo<'a>(
+    storage: &'a StorageService,
+    repo_mutex: &'a Mutex<()>,
+) -> (MutexGuard<'a, ()>, MutexGuard<'a, ()>) {
+    let outer = repo_mutex.lock().await;
+    let shared = storage.repo_lock().lock().await;
+    (outer, shared)
+}
+
+/// Initializes a dedicated Git repository on branch `main` if not already initialized.
+pub async fn init_dedicated_repo(
+    storage: &StorageService,
+    raw_repo_path: &str,
+) -> Result<RepoStatus, String> {
+    let repo_path = storage.validate_path_async(raw_repo_path).await?;
+    let repo_str = repo_path.to_string_lossy().into_owned();
+
+    let _guard = storage.repo_lock().lock().await;
+    tokio::fs::create_dir_all(&repo_path)
+        .await
+        .map_err(|e| redact_secrets(&format!("Không thể tạo thư mục repository: {e}")))?;
+
+    let current = get_repo_status(storage, &repo_str).await?;
+    if current.is_git_repo {
+        return Ok(current);
+    }
+
+    run_git(&["init", "-b", "main"], &repo_path).await?;
+    get_repo_status(storage, &repo_str).await
+}
+
+/// Updates repository-local `user.name` and `user.email`.
+pub async fn update_local_author(
+    storage: &StorageService,
+    raw_repo_path: &str,
+    name: &str,
+    email: &str,
+) -> Result<RepoStatus, String> {
+    let repo_path = storage.validate_path_async(raw_repo_path).await?;
+    let repo_str = repo_path.to_string_lossy().into_owned();
+
+    let _guard = storage.repo_lock().lock().await;
+    let status = get_repo_status(storage, &repo_str).await?;
+    if !status.is_git_repo {
+        return Err("Thư mục được chọn chưa phải là một Git repository.".to_string());
+    }
+
+    let safe_name = sanitize_git_identity(name);
+    let safe_email = sanitize_git_identity(email);
+    if safe_name.is_empty() || safe_email.is_empty() {
+        return Err("Tên và Email Git không được để trống.".to_string());
+    }
+
+    run_git(&["config", "--local", "user.name", &safe_name], &repo_path).await?;
+    run_git(&["config", "--local", "user.email", &safe_email], &repo_path).await?;
+    get_repo_status(storage, &repo_str).await
+}
+
+/// Whether two remote URLs point at the same repository (same URL, or same GitHub `owner/repo`).
+fn is_same_remote_repo(previous_url: Option<&str>, next_url: &str) -> bool {
+    if previous_url == Some(next_url) {
+        return true;
+    }
+    let label = |url| extract_github_repo_label(url).map(|l| l.to_ascii_lowercase());
+    label(previous_url).is_some_and(|previous| label(Some(next_url)) == Some(previous))
+}
+
+/// Forgets what the previous remote contained, so ahead counts and the pushed-batch guard are
+/// not computed against it.
+async fn drop_origin_tracking(repo_path: &Path, branch: &str) -> Result<(), String> {
+    let tracking_ref = format!("refs/remotes/origin/{branch}");
+    run_git(&["update-ref", "-d", &tracking_ref], repo_path).await?;
+
+    let remote_key = format!("branch.{branch}.remote");
+    let upstream_remote =
+        try_run_git(&["config", "--local", "--get", &remote_key], repo_path).await;
+    if upstream_remote.as_deref() == Some("origin") {
+        // A configured upstream without a tracking ref would report 0 commits ahead.
+        run_git(&["config", "--local", "--unset-all", &remote_key], repo_path).await?;
+        let merge_key = format!("branch.{branch}.merge");
+        // The merge key may legitimately be absent.
+        let _ = try_run_git(&["config", "--local", "--unset-all", &merge_key], repo_path).await;
+    }
+    Ok(())
+}
+
+/// Validates and sets or updates `remote.origin.url` under the repository mutex.
+pub async fn set_remote_origin(
+    storage: &StorageService,
+    repo_mutex: &Mutex<()>,
+    raw_repo_path: &str,
+    raw_remote: &str,
+) -> Result<RepoStatus, String> {
+    let repo_path = storage.validate_path_async(raw_repo_path).await?;
+    let repo_str = repo_path.to_string_lossy().into_owned();
+    let safe_url = validate_safe_remote_url(raw_remote)?;
+
+    let _guard = lock_repo(storage, repo_mutex).await;
+    let status = get_repo_status(storage, &repo_str).await?;
+    if !status.is_git_repo {
+        return Err("Thư mục được chọn chưa phải là một Git repository.".to_string());
+    }
+
+    let subcommand = if status.remote_url.is_some() {
+        "set-url"
+    } else {
+        "add"
+    };
+    run_git(&["remote", subcommand, "origin", &safe_url], &repo_path).await?;
+    if subcommand == "set-url" && !is_same_remote_repo(status.remote_url.as_deref(), &safe_url) {
+        if let Some(branch) = status.branch.as_deref() {
+            drop_origin_tracking(&repo_path, branch).await?;
+        }
+    }
+    get_repo_status(storage, &repo_str).await
+}
+
+fn build_fast_import_payload(
+    branch_ref: &str,
+    before_head_sha: Option<&str>,
+    safe_name: &str,
+    safe_email: &str,
+    commits: &[PlannedCommit],
+) -> Vec<u8> {
+    let mut stream = String::with_capacity(commits.len().saturating_mul(180));
+    for (i, c) in commits.iter().enumerate() {
+        let msg_bytes = c.message.len();
+        let _ = writeln!(stream, "commit {branch_ref}");
+        let _ = writeln!(stream, "mark :{}", i + 1);
+        let _ = writeln!(
+            stream,
+            "author {safe_name} <{safe_email}> {} {}",
+            c.unix_seconds, c.tz_offset_no_colon
+        );
+        let _ = writeln!(
+            stream,
+            "committer {safe_name} <{safe_email}> {} {}",
+            c.unix_seconds, c.tz_offset_no_colon
+        );
+        let _ = writeln!(stream, "data {msg_bytes}");
+        let _ = writeln!(stream, "{}", c.message);
+        if i == 0 {
+            if let Some(before_sha) = before_head_sha {
+                let _ = writeln!(stream, "from {before_sha}");
+            }
+        }
+    }
+    // The blank line closes the last commit so its mark can be read back: fast-import prints
+    // the new tip itself, unaffected by anything that moves HEAD afterwards.
+    let _ = writeln!(stream, "\nget-mark :{}", commits.len());
+    stream.push_str("done\n");
+    stream.into_bytes()
+}
+
+/// What one execute call asks `git fast-import` to write.
+struct ImportPlan<'a> {
+    repo_path: &'a Path,
+    branch_ref: &'a str,
+    before_head_sha: Option<&'a str>,
+    safe_name: &'a str,
+    safe_email: &'a str,
+    commits: &'a [PlannedCommit],
+}
+
+impl ImportPlan<'_> {
+    fn payload(&self) -> Vec<u8> {
+        build_fast_import_payload(
+            self.branch_ref,
+            self.before_head_sha,
+            self.safe_name,
+            self.safe_email,
+            self.commits,
+        )
+    }
+}
+
+/// Streams `payload` through `fast-import` and returns the new branch tip. After any failure,
+/// commits the import still managed to write are removed before the error is returned.
+async fn import_or_discard(
+    plan: &ImportPlan<'_>,
+    payload: Vec<u8>,
+    timeout: Duration,
+) -> Result<String, String> {
+    let import_err = match run_fast_import(plan.repo_path, payload, timeout).await {
+        Ok(stdout) if is_valid_git_sha(&stdout) => return Ok(stdout),
+        Ok(_) => "git fast-import không trả về SHA của commit mới.".to_string(),
+        Err(message) => message,
+    };
+    match discard_failed_import(plan).await {
+        Ok(()) => Err(import_err),
+        Err(rollback_err) => {
+            let branch = plan.branch_ref.trim_start_matches("refs/heads/");
+            Err(redact_secrets(&format!(
+                "Tạo commit thất bại và không thể tự rollback nhánh {branch}. Lỗi tạo commit: {import_err}. Lỗi rollback: {rollback_err}"
+            )))
+        }
+    }
+}
+
+/// Tip of `branch_ref`, or `None` while the branch is unborn.
+async fn read_branch_sha(repo_path: &Path, branch_ref: &str) -> Result<Option<String>, String> {
+    match spawn_git(
+        &["rev-parse", "--verify", "--quiet", branch_ref],
+        repo_path,
+        GIT_COMMAND_TIMEOUT,
+        &[],
+    )
+    .await
+    {
+        Ok(output) => match output.status.code() {
+            Some(0) => Ok(Some(
+                String::from_utf8_lossy(&output.stdout).trim().to_string(),
+            )),
+            // 1: the ref does not exist.
+            Some(1) => Ok(None),
+            _ => Err(git_failure_message(&output)),
+        },
+        Err(GitRunError::TimedOut) => Err(git_timeout_message(GIT_COMMAND_TIMEOUT)),
+        Err(GitRunError::Failed(message)) => Err(message),
+    }
+}
+
+/// A failed import may still have moved the branch (git can finish just as it is being stopped).
+/// Those commits have no history record, so they are removed. A tip written by anyone else stays.
+async fn discard_failed_import(plan: &ImportPlan<'_>) -> Result<(), String> {
+    let Some(tip) = read_branch_sha(plan.repo_path, plan.branch_ref).await? else {
+        return Ok(());
+    };
+    if Some(tip.as_str()) == plan.before_head_sha {
+        return Ok(());
+    }
+    let Some(last) = plan.commits.last() else {
+        return Ok(());
+    };
+
+    // The tip is this import's only if it adds exactly the planned number of commits and ends
+    // with the last planned one.
+    let range = match plan.before_head_sha {
+        Some(before) => format!("{before}..{tip}"),
+        None => tip.clone(),
+    };
+    let added_count = run_git(&["rev-list", "--count", &range], plan.repo_path).await?;
+    let raw_tip = run_git(&["cat-file", "commit", &tip], plan.repo_path).await?;
+    let expected_end = format!(
+        "\ncommitter {} <{}> {} {}\n\n{}",
+        plan.safe_name, plan.safe_email, last.unix_seconds, last.tz_offset_no_colon, last.message
+    );
+    if added_count == plan.commits.len().to_string() && raw_tip.ends_with(&expected_end) {
+        move_branch_ref(plan.repo_path, plan.branch_ref, &tip, plan.before_head_sha).await?;
+    }
+    Ok(())
+}
+
+/// Runs `git fast-import --done` and returns its trimmed stdout.
+async fn run_fast_import(
+    repo_path: &Path,
+    payload: Vec<u8>,
+    timeout: Duration,
+) -> Result<String, String> {
+    // `--done` rejects a truncated stream instead of updating the ref with part of it.
+    let mut cmd = git_command(&["fast-import", "--quiet", "--done"], repo_path)?;
+    cmd.stdin(Stdio::piped());
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| redact_secrets(&format!("Không thể khởi chạy git fast-import: {e}")))?;
+
+    let (output, write_res) = match wait_for_git(child, Some(payload), timeout).await {
+        Ok(done) => done,
+        Err(GitRunError::TimedOut) => {
+            return Err("git fast-import vượt quá thời gian chờ (30 giây).".to_string());
+        }
+        Err(GitRunError::Failed(message)) => return Err(message),
+    };
+
+    // Exit code 0 is success even if the pipe broke: with `--done`, git has the whole stream.
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
+    }
+    let stderr_text = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let msg = match write_res {
+        _ if !stderr_text.is_empty() => stderr_text,
+        Err(e) => format!("Lỗi ghi dữ liệu vào git fast-import: {e}"),
+        Ok(()) => format!(
+            "git fast-import thoát với mã lỗi {:?}.",
+            output.status.code()
+        ),
+    };
+    Err(redact_secrets(&msg))
+}
+
+/// Validates commits, streams them through `git fast-import`, records the `SA-04` batch, and returns status.
+pub async fn execute_commit_plan(
+    storage: &StorageService,
+    repo_mutex: &Mutex<()>,
+    raw_repo_path: &str,
+    commits: Vec<PlannedCommit>,
+) -> Result<(BatchRecord, RepoStatus), String> {
+    let repo_path = storage.validate_path_async(raw_repo_path).await?;
+    let repo_str = repo_path.to_string_lossy().into_owned();
+
+    if commits.is_empty() {
+        return Err("Không có commit nào để tạo.".to_string());
+    }
+    if commits.len() > MAX_COMMITS_PER_BATCH {
+        return Err(format!(
+            "Số lượng commit ({}) vượt quá giới hạn tối đa {MAX_COMMITS_PER_BATCH} commit mỗi đợt.",
+            commits.len()
+        ));
+    }
+
+    let today_str = get_local_today_string();
+    let now_unix = Local::now().timestamp();
+    let mut validated_commits = Vec::with_capacity(commits.len());
+    for c in &commits {
+        validated_commits.push(validate_planned_commit(c, &today_str, now_unix)?);
+    }
+    validated_commits.sort_by_key(|c| c.unix_seconds);
+
+    let _guard = lock_repo(storage, repo_mutex).await;
+    let (status, failed_queries) = inspect_repo(storage, &repo_str).await?;
+    if !status.is_git_repo {
+        return Err("Repository đích chưa được khởi tạo Git.".to_string());
+    }
+    ensure_status_queries_succeeded(&failed_queries)?;
+    if status.is_detached_head || status.branch.is_none() {
+        return Err(
+            "Repository đang ở trạng thái detached HEAD. Vui lòng checkout một nhánh trước."
+                .to_string(),
+        );
+    }
+    let branch = status.branch.as_deref().unwrap_or("");
+    if !is_valid_branch_name(branch) {
+        return Err("Tên nhánh Git hiện tại không hợp lệ hoặc chứa ký tự không an toàn.".to_string());
+    }
+    if !is_dedicated_empty_repo(&status) {
+        return Err(EXECUTE_REFUSED_MESSAGE.to_string());
+    }
+
+    let safe_name = sanitize_git_identity(&status.author_name);
+    let safe_email = sanitize_git_identity(&status.author_email);
+    if safe_name.is_empty() || safe_email.is_empty() {
+        return Err("Chưa cấu hình git user.name hoặc user.email cho repository.".to_string());
+    }
+
+    let before_head_sha = status.head_sha.clone();
+    if let Some(ref sha) = before_head_sha {
+        if !is_valid_git_sha(sha) {
+            return Err("HEAD SHA hiện tại của repository không hợp lệ.".to_string());
+        }
+    }
+
+    let branch_ref = format!("refs/heads/{branch}");
+    let plan = ImportPlan {
+        repo_path: &repo_path,
+        branch_ref: &branch_ref,
+        before_head_sha: before_head_sha.as_deref(),
+        safe_name: &safe_name,
+        safe_email: &safe_email,
+        commits: &validated_commits,
+    };
+    let after_head_sha = import_or_discard(&plan, plan.payload(), FAST_IMPORT_TIMEOUT).await?;
+
+    let batch = BatchRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        repo_path: repo_str.clone(),
+        branch_name: branch.to_string(),
+        before_head_sha,
+        after_head_sha,
+        commit_count: validated_commits.len() as u32,
+        created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        first_date: validated_commits[0].date.clone(),
+        last_date: validated_commits[validated_commits.len() - 1].date.clone(),
+    };
+
+    // Commits without a history record could never be undone, so take them back.
+    if let Err(persist_err) = storage.append_batch(batch.clone()).await {
+        let rollback = move_branch_ref(
+            &repo_path,
+            &branch_ref,
+            &batch.after_head_sha,
+            batch.before_head_sha.as_deref(),
+        )
+        .await;
+        return Err(match rollback {
+            Ok(()) => persist_err,
+            Err(rollback_err) => format!(
+                "{persist_err} Không thể tự hoàn tác các commit vừa tạo: {rollback_err}"
+            ),
+        });
+    }
+    let next_status = get_repo_status(storage, &repo_str).await?;
+    Ok((batch, next_status))
+}
+
+/// Moves `branch_ref` from `expected_sha` to `target_sha` (deleting it when `None`) as one
+/// compare-and-swap, so commits added in between are never dropped.
+async fn move_branch_ref(
+    repo_path: &Path,
+    branch_ref: &str,
+    expected_sha: &str,
+    target_sha: Option<&str>,
+) -> Result<(), String> {
+    match target_sha {
+        Some(target) => {
+            run_git(&["update-ref", branch_ref, target, expected_sha], repo_path).await?
+        }
+        None => run_git(&["update-ref", "-d", branch_ref, expected_sha], repo_path).await?,
+    };
+    Ok(())
+}
+
+/// Whether `sha` is already contained in the upstream tracking branch, i.e. it was pushed.
+/// Exit code 1 (not an ancestor) and 128 (no upstream) both mean it was not; any other
+/// outcome is an error, so that undo never proceeds on an unanswered question.
+async fn is_in_upstream(repo_path: &Path, sha: &str) -> Result<bool, String> {
+    match spawn_git(
+        &["merge-base", "--is-ancestor", sha, "@{u}"],
+        repo_path,
+        GIT_COMMAND_TIMEOUT,
+        &[],
+    )
+    .await
+    {
+        Ok(output) => match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1 | 128) => Ok(false),
+            _ => Err(git_failure_message(&output)),
+        },
+        Err(GitRunError::TimedOut) => Err(git_timeout_message(GIT_COMMAND_TIMEOUT)),
+        Err(GitRunError::Failed(message)) => Err(message),
+    }
+}
+
+/// Safely reverts the most recent tool-created batch with a compare-and-swap `git update-ref`.
+pub async fn undo_last_batch(
+    storage: &StorageService,
+    repo_mutex: &Mutex<()>,
+    raw_repo_path: &str,
+) -> Result<(BatchRecord, RepoStatus), String> {
+    let repo_path = storage.validate_path_async(raw_repo_path).await?;
+    let repo_str = repo_path.to_string_lossy().into_owned();
+
+    let _guard = lock_repo(storage, repo_mutex).await;
+    let res: Result<(BatchRecord, RepoStatus), String> = async {
+        let (status, failed_queries) = inspect_repo(storage, &repo_str).await?;
+        if !status.is_git_repo {
+            return Err("Thư mục hiện tại không phải là Git repository.".to_string());
+        }
+        ensure_status_queries_succeeded(&failed_queries)?;
+
+        let latest = storage
+            .get_latest_batch_for_repo(&repo_path)
+            .await
+            .ok_or_else(|| {
+                "Không có đợt commit nào do tool tạo để hoàn tác cho repository này.".to_string()
+            })?;
+
+        if !is_valid_branch_name(&latest.branch_name) || !is_valid_git_sha(&latest.after_head_sha) {
+            return Err("Dữ liệu lịch sử batch bị hỏng hoặc không hợp lệ.".to_string());
+        }
+
+        if let Some(ref before) = latest.before_head_sha {
+            if !is_valid_git_sha(before) {
+                return Err("Mã beforeHeadSha trong lịch sử batch không hợp lệ.".to_string());
+            }
+        }
+
+        if status.branch.as_deref() != Some(latest.branch_name.as_str()) {
+            return Err(format!(
+                "Nhánh hiện tại ({}) không khớp nhánh của đợt commit ({}).",
+                status.branch.as_deref().unwrap_or("detached"),
+                latest.branch_name
+            ));
+        }
+
+        // HEAD already at the pre-batch state (e.g. an earlier undo could not update the
+        // history): only the stale record is left to remove.
+        if status.head_sha != latest.before_head_sha {
+            if status.head_sha.as_deref() != Some(latest.after_head_sha.as_str()) {
+                return Err(
+                    "HEAD của repository đã thay đổi sau đợt commit gần nhất. Tool từ chối hoàn tác tự động để tránh mất dữ liệu ngoài ý muốn."
+                        .to_string(),
+                );
+            }
+            if is_in_upstream(&repo_path, &latest.after_head_sha).await? {
+                return Err(ALREADY_PUSHED_MESSAGE.to_string());
+            }
+            move_branch_ref(
+                &repo_path,
+                &format!("refs/heads/{}", latest.branch_name),
+                &latest.after_head_sha,
+                latest.before_head_sha.as_deref(),
+            )
+            .await?;
+        }
+
+        storage.pop_batch_by_id(&latest.id).await?;
+        let next_status = get_repo_status(storage, &repo_str).await?;
+        Ok((latest, next_status))
+    }
+    .await;
+
+    res.map_err(|e| redact_secrets(&e))
+}
+
+/// Pushes a dedicated empty-tree repository to `origin` after passing all 4 safety layers (never `--force`).
+pub async fn push_dedicated_repo(
+    storage: &StorageService,
+    repo_mutex: &Mutex<()>,
+    raw_repo_path: &str,
+    allow_local_remote_for_test: bool,
+) -> Result<PushRepoResponse, String> {
+    push_with_timeout(
+        storage,
+        repo_mutex,
+        raw_repo_path,
+        allow_local_remote_for_test,
+        PUSH_TIMEOUT,
+    )
+    .await
+}
+
+async fn push_with_timeout(
+    storage: &StorageService,
+    repo_mutex: &Mutex<()>,
+    raw_repo_path: &str,
+    allow_local_remote_for_test: bool,
+    push_timeout: Duration,
+) -> Result<PushRepoResponse, String> {
+    let repo_path = storage.validate_path_async(raw_repo_path).await?;
+    let repo_str = repo_path.to_string_lossy().into_owned();
+
+    let _guard = lock_repo(storage, repo_mutex).await;
+    let (status, failed_queries) = inspect_repo(storage, &repo_str).await?;
+
+    // Layer 1: Valid initialized git repo & non-detached safe branch
+    if !status.is_git_repo {
+        return Err("Repository đích chưa được khởi tạo Git.".to_string());
+    }
+    ensure_status_queries_succeeded(&failed_queries)?;
+    if status.is_detached_head || status.branch.is_none() {
+        return Err(
+            "Repository đang ở trạng thái detached HEAD. Vui lòng checkout một nhánh trước khi push."
+                .to_string(),
+        );
+    }
+    let branch = status.branch.as_deref().unwrap_or("");
+    if !is_valid_branch_name(branch) {
+        return Err("Tên nhánh Git hiện tại không hợp lệ hoặc chứa ký tự không an toàn.".to_string());
+    }
+
+    // Layer 2: Dedicated empty-tree check (zero tracked, staged, or untracked files)
+    if !is_dedicated_empty_repo(&status) {
+        return Err(format!(
+            "{PUSH_REFUSED_MESSAGE} {HISTORY_SCAN_LIMIT_NOTE}"
+        ));
+    }
+
+    // Layer 3: Configured & safe GitHub remote URL check
+    if status.remote_url.is_none() {
+        return Err(
+            "Repository chưa được cấu hình remote origin. Vui lòng gắn GitHub remote URL trước khi push."
+                .to_string(),
+        );
+    }
+    if !allow_local_remote_for_test {
+        // Validate where git will really push: every URL, after `pushurl` and `insteadOf`.
+        let push_urls = run_git(&["remote", "get-url", "--push", "--all", "origin"], &repo_path)
+            .await?;
+        for url in push_urls.split('\n') {
+            validate_safe_remote_url(url.trim_end_matches('\r'))?;
+        }
+    }
+
+    // Layer 4: Non-empty commit history & non-force fast-forward-only push
+    if status.total_commit_count == 0 {
+        return Err("Repository chưa có commit nào để push lên remote.".to_string());
+    }
+
+    let pushed_commit_count = if status.ahead_count > 0 {
+        status.ahead_count
+    } else if !status.has_upstream {
+        status.total_commit_count
+    } else {
+        0
+    };
+
+    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+    let output = match spawn_git(
+        &["push", "-u", "origin", &refspec],
+        &repo_path,
+        push_timeout,
+        &PUSH_ENV,
+    )
+    .await
+    {
+        Ok(output) => output,
+        Err(GitRunError::TimedOut) => return Err(PUSH_TIMEOUT_MESSAGE.to_string()),
+        Err(GitRunError::Failed(message)) => return Err(message),
+    };
+    if !output.status.success() {
+        let err_msg = git_failure_message(&output);
+        if NON_FAST_FORWARD_RE.is_match(&err_msg) {
+            return Err(
+                "Push bị từ chối vì remote đã có commit khác (non-fast-forward). Tool không sử dụng --force để bảo vệ lịch sử remote."
+                    .to_string(),
+            );
+        }
+        return Err(err_msg);
+    }
+
+    Ok(PushRepoResponse {
+        pushed_branch: branch.to_string(),
+        pushed_commit_count,
+        remote_repo_label: status.remote_repo_label,
+        status: get_repo_status(storage, &repo_str).await?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::Deserialize;
+
+    use crate::storage::StoragePaths;
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RemoteUrlValidCase {
+        url: String,
+        expected_label: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RemoteUrlInvalidCase {
+        url: String,
+        expected_error: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PlannedCommitValidCase {
+        #[serde(flatten)]
+        commit: PlannedCommit,
+        expected_message: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PlannedCommitInvalidCase {
+        #[serde(flatten)]
+        commit: PlannedCommit,
+        expected_error: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PlanInput {
+        entries: Vec<CommitEntryInput>,
+        start_hour: f64,
+        end_hour: f64,
+        message_templates: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct ExpectedCommit {
+        date: String,
+        message: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PlanCase {
+        name: String,
+        #[serde(flatten)]
+        input: PlanInput,
+        expected_hour_range: (u32, u32),
+        expected_commits: Vec<ExpectedCommit>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PlanInvalidCase {
+        name: String,
+        #[serde(flatten)]
+        input: PlanInput,
+        entry_repeat: Option<usize>,
+        expected_error: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PorcelainCase {
+        name: String,
+        raw: Option<String>,
+        expected: ParsedPorcelainBranchStatus,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ContractVectors {
+        reference_today: String,
+        reference_unix_now: i64,
+        remote_url_valid: Vec<RemoteUrlValidCase>,
+        remote_url_invalid: Vec<RemoteUrlInvalidCase>,
+        planned_commit_valid: Vec<PlannedCommitValidCase>,
+        planned_commit_invalid: Vec<PlannedCommitInvalidCase>,
+        planned_commit_keys: Vec<String>,
+        build_commit_plan_cases: Vec<PlanCase>,
+        build_commit_plan_invalid: Vec<PlanInvalidCase>,
+        porcelain_cases: Vec<PorcelainCase>,
+    }
+
+    const VECTORS_JSON: &str = include_str!("../../../tests/fixtures/contract-vectors.json");
+
+    fn test_tempdir() -> tempfile::TempDir {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace parent")
+            .join("target")
+            .join("tmp-git-tests");
+        std::fs::create_dir_all(&base).expect("create tmp-git-tests dir");
+        tempfile::tempdir_in(&base).expect("create tempdir in target/tmp-git-tests")
+    }
+
+    fn test_storage(tmp_dir: &Path) -> StorageService {
+        let state_dir = tmp_dir.join("state");
+        let paths = StoragePaths {
+            config_file: state_dir.join(".tool-config.json"),
+            history_file: state_dir.join(".tool-history.json"),
+            default_repo_path: tmp_dir.join("default-repo"),
+        };
+        StorageService::new(
+            paths,
+            PathBuf::from(r"C:\ContribFillerTests\app-root"),
+            vec![],
+        )
+    }
+
+    async fn run_test_git(args: &[&str], cwd: &Path) -> String {
+        let git_bin = resolve_cli_binary("git", None).expect("git.exe installed");
+        let mut cmd = tokio::process::Command::new(git_bin);
+        cmd.args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let out = cmd.output().await.expect("run test git");
+        assert!(
+            out.status.success(),
+            "test git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn test_contract_vectors_git() {
+        let vectors: ContractVectors =
+            serde_json::from_str(VECTORS_JSON).expect("valid contract-vectors.json");
+
+        for tc in &vectors.remote_url_valid {
+            assert_eq!(
+                validate_safe_remote_url(&tc.url).expect("valid remote URL"),
+                tc.url
+            );
+            assert_eq!(
+                extract_github_repo_label(Some(&tc.url)),
+                Some(tc.expected_label.clone())
+            );
+        }
+
+        for tc in &vectors.remote_url_invalid {
+            let err = validate_safe_remote_url(&tc.url)
+                .expect_err(&format!("Expected invalid remote URL {:?} to fail", tc.url));
+            assert!(
+                !tc.expected_error.is_empty() && err.contains(&tc.expected_error),
+                "remote URL {:?}: unexpected error {err:?}",
+                tc.url
+            );
+            assert_eq!(extract_github_repo_label(Some(&tc.url)), None);
+        }
+        assert_eq!(extract_github_repo_label(None), None);
+
+        for tc in &vectors.planned_commit_valid {
+            let actual = validate_planned_commit(
+                &tc.commit,
+                &vectors.reference_today,
+                vectors.reference_unix_now,
+            )
+            .unwrap_or_else(|err| panic!("valid commit {:?} rejected: {err}", tc.commit));
+            let expected = PlannedCommit {
+                message: tc.expected_message.clone(),
+                ..tc.commit.clone()
+            };
+            assert_eq!(actual, expected);
+        }
+
+        for tc in &vectors.planned_commit_invalid {
+            let err = validate_planned_commit(
+                &tc.commit,
+                &vectors.reference_today,
+                vectors.reference_unix_now,
+            )
+            .expect_err(&format!("Expected planned commit {:?} to fail", tc.commit));
+            assert!(
+                !tc.expected_error.is_empty() && err.contains(&tc.expected_error),
+                "planned commit {:?}: unexpected error {err:?}",
+                tc.commit
+            );
+        }
+
+        for tc in &vectors.porcelain_cases {
+            let actual = parse_porcelain_branch_status(tc.raw.as_deref());
+            assert_eq!(actual, tc.expected, "Porcelain case failed: {}", tc.name);
+        }
+    }
+
+    /// Goes through the service layer, where requested hours are clamped to `0..=23`.
+    #[tokio::test]
+    async fn test_contract_vectors_build_commit_plan() {
+        let vectors: ContractVectors =
+            serde_json::from_str(VECTORS_JSON).expect("valid contract-vectors.json");
+        let tmp = test_tempdir();
+        let state = crate::services::AppServices {
+            storage: test_storage(tmp.path()),
+            gh: crate::gh_cli::GhService::new(),
+            http_client: reqwest::Client::new(),
+            repo_mutex: std::sync::Arc::new(Mutex::new(())),
+        };
+
+        for tc in vectors.build_commit_plan_cases {
+            let preview = crate::services::commits_preview_service(
+                &state,
+                tc.input.entries,
+                Some(tc.input.start_hour.trunc() as i32),
+                Some(tc.input.end_hour.trunc() as i32),
+                Some(tc.input.message_templates),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{}: {err}", tc.name));
+
+            let actual: Vec<(&str, &str)> = preview
+                .commits
+                .iter()
+                .map(|c| (c.date.as_str(), c.message.as_str()))
+                .collect();
+            let expected: Vec<(&str, &str)> = tc
+                .expected_commits
+                .iter()
+                .map(|c| (c.date.as_str(), c.message.as_str()))
+                .collect();
+            assert_eq!(actual, expected, "{}", tc.name);
+
+            let (min_hour, max_hour) = tc.expected_hour_range;
+            for commit in &preview.commits {
+                let json = serde_json::to_value(commit).expect("serialize commit");
+                let mut keys: Vec<&String> =
+                    json.as_object().expect("commit object").keys().collect();
+                keys.sort();
+                assert_eq!(
+                    keys,
+                    vectors.planned_commit_keys.iter().collect::<Vec<_>>(),
+                    "{}",
+                    tc.name
+                );
+                let hour: u32 = commit.iso_timestamp[11..13].parse().expect("hour");
+                assert!(
+                    (min_hour..=max_hour).contains(&hour),
+                    "{}: hour {hour}",
+                    tc.name
+                );
+            }
+        }
+
+        for tc in vectors.build_commit_plan_invalid {
+            let entries: Vec<CommitEntryInput> = (0..tc.entry_repeat.unwrap_or(1))
+                .flat_map(|_| tc.input.entries.clone())
+                .collect();
+            let err = crate::services::commits_preview_service(
+                &state,
+                entries,
+                Some(tc.input.start_hour.trunc() as i32),
+                Some(tc.input.end_hour.trunc() as i32),
+                Some(tc.input.message_templates),
+            )
+            .await
+            .expect_err(&format!("Expected plan case {} to fail", tc.name));
+            assert!(
+                !tc.expected_error.is_empty() && err.contains(&tc.expected_error),
+                "{}: unexpected error {err:?}",
+                tc.name
+            );
+        }
+    }
+
+    #[test]
+    fn test_build_commit_plan_boundary_hours_and_sorting() {
+        assert_eq!(SAFE_BATCH_WARNING_THRESHOLD, 500);
+        assert_eq!(MAX_COMMITS_PER_BATCH, 5000);
+        assert_eq!(MAX_ENTRIES_PER_PLAN, 400);
+
+        assert!(is_valid_calendar_date("2025-02-28"));
+        assert!(is_valid_calendar_date("2024-02-29"));
+        assert!(!is_valid_calendar_date("2025-02-29"));
+        assert!(!is_valid_calendar_date("2025-02-30"));
+        assert!(!is_valid_calendar_date("2025-99-99"));
+
+        let too_many_entries: Vec<CommitEntryInput> = (0..=MAX_ENTRIES_PER_PLAN)
+            .map(|_| CommitEntryInput {
+                date: "2026-11-01".into(),
+                count: 1,
+            })
+            .collect();
+        assert!(build_commit_plan(&too_many_entries, 9, 18, &[], "2026-11-29").is_err());
+
+        assert!(build_commit_plan(
+            &[CommitEntryInput {
+                date: "2026-11-01".into(),
+                count: (MAX_COMMITS_PER_BATCH + 1) as i64,
+            }],
+            9,
+            18,
+            &[],
+            "2026-11-29",
+        )
+        .is_err());
+
+        assert!(build_commit_plan(
+            &[
+                CommitEntryInput {
+                    date: "2026-11-01".into(),
+                    count: 3000,
+                },
+                CommitEntryInput {
+                    date: "2026-11-02".into(),
+                    count: 2001,
+                },
+            ],
+            9,
+            18,
+            &[],
+            "2026-11-29",
+        )
+        .is_err());
+
+        assert!(build_commit_plan(
+            &[CommitEntryInput {
+                date: "2025-02-30".into(),
+                count: 1,
+            }],
+            9,
+            18,
+            &[],
+            "2026-11-29",
+        )
+        .is_err());
+
+        assert!(build_commit_plan(
+            &[CommitEntryInput {
+                date: "2026-11-30".into(),
+                count: 1,
+            }],
+            9,
+            18,
+            &[],
+            "2026-11-29",
+        )
+        .is_err());
+
+        // Boundary hours 0..=23, DST spring-forward/fall-back dates, templating & chronological sort
+        let entries = vec![
+            CommitEntryInput {
+                date: "2026-11-01".into(),
+                count: 3,
+            },
+            CommitEntryInput {
+                date: "2026-03-08".into(),
+                count: 2,
+            },
+            CommitEntryInput {
+                date: "2026-10-15".into(),
+                count: 0,
+            },
+        ];
+        let templates = vec!["feat({date}): item #{index}".to_string()];
+        let plan = build_commit_plan(&entries, 0, 23, &templates, "2026-11-29")
+            .expect("plan across DST boundary dates");
+        assert_eq!(plan.len(), 5);
+        for w in plan.windows(2) {
+            assert!(
+                w[0].unix_seconds <= w[1].unix_seconds,
+                "Expected sorted timestamps: {} <= {}",
+                w[0].unix_seconds,
+                w[1].unix_seconds
+            );
+        }
+        for c in &plan {
+            assert!(c.message.contains(&c.date));
+            assert!(c.message.contains('#'));
+            assert_eq!(c.tz_offset_no_colon.len(), 5);
+            assert!(c.iso_timestamp.starts_with(&c.date));
+        }
+
+        // Clamping when end_hour < start_hour and > 23
+        let clamped_plan = build_commit_plan(
+            &[CommitEntryInput {
+                date: "2026-11-20".into(),
+                count: 4,
+            }],
+            25,
+            5,
+            &[],
+            "2026-11-29",
+        )
+        .expect("clamped hour plan");
+        assert_eq!(clamped_plan.len(), 4);
+        for c in &clamped_plan {
+            assert!(c.iso_timestamp.contains("T23:"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sa01_ancestor_git_escape_and_posix_toplevel() {
+        let tmp = test_tempdir();
+        let storage = test_storage(tmp.path());
+        let parent_repo = tmp.path().join("parent-repo");
+        let child_dir = parent_repo.join("nested-child");
+        let fake_child_dir = parent_repo.join("fake-dotgit-child");
+        let parent_str = parent_repo.to_string_lossy().into_owned();
+        let child_str = child_dir.to_string_lossy().into_owned();
+        let fake_child_str = fake_child_dir.to_string_lossy().into_owned();
+
+        let status = init_dedicated_repo(&storage, &parent_str)
+            .await
+            .expect("init parent repo");
+        assert!(status.exists);
+        assert!(
+            status.is_git_repo,
+            "Parent repo must be recognized despite POSIX rev-parse --show-toplevel"
+        );
+        assert_eq!(status.branch.as_deref(), Some("main"));
+
+        std::fs::create_dir_all(&child_dir).expect("create child dir");
+        let child_status = get_repo_status(&storage, &child_str)
+            .await
+            .expect("status child dir");
+        assert!(child_status.exists);
+        assert!(
+            !child_status.is_git_repo,
+            "Child subdir without own .git must NOT inherit parent repo"
+        );
+
+        // Even with a dummy empty .git folder, rev-parse --show-toplevel resolves to parent_repo -> must be rejected
+        std::fs::create_dir_all(fake_child_dir.join(".git")).expect("create dummy .git dir");
+        let fake_child_status = get_repo_status(&storage, &fake_child_str)
+            .await
+            .expect("status fake child dir");
+        assert!(fake_child_status.exists);
+        assert!(
+            !fake_child_status.is_git_repo,
+            "Child subdir with non-repo .git must NOT pass SA-01 toplevel check"
+        );
+
+        let child_init = init_dedicated_repo(&storage, &child_str)
+            .await
+            .expect("init child repo");
+        assert!(child_init.is_git_repo);
+        assert!(child_dir.join(".git").exists());
+
+        let child_mutex = Mutex::new(());
+        let child_remote = set_remote_origin(
+            &storage,
+            &child_mutex,
+            &child_str,
+            "git@github.com:octocat/child-contrib.git",
+        )
+        .await
+        .expect("set_remote_origin adds origin on fresh repo");
+        assert_eq!(
+            child_remote.remote_repo_label.as_deref(),
+            Some("octocat/child-contrib")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fast_import_5000_commits_and_timeout_cleanup() {
+        let tmp = test_tempdir();
+        let storage = test_storage(tmp.path());
+        let repo_mutex = Mutex::new(());
+        let repo_dir = tmp.path().join("batch-repo");
+        let repo_str = repo_dir.to_string_lossy().into_owned();
+
+        init_dedicated_repo(&storage, &repo_str)
+            .await
+            .expect("init repo");
+        update_local_author(&storage, &repo_str, "Thuan Test", "test@example.com")
+            .await
+            .expect("set local author");
+
+        // 1. Execute 5000-commit plan (from unborn state -> beforeHeadSha is None)
+        let commits_5000 = build_commit_plan(
+            &[CommitEntryInput {
+                date: "2026-11-28".into(),
+                count: MAX_COMMITS_PER_BATCH as i64,
+            }],
+            9,
+            21,
+            &["chore: burst #{index} ({date})".into()],
+            "2026-11-29",
+        )
+        .expect("build 5000 commits");
+        assert_eq!(commits_5000.len(), 5000);
+
+        let (batch_5000, status_after_5000) =
+            execute_commit_plan(&storage, &repo_mutex, &repo_str, commits_5000)
+                .await
+                .expect("execute 5000 commits");
+        assert_eq!(batch_5000.commit_count, 5000);
+        assert_eq!(batch_5000.before_head_sha, None);
+        assert!(is_valid_git_sha(&batch_5000.after_head_sha));
+        assert_eq!(status_after_5000.total_commit_count, 5000);
+        assert_eq!(
+            run_test_git(&["rev-list", "--count", "HEAD"], &repo_dir).await,
+            "5000"
+        );
+
+        // 2. Undo batch back to unborn state via update-ref -d
+        let (undone_unborn, status_unborn) = undo_last_batch(&storage, &repo_mutex, &repo_str)
+            .await
+            .expect("undo unborn batch");
+        assert_eq!(undone_unborn.id, batch_5000.id);
+        assert_eq!(status_unborn.total_commit_count, 0);
+        assert_eq!(status_unborn.head_sha, None);
+        assert_eq!(status_unborn.branch.as_deref(), Some("main"));
+
+        // 3. Soft-reset undo when beforeHeadSha.is_some() + UTF-8 multi-byte commit message
+        let first_batch_commits = build_commit_plan(
+            &[CommitEntryInput {
+                date: "2026-11-27".into(),
+                count: 2,
+            }],
+            10,
+            12,
+            &["chore: cập nhật nhật ký #{index} ({date})".into()],
+            "2026-11-29",
+        )
+        .expect("build base batch");
+        let (base_batch, _) =
+            execute_commit_plan(&storage, &repo_mutex, &repo_str, first_batch_commits)
+                .await
+                .expect("execute base batch");
+        let last_msg = run_test_git(&["log", "-1", "--pretty=%s"], &repo_dir).await;
+        assert!(
+            last_msg.starts_with("chore: cập nhật nhật ký #"),
+            "Expected UTF-8 message preserved, got: {last_msg}"
+        );
+
+        let second_batch_commits = build_commit_plan(
+            &[CommitEntryInput {
+                date: "2026-11-28".into(),
+                count: 3,
+            }],
+            10,
+            12,
+            &[],
+            "2026-11-29",
+        )
+        .expect("build second batch");
+        let (second_batch, status_five) =
+            execute_commit_plan(&storage, &repo_mutex, &repo_str, second_batch_commits)
+                .await
+                .expect("execute second batch");
+        assert_eq!(
+            second_batch.before_head_sha,
+            Some(base_batch.after_head_sha.clone())
+        );
+        assert_eq!(status_five.total_commit_count, 5);
+
+        // If HEAD changes outside tool, undo_last_batch must refuse safely
+        run_test_git(&["commit", "--allow-empty", "-m", "manual advance"], &repo_dir).await;
+        let head_changed_err = undo_last_batch(&storage, &repo_mutex, &repo_str)
+            .await
+            .expect_err("undo must refuse when HEAD moved externally");
+        assert!(head_changed_err.contains("HEAD của repository đã thay đổi"));
+        run_test_git(&["reset", "--soft", "HEAD~1"], &repo_dir).await;
+
+        let (undone_second, status_restored) = undo_last_batch(&storage, &repo_mutex, &repo_str)
+            .await
+            .expect("undo second batch via soft reset");
+        assert_eq!(undone_second.id, second_batch.id);
+        assert_eq!(status_restored.total_commit_count, 2);
+        assert_eq!(status_restored.head_sha, Some(base_batch.after_head_sha));
+
+        // 4. Timeout cancellation & secret redaction on run_git_with_timeout
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind blackhole listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let hold_task = tokio::spawn(async move {
+            if let Ok((sock, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                drop(sock);
+            }
+        });
+        let blackhole_url = format!("http://127.0.0.1:{port}/repo.git");
+        let timeout_err = run_git_with_timeout(
+            &["-c", "http.proxy=", "ls-remote", &blackhole_url],
+            &repo_dir,
+            Duration::from_millis(150),
+            &[("GIT_TERMINAL_PROMPT", "0")],
+        )
+        .await
+        .expect_err("blackhole ls-remote must time out");
+        assert!(
+            timeout_err.contains("vượt quá thời gian chờ"),
+            "Unexpected timeout error: {timeout_err}"
+        );
+        hold_task.abort();
+
+        let redacted_err = run_git_with_timeout(
+            &[
+                "ls-remote",
+                "https://user:ghp_secretToken987654@127.0.0.1:1/nonexistent.git",
+            ],
+            &repo_dir,
+            Duration::from_secs(3),
+            &[("GIT_TERMINAL_PROMPT", "0")],
+        )
+        .await
+        .expect_err("invalid remote should fail");
+        assert!(!redacted_err.contains("ghp_secretToken987654"));
+    }
+
+    struct RepoFixture {
+        tmp: tempfile::TempDir,
+        storage: StorageService,
+        mutex: Mutex<()>,
+        dir: PathBuf,
+        path: String,
+    }
+
+    impl RepoFixture {
+        /// An initialized, unborn repo with a local author. The directory name contains spaces
+        /// and Vietnamese characters so every test also covers such paths.
+        async fn new() -> Self {
+            let tmp = test_tempdir();
+            let storage = test_storage(tmp.path());
+            let dir = tmp.path().join("kho dữ liệu thử");
+            let path = dir.to_string_lossy().into_owned();
+            init_dedicated_repo(&storage, &path).await.expect("init repo");
+            update_local_author(&storage, &path, "Thuan Test", "test@example.com")
+                .await
+                .expect("set author");
+            Self {
+                tmp,
+                storage,
+                mutex: Mutex::new(()),
+                dir,
+                path,
+            }
+        }
+
+        async fn execute(&self, count: i64) -> Result<(BatchRecord, RepoStatus), String> {
+            execute_commit_plan(&self.storage, &self.mutex, &self.path, sample_plan(count)).await
+        }
+
+        async fn undo(&self) -> Result<(BatchRecord, RepoStatus), String> {
+            undo_last_batch(&self.storage, &self.mutex, &self.path).await
+        }
+
+        async fn push(&self, allow_local_remote: bool) -> Result<PushRepoResponse, String> {
+            push_dedicated_repo(&self.storage, &self.mutex, &self.path, allow_local_remote).await
+        }
+
+        async fn git(&self, args: &[&str]) -> String {
+            run_test_git(args, &self.dir).await
+        }
+
+        /// Tip of `refs/heads/main`, empty while the branch is unborn.
+        async fn main_sha(&self) -> String {
+            self.git(&["for-each-ref", "--format=%(objectname)", "refs/heads/main"])
+                .await
+        }
+
+        async fn add_bare_origin(&self) -> PathBuf {
+            // No spaces: the URL guard must refuse it for not being GitHub, nothing else.
+            let bare = self.tmp.path().join("bare-remote.git");
+            std::fs::create_dir_all(&bare).expect("create bare dir");
+            run_test_git(&["init", "--bare", "-b", "main"], &bare).await;
+            self.git(&["remote", "add", "origin", &bare.to_string_lossy()])
+                .await;
+            bare
+        }
+
+        fn history_file(&self) -> PathBuf {
+            self.tmp.path().join("state").join(".tool-history.json")
+        }
+    }
+
+    fn sample_plan(count: i64) -> Vec<PlannedCommit> {
+        build_commit_plan(
+            &[CommitEntryInput {
+                date: "2026-11-28".into(),
+                count,
+            }],
+            9,
+            18,
+            &[],
+            "2026-11-29",
+        )
+        .expect("build sample plan")
+    }
+
+    #[tokio::test]
+    async fn execute_then_undo_on_unborn_repo_restores_unborn_branch() {
+        let repo = RepoFixture::new().await;
+
+        let (first, status) = repo.execute(2).await.expect("execute on unborn repo");
+        assert_eq!(first.before_head_sha, None);
+        assert_eq!(status.total_commit_count, 2);
+        assert_eq!(repo.main_sha().await, first.after_head_sha);
+
+        let (undone, status) = repo.undo().await.expect("undo to unborn");
+        assert_eq!(undone.id, first.id);
+        assert_eq!(status.head_sha, None);
+        assert_eq!(status.branch.as_deref(), Some("main"));
+        assert_eq!(repo.main_sha().await, "");
+
+        let (second, status) = repo.execute(3).await.expect("execute again after undo");
+        assert_eq!(second.before_head_sha, None);
+        assert_eq!(status.total_commit_count, 3);
+        assert_eq!(repo.storage.read_history().await, vec![second]);
+    }
+
+    #[tokio::test]
+    async fn execute_then_undo_with_parent_restores_before_sha() {
+        let repo = RepoFixture::new().await;
+        let (first, _) = repo.execute(1).await.expect("first batch");
+        let (second, _) = repo.execute(2).await.expect("second batch");
+        assert_eq!(second.before_head_sha.as_deref(), Some(first.after_head_sha.as_str()));
+
+        let (undone, status) = repo.undo().await.expect("undo second batch");
+        assert_eq!(undone.id, second.id);
+        assert_eq!(status.head_sha.as_deref(), Some(first.after_head_sha.as_str()));
+        assert_eq!(repo.storage.read_history().await, vec![first]);
+    }
+
+    #[tokio::test]
+    async fn undo_refused_when_head_moved() {
+        let repo = RepoFixture::new().await;
+        repo.execute(1).await.expect("batch");
+        repo.git(&["commit", "--allow-empty", "-m", "manual advance"])
+            .await;
+        let moved = repo.main_sha().await;
+
+        let err = repo.undo().await.expect_err("HEAD moved");
+        assert!(err.contains("HEAD của repository đã thay đổi"), "{err}");
+        assert_eq!(repo.main_sha().await, moved);
+        assert_eq!(repo.storage.read_history().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn undo_refused_after_push() {
+        let repo = RepoFixture::new().await;
+        repo.add_bare_origin().await;
+        let (pushed, _) = repo.execute(2).await.expect("batch");
+        repo.push(true).await.expect("push");
+
+        let err = repo.undo().await.expect_err("pushed batch");
+        assert_eq!(
+            err,
+            "Đợt commit này đã được push lên remote; không thể hoàn tác."
+        );
+        assert_eq!(repo.main_sha().await, pushed.after_head_sha);
+        assert_eq!(repo.storage.read_history().await.len(), 1);
+
+        // A later batch that is only local can still be undone despite the upstream.
+        repo.execute(1).await.expect("unpushed batch");
+        repo.undo().await.expect("undo unpushed batch");
+        assert_eq!(repo.main_sha().await, pushed.after_head_sha);
+    }
+
+    #[tokio::test]
+    async fn undo_is_idempotent_when_head_already_at_before() {
+        let repo = RepoFixture::new().await;
+        let (unborn_batch, _) = repo.execute(1).await.expect("unborn batch");
+        repo.git(&["update-ref", "-d", "refs/heads/main"]).await;
+
+        let (undone, _) = repo.undo().await.expect("already unborn");
+        assert_eq!(undone.id, unborn_batch.id);
+        assert!(repo.storage.read_history().await.is_empty());
+
+        let (base, _) = repo.execute(1).await.expect("base batch");
+        let (next, _) = repo.execute(1).await.expect("next batch");
+        repo.git(&["update-ref", "refs/heads/main", &base.after_head_sha])
+            .await;
+
+        let (undone, status) = repo.undo().await.expect("already at before");
+        assert_eq!(undone.id, next.id);
+        assert_eq!(status.head_sha.as_deref(), Some(base.after_head_sha.as_str()));
+        assert_eq!(repo.storage.read_history().await, vec![base]);
+    }
+
+    #[tokio::test]
+    async fn execute_refused_when_repo_has_tracked_files() {
+        let repo = RepoFixture::new().await;
+        repo.execute(1).await.expect("empty repo is accepted");
+        let before = repo.main_sha().await;
+        // The push guard's condition with execute's own message, as in the Express backend.
+        let guard_message = "Tool chỉ cho phép tạo commit trên repository chuyên dụng không có file nào được track; đã từ chối tạo commit.";
+
+        std::fs::write(repo.dir.join("app.txt"), "real project\n").expect("write file");
+        let err = repo.execute(1).await.expect_err("untracked file blocks execute");
+        assert_eq!(err, guard_message);
+
+        repo.git(&["add", "app.txt"]).await;
+        let err = repo.execute(1).await.expect_err("staged file blocks execute");
+        assert_eq!(err, guard_message);
+
+        repo.git(&["commit", "-m", "track file"]).await;
+        let err = repo.execute(1).await.expect_err("tracked file blocks execute");
+        assert_eq!(err, guard_message);
+
+        assert_eq!(repo.git(&["rev-parse", "HEAD~1"]).await, before);
+        assert_eq!(repo.storage.read_history().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn history_write_failure_rolls_back_ref() {
+        // A directory at the history path makes every history write fail.
+        let repo = RepoFixture::new().await;
+        std::fs::create_dir_all(repo.history_file()).expect("block history path");
+        repo.execute(2).await.expect_err("history write must fail");
+        assert_eq!(repo.main_sha().await, "", "unborn branch must stay unborn");
+
+        std::fs::remove_dir(repo.history_file()).expect("unblock history path");
+        let (base, _) = repo.execute(1).await.expect("base batch");
+        std::fs::remove_file(repo.history_file()).expect("remove history");
+        std::fs::create_dir_all(repo.history_file()).expect("block history path");
+
+        repo.execute(2).await.expect_err("history write must fail");
+        assert_eq!(repo.main_sha().await, base.after_head_sha);
+    }
+
+    #[test]
+    fn two_templates_alternate_across_days() {
+        let entries: Vec<CommitEntryInput> = [("2026-11-01", 2), ("2026-11-02", 1), ("2026-11-03", 3)]
+            .into_iter()
+            .map(|(date, count)| CommitEntryInput {
+                date: date.into(),
+                count,
+            })
+            .collect();
+        let templates = vec!["A".to_string(), "  ".to_string(), "B".to_string()];
+
+        let plan = build_commit_plan(&entries, 9, 18, &templates, "2026-11-29").expect("plan");
+        let messages: Vec<&str> = plan.iter().map(|c| c.message.as_str()).collect();
+        assert_eq!(messages, ["A", "B", "A", "B", "A", "B"]);
+    }
+
+    #[test]
+    fn blank_templates_fall_back_to_default() {
+        let templates = vec!["   ".to_string(), "\r\n".to_string()];
+        let plan = build_commit_plan(
+            &[CommitEntryInput {
+                date: "2026-11-01".into(),
+                count: 1,
+            }],
+            9,
+            18,
+            &templates,
+            "2026-11-29",
+        )
+        .expect("plan");
+        assert_eq!(plan[0].message, "chore: update activity log (2026-11-01)");
+    }
+
+    fn write_hook(repo_dir: &Path, name: &str, body: &str) {
+        let hooks = repo_dir.join(".git").join("hooks");
+        std::fs::create_dir_all(&hooks).expect("create hooks dir");
+        std::fs::write(hooks.join(name), format!("#!/bin/sh\n{body}\n")).expect("write hook");
+    }
+
+    #[tokio::test]
+    async fn git_ignores_repo_fsmonitor_and_hooks() {
+        let repo = RepoFixture::new().await;
+        repo.add_bare_origin().await;
+        let hook_marker = repo.tmp.path().join("hook-ran");
+        let fsmonitor_marker = repo.tmp.path().join("fsmonitor-ran");
+        write_hook(&repo.dir, "reference-transaction", "echo ran > ../hook-ran");
+        write_hook(&repo.dir, "pre-push", "echo ran > ../hook-ran; exit 1");
+        repo.git(&[
+            "config",
+            "core.fsmonitor",
+            "echo ran > ../fsmonitor-ran #",
+        ])
+        .await;
+        // Setup git calls above run without hardening, so drop anything they triggered.
+        let _ = std::fs::remove_file(&hook_marker);
+        let _ = std::fs::remove_file(&fsmonitor_marker);
+
+        repo.execute(1).await.expect("execute");
+        repo.undo().await.expect("undo");
+        repo.execute(1).await.expect("execute again");
+        repo.push(true).await.expect("pre-push hook must not run");
+
+        assert!(!hook_marker.exists(), "repository hook was executed");
+        assert!(!fsmonitor_marker.exists(), "core.fsmonitor was executed");
+    }
+
+    #[tokio::test]
+    async fn pushurl_non_github_refused() {
+        let repo = RepoFixture::new().await;
+        let bare = repo.add_bare_origin().await;
+        let bare_str = bare.to_string_lossy().into_owned();
+        repo.execute(1).await.expect("batch");
+        let github = "https://github.com/octocat/contrib-log.git";
+        repo.git(&["remote", "set-url", "origin", github]).await;
+        // Dead proxy: nothing may leave the machine even if the guard lets a push through.
+        repo.git(&["config", "http.proxy", "http://127.0.0.1:1"])
+            .await;
+
+        repo.git(&["config", "remote.origin.pushurl", &bare_str])
+            .await;
+        let err = repo.push(false).await.expect_err("local pushurl");
+        assert!(err.contains("GitHub hợp lệ"), "{err}");
+
+        // Every push URL is checked, not only the first one.
+        repo.git(&["config", "remote.origin.pushurl", github]).await;
+        repo.git(&["config", "--add", "remote.origin.pushurl", &bare_str])
+            .await;
+        let err = repo.push(false).await.expect_err("second push url is local");
+        assert!(err.contains("GitHub hợp lệ"), "{err}");
+
+        // url.*.insteadOf rewrites the effective destination.
+        repo.git(&["config", "--unset-all", "remote.origin.pushurl"])
+            .await;
+        let rewrite_key = format!("url.{}.insteadOf", bare_str.replace('\\', "/"));
+        repo.git(&["config", &rewrite_key, github]).await;
+        let err = repo.push(false).await.expect_err("insteadOf rewrite");
+        assert!(err.contains("GitHub hợp lệ"), "{err}");
+
+        assert_eq!(
+            run_test_git(&["for-each-ref"], &bare).await,
+            "",
+            "nothing may reach the non-GitHub remote"
+        );
+    }
+
+    #[tokio::test]
+    async fn ls_files_failure_refuses_push() {
+        let repo = RepoFixture::new().await;
+        repo.add_bare_origin().await;
+        repo.execute(1).await.expect("batch");
+        let before = repo.main_sha().await;
+        std::fs::write(repo.dir.join(".git").join("index"), b"not a git index")
+            .expect("corrupt index");
+
+        let message = "Không thể kiểm tra trạng thái repository (git status, ls-files thất bại). Đã từ chối thao tác để bảo vệ dữ liệu.";
+        let err = repo.push(true).await.expect_err("push must fail closed");
+        assert_eq!(err, message);
+        let err = repo.execute(1).await.expect_err("execute must fail closed");
+        assert_eq!(err, message);
+        let err = repo.undo().await.expect_err("undo must fail closed");
+        assert_eq!(err, message);
+        assert_eq!(repo.main_sha().await, before);
+        assert_eq!(repo.storage.read_history().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn push_refusal_for_files_states_history_limit() {
+        let repo = RepoFixture::new().await;
+        repo.add_bare_origin().await;
+        repo.execute(1).await.expect("batch");
+        std::fs::write(repo.dir.join("README.md"), "# nope\n").expect("write untracked");
+
+        let err = repo.push(true).await.expect_err("untracked file blocks push");
+        assert!(err.starts_with("Tool chỉ cho phép push repository trống chuyên dụng"), "{err}");
+        assert!(err.contains("không quét lịch sử commit"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn upstream_check_errors_are_not_read_as_unpushed() {
+        let repo = RepoFixture::new().await;
+        repo.add_bare_origin().await;
+        let (first, _) = repo.execute(1).await.expect("first");
+
+        // Exit 128: no upstream configured yet.
+        assert_eq!(is_in_upstream(&repo.dir, &first.after_head_sha).await, Ok(false));
+
+        repo.push(true).await.expect("push");
+        let (second, _) = repo.execute(1).await.expect("second");
+        // Exit 0 and exit 1.
+        assert_eq!(is_in_upstream(&repo.dir, &first.after_head_sha).await, Ok(true));
+        assert_eq!(is_in_upstream(&repo.dir, &second.after_head_sha).await, Ok(false));
+
+        // Exit 129 (usage error): git could not answer, so the caller must not proceed.
+        let err = is_in_upstream(&repo.dir, "--no-such-option")
+            .await
+            .expect_err("an unexpected exit code is an error");
+        assert!(err.contains("no-such-option"), "{err}");
+    }
+
+    fn commit_at(date: &str, instant: &str, tz: &str) -> PlannedCommit {
+        PlannedCommit {
+            date: date.into(),
+            iso_timestamp: instant.into(),
+            unix_seconds: DateTime::parse_from_rfc3339(instant)
+                .expect("rfc3339 instant")
+                .timestamp(),
+            tz_offset_no_colon: tz.into(),
+            message: "chore: dated".into(),
+        }
+    }
+
+    #[test]
+    fn unix_seconds_must_fall_on_the_commit_date() {
+        let now = DateTime::parse_from_rfc3339("2026-11-29T12:00:00Z")
+            .expect("rfc3339 instant")
+            .timestamp();
+        let check = |commit: PlannedCommit| validate_planned_commit(&commit, "2026-11-29", now);
+
+        // The offset decides the local date on both sides of midnight.
+        for (date, instant, tz) in [
+            ("2026-11-28", "2026-11-27T20:00:00Z", "+0700"),
+            ("2026-11-27", "2026-11-28T02:00:00Z", "-0500"),
+            ("2026-11-28", "2026-11-27T18:30:00Z", "+0530"),
+            ("2026-11-28", "2026-11-28T23:59:59Z", "+0000"),
+        ] {
+            check(commit_at(date, instant, tz)).expect("timestamp on the stated date");
+        }
+
+        for (date, instant, tz) in [
+            ("2026-11-27", "2026-11-27T20:00:00Z", "+0700"),
+            ("2026-11-28", "2026-11-28T02:00:00Z", "-0500"),
+            ("2026-11-28", "2026-11-27T18:29:59Z", "+0530"),
+            ("2026-11-27", "2026-11-28T00:00:00Z", "+0000"),
+        ] {
+            assert_eq!(
+                check(commit_at(date, instant, tz)).expect_err("timestamp on another date"),
+                format!(
+                    "Timestamp unixSeconds của commit không hợp lệ: không khớp ngày {date} theo múi giờ {tz}."
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_refuses_timestamp_on_another_date() {
+        let repo = RepoFixture::new().await;
+        let mut commits = sample_plan(2);
+        commits[1].date = "2026-11-27".into();
+
+        let err = execute_commit_plan(&repo.storage, &repo.mutex, &repo.path, commits)
+            .await
+            .expect_err("mismatched entry");
+        assert!(err.contains("không khớp ngày 2026-11-27"), "{err}");
+        assert_eq!(repo.main_sha().await, "");
+        assert!(repo.storage.read_history().await.is_empty());
+    }
+
+    impl RepoFixture {
+        async fn set_origin(&self, url: &str) -> RepoStatus {
+            set_remote_origin(&self.storage, &self.mutex, &self.path, url)
+                .await
+                .expect("set origin")
+        }
+
+        async fn tracking_refs(&self) -> String {
+            self.git(&["for-each-ref", "--format=%(refname)", "refs/remotes"])
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn changing_origin_repo_drops_stale_tracking() {
+        let repo = RepoFixture::new().await;
+        repo.add_bare_origin().await;
+        repo.execute(2).await.expect("batch");
+        repo.push(true).await.expect("push");
+        assert_eq!(repo.tracking_refs().await, "refs/remotes/origin/main");
+
+        let status = repo.set_origin("https://github.com/octocat/first.git").await;
+        assert_eq!(repo.tracking_refs().await, "");
+        assert!(!status.has_upstream);
+        assert_eq!(status.ahead_count, 2);
+        // The new remote never received the batch, so it can be undone.
+        repo.undo().await.expect("undo after switching remote");
+    }
+
+    #[tokio::test]
+    async fn same_origin_repo_keeps_tracking() {
+        let repo = RepoFixture::new().await;
+        repo.execute(1).await.expect("batch");
+        repo.set_origin("https://github.com/OctoCat/Log.git").await;
+        repo.git(&["update-ref", "refs/remotes/origin/main", "HEAD"])
+            .await;
+        repo.git(&["config", "branch.main.remote", "origin"]).await;
+        repo.git(&["config", "branch.main.merge", "refs/heads/main"])
+            .await;
+
+        // Same URL, then the same repository through another URL form.
+        for url in [
+            "https://github.com/OctoCat/Log.git",
+            "git@github.com:octocat/log.git",
+        ] {
+            let status = repo.set_origin(url).await;
+            assert!(status.has_upstream, "{url}");
+            assert_eq!(repo.tracking_refs().await, "refs/remotes/origin/main");
+        }
+
+        let status = repo.set_origin("git@github.com:octocat/other.git").await;
+        assert!(!status.has_upstream);
+        assert_eq!(repo.tracking_refs().await, "");
+    }
+
+    #[tokio::test]
+    async fn changing_origin_leaves_another_remotes_upstream() {
+        let repo = RepoFixture::new().await;
+        repo.execute(1).await.expect("batch");
+        repo.set_origin("https://github.com/octocat/first.git").await;
+        repo.git(&["config", "branch.main.remote", "backup"]).await;
+
+        repo.set_origin("https://github.com/octocat/second.git").await;
+        assert_eq!(repo.git(&["config", "branch.main.remote"]).await, "backup");
+    }
+
+    #[tokio::test]
+    async fn push_overrides_repo_ssh_command() {
+        let repo = RepoFixture::new().await;
+        repo.execute(1).await.expect("batch");
+        repo.git(&["remote", "add", "origin", "ssh://git@127.0.0.1:1/octocat/log.git"])
+            .await;
+        repo.git(&["config", "core.sshCommand", "echo ran > ../ssh-ran; false"])
+            .await;
+
+        repo.push(true).await.expect_err("nothing listens on port 1");
+        assert!(
+            !repo.tmp.path().join("ssh-ran").exists(),
+            "repository core.sshCommand was executed"
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_git_process_tree() {
+        let repo = RepoFixture::new().await;
+        let marker = repo.tmp.path().join("grandchild-survived");
+
+        let err = run_git_with_timeout(
+            &["-c", "alias.slow=!sleep 3 && echo alive > ../grandchild-survived", "slow"],
+            &repo.dir,
+            Duration::from_millis(700),
+            &[],
+        )
+        .await
+        .expect_err("slow alias must time out");
+        assert!(err.contains("vượt quá thời gian chờ"), "{err}");
+
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!marker.exists(), "grandchild process outlived the timeout");
+    }
+
+    #[tokio::test]
+    async fn fast_import_without_done_leaves_ref_unchanged() {
+        let repo = RepoFixture::new().await;
+        let mut payload = build_fast_import_payload(
+            "refs/heads/main",
+            None,
+            "Thuan Test",
+            "test@example.com",
+            &sample_plan(2),
+        );
+        assert!(payload.ends_with(b"done\n"));
+        payload.truncate(payload.len() - b"done\n".len());
+
+        run_fast_import(&repo.dir, payload, FAST_IMPORT_TIMEOUT)
+            .await
+            .expect_err("truncated stream must be rejected");
+        assert_eq!(repo.main_sha().await, "");
+    }
+
+    /// An [`ImportPlan`] for `refs/heads/main` of the fixture, with its default author.
+    fn main_import<'a>(
+        repo: &'a RepoFixture,
+        before_head_sha: Option<&'a str>,
+        commits: &'a [PlannedCommit],
+    ) -> ImportPlan<'a> {
+        ImportPlan {
+            repo_path: &repo.dir,
+            branch_ref: "refs/heads/main",
+            before_head_sha,
+            safe_name: "Thuan Test",
+            safe_email: "test@example.com",
+            commits,
+        }
+    }
+
+    fn replace_once(payload: Vec<u8>, from: &str, to: &str) -> Vec<u8> {
+        let text = String::from_utf8(payload).expect("utf-8 payload");
+        assert_eq!(text.matches(from).count(), 1, "payload must contain {from:?} once");
+        text.replacen(from, to, 1).into_bytes()
+    }
+
+    /// A repo whose `main` is either unborn or has one commit made by someone else.
+    async fn repo_with_optional_base(with_base: bool) -> (RepoFixture, Option<String>) {
+        let repo = RepoFixture::new().await;
+        if !with_base {
+            return (repo, None);
+        }
+        repo.git(&["commit", "--allow-empty", "-m", "base"]).await;
+        let base = repo.main_sha().await;
+        (repo, Some(base))
+    }
+
+    #[tokio::test]
+    async fn fast_import_timeout_after_stream_written_rolls_back() {
+        for with_base in [false, true] {
+            let (repo, base) = repo_with_optional_base(with_base).await;
+            let commits = sample_plan(2);
+            let plan = main_import(&repo, base.as_deref(), &commits);
+            // `checkpoint` publishes main mid-stream; the later update of a locked branch then
+            // blocks forever, so git has the whole stream and main has moved when time runs out.
+            repo.git(&["config", "core.filesRefLockTimeout", "-1"]).await;
+            let heads = repo.dir.join(".git").join("refs").join("heads");
+            std::fs::create_dir_all(&heads).expect("create refs/heads");
+            std::fs::write(heads.join("zz-blocked.lock"), "").expect("lock second branch");
+            let payload = replace_once(
+                plan.payload(),
+                "done\n",
+                "checkpoint\n\ncommit refs/heads/zz-blocked\ncommitter T <t@example.com> 1 +0000\ndata 1\nz\n\ndone\n",
+            );
+
+            let err = import_or_discard(&plan, payload, Duration::from_secs(4))
+                .await
+                .expect_err("blocked import must time out");
+            assert!(err.contains("vượt quá thời gian chờ"), "{err}");
+            assert_eq!(repo.main_sha().await, base.unwrap_or_default());
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_import_without_sha_output_rolls_back() {
+        for with_base in [false, true] {
+            let (repo, base) = repo_with_optional_base(with_base).await;
+            let commits = sample_plan(2);
+            let plan = main_import(&repo, base.as_deref(), &commits);
+            let payload = replace_once(plan.payload(), "get-mark :2\n", "progress no-sha\n");
+
+            let err = import_or_discard(&plan, payload, FAST_IMPORT_TIMEOUT)
+                .await
+                .expect_err("output without a SHA");
+            assert_eq!(err, "git fast-import không trả về SHA của commit mới.");
+            assert_eq!(repo.main_sha().await, base.unwrap_or_default());
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_import_nonzero_exit_after_ref_moved_rolls_back() {
+        let (repo, base) = repo_with_optional_base(true).await;
+        let commits = sample_plan(2);
+        let plan = main_import(&repo, base.as_deref(), &commits);
+        let payload = replace_once(plan.payload(), "done\n", "checkpoint\n\nnot-a-command\n");
+
+        let err = import_or_discard(&plan, payload, FAST_IMPORT_TIMEOUT)
+            .await
+            .expect_err("invalid command after checkpoint");
+        assert!(err.contains("not-a-command"), "{err}");
+        assert_eq!(repo.main_sha().await, base.unwrap_or_default());
+    }
+
+    #[tokio::test]
+    async fn failed_import_keeps_commits_made_by_someone_else() {
+        let (repo, base) = repo_with_optional_base(true).await;
+        let commits = sample_plan(2);
+        // As many commits as the plan, so only their content tells them apart.
+        for message in ["external one", "external two"] {
+            repo.git(&["commit", "--allow-empty", "-m", message]).await;
+        }
+        let external = repo.main_sha().await;
+        let plan = main_import(&repo, base.as_deref(), &commits);
+
+        import_or_discard(&plan, plan.payload(), FAST_IMPORT_TIMEOUT)
+            .await
+            .expect_err("fast-import refuses to drop the external commits");
+        assert_eq!(repo.main_sha().await, external);
+    }
+
+    #[tokio::test]
+    async fn failed_import_reports_when_rollback_is_impossible() {
+        let repo = RepoFixture::new().await;
+        let commits = sample_plan(2);
+        let plan = main_import(&repo, None, &commits);
+        let imported = run_fast_import(&repo.dir, plan.payload(), FAST_IMPORT_TIMEOUT)
+            .await
+            .expect("import");
+        std::fs::write(
+            repo.dir.join(".git").join("refs").join("heads").join("main.lock"),
+            "",
+        )
+        .expect("lock main");
+
+        let err = import_or_discard(&plan, b"not-a-command\n".to_vec(), FAST_IMPORT_TIMEOUT)
+            .await
+            .expect_err("import fails and rollback is blocked");
+        assert!(
+            err.starts_with(
+                "Tạo commit thất bại và không thể tự rollback nhánh main. Lỗi tạo commit: "
+            ),
+            "{err}"
+        );
+        assert!(err.contains("not-a-command"), "{err}");
+        assert!(err.contains(". Lỗi rollback: "), "{err}");
+        assert_eq!(repo.main_sha().await, imported);
+    }
+
+    #[tokio::test]
+    async fn exit_code_zero_wins_over_a_concurrent_timeout() {
+        let repo = RepoFixture::new().await;
+        for (script, expect_success) in [("!sleep 1", true), ("!sleep 1; exit 3", false)] {
+            let alias = format!("alias.slow={script}");
+            let mut cmd =
+                git_command(&["-c", &alias, "slow"], &repo.dir).expect("git command");
+            cmd.stdin(Stdio::null());
+            let child = cmd.spawn().expect("spawn git");
+
+            // A kill that takes no effect stands for git finishing just as the timer fires.
+            let outcome = wait_for_git_with_kill(
+                child,
+                None,
+                Duration::from_millis(100),
+                |_| async {},
+            )
+            .await;
+            match outcome {
+                Ok((output, _)) => assert!(expect_success && output.status.success()),
+                Err(GitRunError::TimedOut) => assert!(!expect_success, "exit 0 is a success"),
+                Err(GitRunError::Failed(message)) => panic!("unexpected failure: {message}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn exit_code_zero_wins_over_a_stdin_write_error() {
+        let repo = RepoFixture::new().await;
+        let commits = sample_plan(1);
+        let plan = main_import(&repo, None, &commits);
+        let mut payload = plan.payload();
+        // git exits after `done`, so writing the rest hits a broken pipe.
+        payload.extend(std::iter::repeat_n(b'\n', 8 * 1024 * 1024));
+
+        let sha = import_or_discard(&plan, payload, FAST_IMPORT_TIMEOUT)
+            .await
+            .expect("a completed import is a success");
+        assert_eq!(repo.main_sha().await, sha);
+    }
+
+    #[tokio::test]
+    async fn ref_move_refuses_when_branch_changed_meanwhile() {
+        let repo = RepoFixture::new().await;
+        let (first, _) = repo.execute(1).await.expect("first");
+        let (second, _) = repo.execute(1).await.expect("second");
+
+        // The caller still believes the branch points at the first commit.
+        move_branch_ref(&repo.dir, "refs/heads/main", &first.after_head_sha, None)
+            .await
+            .expect_err("stale delete must fail");
+        move_branch_ref(
+            &repo.dir,
+            "refs/heads/main",
+            &first.after_head_sha,
+            Some(&first.after_head_sha),
+        )
+        .await
+        .expect_err("stale move must fail");
+        assert_eq!(repo.main_sha().await, second.after_head_sha);
+    }
+
+    #[tokio::test]
+    async fn push_timeout_reports_specific_message() {
+        let repo = RepoFixture::new().await;
+        repo.execute(1).await.expect("batch");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind blackhole listener");
+        let url = format!(
+            "http://127.0.0.1:{}/repo.git",
+            listener.local_addr().expect("local addr").port()
+        );
+        let hold_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        repo.git(&["remote", "add", "origin", &url]).await;
+        repo.git(&["config", "http.proxy", ""]).await;
+
+        let err = push_with_timeout(
+            &repo.storage,
+            &repo.mutex,
+            &repo.path,
+            true,
+            Duration::from_millis(1500),
+        )
+        .await
+        .expect_err("hanging push must time out");
+        hold_task.abort();
+        assert_eq!(
+            err,
+            "Push quá thời gian chờ (120 giây). Kiểm tra mạng hoặc đăng nhập Git Credential Manager rồi thử lại."
+        );
+        assert_eq!(PUSH_TIMEOUT, Duration::from_secs(120));
+    }
+
+    #[tokio::test]
+    async fn repo_operations_share_one_lock() {
+        let repo = RepoFixture::new().await;
+        repo.execute(1).await.expect("batch");
+        let before = repo.main_sha().await;
+        let short = Duration::from_millis(1500);
+
+        let guard = repo.storage.repo_lock().lock().await;
+        assert!(
+            tokio::time::timeout(short, init_dedicated_repo(&repo.storage, &repo.path))
+                .await
+                .is_err(),
+            "init must wait for the repo lock"
+        );
+        assert!(
+            tokio::time::timeout(
+                short,
+                update_local_author(&repo.storage, &repo.path, "Other", "other@example.com")
+            )
+            .await
+            .is_err(),
+            "author must wait for the repo lock"
+        );
+        assert!(
+            tokio::time::timeout(
+                short,
+                set_remote_origin(
+                    &repo.storage,
+                    &repo.mutex,
+                    &repo.path,
+                    "https://github.com/octocat/log.git"
+                )
+            )
+            .await
+            .is_err(),
+            "remote must wait for the repo lock"
+        );
+        assert!(tokio::time::timeout(short, repo.execute(1)).await.is_err());
+        assert!(tokio::time::timeout(short, repo.undo()).await.is_err());
+        assert!(tokio::time::timeout(short, repo.push(true)).await.is_err());
+        drop(guard);
+
+        assert_eq!(repo.main_sha().await, before);
+        assert_eq!(repo.git(&["config", "user.name"]).await, "Thuan Test");
+    }
+
+    #[test]
+    fn failed_status_queries_are_never_read_as_zero() {
+        assert!(failed_status_queries(true, true, true, true).is_empty());
+        // rev-list has no HEAD to count on an unborn branch.
+        assert!(failed_status_queries(true, true, false, false).is_empty());
+        assert_eq!(failed_status_queries(false, true, true, true), ["status"]);
+        assert_eq!(failed_status_queries(true, false, true, true), ["ls-files"]);
+        assert_eq!(failed_status_queries(true, true, false, true), ["rev-list"]);
+        assert_eq!(
+            failed_status_queries(false, false, false, true),
+            ["status", "ls-files", "rev-list"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_safe_push_layers_and_no_force() {
+        let tmp = test_tempdir();
+        let storage = test_storage(tmp.path());
+        let repo_mutex = Mutex::new(());
+
+        let bare_dir = tmp.path().join("bare-remote.git");
+        let local_dir = tmp.path().join("local-repo");
+        let other_dir = tmp.path().join("other-clone");
+        let local_str = local_dir.to_string_lossy().into_owned();
+        let bare_str = bare_dir.to_string_lossy().into_owned();
+
+        std::fs::create_dir_all(&bare_dir).expect("create bare dir");
+        run_test_git(&["init", "--bare", "-b", "main"], &bare_dir).await;
+
+        init_dedicated_repo(&storage, &local_str)
+            .await
+            .expect("init local");
+        update_local_author(&storage, &local_str, "Thuan Test", "test@example.com")
+            .await
+            .expect("set author");
+        run_test_git(&["remote", "add", "origin", &bare_str], &local_dir).await;
+
+        // Seed 2 empty commits via fast-import
+        let commits = build_commit_plan(
+            &[CommitEntryInput {
+                date: "2026-11-28".into(),
+                count: 2,
+            }],
+            9,
+            18,
+            &[],
+            "2026-11-29",
+        )
+        .expect("build commits");
+        execute_commit_plan(&storage, &repo_mutex, &local_str, commits)
+            .await
+            .expect("seed 2 commits");
+
+        // Layer 2a: Untracked file must be rejected
+        let untracked_file = local_dir.join("README.md");
+        std::fs::write(&untracked_file, "# nope\n").expect("write untracked");
+        let err_untracked = push_dedicated_repo(&storage, &repo_mutex, &local_str, true)
+            .await
+            .expect_err("untracked file must block push");
+        assert!(err_untracked.contains("trống chuyên dụng"));
+
+        // Layer 2b: Tracked file must be rejected
+        run_test_git(&["add", "README.md"], &local_dir).await;
+        run_test_git(&["commit", "-m", "track file"], &local_dir).await;
+        let err_tracked = push_dedicated_repo(&storage, &repo_mutex, &local_str, true)
+            .await
+            .expect_err("tracked file must block push");
+        assert!(err_tracked.contains("trống chuyên dụng"));
+
+        // Undo the tracked commit + remove file so repo returns cleanly to 2 empty commits
+        run_test_git(&["reset", "--soft", "HEAD~1"], &local_dir).await;
+        run_test_git(&["rm", "-f", "--cached", "README.md"], &local_dir).await;
+        std::fs::remove_file(&untracked_file).expect("remove untracked");
+
+        // Layer 3: Local remote rejected when allow_local_remote_for_test = false
+        let err_local_remote = push_dedicated_repo(&storage, &repo_mutex, &local_str, false)
+            .await
+            .expect_err("local remote must be rejected when allow_local_remote_for_test=false");
+        assert!(err_local_remote.contains("GitHub"));
+
+        // Clean push with allow_local_remote_for_test = true succeeds
+        let push_res = push_dedicated_repo(&storage, &repo_mutex, &local_str, true)
+            .await
+            .expect("clean push succeeds");
+        assert_eq!(push_res.pushed_branch, "main");
+        assert_eq!(push_res.pushed_commit_count, 2);
+        assert!(push_res.status.has_upstream);
+        assert_eq!(push_res.status.ahead_count, 0);
+        assert_eq!(push_res.status.behind_count, 0);
+        assert!(push_res.status.is_working_tree_clean);
+
+        // Layer 4: Divergent remote rejects with exact Vietnamese non-fast-forward message (never --force)
+        run_test_git(
+            &["clone", &bare_str, &other_dir.to_string_lossy()],
+            tmp.path(),
+        )
+        .await;
+        run_test_git(&["config", "--local", "user.name", "Other"], &other_dir).await;
+        run_test_git(
+            &["config", "--local", "user.email", "other@example.com"],
+            &other_dir,
+        )
+        .await;
+        run_test_git(&["commit", "--allow-empty", "-m", "remote advance"], &other_dir).await;
+        run_test_git(&["push", "origin", "main"], &other_dir).await;
+        let remote_head_before = run_test_git(&["rev-parse", "refs/heads/main"], &bare_dir).await;
+
+        run_test_git(&["commit", "--allow-empty", "-m", "local diverge"], &local_dir).await;
+        let diverge_err = push_dedicated_repo(&storage, &repo_mutex, &local_str, true)
+            .await
+            .expect_err("divergent push must fail without --force");
+        assert_eq!(
+            diverge_err,
+            "Push bị từ chối vì remote đã có commit khác (non-fast-forward). Tool không sử dụng --force để bảo vệ lịch sử remote."
+        );
+        let remote_head_after = run_test_git(&["rev-parse", "refs/heads/main"], &bare_dir).await;
+        assert_eq!(remote_head_after, remote_head_before);
+
+        // Verify set_remote_origin rejects unsafe URL and updates origin cleanly (set-url)
+        assert!(set_remote_origin(
+            &storage,
+            &repo_mutex,
+            &local_str,
+            "http://github.com/octocat/insecure.git"
+        )
+        .await
+        .is_err());
+        let remote_updated = set_remote_origin(
+            &storage,
+            &repo_mutex,
+            &local_str,
+            "https://github.com/octocat/contrib-log.git",
+        )
+        .await
+        .expect("set_remote_origin updates origin");
+        assert_eq!(
+            remote_updated.remote_url.as_deref(),
+            Some("https://github.com/octocat/contrib-log.git")
+        );
+        assert_eq!(
+            remote_updated.remote_repo_label.as_deref(),
+            Some("octocat/contrib-log")
+        );
+    }
+}
