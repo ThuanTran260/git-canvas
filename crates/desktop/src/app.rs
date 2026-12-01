@@ -234,6 +234,13 @@ fn normalize_repo_path_str(p: &str) -> String {
     }
 }
 
+fn authenticated_login(account: Option<&GitHubAccountStatus>) -> Option<&str> {
+    account
+        .filter(|a| a.authenticated)
+        .and_then(|a| a.login.as_deref())
+        .filter(|login| !login.is_empty())
+}
+
 fn same_repo_path(a: &str, b: &str) -> bool {
     normalize_repo_path_str(a) == normalize_repo_path_str(b)
 }
@@ -407,6 +414,19 @@ impl App {
         )
     }
 
+    /// The `gh` login that overrides the typed username while the `gh` source is active.
+    fn gh_login(&self) -> Option<&str> {
+        if self.auth_mode != AuthMode::Gh {
+            return None;
+        }
+        authenticated_login(self.account_status.as_ref())
+    }
+
+    /// Username whose contributions drive the lock, the grid and every fetch.
+    fn effective_username(&self) -> &str {
+        self.gh_login().unwrap_or(&self.sync_username_input)
+    }
+
     fn matched_sync(&self) -> Option<&ContributionsResponse> {
         self.current_lock().matched_sync
     }
@@ -490,7 +510,7 @@ impl App {
         let year_api = self.year_option.as_api_string();
         contribution_lock_from(
             self.sync_result.as_ref(),
-            &self.sync_username_input,
+            self.effective_username(),
             &year_api,
             self.only_empty_cells,
         )
@@ -687,15 +707,17 @@ impl App {
             self.schedule_templates_editor = text_editor::Content::with_text(&templates_joined);
         }
 
-        let identity = startup_identity(
-            self.identity_touched,
-            &saved_username,
-            None,
-            self.account_status.as_ref(),
-        );
-        if let Some(username) = identity.username {
-            self.sync_username_input = username;
-            self.rebuild_heatmap_grid();
+        if was_unconfigured {
+            let identity = startup_identity(
+                self.identity_touched,
+                &saved_username,
+                None,
+                self.account_status.as_ref(),
+            );
+            if let Some(username) = identity.username {
+                self.sync_username_input = username;
+                self.rebuild_heatmap_grid();
+            }
         }
         self.maybe_settle_startup();
     }
@@ -726,6 +748,15 @@ impl App {
             self.only_empty_cells,
         );
         self.grid_revision = self.grid_revision.saturating_add(1);
+    }
+
+    /// Redraws the grid after the effective username may have moved, dropping a preview
+    /// built from inputs that no longer hold.
+    fn refresh_after_identity_change(&mut self, key_before: &str) {
+        self.rebuild_heatmap_grid();
+        if self.current_preview_input_key() != key_before {
+            self.invalidate_preview();
+        }
     }
 
     fn is_any_holding(&self) -> bool {
@@ -963,10 +994,12 @@ impl App {
                 self.heatmap_focus_active = false;
                 self.identity_touched = true;
                 self.user_interacted_sync = true;
+                let key_before = self.current_preview_input_key();
                 self.auth_mode = mode;
                 if mode != AuthMode::Pat {
                     self.pat_input.clear();
                 }
+                self.refresh_after_identity_change(&key_before);
             }
             Message::RefreshGhAccount => {
                 self.heatmap_focus_active = false;
@@ -977,6 +1010,7 @@ impl App {
             }
             Message::AccountStatusLoaded(account) => {
                 self.account_loading = false;
+                let key_before = self.current_preview_input_key();
                 self.account_status = Some(account.clone());
 
                 let saved_username = self
@@ -997,8 +1031,8 @@ impl App {
                 }
                 if let Some(username) = identity.username {
                     self.sync_username_input = username;
-                    self.rebuild_heatmap_grid();
                 }
+                self.refresh_after_identity_change(&key_before);
 
                 let mut tasks = Vec::new();
                 if let Some(avatar_url) = account
@@ -1070,7 +1104,7 @@ impl App {
             Message::SubmitFetch => {
                 self.heatmap_focus_active = false;
                 self.user_interacted_sync = true;
-                let username = self.sync_username_input.trim().to_string();
+                let username = self.effective_username().trim().to_string();
                 if self.sync_loading || username.is_empty() {
                     return Task::none();
                 }
@@ -1716,7 +1750,7 @@ impl App {
                     self.anim
                         .start_stage_transition(StepId::Sync.index(), self.session.direction);
                 }
-                let username = self.sync_username_input.trim().to_string();
+                let username = self.effective_username().trim().to_string();
                 let pat_ready =
                     self.auth_mode != AuthMode::Pat || !self.pat_input.trim().is_empty();
                 if !self.sync_loading && !username.is_empty() && pat_ready {
@@ -1933,7 +1967,8 @@ impl App {
         let inner: Element<'_, Message> = match step {
             StepId::Sync => step_sync(StepSyncProps {
                 auth_mode: self.auth_mode,
-                username_input: &self.sync_username_input,
+                username_input: self.effective_username(),
+                username_locked: self.gh_login().is_some(),
                 pat_input: &self.pat_input,
                 year_option: self.year_option,
                 current_year: self.today.year(),
@@ -2947,6 +2982,94 @@ mod tests {
         app.preview = Some(sample_preview_with_commit());
         let _ = app.update(Message::ExecuteCommits);
         assert_eq!(app.session.running_activity(), None);
+    }
+
+    fn gh_account(login: Option<&str>) -> GitHubAccountStatus {
+        GitHubAccountStatus {
+            gh_installed: true,
+            authenticated: login.is_some(),
+            login: login.map(str::to_string),
+            name: None,
+            avatar_url: None,
+            html_url: None,
+            user_id: None,
+            noreply_email: None,
+            verified_emails: Vec::new(),
+            email_scope_missing: false,
+            error: None,
+        }
+    }
+
+    fn config_with_saved_username(username: &str) -> ConfigAndStatusResponse {
+        let mut resp = sample_config_and_status(r"C:\ContribFillerTests\default-repo", 0);
+        resp.config.github_username = username.to_string();
+        resp
+    }
+
+    #[test]
+    fn boot_sync_matches_gh_login_when_saved_username_differs() {
+        for config_first in [true, false] {
+            let (mut app, _) = App::boot(test_services());
+            let config = Message::RepoConfigLoaded(Ok(config_with_saved_username("someoneelse")));
+            let account = Message::AccountStatusLoaded(gh_account(Some("me")));
+            let (first, second) = if config_first {
+                (config, account)
+            } else {
+                (account, config)
+            };
+            let _ = app.update(first);
+            let _ = app.update(second);
+            assert!(app.sync_loading, "boot fetch dispatched");
+
+            let date = (app.today - chrono::Duration::days(1))
+                .format("%Y-%m-%d")
+                .to_string();
+            let _ = app.update(Message::SyncCompleted(Ok(sample_sync("me", &[(&date, 3)]))));
+
+            assert_eq!(app.effective_username(), "me");
+            assert!(app.matched_sync().is_some(), "config_first={config_first}");
+            assert_eq!(app.heatmap_grid.total_existing, 3);
+            assert!(!app.current_lock().lock_unverified);
+            assert_eq!(
+                app.compute_workflow().steps[StepId::Sync.index()].state,
+                StepState::Done
+            );
+        }
+    }
+
+    #[test]
+    fn effective_username_follows_auth_mode() {
+        let (mut app, _) = App::boot(test_services());
+        let _ = app.update(Message::RepoConfigLoaded(Ok(config_with_saved_username(
+            "someoneelse",
+        ))));
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(Some("me"))));
+        let date = (app.today - chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("me", &[(&date, 3)]))));
+        app.preview = Some(sample_preview_with_commit());
+
+        // Public mode reads the typed username, so the "me" data no longer applies.
+        let _ = app.update(Message::SetAuthMode(AuthMode::Public));
+        assert_eq!(app.effective_username(), "someoneelse");
+        assert_eq!(app.heatmap_grid.total_existing, 0);
+        assert!(app.preview.is_none());
+
+        let _ = app.update(Message::SetAuthMode(AuthMode::Gh));
+        assert_eq!(app.effective_username(), "me");
+        assert_eq!(app.heatmap_grid.total_existing, 3);
+    }
+
+    #[test]
+    fn later_config_updates_do_not_reapply_startup_identity() {
+        let (mut app, _) = App::boot(test_services());
+        let _ = app.update(Message::RepoConfigLoaded(Ok(config_with_saved_username("first"))));
+        assert_eq!(app.sync_username_input, "first");
+
+        app.session.activity_start(ActivityKind::Schedule);
+        let _ = app.update(Message::ScheduleSaved(Ok(config_with_saved_username("second"))));
+        assert_eq!(app.sync_username_input, "first");
     }
 
     #[test]
