@@ -127,11 +127,13 @@ pub fn hold_confirm_button<'a, Message: Clone + 'a>(
 }
 
 impl<Message: Clone> canvas::Program<Message> for HoldConfirmButton<Message> {
-    type State = ();
+    /// Whether a press on this button is still awaiting its release. `pressing`
+    /// only reflects it after a view rebuild, which can come after the release.
+    type State = bool;
 
     fn update(
         &self,
-        _state: &mut Self::State,
+        state: &mut Self::State,
         event: &canvas::Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
@@ -139,27 +141,28 @@ impl<Message: Clone> canvas::Program<Message> for HoldConfirmButton<Message> {
         match event {
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if !self.disabled && cursor.is_over(bounds) {
+                    *state = true;
                     Some(canvas::Action::publish(self.on_start.clone()).and_capture())
                 } else {
                     None
                 }
             }
             canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                if self.pressing {
+                if std::mem::take(state) || self.pressing {
                     Some(canvas::Action::publish(self.on_cancel.clone()).and_capture())
                 } else {
                     None
                 }
             }
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                if self.pressing && !cursor.is_over(bounds) {
+                if !cursor.is_over(bounds) && (std::mem::take(state) || self.pressing) {
                     Some(canvas::Action::publish(self.on_cancel.clone()))
                 } else {
                     None
                 }
             }
             canvas::Event::Mouse(mouse::Event::CursorLeft) => {
-                if self.pressing {
+                if std::mem::take(state) || self.pressing {
                     Some(canvas::Action::publish(self.on_cancel.clone()))
                 } else {
                     None
@@ -287,6 +290,106 @@ impl<Message: Clone> canvas::Program<Message> for HoldConfirmButton<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum TestMsg {
+        Start,
+        Cancel,
+    }
+
+    fn idle_button() -> HoldConfirmButton<TestMsg> {
+        HoldConfirmButton::new(
+            &HoldConfirmState::new(Duration::from_millis(1000)),
+            "Push",
+            "Holding",
+            TestMsg::Start,
+            TestMsg::Cancel,
+        )
+    }
+
+    /// Feeds events to one idle widget instance, as iced does for a single event batch.
+    fn publish_batch(events: &[(mouse::Event, mouse::Cursor)]) -> Vec<TestMsg> {
+        publish(&idle_button(), &mut false, events)
+    }
+
+    /// Feeds events to `button`, keeping `state` across view rebuilds.
+    fn publish(
+        button: &HoldConfirmButton<TestMsg>,
+        state: &mut bool,
+        events: &[(mouse::Event, mouse::Cursor)],
+    ) -> Vec<TestMsg> {
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, 36.0));
+        events
+            .iter()
+            .filter_map(|(event, cursor)| {
+                canvas::Program::update(
+                    button,
+                    state,
+                    &canvas::Event::Mouse(*event),
+                    bounds,
+                    *cursor,
+                )
+                .and_then(|action| action.into_inner().0)
+            })
+            .collect()
+    }
+
+    const PRESS: mouse::Event = mouse::Event::ButtonPressed(mouse::Button::Left);
+    const RELEASE: mouse::Event = mouse::Event::ButtonReleased(mouse::Button::Left);
+
+    fn inside() -> mouse::Cursor {
+        mouse::Cursor::Available(Point::new(10.0, 10.0))
+    }
+
+    fn outside() -> mouse::Cursor {
+        mouse::Cursor::Available(Point::new(500.0, 500.0))
+    }
+
+    #[test]
+    fn press_and_release_in_one_batch_cancels() {
+        let messages = publish_batch(&[(PRESS, inside()), (RELEASE, inside())]);
+        assert_eq!(messages, vec![TestMsg::Start, TestMsg::Cancel]);
+    }
+
+    #[test]
+    fn release_without_press_publishes_nothing() {
+        let messages = publish_batch(&[(RELEASE, inside())]);
+        assert!(messages.is_empty(), "got {messages:?}");
+    }
+
+    #[test]
+    fn release_after_completion_cancels_once() {
+        let mut state = false;
+        let pressed = publish(&idle_button(), &mut state, &[(PRESS, inside())]);
+        assert_eq!(pressed, vec![TestMsg::Start]);
+
+        // The hold completed, so the rebuilt view is idle while the mouse is still down.
+        let released = publish(
+            &idle_button(),
+            &mut state,
+            &[(RELEASE, inside()), (RELEASE, inside())],
+        );
+        assert_eq!(released, vec![TestMsg::Cancel]);
+    }
+
+    #[test]
+    fn press_while_disabled_starts_nothing() {
+        let button = idle_button().disabled(true);
+        let messages = publish(&button, &mut false, &[(PRESS, inside()), (RELEASE, inside())]);
+        assert!(messages.is_empty(), "got {messages:?}");
+    }
+
+    #[test]
+    fn leaving_the_button_in_the_press_batch_cancels_once() {
+        let moved = mouse::Event::CursorMoved {
+            position: Point::new(500.0, 500.0),
+        };
+        for leave in [moved, mouse::Event::CursorLeft] {
+            let messages =
+                publish_batch(&[(PRESS, inside()), (leave, outside()), (RELEASE, outside())]);
+            assert_eq!(messages, vec![TestMsg::Start, TestMsg::Cancel], "{leave:?}");
+        }
+    }
 
     #[test]
     fn hold_confirm_advances_halfway_and_completes_once() {
