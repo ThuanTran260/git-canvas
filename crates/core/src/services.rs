@@ -390,14 +390,26 @@ pub async fn github_contributions_service(
 }
 
 /// Reads the current persisted configuration together with live repository status.
+/// App startup depends on this call, so a status that cannot be read is shown as "not a Git
+/// repository" and the user can still pick another folder; later actions report the cause.
 pub async fn repo_get_config_service(
     state: &AppServices,
 ) -> Result<ConfigAndStatusResponse, String> {
     let config = state.storage.read_config().await;
-    let status = git::get_repo_status(&state.storage, &config.repo_path)
-        .await
-        .map_err(|e| redact_secrets(&e))?;
+    let status = match git::get_repo_status(&state.storage, &config.repo_path).await {
+        Ok(status) => status,
+        Err(_) => unreadable_repo_status(&state.storage, &config.repo_path).await,
+    };
     Ok(ConfigAndStatusResponse { config, status })
+}
+
+async fn unreadable_repo_status(storage: &StorageService, repo_path: &str) -> RepoStatus {
+    // A path the guard rejects is not touched at all.
+    let exists = match storage.validate_path_async(repo_path).await {
+        Ok(path) => tokio::fs::metadata(path).await.is_ok_and(|m| m.is_dir()),
+        Err(_) => false,
+    };
+    git::empty_repo_status(repo_path.to_string(), exists, None)
 }
 
 /// Validates and persists configuration changes, returning the updated config and repo status.
@@ -1133,6 +1145,42 @@ mod tests {
             loaded.status.unsafe_config_key.as_deref(),
             Some("filter.x.clean")
         );
+    }
+
+    #[tokio::test]
+    async fn boot_config_survives_status_error() {
+        let tmp = test_tempdir();
+        let (state, _, custom_repo) = make_test_state(&tmp);
+        let path = custom_repo.to_string_lossy().into_owned();
+        let bound = repo_init_service(&state, Some(path.clone()))
+            .await
+            .expect("bind repo");
+        std::fs::remove_file(custom_repo.join(".git").join("config")).expect("remove config");
+
+        let loaded = repo_get_config_service(&state)
+            .await
+            .expect("startup must not be blocked by a status error");
+
+        assert_eq!(loaded.config, bound.config);
+        assert_eq!(loaded.status.repo_path, bound.config.repo_path);
+        assert!(loaded.status.exists);
+        assert!(!loaded.status.is_git_repo);
+        assert_eq!(loaded.status.unsafe_config_key, None);
+        assert_eq!(loaded.status.latest_batch, None);
+        // The real error still reaches the user from every other call.
+        let status_err = repo_status_service(&state, Some(path.clone()))
+            .await
+            .expect_err("status");
+        assert!(status_err.contains("unable to read config file"), "{status_err}");
+        let write_err = repo_author_service(
+            &state,
+            Some(path),
+            "Thuan Test".to_string(),
+            "test@example.com".to_string(),
+        )
+        .await
+        .expect_err("write");
+        assert!(write_err.contains("unable to read config file"), "{write_err}");
     }
 
     #[tokio::test]

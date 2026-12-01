@@ -741,7 +741,7 @@ pub fn build_commit_plan(
     Ok(planned)
 }
 
-fn empty_repo_status(
+pub(crate) fn empty_repo_status(
     repo_path: String,
     exists: bool,
     latest_batch: Option<BatchRecord>,
