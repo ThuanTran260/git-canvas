@@ -5,10 +5,10 @@ fn main() {
         return;
     }
 
-    const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    const MANIFEST_TEMPLATE: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity
-    version="1.0.0.0"
+    version="{ASSEMBLY_VERSION}"
     processorArchitecture="*"
     name="com.thuantran.github-contribution-filler"
     type="win32"
@@ -48,6 +48,15 @@ fn main() {
 </assembly>
 "#;
 
+    let version = env!("CARGO_PKG_VERSION");
+    let assembly_version = format!(
+        "{}.{}.{}.0",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH")
+    );
+    let manifest = MANIFEST_TEMPLATE.replace("{ASSEMBLY_VERSION}", &assembly_version);
+
     let mut res = winresource::WindowsResource::new();
     res.set_icon("../../build/icon.ico")
         .set("ProductName", "GitHub Contribution Filler")
@@ -55,9 +64,9 @@ fn main() {
             "FileDescription",
             "GitHub Contribution Graph Visualizer & Safe Commit Backfiller",
         )
-        .set("FileVersion", "1.0.0")
-        .set("ProductVersion", "1.0.0")
-        .set_manifest(MANIFEST);
+        .set("FileVersion", version)
+        .set("ProductVersion", version)
+        .set_manifest(&manifest);
 
     if let Err(err) = res.compile() {
         panic!("failed to compile Windows resource: {err}");
