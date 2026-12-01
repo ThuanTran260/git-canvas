@@ -33,7 +33,8 @@ pub struct ToastItem {
     pub kind: ToastKind,
     pub message: String,
     pub created_at: Instant,
-    pub lifetime: Duration,
+    /// `None` keeps the toast until the user dismisses it.
+    pub lifetime: Option<Duration>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -65,11 +66,17 @@ impl ToastStack {
             kind,
             message,
             created_at: now,
-            lifetime: DEFAULT_TOAST_LIFETIME,
+            lifetime: (kind != ToastKind::Error).then_some(DEFAULT_TOAST_LIFETIME),
         });
 
         while self.items.len() > MAX_VISIBLE_TOASTS {
-            self.items.remove(0);
+            // Errors are only evicted once nothing else is left to drop.
+            let oldest = self
+                .items
+                .iter()
+                .position(|item| item.kind != ToastKind::Error)
+                .unwrap_or(0);
+            self.items.remove(oldest);
         }
 
         id
@@ -83,8 +90,10 @@ impl ToastStack {
 
     pub fn tick(&mut self, now: Instant) -> bool {
         let before = self.items.len();
-        self.items
-            .retain(|item| now.saturating_duration_since(item.created_at) < item.lifetime);
+        self.items.retain(|item| {
+            item.lifetime
+                .is_none_or(|lifetime| now.saturating_duration_since(item.created_at) < lifetime)
+        });
         self.items.len() != before
     }
 
@@ -230,6 +239,47 @@ mod tests {
         assert_eq!(stack.items().len(), 3);
         assert!(stack.items().iter().all(|item| item.id != id2));
         assert!(!stack.dismiss(999_999));
+    }
+
+    #[test]
+    fn error_toasts_do_not_expire_and_survive_eviction() {
+        let t0 = Instant::now();
+        let mut stack = ToastStack::default();
+        let error_id = stack.push(ToastKind::Error, "Push failed", t0);
+        for i in 0..5 {
+            stack.push(ToastKind::Info, format!("Info {i}"), t0);
+        }
+        assert!(stack.items().len() <= MAX_VISIBLE_TOASTS);
+        assert!(stack.items().iter().any(|item| item.id == error_id));
+
+        stack.tick(t0 + Duration::from_secs(10));
+        assert_eq!(stack.items().len(), 1);
+        assert_eq!(stack.items()[0].id, error_id);
+
+        assert!(stack.dismiss(error_id));
+        assert!(!stack.has_active());
+    }
+
+    #[test]
+    fn info_toasts_still_expire() {
+        let t0 = Instant::now();
+        let mut stack = ToastStack::default();
+        stack.push(ToastKind::Info, "Info", t0);
+        stack.push(ToastKind::Success, "Success", t0);
+        stack.push(ToastKind::Warning, "Warning", t0);
+        assert!(stack.tick(t0 + Duration::from_secs(10)));
+        assert!(!stack.has_active());
+    }
+
+    #[test]
+    fn oldest_error_is_evicted_only_when_all_items_are_errors() {
+        let t0 = Instant::now();
+        let mut stack = ToastStack::default();
+        let ids: Vec<u64> = (0..=MAX_VISIBLE_TOASTS)
+            .map(|i| stack.push(ToastKind::Error, format!("Error {i}"), t0))
+            .collect();
+        let visible: Vec<u64> = stack.items().iter().map(|item| item.id).collect();
+        assert_eq!(visible, ids[1..]);
     }
 
     #[test]
