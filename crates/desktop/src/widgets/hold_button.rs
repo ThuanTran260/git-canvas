@@ -297,23 +297,34 @@ mod tests {
         Cancel,
     }
 
-    /// Feeds events to one idle widget instance, as iced does for a single event batch.
-    fn publish_batch(events: &[(mouse::Event, mouse::Cursor)]) -> Vec<TestMsg> {
-        let button = HoldConfirmButton::new(
+    fn idle_button() -> HoldConfirmButton<TestMsg> {
+        HoldConfirmButton::new(
             &HoldConfirmState::new(Duration::from_millis(1000)),
             "Push",
             "Holding",
             TestMsg::Start,
             TestMsg::Cancel,
-        );
+        )
+    }
+
+    /// Feeds events to one idle widget instance, as iced does for a single event batch.
+    fn publish_batch(events: &[(mouse::Event, mouse::Cursor)]) -> Vec<TestMsg> {
+        publish(&idle_button(), &mut false, events)
+    }
+
+    /// Feeds events to `button`, keeping `state` across view rebuilds.
+    fn publish(
+        button: &HoldConfirmButton<TestMsg>,
+        state: &mut bool,
+        events: &[(mouse::Event, mouse::Cursor)],
+    ) -> Vec<TestMsg> {
         let bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, 36.0));
-        let mut state = Default::default();
         events
             .iter()
             .filter_map(|(event, cursor)| {
                 canvas::Program::update(
-                    &button,
-                    &mut state,
+                    button,
+                    state,
                     &canvas::Event::Mouse(*event),
                     bounds,
                     *cursor,
@@ -343,6 +354,28 @@ mod tests {
     #[test]
     fn release_without_press_publishes_nothing() {
         let messages = publish_batch(&[(RELEASE, inside())]);
+        assert!(messages.is_empty(), "got {messages:?}");
+    }
+
+    #[test]
+    fn release_after_completion_cancels_once() {
+        let mut state = false;
+        let pressed = publish(&idle_button(), &mut state, &[(PRESS, inside())]);
+        assert_eq!(pressed, vec![TestMsg::Start]);
+
+        // The hold completed, so the rebuilt view is idle while the mouse is still down.
+        let released = publish(
+            &idle_button(),
+            &mut state,
+            &[(RELEASE, inside()), (RELEASE, inside())],
+        );
+        assert_eq!(released, vec![TestMsg::Cancel]);
+    }
+
+    #[test]
+    fn press_while_disabled_starts_nothing() {
+        let button = idle_button().disabled(true);
+        let messages = publish(&button, &mut false, &[(PRESS, inside()), (RELEASE, inside())]);
         assert!(messages.is_empty(), "got {messages:?}");
     }
 

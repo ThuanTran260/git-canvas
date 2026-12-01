@@ -294,7 +294,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
 mod tests {
     use super::*;
     use crate::views::guide_zone::overlay_harness;
-    use iced::{Point, Size};
+    use iced::{Element, Point, Size};
 
     #[derive(Debug, Clone, PartialEq)]
     enum TestMsg {
@@ -306,44 +306,77 @@ mod tests {
         Apply,
     }
 
+    const SIZE: Size = Size::new(1000.0, 800.0);
+
+    /// The open modal over a layer that reports every press as `Under`.
+    fn open_modal(state: &AutoFillModalState) -> Element<'_, TestMsg> {
+        let under = mouse_area(space::Space::new().width(Length::Fill).height(Length::Fill))
+            .on_press(TestMsg::Under)
+            .on_right_press(TestMsg::Under)
+            .on_middle_press(TestMsg::Under);
+        Stack::new()
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .push(under)
+            .push(autofill_modal_overlay(AutoFillModalProps {
+                state,
+                busy: false,
+                on_close: TestMsg::Close,
+                on_absorb_click: TestMsg::Absorb,
+                on_from_date_change: |_| TestMsg::Input,
+                on_to_date_change: |_| TestMsg::Input,
+                on_min_commits_change: |_| TestMsg::Input,
+                on_max_commits_change: |_| TestMsg::Input,
+                on_density_change: |_| TestMsg::Input,
+                on_toggle_reduce_weekends: |_| TestMsg::Toggle,
+                on_apply: TestMsg::Apply,
+            }))
+            .into()
+    }
+
+    fn test_state() -> AutoFillModalState {
+        default_modal_state(YearOption::Specific(2026), d(2026, 6, 15))
+    }
+
+    /// Backdrop corner and the blank padding at the left edge of the card.
+    fn backdrop_and_card() -> [Point; 2] {
+        [
+            Point::new(20.0, 20.0),
+            Point::new((SIZE.width - MODAL_WIDTH_PX) / 2.0 + 6.0, 400.0),
+        ]
+    }
+
     #[test]
     fn autofill_overlay_swallows_every_mouse_button() {
-        let state = default_modal_state(YearOption::Specific(2026), d(2026, 6, 15));
-        let size = Size::new(1000.0, 800.0);
-        // Backdrop corner and the blank padding at the left edge of the card.
-        let backdrop = Point::new(20.0, 20.0);
-        let card = Point::new((size.width - MODAL_WIDTH_PX) / 2.0 + 6.0, 400.0);
-
+        let state = test_state();
         for button in overlay_harness::BUTTONS {
-            for at in [backdrop, card] {
-                let under = mouse_area(space::Space::new().width(Length::Fill).height(Length::Fill))
-                    .on_press(TestMsg::Under)
-                    .on_right_press(TestMsg::Under)
-                    .on_middle_press(TestMsg::Under);
-                let view = Stack::new()
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .push(under)
-                    .push(autofill_modal_overlay(AutoFillModalProps {
-                        state: &state,
-                        busy: false,
-                        on_close: TestMsg::Close,
-                        on_absorb_click: TestMsg::Absorb,
-                        on_from_date_change: |_| TestMsg::Input,
-                        on_to_date_change: |_| TestMsg::Input,
-                        on_min_commits_change: |_| TestMsg::Input,
-                        on_max_commits_change: |_| TestMsg::Input,
-                        on_density_change: |_| TestMsg::Input,
-                        on_toggle_reduce_weekends: |_| TestMsg::Toggle,
-                        on_apply: TestMsg::Apply,
-                    }));
-                let messages = overlay_harness::press(view.into(), size, at, button);
+            for at in backdrop_and_card() {
+                let messages = overlay_harness::press(open_modal(&state), SIZE, at, button);
                 assert!(
                     !messages.contains(&TestMsg::Under),
                     "{button:?} at {at:?} reached the layer below: {messages:?}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn autofill_backdrop_closes_and_card_absorbs_clicks() {
+        let state = test_state();
+        let [backdrop, card] = backdrop_and_card();
+        let on_backdrop = overlay_harness::click_each(open_modal(&state), SIZE, [backdrop]);
+        assert_eq!(on_backdrop, vec![TestMsg::Close]);
+        let on_card = overlay_harness::click_each(open_modal(&state), SIZE, [card]);
+        assert_eq!(on_card, vec![TestMsg::Absorb]);
+    }
+
+    #[test]
+    fn autofill_card_buttons_still_work() {
+        let state = test_state();
+        let card = overlay_harness::grid(280..720, 150..650);
+        let messages = overlay_harness::click_each(open_modal(&state), SIZE, card);
+        assert!(messages.contains(&TestMsg::Apply), "got {messages:?}");
+        assert!(!messages.contains(&TestMsg::Under), "got {messages:?}");
     }
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {

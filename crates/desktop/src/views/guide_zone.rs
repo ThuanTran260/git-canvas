@@ -283,19 +283,55 @@ pub(crate) mod overlay_harness {
         at: Point,
         button: mouse::Button,
     ) -> Vec<Message> {
+        let events = [Event::Mouse(mouse::Event::ButtonPressed(button))];
+        dispatch(view, size, [at], &events)
+    }
+
+    /// Messages published by a full left click at each of `points`, in order.
+    pub(crate) fn click_each<Message>(
+        view: Element<'_, Message>,
+        size: Size,
+        points: impl IntoIterator<Item = Point>,
+    ) -> Vec<Message> {
+        let events = [
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ];
+        dispatch(view, size, points, &events)
+    }
+
+    /// Points covering the given area, dense enough to hit any button in it.
+    pub(crate) fn grid(x: std::ops::Range<u16>, y: std::ops::Range<u16>) -> Vec<Point> {
+        y.step_by(8)
+            .flat_map(|py| {
+                x.clone()
+                    .step_by(8)
+                    .map(move |px| Point::new(f32::from(px), f32::from(py)))
+            })
+            .collect()
+    }
+
+    fn dispatch<Message>(
+        view: Element<'_, Message>,
+        size: Size,
+        points: impl IntoIterator<Item = Point>,
+        events: &[Event],
+    ) -> Vec<Message> {
         let mut renderer: iced::Renderer = iced_renderer::fallback::Renderer::Secondary(
             iced_tiny_skia::Renderer::new(crate::theme::UI_FONT, iced::Pixels(16.0)),
         );
         let mut ui = UserInterface::build(view, size, Cache::new(), &mut renderer);
         let mut clipboard = iced_runtime::core::clipboard::Null;
         let mut messages = Vec::new();
-        let _ = ui.update(
-            &[Event::Mouse(mouse::Event::ButtonPressed(button))],
-            mouse::Cursor::Available(at),
-            &mut renderer,
-            &mut clipboard,
-            &mut messages,
-        );
+        for at in points {
+            let _ = ui.update(
+                events,
+                mouse::Cursor::Available(at),
+                &mut renderer,
+                &mut clipboard,
+                &mut messages,
+            );
+        }
         messages
     }
 }
@@ -303,7 +339,7 @@ pub(crate) mod overlay_harness {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iced::{Point, Size};
+    use iced::{Element, Point, Size};
 
     #[derive(Debug, Clone, PartialEq)]
     enum TestMsg {
@@ -313,43 +349,66 @@ mod tests {
         Url,
     }
 
+    const SIZE: Size = Size::new(1000.0, 800.0);
+
+    /// An open drawer over a layer that reports every press as `Under`.
+    fn open_drawer(anim: &AnimState) -> Element<'_, TestMsg> {
+        let under = mouse_area(space::Space::new().width(Length::Fill).height(Length::Fill))
+            .on_press(TestMsg::Under)
+            .on_right_press(TestMsg::Under)
+            .on_middle_press(TestMsg::Under);
+        guide_zone_layout(
+            under.into(),
+            GuideLayoutMode::NarrowDrawer,
+            GuideZoneProps {
+                selected_step_id: StepId::Push,
+                status: None,
+                meta: git_canvas_core::workflow::resolve_target_repo_meta(None, &[]),
+                account: None,
+                anim,
+                is_pushing: false,
+                guide_drawer_open: true,
+                on_close_drawer: TestMsg::Close,
+                on_focus_repo: |_| TestMsg::Focus,
+                on_open_external_url: |_| TestMsg::Url,
+            },
+        )
+    }
+
     #[test]
     fn drawer_swallows_clicks() {
         let anim = AnimState::default();
-        let size = Size::new(1000.0, 800.0);
         // Blank spots: the drawer padding (panel) and the dimmed backdrop.
-        let panel = Point::new(size.width - DRAWER_WIDTH_PX + 6.0, 400.0);
+        let panel = Point::new(SIZE.width - DRAWER_WIDTH_PX + 6.0, 400.0);
         let backdrop = Point::new(100.0, 400.0);
 
         for button in overlay_harness::BUTTONS {
             for at in [panel, backdrop] {
-                let under = mouse_area(space::Space::new().width(Length::Fill).height(Length::Fill))
-                    .on_press(TestMsg::Under)
-                    .on_right_press(TestMsg::Under)
-                    .on_middle_press(TestMsg::Under);
-                let view = guide_zone_layout(
-                    under.into(),
-                    GuideLayoutMode::NarrowDrawer,
-                    GuideZoneProps {
-                        selected_step_id: StepId::Push,
-                        status: None,
-                        meta: git_canvas_core::workflow::resolve_target_repo_meta(None, &[]),
-                        account: None,
-                        anim: &anim,
-                        is_pushing: false,
-                        guide_drawer_open: true,
-                        on_close_drawer: TestMsg::Close,
-                        on_focus_repo: |_| TestMsg::Focus,
-                        on_open_external_url: |_| TestMsg::Url,
-                    },
-                );
-                let messages = overlay_harness::press(view, size, at, button);
+                let messages = overlay_harness::press(open_drawer(&anim), SIZE, at, button);
                 assert!(
                     !messages.contains(&TestMsg::Under),
                     "{button:?} at {at:?} reached the layer below: {messages:?}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn drawer_backdrop_click_closes() {
+        let anim = AnimState::default();
+        let backdrop = Point::new(100.0, 400.0);
+        let messages = overlay_harness::click_each(open_drawer(&anim), SIZE, [backdrop]);
+        assert_eq!(messages, vec![TestMsg::Close]);
+    }
+
+    #[test]
+    fn drawer_close_button_still_works() {
+        let anim = AnimState::default();
+        // Only the top of the panel: the backdrop ends left of this area.
+        let header = overlay_harness::grid(660..1000, 0..120);
+        let messages = overlay_harness::click_each(open_drawer(&anim), SIZE, header);
+        assert!(messages.contains(&TestMsg::Close), "got {messages:?}");
+        assert!(!messages.contains(&TestMsg::Under), "got {messages:?}");
     }
 
     #[test]
