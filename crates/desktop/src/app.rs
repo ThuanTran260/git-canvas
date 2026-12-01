@@ -697,28 +697,28 @@ impl App {
     }
 
     fn rebuild_heatmap_grid(&mut self) {
-        let year_api = self.year_option.as_api_string();
-        let matched_days = self
-            .sync_result
-            .as_ref()
-            .filter(|s| {
-                contribution_lock_from(
-                    Some(s),
-                    &self.sync_username_input,
-                    &year_api,
-                    self.only_empty_cells,
-                )
-                .matched_sync
-                .is_some()
-            })
+        let lock = self.current_lock();
+        let matched_days = lock
+            .matched_sync
             .map(|s| s.days.clone())
             .unwrap_or_default();
+        // The grid shows only what would really be committed: locked and out-of-range
+        // draft cells stay in `draft_counts` but are neither drawn nor counted.
+        let visible_draft: BTreeMap<String, u32> = visible_plan_from(
+            &self.draft_counts,
+            &lock.locked_dates,
+            self.year_option,
+            self.today,
+        )
+        .into_iter()
+        .map(|entry| (entry.date, u32::try_from(entry.count).unwrap_or(u32::MAX)))
+        .collect();
         self.fetched_days = matched_days;
         self.heatmap_grid = build_calendar_grid(
             self.year_option,
             self.today,
             &self.fetched_days,
-            &self.draft_counts,
+            &visible_draft,
             self.only_empty_cells,
         );
         self.grid_revision = self.grid_revision.saturating_add(1);
@@ -2882,6 +2882,30 @@ mod tests {
 
         let _ = app.update(Message::ExecuteCommits);
         assert_eq!(app.session.running_activity(), None);
+    }
+
+    #[test]
+    fn locked_draft_cells_not_counted() {
+        let (mut app, date) = app_with_ready_repo_and_draft();
+        app.only_empty_cells = true;
+        app.sync_username_input = "octocat".to_string();
+        assert_eq!(app.heatmap_grid.total_planned, 4);
+
+        app.session.activity_start(ActivityKind::Sync);
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[(&date, 7)]))));
+
+        assert_eq!(app.heatmap_grid.total_planned, 0);
+        let cell = app
+            .heatmap_grid
+            .weeks
+            .iter()
+            .flatten()
+            .find(|c| c.date == date)
+            .expect("drafted cell");
+        assert_eq!(cell.planned_count, 0);
+        // The draft itself survives, so turning the lock off brings it back.
+        let _ = app.update(Message::ToggleOnlyEmptyCells);
+        assert_eq!(app.heatmap_grid.total_planned, 4);
     }
 
     #[test]
