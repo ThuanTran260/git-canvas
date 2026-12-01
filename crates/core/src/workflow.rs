@@ -565,7 +565,8 @@ mod tests {
         let ready = status_with("E:\\Repo", None, 0);
         assert!(is_repo_ready(&ready));
 
-        let broken: [(&str, fn(&mut RepoStatus)); 6] = [
+        type Breaker = fn(&mut RepoStatus);
+        let broken: [(&str, Breaker); 6] = [
             ("not a git repo", |s| s.is_git_repo = false),
             ("detached head", |s| s.is_detached_head = true),
             ("empty author name", |s| s.author_name = String::new()),
