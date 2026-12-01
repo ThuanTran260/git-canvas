@@ -845,7 +845,7 @@ impl App {
         self.anim.is_active()
             || self.session.running_activity().is_some()
             || self.is_any_holding()
-            || self.toasts.has_active()
+            || self.toasts.has_expiring()
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -2420,6 +2420,15 @@ mod tests {
         let _ = app.update(Message::SelectStep(StepId::Sync));
         assert!(!app.needs_animation_frames());
         assert_eq!(app.anim.stage_slide, 0.0);
+    }
+
+    #[test]
+    fn sticky_error_toast_does_not_keep_frames_running() {
+        let (mut app, _) = App::boot(test_services());
+        app.toasts
+            .push(ToastKind::Error, "push failed".to_string(), Instant::now());
+        assert!(app.toasts.has_active());
+        assert!(!app.needs_animation_frames());
     }
 
     #[test]

@@ -103,8 +103,6 @@ impl ToastStack {
     }
 
     /// True when some toast will expire on its own, so ticks are still needed.
-    // Remove the allow once `App::needs_animation_frames` calls this.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn has_expiring(&self) -> bool {
         self.items.iter().any(|item| item.lifetime.is_some())
     }
