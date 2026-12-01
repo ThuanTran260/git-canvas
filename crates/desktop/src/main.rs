@@ -1,0 +1,180 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use git_canvas_core::gh_cli::GhService;
+use git_canvas_core::github::build_http_client;
+use git_canvas_core::services::{
+    resolve_protected_roots, resolve_storage_dir, AppServices,
+};
+use git_canvas_core::storage::{StoragePaths, StorageService};
+use single_instance::SingleInstance;
+
+mod anim;
+mod app;
+mod icons;
+mod theme;
+
+const APP_IDENTIFIER: &str = "com.thuantran.github-contribution-filler";
+const SINGLE_INSTANCE_ID: &str = "com.thuantran.github-contribution-filler.desktop";
+
+fn acquire_single_instance(name: &str) -> Result<SingleInstance, String> {
+    SingleInstance::new(name)
+        .map_err(|err| format!("Không thể khởi tạo khóa đơn phiên bản ứng dụng: {err}"))
+}
+
+fn resolve_app_storage_dir() -> PathBuf {
+    let base = dirs::data_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("AppData").join("Roaming")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join(APP_IDENTIFIER);
+    resolve_storage_dir(&base, cfg!(debug_assertions))
+}
+
+fn resolve_default_repo_path() -> PathBuf {
+    dirs::document_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Documents")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("ContributionFiller")
+        .join("contribution-repo")
+}
+
+fn load_window_icon() -> Option<iced::window::Icon> {
+    iced::window::icon::from_file_data(include_bytes!("../../../build/icon.png"), None).ok()
+}
+
+fn build_app_services() -> Result<Arc<AppServices>, String> {
+    let storage_dir = resolve_app_storage_dir();
+    std::fs::create_dir_all(&storage_dir)
+        .map_err(|err| format!("Không thể tạo thư mục lưu trữ ứng dụng: {err}"))?;
+
+    let default_repo_path = resolve_default_repo_path();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let (app_root, extra_roots) =
+        resolve_protected_roots(cfg!(debug_assertions), exe_dir, None, &storage_dir);
+
+    let storage = StorageService::new(
+        StoragePaths {
+            config_file: storage_dir.join(".tool-config.json"),
+            history_file: storage_dir.join(".tool-history.json"),
+            default_repo_path,
+        },
+        app_root,
+        extra_roots,
+    );
+
+    let http_client = build_http_client()?;
+
+    Ok(Arc::new(AppServices {
+        storage,
+        gh: GhService::new(),
+        http_client,
+        repo_mutex: Arc::new(tokio::sync::Mutex::new(())),
+    }))
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let instance = acquire_single_instance(SINGLE_INSTANCE_ID)
+        .map_err(std::io::Error::other)?;
+    if !instance.is_single() {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Info)
+            .set_title("GitHub Contribution Filler")
+            .set_description("GitHub Contribution Filler đang chạy ở một cửa sổ khác.")
+            .set_buttons(rfd::MessageButtons::Ok)
+            .show();
+        return Ok(());
+    }
+    let _instance_guard = instance;
+
+    let services = build_app_services().map_err(std::io::Error::other)?;
+
+    iced::application(
+        move || app::App::boot(Arc::clone(&services)),
+        app::App::update,
+        app::App::view,
+    )
+    .title("GitHub Contribution Filler")
+    .theme(|_: &app::App| theme::dark_theme())
+    .default_font(theme::UI_FONT)
+    .subscription(app::App::subscription)
+    .window(iced::window::Settings {
+        size: iced::Size::new(1360.0, 900.0),
+        min_size: Some(iced::Size::new(960.0, 680.0)),
+        icon: load_window_icon(),
+        ..Default::default()
+    })
+    .run()?;
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_instance_blocks_second_acquire_with_same_mutex() {
+        let unique_name = format!(
+            "com.thuantran.github-contribution-filler.test.{}.{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+
+        let first = acquire_single_instance(&unique_name).expect("first single-instance acquire");
+        assert!(first.is_single());
+
+        let second =
+            acquire_single_instance(&unique_name).expect("second single-instance acquire");
+        assert!(!second.is_single());
+
+        drop(second);
+        drop(first);
+
+        let third = acquire_single_instance(&unique_name)
+            .expect("re-acquire after dropping first guard");
+        assert!(third.is_single());
+    }
+
+    #[test]
+    fn window_icon_decodes_from_embedded_png() {
+        assert!(load_window_icon().is_some());
+    }
+
+    #[test]
+    fn storage_and_protected_roots_resolve_safely() {
+        let storage_dir = resolve_app_storage_dir();
+        let expected_suffix = if cfg!(debug_assertions) {
+            "com.thuantran.github-contribution-filler-dev"
+        } else {
+            "com.thuantran.github-contribution-filler"
+        };
+        assert_eq!(
+            storage_dir.file_name().and_then(|n| n.to_str()),
+            Some(expected_suffix)
+        );
+
+        let default_repo = resolve_default_repo_path();
+        assert_eq!(
+            default_repo.file_name().and_then(|n| n.to_str()),
+            Some("contribution-repo")
+        );
+
+        let (app_root, extra_roots) =
+            resolve_protected_roots(cfg!(debug_assertions), None, None, &storage_dir);
+        let storage = StorageService::new(
+            StoragePaths {
+                config_file: storage_dir.join(".tool-config.json"),
+                history_file: storage_dir.join(".tool-history.json"),
+                default_repo_path: default_repo,
+            },
+            app_root,
+            extra_roots,
+        );
+        assert!(storage.validate_path(&storage_dir.to_string_lossy()).is_err());
+    }
+}
