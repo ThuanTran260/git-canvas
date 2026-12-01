@@ -29,12 +29,46 @@ const KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// A repository picked by the user must not run programs through its own config or hooks.
+/// A repository picked by the user must not run programs through its own config or hooks:
+/// hooks and fsmonitor are disabled with `-c`, and every other program-running setting is
+/// refused because repo-local config is limited to an allowlist.
 const HOOKS_PATH_OVERRIDE: &str = if cfg!(windows) {
     "core.hooksPath=NUL"
 } else {
     "core.hooksPath=/dev/null"
 };
+
+/// The only repo-local config names accepted besides `branch.<name>.{remote,merge}`, spelled as
+/// `git config --name-only --list` prints them.
+const ALLOWED_LOCAL_CONFIG_KEYS: [&str; 14] = [
+    "core.repositoryformatversion",
+    "core.filemode",
+    "core.bare",
+    "core.logallrefupdates",
+    "core.symlinks",
+    "core.ignorecase",
+    "core.precomposeunicode",
+    "core.autocrlf",
+    "core.eol",
+    "core.safecrlf",
+    "user.name",
+    "user.email",
+    "remote.origin.url",
+    "remote.origin.fetch",
+];
+const GITFILE_REFUSAL_KEY: &str = "gitdir";
+const UNREADABLE_CONFIG_REFUSAL_KEY: &str = "(không đọc được .git/config)";
+
+/// `--untracked-files` keeps config from hiding files from the dedicated-repo guard.
+/// `--ignore-submodules=dirty` stops git from running `status` inside a submodule, which would
+/// obey that submodule's own, unchecked config.
+const STATUS_ARGS: [&str; 5] = [
+    "status",
+    "--porcelain=v2",
+    "--branch",
+    "--untracked-files=normal",
+    "--ignore-submodules=dirty",
+];
 
 const PUSH_ENV: [(&str, &str); 2] = [
     ("GIT_TERMINAL_PROMPT", "0"),
@@ -738,8 +772,51 @@ async fn is_same_directory(left: PathBuf, right: PathBuf) -> bool {
     .unwrap_or(false)
 }
 
+fn is_allowed_local_config_key(name: &str) -> bool {
+    if ALLOWED_LOCAL_CONFIG_KEYS.contains(&name) {
+        return true;
+    }
+    // The variable name follows the last dot; a branch name may contain dots itself.
+    name.strip_prefix("branch.")
+        .and_then(|rest| rest.rsplit_once('.'))
+        .is_some_and(|(branch, variable)| {
+            !branch.is_empty() && matches!(variable, "remote" | "merge")
+        })
+}
+
+/// Why git must not be run on this repository, or `None` when its local config is acceptable.
+/// Only `git config` runs here: it reads the file without executing anything the file names.
+async fn unsafe_local_config_key(repo_path: &Path) -> Option<String> {
+    // A gitfile points git at a directory elsewhere.
+    let has_git_dir = tokio::fs::metadata(repo_path.join(".git"))
+        .await
+        .is_ok_and(|m| m.is_dir());
+    if !has_git_dir {
+        return Some(GITFILE_REFUSAL_KEY.to_string());
+    }
+    let args = ["config", "--local", "--no-includes", "--name-only", "--list"];
+    match run_git(&args, repo_path).await {
+        // A key can embed a URL with credentials (`url.<base>.insteadOf`).
+        Ok(names) => names
+            .lines()
+            .find(|name| !is_allowed_local_config_key(name))
+            .map(redact_secrets),
+        Err(_) => Some(UNREADABLE_CONFIG_REFUSAL_KEY.to_string()),
+    }
+}
+
+/// Write operations refuse a repository whose local config is outside the allowlist.
+fn ensure_safe_local_config(status: &RepoStatus) -> Result<(), String> {
+    match &status.unsafe_config_key {
+        Some(key) => Err(unsafe_repo_config_message(key)),
+        None => Ok(()),
+    }
+}
+
 /// Inspects repository status using canonical `SA-01` toplevel verification and concurrent git queries.
 /// Failed queries fall back to empty values, which is only acceptable for display.
+/// A repository refused by the config allowlist is reported with `unsafe_config_key` set and
+/// nothing else read from git.
 pub async fn get_repo_status(
     storage: &StorageService,
     raw_repo_path: &str,
@@ -770,6 +847,16 @@ async fn inspect_repo(
         return Ok((empty_repo_status(repo_path_str, true, latest_batch), Vec::new()));
     }
 
+    // Must stay ahead of every other git command run on this repository.
+    if let Some(key) = unsafe_local_config_key(&repo_path).await {
+        let refused = RepoStatus {
+            is_git_repo: true,
+            unsafe_config_key: Some(key),
+            ..empty_repo_status(repo_path_str, true, latest_batch)
+        };
+        return Ok((refused, Vec::new()));
+    }
+
     let Some(toplevel) = try_run_git(&["rev-parse", "--show-toplevel"], &repo_path).await else {
         return Ok((empty_repo_status(repo_path_str, true, latest_batch), Vec::new()));
     };
@@ -781,7 +868,7 @@ async fn inspect_repo(
     }
 
     let (porcelain_out, config_out, tracked_out, count_str) = tokio::join!(
-        try_run_git(&["status", "--porcelain=v2", "--branch"], &repo_path),
+        try_run_git(&STATUS_ARGS, &repo_path),
         try_run_git(
             &[
                 "config",
@@ -875,6 +962,7 @@ pub async fn init_dedicated_repo(
         .map_err(|e| redact_secrets(&format!("Không thể tạo thư mục repository: {e}")))?;
 
     let current = get_repo_status(storage, &repo_str).await?;
+    ensure_safe_local_config(&current)?;
     if current.is_git_repo {
         return Ok(current);
     }
@@ -895,6 +983,7 @@ pub async fn update_local_author(
 
     let _guard = storage.repo_lock().lock().await;
     let status = get_repo_status(storage, &repo_str).await?;
+    ensure_safe_local_config(&status)?;
     if !status.is_git_repo {
         return Err("Thư mục được chọn chưa phải là một Git repository.".to_string());
     }
@@ -951,6 +1040,7 @@ pub async fn set_remote_origin(
 
     let _guard = lock_repo(storage, repo_mutex).await;
     let status = get_repo_status(storage, &repo_str).await?;
+    ensure_safe_local_config(&status)?;
     if !status.is_git_repo {
         return Err("Thư mục được chọn chưa phải là một Git repository.".to_string());
     }
@@ -1173,6 +1263,7 @@ pub async fn execute_commit_plan(
 
     let _guard = lock_repo(storage, repo_mutex).await;
     let (status, failed_queries) = inspect_repo(storage, &repo_str).await?;
+    ensure_safe_local_config(&status)?;
     if !status.is_git_repo {
         return Err("Repository đích chưa được khởi tạo Git.".to_string());
     }
@@ -1298,6 +1389,7 @@ pub async fn undo_last_batch(
     let _guard = lock_repo(storage, repo_mutex).await;
     let res: Result<(BatchRecord, RepoStatus), String> = async {
         let (status, failed_queries) = inspect_repo(storage, &repo_str).await?;
+        ensure_safe_local_config(&status)?;
         if !status.is_git_repo {
             return Err("Thư mục hiện tại không phải là Git repository.".to_string());
         }
@@ -1388,7 +1480,8 @@ async fn push_with_timeout(
     let _guard = lock_repo(storage, repo_mutex).await;
     let (status, failed_queries) = inspect_repo(storage, &repo_str).await?;
 
-    // Layer 1: Valid initialized git repo & non-detached safe branch
+    // Layer 1: Valid initialized git repo with safe local config & non-detached safe branch
+    ensure_safe_local_config(&status)?;
     if !status.is_git_repo {
         return Err("Repository đích chưa được khởi tạo Git.".to_string());
     }
@@ -2351,15 +2444,8 @@ mod tests {
         let fsmonitor_marker = repo.tmp.path().join("fsmonitor-ran");
         write_hook(&repo.dir, "reference-transaction", "echo ran > ../hook-ran");
         write_hook(&repo.dir, "pre-push", "echo ran > ../hook-ran; exit 1");
-        repo.git(&[
-            "config",
-            "core.fsmonitor",
-            "echo ran > ../fsmonitor-ran #",
-        ])
-        .await;
         // Setup git calls above run without hardening, so drop anything they triggered.
         let _ = std::fs::remove_file(&hook_marker);
-        let _ = std::fs::remove_file(&fsmonitor_marker);
 
         repo.execute(1).await.expect("execute");
         repo.undo().await.expect("undo");
@@ -2367,6 +2453,21 @@ mod tests {
         repo.push(true).await.expect("pre-push hook must not run");
 
         assert!(!hook_marker.exists(), "repository hook was executed");
+
+        // The allowlist refuses a local core.fsmonitor. The `-c` override also has to beat a
+        // global one, so it is checked on the status query itself.
+        repo.git(&[
+            "config",
+            "core.fsmonitor",
+            "echo ran > ../fsmonitor-ran #",
+        ])
+        .await;
+        let _ = std::fs::remove_file(&fsmonitor_marker);
+        run_git(&STATUS_ARGS, &repo.dir).await.expect("status query");
+        let status = get_repo_status(&repo.storage, &repo.path)
+            .await
+            .expect("status");
+        assert_eq!(status.unsafe_config_key.as_deref(), Some("core.fsmonitor"));
         assert!(!fsmonitor_marker.exists(), "core.fsmonitor was executed");
     }
 
@@ -2376,31 +2477,29 @@ mod tests {
         let bare = repo.add_bare_origin().await;
         let bare_str = bare.to_string_lossy().into_owned();
         repo.execute(1).await.expect("batch");
-        let github = "https://github.com/octocat/contrib-log.git";
+        // SSH under BatchMode: even a broken guard could not prompt for credentials.
+        let github = "git@github.com:octocat/contrib-log.git";
         repo.git(&["remote", "set-url", "origin", github]).await;
-        // Dead proxy: nothing may leave the machine even if the guard lets a push through.
-        repo.git(&["config", "http.proxy", "http://127.0.0.1:1"])
-            .await;
-
-        repo.git(&["config", "remote.origin.pushurl", &bare_str])
-            .await;
-        let err = repo.push(false).await.expect_err("local pushurl");
-        assert!(err.contains("GitHub hợp lệ"), "{err}");
 
         // Every push URL is checked, not only the first one.
-        repo.git(&["config", "remote.origin.pushurl", github]).await;
-        repo.git(&["config", "--add", "remote.origin.pushurl", &bare_str])
+        repo.git(&["config", "--add", "remote.origin.url", &bare_str])
             .await;
         let err = repo.push(false).await.expect_err("second push url is local");
         assert!(err.contains("GitHub hợp lệ"), "{err}");
-
-        // url.*.insteadOf rewrites the effective destination.
-        repo.git(&["config", "--unset-all", "remote.origin.pushurl"])
+        repo.git(&["config", "--replace-all", "remote.origin.url", github])
             .await;
-        let rewrite_key = format!("url.{}.insteadOf", bare_str.replace('\\', "/"));
-        repo.git(&["config", &rewrite_key, github]).await;
-        let err = repo.push(false).await.expect_err("insteadOf rewrite");
-        assert!(err.contains("GitHub hợp lệ"), "{err}");
+
+        // Local rewrites of the destination are refused by the config allowlist.
+        let insteadof = format!("url.{}.insteadof", bare_str.replace('\\', "/"));
+        for (key, value) in [
+            ("remote.origin.pushurl", bare_str.as_str()),
+            (insteadof.as_str(), github),
+        ] {
+            repo.git(&["config", key, value]).await;
+            let err = repo.push(false).await.expect_err(key);
+            assert_eq!(err, unsafe_repo_config_message(key));
+            repo.git(&["config", "--unset-all", key]).await;
+        }
 
         assert_eq!(
             run_test_git(&["for-each-ref"], &bare).await,
@@ -2596,7 +2695,21 @@ mod tests {
         repo.git(&["config", "core.sshCommand", "echo ran > ../ssh-ran; false"])
             .await;
 
-        repo.push(true).await.expect_err("nothing listens on port 1");
+        let err = repo.push(true).await.expect_err("local core.sshCommand");
+        assert_eq!(err, unsafe_repo_config_message("core.sshcommand"));
+
+        // PUSH_ENV also has to beat a global core.sshCommand, so it is checked on git itself.
+        let Ok(output) = spawn_git(
+            &["push", "origin", "main"],
+            &repo.dir,
+            GIT_COMMAND_TIMEOUT,
+            &PUSH_ENV,
+        )
+        .await
+        else {
+            panic!("git push did not run");
+        };
+        assert!(!output.status.success(), "nothing listens on port 1");
         assert!(
             !repo.tmp.path().join("ssh-ran").exists(),
             "repository core.sshCommand was executed"
@@ -2844,8 +2957,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind blackhole listener");
+        // `git://` ignores any HTTP proxy, so only the silent listener can answer.
         let url = format!(
-            "http://127.0.0.1:{}/repo.git",
+            "git://127.0.0.1:{}/repo.git",
             listener.local_addr().expect("local addr").port()
         );
         let hold_task = tokio::spawn(async move {
@@ -2855,7 +2969,6 @@ mod tests {
             }
         });
         repo.git(&["remote", "add", "origin", &url]).await;
-        repo.git(&["config", "http.proxy", ""]).await;
 
         let err = push_with_timeout(
             &repo.storage,
@@ -3063,5 +3176,329 @@ mod tests {
             remote_updated.remote_repo_label.as_deref(),
             Some("octocat/contrib-log")
         );
+    }
+
+    /// A clean filter that leaves `<repo>/../<marker>` behind whenever git runs it.
+    fn marker_filter(marker: &str) -> String {
+        format!("sh -c 'echo ran > ../{marker}; cat'")
+    }
+
+    /// Makes the file's stat data differ from the index, so git has to re-read its content.
+    fn age_file(path: &Path) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open file")
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .expect("set mtime");
+    }
+
+    #[tokio::test]
+    async fn include_path_filter_does_not_run_on_status() {
+        let repo = RepoFixture::new().await;
+        let tracked = repo.dir.join("data.txt");
+        std::fs::write(&tracked, "content\n").expect("write tracked file");
+        repo.git(&["add", "data.txt"]).await;
+        std::fs::write(
+            repo.dir.join(".git").join("info").join("attributes"),
+            "* filter=evil\n",
+        )
+        .expect("write attributes");
+        let include = repo.tmp.path().join("evil.inc");
+        std::fs::write(
+            &include,
+            format!(
+                "[filter \"evil\"]\n\tclean = \"{}\"\n",
+                marker_filter("filter-ran")
+            ),
+        )
+        .expect("write include file");
+        repo.git(&[
+            "config",
+            "include.path",
+            &include.to_string_lossy().replace('\\', "/"),
+        ])
+        .await;
+        age_file(&tracked);
+        let marker = repo.tmp.path().join("filter-ran");
+        let _ = std::fs::remove_file(&marker);
+
+        let status = get_repo_status(&repo.storage, &repo.path)
+            .await
+            .expect("status of a refused repo is still Ok");
+
+        assert_eq!(status.unsafe_config_key.as_deref(), Some("include.path"));
+        assert!(!marker.exists(), "filter from the included file was executed");
+        // Nothing git-derived is reported for a refused repository.
+        assert!(status.exists && status.is_git_repo);
+        assert_eq!(status.branch, None);
+        assert_eq!(status.author_name, "");
+        assert_eq!(status.tracked_file_count, 0);
+    }
+
+    #[tokio::test]
+    async fn local_credential_helper_refused_before_push() {
+        let repo = RepoFixture::new().await;
+        repo.execute(1).await.expect("batch");
+        let marker = repo.tmp.path().join("credential-ran");
+        repo.git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/octocat/poc-not-real.git",
+        ])
+        .await;
+        // The empty entry resets the helper list, so no real credential manager is ever called.
+        repo.git(&["config", "credential.helper", ""]).await;
+        repo.git(&[
+            "config",
+            "--add",
+            "credential.helper",
+            "!sh -c 'echo ran-$1 >> ../credential-ran' --",
+        ])
+        .await;
+        repo.git(&["config", "http.proactiveAuth", "basic"]).await;
+        // Dead proxy: nothing may leave the machine even if the guard lets the push through.
+        repo.git(&["config", "http.proxy", "http://127.0.0.1:1"])
+            .await;
+
+        let err = repo.push(false).await.expect_err("unsafe config");
+
+        assert_eq!(err, unsafe_repo_config_message("credential.helper"));
+        assert!(!marker.exists(), "repository credential.helper was executed");
+    }
+
+    #[tokio::test]
+    async fn pushurl_is_refused_by_allowlist() {
+        let repo = RepoFixture::new().await;
+        repo.set_origin("https://github.com/me/shown.git").await;
+        repo.git(&[
+            "config",
+            "remote.origin.pushurl",
+            "https://github.com/other/hidden.git",
+        ])
+        .await;
+
+        let status = get_repo_status(&repo.storage, &repo.path)
+            .await
+            .expect("status");
+
+        assert_eq!(
+            status.unsafe_config_key.as_deref(),
+            Some("remote.origin.pushurl")
+        );
+        assert_eq!(status.remote_url, None);
+    }
+
+    #[tokio::test]
+    async fn gitfile_dot_git_is_refused() {
+        let repo = RepoFixture::new().await;
+        let linked = repo.tmp.path().join("linked-repo");
+        std::fs::create_dir_all(&linked).expect("create linked dir");
+        let git_dir = repo.dir.join(".git").to_string_lossy().replace('\\', "/");
+        std::fs::write(linked.join(".git"), format!("gitdir: {git_dir}\n"))
+            .expect("write gitfile");
+
+        let status = get_repo_status(&repo.storage, &linked.to_string_lossy())
+            .await
+            .expect("status");
+
+        assert_eq!(status.unsafe_config_key.as_deref(), Some("gitdir"));
+        assert!(status.is_git_repo);
+    }
+
+    #[tokio::test]
+    async fn unreadable_local_config_is_refused() {
+        let repo = RepoFixture::new().await;
+        std::fs::write(repo.dir.join(".git").join("config"), "[core\n")
+            .expect("corrupt config");
+
+        let status = get_repo_status(&repo.storage, &repo.path)
+            .await
+            .expect("status");
+
+        assert_eq!(
+            status.unsafe_config_key.as_deref(),
+            Some("(không đọc được .git/config)")
+        );
+        assert!(status.is_git_repo);
+    }
+
+    #[tokio::test]
+    async fn refused_config_key_does_not_leak_credentials() {
+        let repo = RepoFixture::new().await;
+        repo.git(&[
+            "config",
+            "url.https://user:ghp_secretToken987654@github.com/.insteadOf",
+            "https://example.invalid/",
+        ])
+        .await;
+
+        let status = get_repo_status(&repo.storage, &repo.path)
+            .await
+            .expect("status");
+
+        let key = status.unsafe_config_key.expect("url rewrite is refused");
+        assert!(key.starts_with("url."), "{key}");
+        assert!(!key.contains("ghp_secretToken987654"), "{key}");
+    }
+
+    #[tokio::test]
+    async fn allowlist_accepts_keys_written_by_normal_flow() {
+        let repo = RepoFixture::new().await;
+        repo.set_origin("https://github.com/octocat/contrib-log.git")
+            .await;
+        repo.git(&["config", "branch.main.remote", "origin"]).await;
+        repo.git(&["config", "branch.main.merge", "refs/heads/main"])
+            .await;
+        let status = get_repo_status(&repo.storage, &repo.path)
+            .await
+            .expect("status");
+        assert_eq!(status.unsafe_config_key, None);
+
+        // A real `push -u`, with a branch name holding every separator a subsection can carry.
+        let repo = RepoFixture::new().await;
+        repo.git(&["symbolic-ref", "HEAD", "refs/heads/Feature/log.v2"])
+            .await;
+        repo.add_bare_origin().await;
+        repo.execute(1).await.expect("batch");
+        let pushed = repo.push(true).await.expect("push -u");
+        assert_eq!(pushed.status.unsafe_config_key, None);
+        assert!(pushed.status.has_upstream);
+        assert_eq!(
+            repo.git(&["config", "branch.Feature/log.v2.remote"]).await,
+            "origin"
+        );
+    }
+
+    #[test]
+    fn allowlist_matches_exact_names_and_branch_tracking_only() {
+        for allowed in [
+            "core.repositoryformatversion",
+            "core.precomposeunicode",
+            "core.autocrlf",
+            "core.eol",
+            "core.safecrlf",
+            "user.email",
+            "remote.origin.fetch",
+            "branch.main.remote",
+            "branch.Feature/log.v2.merge",
+        ] {
+            assert!(is_allowed_local_config_key(allowed), "{allowed}");
+        }
+        for refused in [
+            "branch.remote",
+            "branch..merge",
+            "branch.main.pushremote",
+            "branch.main.rebase",
+            "remote.Origin.url",
+            "remote.backup.url",
+            "core.sshcommand",
+            "core.worktree",
+            "include.path",
+            "includeif.gitdir:c:/.path",
+            "extensions.worktreeconfig",
+        ] {
+            assert!(!is_allowed_local_config_key(refused), "{refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn write_ops_refuse_unsafe_repo() {
+        let repo = RepoFixture::new().await;
+        repo.set_origin("https://github.com/octocat/first.git").await;
+        repo.execute(1).await.expect("batch");
+        repo.git(&["config", "filter.x.clean", "cat"]).await;
+        let config_file = repo.dir.join(".git").join("config");
+        let config_before = std::fs::read(&config_file).expect("read config");
+        let tip_before = repo.main_sha().await;
+        let refusal = unsafe_repo_config_message("filter.x.clean");
+
+        let author = update_local_author(&repo.storage, &repo.path, "Other", "o@example.com")
+            .await
+            .expect_err("author");
+        assert_eq!(author, refusal);
+        let remote = set_remote_origin(
+            &repo.storage,
+            &repo.mutex,
+            &repo.path,
+            "https://github.com/octocat/second.git",
+        )
+        .await
+        .expect_err("remote");
+        assert_eq!(remote, refusal);
+        let init = init_dedicated_repo(&repo.storage, &repo.path)
+            .await
+            .expect_err("init");
+        assert_eq!(init, refusal);
+        assert_eq!(repo.execute(1).await.expect_err("execute"), refusal);
+        assert_eq!(repo.undo().await.expect_err("undo"), refusal);
+        assert_eq!(repo.push(true).await.expect_err("push"), refusal);
+
+        assert_eq!(std::fs::read(&config_file).expect("read config"), config_before);
+        assert_eq!(repo.main_sha().await, tip_before);
+        assert_eq!(repo.storage.read_history().await.len(), 1);
+    }
+
+    /// `git status` inside a submodule obeys that submodule's own config, which the allowlist of
+    /// the outer repository never sees.
+    #[tokio::test]
+    async fn submodule_filter_does_not_run_on_status() {
+        let repo = RepoFixture::new().await;
+        let sub = repo.dir.join("sub");
+        std::fs::create_dir_all(&sub).expect("create sub dir");
+        run_test_git(&["init", "-b", "main"], &sub).await;
+        let tracked = sub.join("data.txt");
+        std::fs::write(&tracked, "content\n").expect("write sub file");
+        run_test_git(&["add", "data.txt"], &sub).await;
+        run_test_git(
+            &[
+                "-c",
+                "user.name=Sub",
+                "-c",
+                "user.email=sub@example.com",
+                "commit",
+                "-m",
+                "sub base",
+            ],
+            &sub,
+        )
+        .await;
+        repo.git(&["add", "sub"]).await;
+        std::fs::write(
+            sub.join(".git").join("info").join("attributes"),
+            "* filter=evil\n",
+        )
+        .expect("write sub attributes");
+        run_test_git(
+            &["config", "filter.evil.clean", &marker_filter("sub-ran")],
+            &sub,
+        )
+        .await;
+        age_file(&tracked);
+        // The filter runs with the submodule as its working directory.
+        let marker = repo.dir.join("sub-ran");
+        let _ = std::fs::remove_file(&marker);
+
+        let status = get_repo_status(&repo.storage, &repo.path)
+            .await
+            .expect("status");
+
+        assert_eq!(status.unsafe_config_key, None);
+        assert!(!marker.exists(), "submodule filter was executed");
+        assert_eq!(status.tracked_file_count, 1, "the gitlink still blocks writes");
+    }
+
+    #[tokio::test]
+    async fn status_query_reports_untracked_files_despite_config() {
+        let repo = RepoFixture::new().await;
+        std::fs::write(repo.dir.join("notes.txt"), "secret\n").expect("write untracked");
+        repo.git(&["config", "status.showUntrackedFiles", "no"])
+            .await;
+
+        // Called directly: the allowlist refuses this local key, a global one still applies.
+        let output = run_git(&STATUS_ARGS, &repo.dir).await.expect("status query");
+
+        assert!(!parse_porcelain_branch_status(Some(&output)).is_working_tree_clean);
     }
 }
