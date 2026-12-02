@@ -37,15 +37,20 @@ pub fn warning_line(exceeds_max: Option<u32>) -> Option<String> {
     exceeds_max.map(exceeds_max_text)
 }
 
-/// Wheel notch -> brush step: up = +1, down = -1; uses `x` when `y` is 0.
-fn scroll_step(delta: ScrollDelta) -> i32 {
-    let (x, y) = match delta {
-        ScrollDelta::Lines { x, y } | ScrollDelta::Pixels { x, y } => (x, y),
+/// Minimum smooth-scroll (pixel) distance that counts as one wheel notch.
+const PIXEL_NOTCH_THRESHOLD: f32 = 30.0;
+
+/// Wheel delta -> brush step: one notch is +1 (up) or -1 (down), else 0.
+/// Uses `x` when `y` is 0. Small touchpad `Pixels` deltas are ignored.
+pub fn wheel_notch(delta: ScrollDelta) -> i32 {
+    let (x, y, min) = match delta {
+        ScrollDelta::Lines { x, y } => (x, y, 0.0),
+        ScrollDelta::Pixels { x, y } => (x, y, PIXEL_NOTCH_THRESHOLD),
     };
     let axis = if y == 0.0 { x } else { y };
-    if axis > 0.0 {
+    if axis > 0.0 && axis >= min {
         1
-    } else if axis < 0.0 {
+    } else if axis < 0.0 && -axis >= min {
         -1
     } else {
         0
@@ -143,7 +148,7 @@ pub fn paint_toolbar<'a, Message: Clone + 'a>(
         .into()
     } else {
         mouse_area(brush_slider)
-            .on_scroll(move |delta| on_step_brush(scroll_step(delta)))
+            .on_scroll(move |delta| on_step_brush(wheel_notch(delta)))
             .into()
     };
 
@@ -239,7 +244,7 @@ pub fn paint_toolbar<'a, Message: Clone + 'a>(
         .width(Length::Fill);
     if let Some(warning) = warning_line(props.exceeds_max) {
         content = content.push(
-            container(text(warning).size(12).color(colors::TEXT_MUTED)).padding([0, 0]),
+            container(text(warning).size(12).color(colors::TEXT_MUTED)),
         );
     }
     content.into()
@@ -276,5 +281,18 @@ mod tests {
             warning_line(Some(12)),
             Some("Vượt mức cao nhất (12) — các ô khác sẽ nhạt hơn".to_string())
         );
+    }
+
+    #[test]
+    fn wheel_notch_lines_and_pixels() {
+        let lines = |x, y| ScrollDelta::Lines { x, y };
+        let pixels = |x, y| ScrollDelta::Pixels { x, y };
+        assert_eq!(wheel_notch(lines(0.0, 1.0)), 1);
+        assert_eq!(wheel_notch(lines(0.0, -2.0)), -1);
+        assert_eq!(wheel_notch(lines(1.0, 0.0)), 1);
+        assert_eq!(wheel_notch(pixels(0.0, 5.0)), 0);
+        assert_eq!(wheel_notch(pixels(0.0, -45.0)), -1);
+        assert_eq!(wheel_notch(lines(0.0, 0.0)), 0);
+        assert_eq!(wheel_notch(pixels(0.0, 0.0)), 0);
     }
 }
