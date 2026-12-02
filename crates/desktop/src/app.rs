@@ -2064,12 +2064,16 @@ impl App {
 
         let toolbar = paint_toolbar(PaintToolbarProps {
             brush_count: self.brush_count,
+            level_counts: [1, 2, 3, 4],
+            brush_level: 0,
+            exceeds_max: None,
             only_empty_cells: self.only_empty_cells,
             busy: self.session.is_repo_busy(),
             draft_is_empty: self.draft_counts.is_empty(),
             clear_draft_hold: &self.clear_draft_hold,
             on_select_brush: Box::new(Message::SetBrushCount),
             on_step_brush: Box::new(Message::StepBrushCount),
+            on_set_brush: Box::new(Message::SetBrushCount),
             on_toggle_only_empty: Message::ToggleOnlyEmptyCells,
             on_clear_draft_hold_start: Message::ClearDraftHoldStart,
             on_clear_draft_hold_cancel: Message::CancelAllHolds,
