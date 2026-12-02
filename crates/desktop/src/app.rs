@@ -1366,12 +1366,21 @@ impl App {
                     self.session.activity_end(ActivityKind::Repo, true);
                     self.status_unconfirmed = false;
                     self.cancel_pending_repo_reload();
+                    // A refused repo is still bound, but it is not usable, so do not report success.
+                    let refusal = resp.status.unsafe_config_key.clone();
                     self.apply_config_and_status(resp, true);
-                    self.toasts.push(
-                        ToastKind::Success,
-                        "Đã cập nhật repository đích.",
-                        Instant::now(),
-                    );
+                    match refusal {
+                        Some(key) => self.toasts.push(
+                            ToastKind::Warning,
+                            git_canvas_core::git::unsafe_repo_config_message(&key),
+                            Instant::now(),
+                        ),
+                        None => self.toasts.push(
+                            ToastKind::Success,
+                            "Đã cập nhật repository đích.",
+                            Instant::now(),
+                        ),
+                    };
                 }
                 Err(err) => {
                     self.session.activity_end(ActivityKind::Repo, false);
@@ -1921,7 +1930,11 @@ impl App {
                     let can_undo = self
                         .repo_status
                         .as_ref()
-                        .is_some_and(|s| s.latest_batch.is_some() && !is_batch_pushed(Some(s)));
+                        .is_some_and(|s| {
+                            s.unsafe_config_key.is_none()
+                                && s.latest_batch.is_some()
+                                && !is_batch_pushed(Some(s))
+                        });
                     if !self.session.is_repo_busy() && !self.status_unconfirmed && can_undo {
                         self.session.activity_start(ActivityKind::Undo);
                         let services = Arc::clone(&self.services);
@@ -3083,6 +3096,73 @@ mod tests {
             unsafe_config_refusal(app.repo_status.as_ref()),
             Some(unsafe_repo_config_message("include.path"))
         );
+    }
+
+    #[test]
+    fn binding_a_refused_repo_warns_instead_of_reporting_success() {
+        let (mut app, _) = App::boot(test_services());
+        let mut resp = sample_config_and_status(r"C:\ContribFillerTests\poisoned-repo", 0);
+        resp.status.unsafe_config_key = Some("include.path".to_string());
+        app.session.activity_start(ActivityKind::Repo);
+
+        let _ = app.update(Message::RepoConfigUpdated(Ok(resp)));
+
+        let toasts = app.toasts.items();
+        assert!(
+            toasts.iter().all(|t| t.kind != ToastKind::Success),
+            "a refused repo must not show a success toast: {toasts:?}"
+        );
+        assert!(toasts.iter().any(|t| {
+            t.kind == ToastKind::Warning && t.message == unsafe_repo_config_message("include.path")
+        }));
+    }
+
+    #[test]
+    fn binding_a_usable_repo_still_reports_success() {
+        let (mut app, _) = App::boot(test_services());
+        app.session.activity_start(ActivityKind::Repo);
+
+        let _ = app.update(Message::RepoConfigUpdated(Ok(sample_config_and_status(
+            r"C:\ContribFillerTests\good-repo",
+            0,
+        ))));
+
+        assert!(app.toasts.items().iter().any(|t| {
+            t.kind == ToastKind::Success && t.message == "Đã cập nhật repository đích."
+        }));
+    }
+
+    #[test]
+    fn undo_hold_completion_is_ignored_for_a_refused_repo() {
+        let (mut app, _) = app_with_ready_repo_and_draft();
+        let mut status = sample_repo_status_for_app(2);
+        status.latest_batch = Some(BatchRecord {
+            id: "b1".to_string(),
+            repo_path: status.repo_path.clone(),
+            branch_name: "main".to_string(),
+            before_head_sha: Some("aaa".to_string()),
+            after_head_sha: "bbb".to_string(),
+            commit_count: 2,
+            created_at: "2026-01-10T10:00:00Z".to_string(),
+            first_date: "2026-01-10".to_string(),
+            last_date: "2026-01-10".to_string(),
+        });
+        app.repo_status = Some(status);
+
+        // Control: the same state without a refusal starts the undo.
+        let t0 = Instant::now();
+        app.undo_hold.start(t0);
+        let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(3100)));
+        assert_eq!(app.session.running_activity(), Some(ActivityKind::Undo));
+        app.session.activity_end(ActivityKind::Undo, true);
+
+        if let Some(status) = app.repo_status.as_mut() {
+            status.unsafe_config_key = Some("include.path".to_string());
+        }
+        let t1 = Instant::now();
+        app.undo_hold.start(t1);
+        let _ = app.update(Message::AnimationTick(t1 + Duration::from_millis(3100)));
+        assert_eq!(app.session.running_activity(), None);
     }
 
     #[test]

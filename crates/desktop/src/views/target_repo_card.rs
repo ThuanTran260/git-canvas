@@ -168,6 +168,23 @@ fn transfer_indicator<'a, Message: 'a>(
     .into()
 }
 
+/// A refused repo reports no branch, so the refusal is named instead of a detached HEAD.
+fn branch_label(status: &RepoStatus) -> String {
+    if status.unsafe_config_key.is_some() {
+        "Repo bị từ chối".to_string()
+    } else if status.is_detached_head {
+        "HEAD rời".to_string()
+    } else {
+        status
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("HEAD rời")
+            .to_string()
+    }
+}
+
 pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
     props: TargetRepoCardProps<'a, 'b, Message>,
 ) -> Element<'a, Message> {
@@ -201,17 +218,7 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
         .into();
     };
 
-    let branch_label = if status.is_detached_head {
-        "HEAD rời".to_string()
-    } else {
-        status
-            .branch
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("HEAD rời")
-            .to_string()
-    };
+    let branch_label = branch_label(status);
 
     let leaf_name = props
         .meta
@@ -473,6 +480,21 @@ mod tests {
             unsafe_config_key: None,
             latest_batch: None,
         }
+    }
+
+    #[test]
+    fn branch_label_shows_the_refusal_instead_of_detached_head() {
+        let mut refused = sample_status(None);
+        refused.branch = None;
+        refused.unsafe_config_key = Some("include.path".to_string());
+        assert_eq!(branch_label(&refused), "Repo bị từ chối");
+
+        let mut detached = sample_status(None);
+        detached.branch = None;
+        detached.is_detached_head = true;
+        assert_eq!(branch_label(&detached), "HEAD rời");
+
+        assert_eq!(branch_label(&sample_status(None)), "main");
     }
 
     #[test]
