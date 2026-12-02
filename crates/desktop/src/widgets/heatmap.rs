@@ -159,6 +159,7 @@ pub struct HeatmapState {
     pub drag_mode: Option<DragMode>,
     pub last_painted_date: Option<String>,
     pub hovered_cell: Option<(usize, usize)>,
+    pub modifiers: keyboard::Modifiers,
 }
 
 pub struct HeatmapCanvas<'a, Message> {
@@ -173,6 +174,8 @@ pub struct HeatmapCanvas<'a, Message> {
     pub on_erase: Box<dyn Fn(String) -> Message + 'a>,
     pub on_focus_date: Box<dyn Fn(String) -> Message + 'a>,
     pub on_blur: Box<dyn Fn() -> Message + 'a>,
+    pub on_adjust_cell: Box<dyn Fn(String, i32) -> Message + 'a>,
+    pub on_step_brush: Box<dyn Fn(i32) -> Message + 'a>,
 }
 
 impl<'a, Message> HeatmapCanvas<'a, Message> {
@@ -209,6 +212,22 @@ impl<'a, Message> HeatmapCanvas<'a, Message> {
         self.focused_date
             .filter(|date| self.find_cell_by_date(date).is_some_and(|c| c.in_range))
             .or_else(|| self.first_in_range_date())
+    }
+}
+
+/// Sign of a wheel delta: vertical axis first, horizontal as fallback (Shift+wheel
+/// is reported on the x axis by some platforms). Returns 0 when there is no movement.
+fn wheel_notch(delta: mouse::ScrollDelta) -> i32 {
+    let (x, y) = match delta {
+        mouse::ScrollDelta::Lines { x, y } | mouse::ScrollDelta::Pixels { x, y } => (x, y),
+    };
+    let axis = if y != 0.0 { y } else { x };
+    if axis > 0.0 {
+        1
+    } else if axis < 0.0 {
+        -1
+    } else {
+        0
     }
 }
 
@@ -422,6 +441,38 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
                         }
                     }
                     return Some(canvas::Action::capture());
+                }
+
+                None
+            }
+            canvas::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                state.modifiers = *modifiers;
+                None
+            }
+            canvas::Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                if self.busy {
+                    return None;
+                }
+                let rel_pos = cursor.position_in(bounds)?;
+                let notch = wheel_notch(*delta);
+                if notch == 0 {
+                    return None;
+                }
+
+                if state.modifiers.shift() {
+                    let (col, row) = hit_test_cell(rel_pos, layout, self.grid.weeks.len())?;
+                    let cell = self.cell_at(col, row)?;
+                    if !cell.in_range || cell.is_future || cell.locked {
+                        return None;
+                    }
+                    return Some(
+                        canvas::Action::publish((self.on_adjust_cell)(cell.date.clone(), notch))
+                            .and_capture(),
+                    );
+                }
+
+                if state.modifiers.control() {
+                    return Some(canvas::Action::publish((self.on_step_brush)(notch)).and_capture());
                 }
 
                 None
@@ -766,6 +817,8 @@ mod tests {
         Erase(String),
         Focus(String),
         Blur,
+        AdjustCell(String, i32),
+        StepBrush(i32),
     }
 
     fn test_grid_2025() -> CalendarGrid {
@@ -820,6 +873,8 @@ mod tests {
             on_erase: Box::new(TestMsg::Erase),
             on_focus_date: Box::new(TestMsg::Focus),
             on_blur: Box::new(|| TestMsg::Blur),
+            on_adjust_cell: Box::new(TestMsg::AdjustCell),
+            on_step_brush: Box::new(TestMsg::StepBrush),
         };
 
         let mut state = HeatmapState::default();
@@ -911,6 +966,8 @@ mod tests {
             on_erase: Box::new(TestMsg::Erase),
             on_focus_date: Box::new(TestMsg::Focus),
             on_blur: Box::new(|| TestMsg::Blur),
+            on_adjust_cell: Box::new(TestMsg::AdjustCell),
+            on_step_brush: Box::new(TestMsg::StepBrush),
         };
 
         // 2025-01-01 is the first in-range cell; ArrowDown moves to 2025-01-02
@@ -925,5 +982,238 @@ mod tests {
         let (msg, _, status) = action.into_inner();
         assert_eq!(msg, Some(TestMsg::Focus("2025-01-02".to_string())));
         assert_eq!(status, iced::event::Status::Captured);
+    }
+
+    const WHEEL_BOUNDS: Rectangle = Rectangle {
+        x: 0.0,
+        y: 0.0,
+        width: 860.0,
+        height: 168.0,
+    };
+
+    fn wheel_program<'a>(
+        grid: &'a CalendarGrid,
+        caches: &'a HeatmapCaches,
+        busy: bool,
+    ) -> HeatmapCanvas<'a, TestMsg> {
+        HeatmapCanvas {
+            grid,
+            grid_revision: 1,
+            only_empty_cells: false,
+            busy,
+            focus_active: false,
+            focused_date: None,
+            caches,
+            on_paint: Box::new(TestMsg::Paint),
+            on_erase: Box::new(TestMsg::Erase),
+            on_focus_date: Box::new(TestMsg::Focus),
+            on_blur: Box::new(|| TestMsg::Blur),
+            on_adjust_cell: Box::new(TestMsg::AdjustCell),
+            on_step_brush: Box::new(TestMsg::StepBrush),
+        }
+    }
+
+    fn cell_center(grid: &CalendarGrid, week: usize, day: usize) -> Point {
+        let layout = compute_heatmap_layout(WHEEL_BOUNDS.size(), grid.weeks.len());
+        let tl = layout.cell_top_left(week, day);
+        Point::new(tl.x + layout.cell_size / 2.0, tl.y + layout.cell_size / 2.0)
+    }
+
+    fn first_editable(grid: &CalendarGrid) -> (usize, usize) {
+        for (w, week) in grid.weeks.iter().enumerate() {
+            for (d, c) in week.iter().enumerate() {
+                if c.in_range && !c.locked && !c.is_future {
+                    return (w, d);
+                }
+            }
+        }
+        panic!("grid has no editable cell");
+    }
+
+    fn lines_wheel(x: f32, y: f32) -> canvas::Event {
+        canvas::Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x, y },
+        })
+    }
+
+    fn run_wheel(
+        program: &HeatmapCanvas<'_, TestMsg>,
+        state: &mut HeatmapState,
+        event: &canvas::Event,
+        at: Point,
+    ) -> Option<(TestMsg, iced::event::Status)> {
+        use iced::widget::canvas::Program;
+        program
+            .update(state, event, WHEEL_BOUNDS, mouse::Cursor::Available(at))
+            .map(|a| {
+                let (msg, _, status) = a.into_inner();
+                (msg.expect("wheel action must publish"), status)
+            })
+    }
+
+    #[test]
+    fn shift_wheel_adjusts_hovered_cell() {
+        let grid = test_grid_2025();
+        let caches = HeatmapCaches::new();
+        let (w, d) = first_editable(&grid);
+        let date = grid.weeks[w][d].date.clone();
+        let at = cell_center(&grid, w, d);
+        let program = wheel_program(&grid, &caches, false);
+        let mut state = HeatmapState {
+            modifiers: keyboard::Modifiers::SHIFT,
+            ..HeatmapState::default()
+        };
+
+        let up = run_wheel(&program, &mut state, &lines_wheel(0.0, 1.0), at);
+        assert_eq!(
+            up,
+            Some((TestMsg::AdjustCell(date.clone(), 1), iced::event::Status::Captured))
+        );
+        let down = run_wheel(&program, &mut state, &lines_wheel(0.0, -3.0), at);
+        assert_eq!(
+            down,
+            Some((TestMsg::AdjustCell(date.clone(), -1), iced::event::Status::Captured))
+        );
+        let pixels = canvas::Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: 24.0 },
+        });
+        let px = run_wheel(&program, &mut state, &pixels, at);
+        assert_eq!(
+            px,
+            Some((TestMsg::AdjustCell(date, 1), iced::event::Status::Captured))
+        );
+    }
+
+    #[test]
+    fn shift_wheel_uses_horizontal_delta_when_vertical_is_zero() {
+        let grid = test_grid_2025();
+        let caches = HeatmapCaches::new();
+        let (w, d) = first_editable(&grid);
+        let date = grid.weeks[w][d].date.clone();
+        let at = cell_center(&grid, w, d);
+        let program = wheel_program(&grid, &caches, false);
+        let mut state = HeatmapState {
+            modifiers: keyboard::Modifiers::SHIFT,
+            ..HeatmapState::default()
+        };
+
+        let right = run_wheel(&program, &mut state, &lines_wheel(2.0, 0.0), at);
+        assert_eq!(
+            right,
+            Some((TestMsg::AdjustCell(date.clone(), 1), iced::event::Status::Captured))
+        );
+        let left = run_wheel(&program, &mut state, &lines_wheel(-2.0, 0.0), at);
+        assert_eq!(
+            left,
+            Some((TestMsg::AdjustCell(date, -1), iced::event::Status::Captured))
+        );
+        assert!(run_wheel(&program, &mut state, &lines_wheel(0.0, 0.0), at).is_none());
+    }
+
+    #[test]
+    fn shift_wheel_ignores_locked_future_and_out_of_range_cells() {
+        let mut grid = test_grid_2025();
+        let (w, d) = first_editable(&grid);
+        let (w2, d2) = (w + 1, d);
+        let (w3, d3) = (w + 2, d);
+        grid.weeks[w][d].locked = true;
+        grid.weeks[w2][d2].is_future = true;
+        grid.weeks[w3][d3].in_range = false;
+        let caches = HeatmapCaches::new();
+        let program = wheel_program(&grid, &caches, false);
+        let mut state = HeatmapState {
+            modifiers: keyboard::Modifiers::SHIFT,
+            ..HeatmapState::default()
+        };
+
+        for (cw, cd) in [(w, d), (w2, d2), (w3, d3)] {
+            let at = cell_center(&grid, cw, cd);
+            assert!(run_wheel(&program, &mut state, &lines_wheel(0.0, 1.0), at).is_none());
+        }
+        // Cursor in the gap between cells hits no cell at all.
+        let layout = compute_heatmap_layout(WHEEL_BOUNDS.size(), grid.weeks.len());
+        let tl = layout.cell_top_left(w, d);
+        let gap = Point::new(tl.x + layout.cell_size + layout.gap / 2.0, tl.y + 1.0);
+        assert!(run_wheel(&program, &mut state, &lines_wheel(0.0, 1.0), gap).is_none());
+    }
+
+    #[test]
+    fn ctrl_wheel_steps_brush() {
+        let grid = test_grid_2025();
+        let caches = HeatmapCaches::new();
+        let (w, d) = first_editable(&grid);
+        let at = cell_center(&grid, w, d);
+        let program = wheel_program(&grid, &caches, false);
+        let mut state = HeatmapState {
+            modifiers: keyboard::Modifiers::CTRL,
+            ..HeatmapState::default()
+        };
+
+        let up = run_wheel(&program, &mut state, &lines_wheel(0.0, 2.0), at);
+        assert_eq!(
+            up,
+            Some((TestMsg::StepBrush(1), iced::event::Status::Captured))
+        );
+        let down = run_wheel(&program, &mut state, &lines_wheel(0.0, -1.0), at);
+        assert_eq!(
+            down,
+            Some((TestMsg::StepBrush(-1), iced::event::Status::Captured))
+        );
+    }
+
+    #[test]
+    fn plain_wheel_is_not_captured() {
+        use iced::widget::canvas::Program;
+        let grid = test_grid_2025();
+        let caches = HeatmapCaches::new();
+        let (w, d) = first_editable(&grid);
+        let at = cell_center(&grid, w, d);
+        let program = wheel_program(&grid, &caches, false);
+        let mut state = HeatmapState::default();
+
+        assert!(program
+            .update(
+                &mut state,
+                &lines_wheel(0.0, 1.0),
+                WHEEL_BOUNDS,
+                mouse::Cursor::Available(at),
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn wheel_ignored_while_busy() {
+        let grid = test_grid_2025();
+        let caches = HeatmapCaches::new();
+        let (w, d) = first_editable(&grid);
+        let at = cell_center(&grid, w, d);
+        let program = wheel_program(&grid, &caches, true);
+
+        for modifiers in [keyboard::Modifiers::SHIFT, keyboard::Modifiers::CTRL] {
+            let mut state = HeatmapState {
+                modifiers,
+                ..HeatmapState::default()
+            };
+            assert!(run_wheel(&program, &mut state, &lines_wheel(0.0, 1.0), at).is_none());
+        }
+    }
+
+    #[test]
+    fn modifiers_changed_updates_state() {
+        use iced::widget::canvas::Program;
+        let grid = test_grid_2025();
+        let caches = HeatmapCaches::new();
+        let program = wheel_program(&grid, &caches, false);
+        let mut state = HeatmapState::default();
+
+        let _ = program.update(
+            &mut state,
+            &canvas::Event::Keyboard(keyboard::Event::ModifiersChanged(
+                keyboard::Modifiers::SHIFT,
+            )),
+            WHEEL_BOUNDS,
+            mouse::Cursor::Unavailable,
+        );
+        assert_eq!(state.modifiers, keyboard::Modifiers::SHIFT);
     }
 }
