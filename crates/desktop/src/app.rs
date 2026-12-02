@@ -81,6 +81,9 @@ pub enum Message {
     HeatmapErase(String),
     HeatmapFocusDate(String),
     HeatmapBlur,
+    // Payload is read once Task 4 wires the handler; drop the allow then.
+    #[allow(dead_code)]
+    HeatmapAdjustCell(String, i32),
     SetBrushCount(u32),
     StepBrushCount(i32),
     ToggleOnlyEmptyCells,
@@ -952,6 +955,9 @@ impl App {
             }
             Message::HeatmapBlur => {
                 self.heatmap_focus_active = false;
+            }
+            Message::HeatmapAdjustCell(..) => {
+                // Wired in Task 4.
             }
             Message::SetBrushCount(count) => {
                 self.heatmap_focus_active = false;
@@ -2050,6 +2056,8 @@ impl App {
                 on_erase: Box::new(Message::HeatmapErase),
                 on_focus_date: Box::new(Message::HeatmapFocusDate),
                 on_blur: Box::new(|| Message::HeatmapBlur),
+                on_adjust_cell: Box::new(Message::HeatmapAdjustCell),
+                on_step_brush: Box::new(Message::StepBrushCount),
             },
             168.0,
         );
