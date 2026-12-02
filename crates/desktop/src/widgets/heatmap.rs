@@ -1149,7 +1149,8 @@ mod tests {
     }
 
     #[test]
-    fn small_pixel_scroll_is_ignored_like_the_toolbar() {        let grid = test_grid_2025();
+    fn small_pixel_scroll_is_ignored_like_the_toolbar() {
+        let grid = test_grid_2025();
         let caches = HeatmapCaches::new();
         let (w, d) = first_editable(&grid);
         let at = cell_center(&grid, w, d);
