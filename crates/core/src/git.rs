@@ -58,6 +58,11 @@ const ALLOWED_LOCAL_CONFIG_KEYS: [&str; 14] = [
     "remote.origin.fetch",
 ];
 const GITFILE_REFUSAL_KEY: &str = "gitdir";
+/// Files that make git read objects from another directory, possibly a UNC path that Windows
+/// opens, and authenticates against, on every read. A dedicated repository never needs them.
+/// They are refused under their own names, which are not config keys.
+const ALTERNATES_REFUSAL_KEYS: [&str; 2] =
+    ["objects/info/alternates", "objects/info/http-alternates"];
 const UNREADABLE_CONFIG_REFUSAL_KEY: &str = "(không đọc được .git/config)";
 
 /// `--untracked-files` keeps config from hiding files from the dedicated-repo guard.
@@ -119,8 +124,12 @@ pub fn unsafe_repo_config_message(key: &str) -> String {
         "Repository có cấu hình Git cục bộ không được hỗ trợ ({key}); tool từ chối chạy Git trên repo này để tránh thực thi lệnh từ cấu hình."
     );
     // The repository chooses the key and the user may retype the command into a shell, so it is
-    // only suggested for keys without shell syntax. `gitdir` names no setting.
-    if key != GITFILE_REFUSAL_KEY && SHELL_SAFE_KEY_RE.is_match(key) {
+    // only suggested for keys without shell syntax. `gitdir` and the alternates files name no
+    // setting.
+    if key != GITFILE_REFUSAL_KEY
+        && !ALTERNATES_REFUSAL_KEYS.contains(&key)
+        && SHELL_SAFE_KEY_RE.is_match(key)
+    {
         let _ = write!(
             message,
             " Gỡ khóa bằng lệnh git config --local --unset-all {key} trong thư mục repo, hoặc chọn thư mục khác."
@@ -857,12 +866,22 @@ async fn check_local_config(repo_path: &Path) -> Result<LocalConfig, String> {
     if !is_own_dir || tokio::fs::symlink_metadata(git_dir.join("commondir")).await.is_ok() {
         return Ok(LocalConfig::Refused(GITFILE_REFUSAL_KEY.to_string()));
     }
+    // Accepted limit: only these top-level entries are checked. Deeper links inside `.git`
+    // (for example `refs/heads` as a junction) are not refused. They run no code, and the
+    // attacker must already know the target path on this machine.
     for entry in ["config", "objects", "refs"] {
         let is_link = tokio::fs::symlink_metadata(git_dir.join(entry))
             .await
             .is_ok_and(|m| m.is_symlink());
         if is_link {
             return Ok(LocalConfig::Refused(GITFILE_REFUSAL_KEY.to_string()));
+        }
+    }
+    // Must run before any git command that reads objects (`status`, `rev-list`): git would
+    // open the directories these files name.
+    for key in ALTERNATES_REFUSAL_KEYS {
+        if tokio::fs::symlink_metadata(git_dir.join(key)).await.is_ok() {
+            return Ok(LocalConfig::Refused(key.to_string()));
         }
     }
     // The C locale keeps the messages `interpret_local_config` matches.
@@ -3431,6 +3450,43 @@ mod tests {
 
         assert_eq!(status.unsafe_config_key.as_deref(), Some("gitdir"));
         assert!(status.is_git_repo);
+    }
+
+    /// Writes `.git/objects/info/<name>` pointing at a UNC path, which git would open on every read.
+    async fn assert_alternates_file_is_refused(name: &str) {
+        let repo = RepoFixture::new().await;
+        let info = repo.dir.join(".git").join("objects").join("info");
+        std::fs::create_dir_all(&info).expect("create objects/info");
+        std::fs::write(info.join(name), "\\\\attacker-host\\share\\objects\n")
+            .expect("write alternates file");
+        let key = format!("objects/info/{name}");
+
+        let status = get_repo_status(&repo.storage, &repo.path)
+            .await
+            .expect("status of a refused repo is still Ok");
+
+        assert_eq!(status.unsafe_config_key.as_deref(), Some(key.as_str()));
+        assert!(status.is_git_repo);
+        assert_eq!(status.branch, None);
+        assert_eq!(status.tracked_file_count, 0);
+        let refusal = unsafe_repo_config_message(&key);
+        assert!(
+            !refusal.contains("--unset-all"),
+            "an alternates file is not a config key: {refusal}"
+        );
+        assert_eq!(repo.execute(1).await.expect_err("execute"), refusal);
+        assert_eq!(repo.undo().await.expect_err("undo"), refusal);
+        assert_eq!(repo.push(false).await.expect_err("push"), refusal);
+    }
+
+    #[tokio::test]
+    async fn alternates_file_is_refused() {
+        assert_alternates_file_is_refused("alternates").await;
+    }
+
+    #[tokio::test]
+    async fn http_alternates_file_is_refused() {
+        assert_alternates_file_is_refused("http-alternates").await;
     }
 
     #[tokio::test]
