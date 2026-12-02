@@ -1,16 +1,18 @@
 use iced::widget::{
     button, checkbox, column, container, mouse_area, opaque, row, slider, space, stack, text,
 };
-use iced::mouse::ScrollDelta;
 use iced::{Alignment, Background, Border, Element, Length};
+
+use git_canvas_core::draft::MAX_PLANNED_COUNT;
 
 use crate::theme::{self, colors};
 use crate::widgets::hold_button::{
     hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone,
 };
+use crate::widgets::wheel::wheel_notch;
 
 pub const MIN_BRUSH_COUNT: u32 = 0;
-pub const MAX_BRUSH_COUNT: u32 = 50;
+pub const MAX_BRUSH_COUNT: u32 = MAX_PLANNED_COUNT;
 
 pub fn step_brush_count(current: u32, delta: i32) -> u32 {
     let clamped = current.clamp(MIN_BRUSH_COUNT, MAX_BRUSH_COUNT) as i64;
@@ -35,26 +37,6 @@ pub fn exceeds_max_text(max: u32) -> String {
 
 pub fn warning_line(exceeds_max: Option<u32>) -> Option<String> {
     exceeds_max.map(exceeds_max_text)
-}
-
-/// Minimum smooth-scroll (pixel) distance that counts as one wheel notch.
-const PIXEL_NOTCH_THRESHOLD: f32 = 30.0;
-
-/// Wheel delta -> brush step: one notch is +1 (up) or -1 (down), else 0.
-/// Uses `x` when `y` is 0. Small touchpad `Pixels` deltas are ignored.
-pub fn wheel_notch(delta: ScrollDelta) -> i32 {
-    let (x, y, min) = match delta {
-        ScrollDelta::Lines { x, y } => (x, y, 0.0),
-        ScrollDelta::Pixels { x, y } => (x, y, PIXEL_NOTCH_THRESHOLD),
-    };
-    let axis = if y == 0.0 { x } else { y };
-    if axis > 0.0 && axis >= min {
-        1
-    } else if axis < 0.0 && -axis >= min {
-        -1
-    } else {
-        0
-    }
 }
 
 pub struct PaintToolbarProps<'a, Message> {
@@ -281,18 +263,5 @@ mod tests {
             warning_line(Some(12)),
             Some("Vượt mức cao nhất (12) — các ô khác sẽ nhạt hơn".to_string())
         );
-    }
-
-    #[test]
-    fn wheel_notch_lines_and_pixels() {
-        let lines = |x, y| ScrollDelta::Lines { x, y };
-        let pixels = |x, y| ScrollDelta::Pixels { x, y };
-        assert_eq!(wheel_notch(lines(0.0, 1.0)), 1);
-        assert_eq!(wheel_notch(lines(0.0, -2.0)), -1);
-        assert_eq!(wheel_notch(lines(1.0, 0.0)), 1);
-        assert_eq!(wheel_notch(pixels(0.0, 5.0)), 0);
-        assert_eq!(wheel_notch(pixels(0.0, -45.0)), -1);
-        assert_eq!(wheel_notch(lines(0.0, 0.0)), 0);
-        assert_eq!(wheel_notch(pixels(0.0, 0.0)), 0);
     }
 }

@@ -6,7 +6,7 @@ use iced::widget::canvas;
 use iced::{keyboard, Color, Element, Length, Point, Rectangle, Size, Theme};
 
 use crate::theme::{colors, UI_FONT};
-use crate::views::paint_toolbar::wheel_notch;
+use crate::widgets::wheel::wheel_notch;
 
 pub const LEFT_LABEL_WIDTH: f32 = 34.0;
 pub const TOP_LABEL_HEIGHT: f32 = 20.0;
@@ -437,32 +437,33 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
                 None
             }
             canvas::Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                if self.busy {
+                let shift = state.modifiers.shift();
+                if !shift && !state.modifiers.control() {
                     return None;
                 }
                 let rel_pos = cursor.position_in(bounds)?;
+                // A held modifier claims the wheel over the canvas, so the page does not
+                // scroll when there is nothing to adjust (busy, locked cell, tiny pixel scroll).
                 let notch = wheel_notch(*delta);
-                if notch == 0 {
-                    return None;
+                if self.busy || notch == 0 {
+                    return Some(canvas::Action::capture());
                 }
 
-                if state.modifiers.shift() {
-                    let (col, row) = hit_test_cell(rel_pos, layout, self.grid.weeks.len())?;
-                    let cell = self.cell_at(col, row)?;
-                    if !cell.in_range || cell.is_future || cell.locked {
-                        return None;
-                    }
-                    return Some(
-                        canvas::Action::publish((self.on_adjust_cell)(cell.date.clone(), notch))
-                            .and_capture(),
-                    );
+                if shift {
+                    let target = hit_test_cell(rel_pos, layout, self.grid.weeks.len())
+                        .and_then(|(col, row)| self.cell_at(col, row))
+                        .filter(|cell| cell.in_range && !cell.is_future && !cell.locked);
+                    return Some(match target {
+                        Some(cell) => canvas::Action::publish((self.on_adjust_cell)(
+                            cell.date.clone(),
+                            notch,
+                        ))
+                        .and_capture(),
+                        None => canvas::Action::capture(),
+                    });
                 }
 
-                if state.modifiers.control() {
-                    return Some(canvas::Action::publish((self.on_step_brush)(notch)).and_capture());
-                }
-
-                None
+                Some(canvas::Action::publish((self.on_step_brush)(notch)).and_capture())
             }
             _ => None,
         }
@@ -1032,10 +1033,86 @@ mod tests {
         use iced::widget::canvas::Program;
         program
             .update(state, event, WHEEL_BOUNDS, mouse::Cursor::Available(at))
-            .map(|a| {
+            .and_then(|a| {
                 let (msg, _, status) = a.into_inner();
-                (msg.expect("wheel action must publish"), status)
+                msg.map(|msg| (msg, status))
             })
+    }
+
+    /// Capture status of whatever action the wheel produced, published or not.
+    fn wheel_status(
+        program: &HeatmapCanvas<'_, TestMsg>,
+        state: &mut HeatmapState,
+        event: &canvas::Event,
+        at: Point,
+    ) -> Option<iced::event::Status> {
+        use iced::widget::canvas::Program;
+        program
+            .update(state, event, WHEEL_BOUNDS, mouse::Cursor::Available(at))
+            .map(|a| a.into_inner().2)
+    }
+
+    #[test]
+    fn held_modifier_wheel_is_captured_even_when_nothing_changes() {
+        use iced::event::Status::Captured;
+
+        let mut grid = test_grid_2025();
+        let (w, d) = first_editable(&grid);
+        assert!(w + 1 < grid.weeks.len());
+        grid.weeks[w + 1][d].locked = true;
+        let caches = HeatmapCaches::new();
+        let editable = cell_center(&grid, w, d);
+        let locked = cell_center(&grid, w + 1, d);
+        let layout = compute_heatmap_layout(WHEEL_BOUNDS.size(), grid.weeks.len());
+        let tl = layout.cell_top_left(w, d);
+        let gap = Point::new(tl.x + layout.cell_size + layout.gap / 2.0, tl.y + 1.0);
+        let small_pixels = canvas::Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: 5.0 },
+        });
+        let both = keyboard::Modifiers::SHIFT | keyboard::Modifiers::CTRL;
+        let free = wheel_program(&grid, &caches, false);
+        let busy = wheel_program(&grid, &caches, true);
+
+        let cases: [(&HeatmapCanvas<'_, TestMsg>, _, &canvas::Event, Point); 7] = [
+            (&free, keyboard::Modifiers::SHIFT, &lines_wheel(0.0, 1.0), locked),
+            (&free, keyboard::Modifiers::SHIFT, &lines_wheel(0.0, 1.0), gap),
+            (&free, keyboard::Modifiers::SHIFT, &small_pixels, editable),
+            (&free, keyboard::Modifiers::CTRL, &small_pixels, editable),
+            (&free, both, &lines_wheel(0.0, 1.0), locked),
+            (&busy, keyboard::Modifiers::SHIFT, &lines_wheel(0.0, 1.0), editable),
+            (&busy, keyboard::Modifiers::CTRL, &lines_wheel(0.0, 1.0), editable),
+        ];
+        for (index, (program, modifiers, event, at)) in cases.into_iter().enumerate() {
+            let mut state = HeatmapState {
+                modifiers,
+                ..HeatmapState::default()
+            };
+            assert_eq!(
+                wheel_status(program, &mut state, event, at),
+                Some(Captured),
+                "case {index} must keep the page from scrolling"
+            );
+            assert!(
+                run_wheel(program, &mut state, event, at).is_none(),
+                "case {index} must not publish"
+            );
+        }
+
+        // Outside the canvas, or with no modifier held, the wheel still scrolls the page.
+        let mut shift = HeatmapState {
+            modifiers: keyboard::Modifiers::SHIFT,
+            ..HeatmapState::default()
+        };
+        let outside = Point::new(WHEEL_BOUNDS.width + 50.0, 5.0);
+        assert_eq!(
+            wheel_status(&free, &mut shift, &lines_wheel(0.0, 1.0), outside),
+            None
+        );
+        let mut plain = HeatmapState::default();
+        assert_eq!(
+            wheel_status(&busy, &mut plain, &lines_wheel(0.0, 1.0), editable),
+            None
+        );
     }
 
     #[test]
@@ -1072,9 +1149,7 @@ mod tests {
     }
 
     #[test]
-    fn small_pixel_scroll_is_ignored_like_the_toolbar() {
-        use iced::widget::canvas::Program;
-        let grid = test_grid_2025();
+    fn small_pixel_scroll_is_ignored_like_the_toolbar() {        let grid = test_grid_2025();
         let caches = HeatmapCaches::new();
         let (w, d) = first_editable(&grid);
         let at = cell_center(&grid, w, d);
@@ -1087,9 +1162,7 @@ mod tests {
                 modifiers,
                 ..HeatmapState::default()
             };
-            assert!(program
-                .update(&mut state, &small, WHEEL_BOUNDS, mouse::Cursor::Available(at))
-                .is_none());
+            assert!(run_wheel(&program, &mut state, &small, at).is_none());
         }
     }
 
@@ -1155,6 +1228,7 @@ mod tests {
     fn shift_wheel_ignores_locked_future_and_out_of_range_cells() {
         let mut grid = test_grid_2025();
         let (w, d) = first_editable(&grid);
+        assert!(w + 2 < grid.weeks.len(), "grid too short for the test cells");
         let (w2, d2) = (w + 1, d);
         let (w3, d3) = (w + 2, d);
         grid.weeks[w][d].locked = true;

@@ -1,11 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, NaiveDate};
 use git_canvas_core::autofill::{generate_auto_fill_draft, AutoFillParams};
 use git_canvas_core::calendar::{
-    build_calendar_grid, get_year_options, CalendarGrid, LevelScale, YearOption,
+    build_calendar_grid, get_range_for_year, get_year_options, CalendarGrid, LevelScale,
+    YearOption,
 };
 use git_canvas_core::draft::{
     adjust_cell, auto_fill_changed_nothing, boot_fetch_request, contribution_lock_from, form_value,
@@ -33,8 +34,8 @@ use git_canvas_core::workflow::{
     WorkflowSession,
 };
 use iced::widget::{
-    button, column, container, image, operation, responsive, row, scrollable, space, text, text_editor,
-    Stack,
+    button, column, container, image, operation, responsive, row, scrollable, space, text,
+    text_editor, Stack,
 };
 use iced::{Alignment, Border, Element, Length, Subscription, Task};
 
@@ -64,6 +65,42 @@ use crate::widgets::heatmap::{heatmap_canvas, HeatmapCaches, HeatmapCanvas};
 use crate::widgets::hold_button::HoldConfirmState;
 use crate::widgets::timeline::progress_timeline;
 use crate::widgets::toast::{toast_stack, ToastKind, ToastStack};
+
+const YEAR_COLUMN_WIDTH: f32 = 72.0;
+
+/// One button of the year list beside the heatmap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct YearEntry {
+    option: YearOption,
+    active: bool,
+    enabled: bool,
+}
+
+/// The heatmap with the year list in a column to its right.
+fn heatmap_with_year_list<'a>(
+    heatmap: Element<'a, Message>,
+    years: &[YearEntry],
+) -> Element<'a, Message> {
+    // Fixed width: `Column::push` widens a `Shrink` column to `Fill` for `Fill` buttons,
+    // which would split the row 50/50 with the heatmap.
+    let mut year_list = column![].spacing(4).width(Length::Fixed(YEAR_COLUMN_WIDTH));
+    for entry in years {
+        let mut btn = button(text(entry.option.label()).size(12))
+            .padding([5, 10])
+            .width(Length::Fill)
+            .style(segmented_button_style(entry.active));
+        if entry.enabled {
+            btn = btn.on_press(Message::SelectYear(YearChoice {
+                option: entry.option,
+            }));
+        }
+        year_list = year_list.push(btn);
+    }
+    row![container(heatmap).width(Length::Fill), year_list]
+        .spacing(12)
+        .padding([0, 16])
+        .into()
+}
 
 const CLEAR_DRAFT_HOLD_DURATION: Duration = Duration::from_millis(900);
 const UNDO_HOLD_DURATION: Duration = Duration::from_millis(900);
@@ -213,6 +250,8 @@ pub struct App {
     pub schedule_templates_editor: text_editor::Content,
     pub fetched_days: BTreeMap<String, DayContribution>,
     pub draft_counts: BTreeMap<String, u32>,
+    /// Days sent to the in-flight Execute; cleared from the draft once it succeeds.
+    pub executing_dates: BTreeSet<String>,
     pub brush_count: u32,
     pub only_empty_cells: bool,
     pub grid_revision: u64,
@@ -363,6 +402,7 @@ impl App {
             schedule_templates_editor: text_editor::Content::with_text(&DEFAULT_TEMPLATES.join("\n")),
             fetched_days,
             draft_counts,
+            executing_dates: BTreeSet::new(),
             brush_count: 4,
             only_empty_cells,
             grid_revision: 1,
@@ -592,12 +632,35 @@ impl App {
         )
     }
 
-    /// Years offered in the heatmap card's year list, newest first.
-    fn year_list_options(&self) -> Vec<YearOption> {
-        get_year_options(self.today.year())
+    /// Years offered in the heatmap card's year list, newest first. A selected year that
+    /// has scrolled out of the list (app left open over New Year) is appended so the
+    /// selection stays visible.
+    fn year_entries(&self) -> Vec<YearEntry> {
+        let busy = self.session.is_repo_busy();
+        let mut options: Vec<YearOption> = get_year_options(self.today.year())
             .into_iter()
             .map(|(option, _)| option)
+            .collect();
+        if !options.contains(&self.year_option) {
+            options.push(self.year_option);
+        }
+        options
+            .into_iter()
+            .map(|option| YearEntry {
+                option,
+                active: option == self.year_option,
+                enabled: !busy,
+            })
             .collect()
+    }
+
+    /// True when no draft cell falls inside the year being viewed.
+    fn year_draft_is_empty(&self) -> bool {
+        let (start, end) = get_range_for_year(self.year_option, self.today);
+        !self
+            .draft_counts
+            .keys()
+            .any(|date| date.as_str() >= start.as_str() && date.as_str() <= end.as_str())
     }
 
     /// "Only empty cells" lock derived from the live username, year and fetched data.
@@ -1197,9 +1260,11 @@ impl App {
                 }
 
                 if !self.boot_fetch_dispatched && !self.sync_loading {
-                    if let Some(params) =
-                        boot_fetch_request(Some(&account), self.user_interacted_sync, self.today.year())
-                    {
+                    if let Some(params) = boot_fetch_request(
+                        Some(&account),
+                        self.user_interacted_sync,
+                        self.today.year(),
+                    ) {
                         self.boot_fetch_dispatched = true;
                         self.sync_loading = true;
                         self.session.activity_start(ActivityKind::Sync);
@@ -1243,10 +1308,11 @@ impl App {
                 self.year_option = choice.option;
                 self.invalidate_preview();
                 self.rebuild_heatmap_grid();
-                if self.sync_result.is_some() && self.auth_mode != AuthMode::Pat {
+                if self.auth_mode != AuthMode::Pat {
                     if self.sync_loading {
+                        // Also covers the boot fetch, which has no result to refetch yet.
                         self.year_refetch_pending = true;
-                    } else {
+                    } else if self.sync_result.is_some() {
                         return self.refetch_selected_year();
                     }
                 }
@@ -1755,6 +1821,8 @@ impl App {
                     return Task::none();
                 }
                 let commits = preview.commits.clone();
+                // Only these days get committed; every other draft cell must survive.
+                self.executing_dates = commits.iter().map(|commit| commit.date.clone()).collect();
                 let repo_path = self.bound_repo_path().to_string();
                 self.session.activity_start(ActivityKind::Execute);
                 let services = Arc::clone(&self.services);
@@ -1770,7 +1838,8 @@ impl App {
                 Ok(resp) => {
                     self.session.activity_end(ActivityKind::Execute, true);
                     let count = resp.batch.commit_count;
-                    self.draft_counts.clear();
+                    let executed = std::mem::take(&mut self.executing_dates);
+                    self.draft_counts.retain(|date, _| !executed.contains(date));
                     self.invalidate_preview();
                     self.just_pushed = false;
                     self.last_push_summary = None;
@@ -1921,7 +1990,7 @@ impl App {
             }
             Message::ClearDraftHoldStart => {
                 self.heatmap_focus_active = false;
-                if !self.session.is_repo_busy() && !self.draft_counts.is_empty() {
+                if !self.session.is_repo_busy() && !self.year_draft_is_empty() {
                     self.undo_hold.cancel();
                     self.action_hold.cancel();
                     self.clear_draft_hold.start(Instant::now());
@@ -1950,13 +2019,16 @@ impl App {
             }
             Message::AnimationTick(now) => {
                 let mut tasks = Vec::new();
-                if self.clear_draft_hold.advance(now) && !self.draft_counts.is_empty() {
-                    self.draft_counts.clear();
+                if self.clear_draft_hold.advance(now) && !self.year_draft_is_empty() {
+                    let (start, end) = get_range_for_year(self.year_option, self.today);
+                    self.draft_counts.retain(|date, _| {
+                        date.as_str() < start.as_str() || date.as_str() > end.as_str()
+                    });
                     self.invalidate_preview();
                     self.rebuild_heatmap_grid();
                     self.toasts.push(
                         ToastKind::Info,
-                        "Đã xóa toàn bộ ô nháp trên biểu đồ.",
+                        "Đã xóa toàn bộ ô nháp của năm đang xem.",
                         now,
                     );
                 }
@@ -2090,17 +2162,6 @@ impl App {
             168.0,
         );
 
-        let mut year_list = column![].spacing(4).width(Length::Shrink);
-        for option in self.year_list_options() {
-            year_list = year_list.push(
-                button(text(option.label()).size(12))
-                    .padding([5, 10])
-                    .width(Length::Fill)
-                    .style(segmented_button_style(option == self.year_option))
-                    .on_press(Message::SelectYear(YearChoice { option })),
-            );
-        }
-
         let (level_counts, brush_level, exceeds_max) = self.toolbar_levels();
         let toolbar = paint_toolbar(PaintToolbarProps {
             brush_count: self.brush_count,
@@ -2109,7 +2170,7 @@ impl App {
             exceeds_max,
             only_empty_cells: self.only_empty_cells,
             busy: self.session.is_repo_busy(),
-            draft_is_empty: self.draft_counts.is_empty(),
+            draft_is_empty: self.year_draft_is_empty(),
             clear_draft_hold: &self.clear_draft_hold,
             on_select_brush: Box::new(Message::SetBrushCount),
             on_step_brush: Box::new(Message::StepBrushCount),
@@ -2123,9 +2184,7 @@ impl App {
         container(
             column![
                 container(header_row).padding([12, 16]),
-                row![container(heatmap_view).width(Length::Fill), year_list]
-                    .spacing(12)
-                    .padding([0, 16]),
+                heatmap_with_year_list(heatmap_view, &self.year_entries()),
                 container(toolbar).padding([8, 16]),
             ]
             .spacing(6)
@@ -2918,6 +2977,7 @@ mod tests {
         let (mut app, _) = App::boot(test_services());
         app.session.select_step(StepId::Commits);
         app.draft_counts.insert("2026-01-10".to_string(), 2);
+        app.executing_dates.insert("2026-01-10".to_string());
         app.preview = Some(sample_preview_for_app());
         app.just_pushed = true;
         app.session.activity_start(ActivityKind::Execute);
@@ -2996,6 +3056,23 @@ mod tests {
                 message: "chore: log (2026-01-10)".to_string(),
             }],
             ..sample_preview_for_app()
+        }
+    }
+
+    fn sample_execute_response() -> ExecuteResponse {
+        ExecuteResponse {
+            batch: BatchRecord {
+                id: "b1".to_string(),
+                repo_path: r"C:\ContribFillerTests\default-repo".to_string(),
+                branch_name: "main".to_string(),
+                before_head_sha: Some("aaa".to_string()),
+                after_head_sha: "bbb".to_string(),
+                commit_count: 1,
+                created_at: "2026-01-10T10:00:00Z".to_string(),
+                first_date: "2026-01-10".to_string(),
+                last_date: "2026-01-10".to_string(),
+            },
+            status: sample_repo_status_for_app(1),
         }
     }
 
@@ -3543,8 +3620,7 @@ mod tests {
     }
 
     /// A synced response for `year` with four in-year days so the level scale is 5/10/15/20.
-    fn synced_year_with_max_20(app: &App, year: i32) -> ContributionsResponse {
-        let _ = app;
+    fn synced_year_with_max_20(year: i32) -> ContributionsResponse {
         let days = [
             (format!("{year}-01-05"), 5),
             (format!("{year}-01-06"), 10),
@@ -3571,7 +3647,7 @@ mod tests {
     fn preset_click_sets_brush_to_level_count() {
         let (mut app, _) = App::boot(test_services());
         app.sync_username_input = "octocat".to_string();
-        app.sync_result = Some(synced_year_with_max_20(&app, app.today.year()));
+        app.sync_result = Some(synced_year_with_max_20(app.today.year()));
         app.rebuild_heatmap_grid();
 
         let (counts, _, _) = app.toolbar_levels();
@@ -3584,7 +3660,7 @@ mod tests {
     fn toolbar_props_follow_brush_count() {
         let (mut app, _) = App::boot(test_services());
         app.sync_username_input = "octocat".to_string();
-        app.sync_result = Some(synced_year_with_max_20(&app, app.today.year()));
+        app.sync_result = Some(synced_year_with_max_20(app.today.year()));
         app.rebuild_heatmap_grid();
 
         let _ = app.update(Message::SetBrushCount(21));
@@ -3633,7 +3709,7 @@ mod tests {
         let year = app.today.year();
         let _ = app.update(Message::SetAuthMode(AuthMode::Public));
         app.sync_username_input = "octocat".to_string();
-        app.sync_result = Some(synced_year_with_max_20(&app, year - 1));
+        app.sync_result = Some(synced_year_with_max_20(year - 1));
         app.rebuild_heatmap_grid();
         // The synced data is for another year, so the current year has no scale yet.
         assert_eq!(app.toolbar_levels().0, [1, 3, 6, 7]);
@@ -3644,15 +3720,178 @@ mod tests {
         assert_eq!(app.toolbar_levels().0, [5, 10, 15, 20]);
     }
 
+    fn listed_years(app: &App) -> Vec<YearOption> {
+        app.year_entries().iter().map(|entry| entry.option).collect()
+    }
+
     #[test]
     fn year_list_lists_current_and_five_previous() {
         let (app, _) = App::boot(test_services());
         let year = app.today.year();
-        let listed: Vec<YearOption> = app.year_list_options();
+        let listed = listed_years(&app);
         assert_eq!(listed.len(), 6);
         assert_eq!(listed.first(), Some(&YearOption::Specific(year)));
         assert_eq!(listed.last(), Some(&YearOption::Specific(year - 5)));
         assert!(!listed.contains(&YearOption::LastYear));
+        let active: Vec<YearOption> = app
+            .year_entries()
+            .iter()
+            .filter(|entry| entry.active)
+            .map(|entry| entry.option)
+            .collect();
+        assert_eq!(active, vec![YearOption::Specific(year)]);
+    }
+
+    #[test]
+    fn year_list_appends_a_selected_year_that_scrolled_out() {
+        let (mut app, _) = App::boot(test_services());
+        let old = YearOption::Specific(app.today.year() - 9);
+        app.year_option = old;
+        let entries = app.year_entries();
+        assert_eq!(entries.len(), 7);
+        let last = entries.last().expect("entry");
+        assert_eq!((last.option, last.active), (old, true));
+        assert_eq!(entries.iter().filter(|entry| entry.active).count(), 1);
+    }
+
+    #[test]
+    fn year_buttons_are_disabled_while_the_repo_is_busy() {
+        let (mut app, _) = App::boot(test_services());
+        assert!(app.year_entries().iter().all(|entry| entry.enabled));
+        app.session.activity_start(ActivityKind::Preview);
+        assert!(app.year_entries().iter().all(|entry| !entry.enabled));
+        // Syncing is fine: a year picked meanwhile is queued as a refetch.
+        app.session.activity_end(ActivityKind::Preview, true);
+        app.session.activity_start(ActivityKind::Sync);
+        assert!(app.year_entries().iter().all(|entry| entry.enabled));
+    }
+
+    fn headless_renderer() -> iced::Renderer {
+        iced_renderer::fallback::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            theme::UI_FONT,
+            iced::Pixels(16.0),
+        ))
+    }
+
+    fn year_row_with_placeholder_heatmap(app: &App) -> Element<'static, Message> {
+        let heatmap: Element<'static, Message> = container(space::Space::new())
+            .width(Length::Fill)
+            .height(Length::Fixed(168.0))
+            .into();
+        heatmap_with_year_list(heatmap, &app.year_entries())
+    }
+
+    #[test]
+    fn year_column_leaves_the_heatmap_most_of_the_row() {
+        use iced_runtime::core::layout::Limits;
+        use iced_runtime::core::widget::Tree;
+
+        let (app, _) = App::boot(test_services());
+        let mut row = year_row_with_placeholder_heatmap(&app);
+        let renderer = headless_renderer();
+        let mut tree = Tree::new(row.as_widget());
+        let limits = Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 600.0));
+        let node = row.as_widget_mut().layout(&mut tree, &renderer, &limits);
+
+        let children = node.children();
+        assert_eq!(children.len(), 2, "heatmap and year column");
+        assert!(
+            children[0].size().width >= 700.0,
+            "heatmap got {}",
+            children[0].size().width
+        );
+        let buttons = children[1].children();
+        assert_eq!(buttons.len(), 6);
+        for button in buttons {
+            let width = button.size().width;
+            assert!(width > 0.0 && width <= 120.0, "year button width {width}");
+        }
+    }
+
+    #[test]
+    fn year_buttons_select_their_year_and_busy_ones_do_nothing() {
+        use crate::views::guide_zone::overlay_harness;
+
+        let (mut app, _) = App::boot(test_services());
+        let size = iced::Size::new(900.0, 600.0);
+        let area = overlay_harness::grid(800..900, 0..200);
+
+        let enabled = overlay_harness::click_each(
+            year_row_with_placeholder_heatmap(&app),
+            size,
+            area.clone(),
+        );
+        assert!(
+            enabled.iter().any(|m| matches!(m, Message::SelectYear(_))),
+            "got {enabled:?}"
+        );
+
+        app.session.activity_start(ActivityKind::Preview);
+        let busy =
+            overlay_harness::click_each(year_row_with_placeholder_heatmap(&app), size, area);
+        assert!(busy.is_empty(), "got {busy:?}");
+    }
+
+    #[test]
+    fn execute_keeps_drafts_of_other_years_and_hidden_cells() {
+        let (mut app, date) = app_with_ready_repo_and_draft();
+        let year = app.today.year();
+        let other_year = format!("{}-06-01", year - 1);
+        app.draft_counts.insert(other_year.clone(), 3);
+        app.only_empty_cells = false;
+        let _ = app.update(Message::GeneratePreview);
+        let mut preview = sample_preview_with_commit();
+        preview.commits[0].date = date.clone();
+        let _ = app.update(Message::PreviewCompleted(Ok(preview)));
+        let _ = app.update(Message::ExecuteCommits);
+        assert_eq!(app.session.running_activity(), Some(ActivityKind::Execute));
+
+        let _ = app.update(Message::ExecuteCommitsCompleted(Ok(sample_execute_response())));
+
+        assert!(!app.draft_counts.contains_key(&date), "committed day is cleared");
+        assert_eq!(app.draft_counts.get(&other_year).copied(), Some(3));
+    }
+
+    #[test]
+    fn clear_draft_only_clears_the_viewed_year() {
+        let (mut app, date) = app_with_ready_repo_and_draft();
+        let other_year = format!("{}-06-01", app.today.year() - 1);
+        app.draft_counts.insert(other_year.clone(), 3);
+        app.rebuild_heatmap_grid();
+        assert!(!app.year_draft_is_empty());
+
+        let t0 = Instant::now();
+        app.clear_draft_hold.start(t0);
+        let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(950)));
+
+        assert!(!app.draft_counts.contains_key(&date));
+        assert_eq!(app.draft_counts.get(&other_year).copied(), Some(3));
+        assert!(app.year_draft_is_empty());
+
+        // Nothing left to clear in this year, so the hold does not even start.
+        let _ = app.update(Message::ClearDraftHoldStart);
+        assert!(!app.clear_draft_hold.is_holding());
+    }
+
+    #[test]
+    fn year_picked_during_the_boot_fetch_is_refetched_afterwards() {
+        let (mut app, _) = App::boot(test_services());
+        let year = app.today.year();
+        let _ = app.update(Message::SetAuthMode(AuthMode::Public));
+        app.sync_username_input = "octocat".to_string();
+        // The boot fetch is in flight and nothing has been synced yet.
+        app.sync_loading = true;
+        app.session.activity_start(ActivityKind::Sync);
+        assert!(app.sync_result.is_none());
+
+        let _ = app.update(Message::SelectYear(YearChoice {
+            option: YearOption::Specific(year - 1),
+        }));
+        assert!(app.year_refetch_pending);
+
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
+        assert!(app.sync_loading, "follow-up fetch for the newly picked year");
+        assert!(!app.year_refetch_pending);
     }
 
     #[test]
