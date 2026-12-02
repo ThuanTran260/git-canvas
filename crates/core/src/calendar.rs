@@ -87,12 +87,10 @@ pub fn get_range_for_year(year: YearOption, today: NaiveDate) -> (String, String
 }
 
 pub fn get_year_options(current_year: i32) -> Vec<(YearOption, String)> {
-    let mut options = Vec::with_capacity(7);
-    options.push((YearOption::LastYear, "Last year".to_string()));
-    for y in (current_year - 5..=current_year).rev() {
-        options.push((YearOption::Specific(y), y.to_string()));
-    }
-    options
+    (current_year - 5..=current_year)
+        .rev()
+        .map(|y| (YearOption::Specific(y), y.to_string()))
+        .collect()
 }
 
 pub fn find_adjacent_grid_cell<'a>(
@@ -147,6 +145,48 @@ fn count_to_level(count: u32, thresholds: [u32; 3]) -> u8 {
         3
     } else {
         4
+    }
+}
+
+/// Level boundaries derived from the in-range totals of a grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LevelScale {
+    pub thresholds: [u32; 3],
+    pub max_total: u32,
+}
+
+impl LevelScale {
+    pub fn from_grid(grid: &CalendarGrid) -> Self {
+        let totals: Vec<u32> = grid
+            .weeks
+            .iter()
+            .flatten()
+            .filter(|cell| cell.in_range)
+            .map(|cell| cell.total_count)
+            .collect();
+        Self {
+            thresholds: compute_quartile_thresholds(&totals),
+            max_total: totals.iter().copied().max().unwrap_or(0),
+        }
+    }
+
+    pub fn preset_counts(&self) -> [u32; 4] {
+        let [q1, q2, q3] = self.thresholds;
+        [q1, q2, q3, self.max_total.max(q3 + 1)]
+    }
+
+    pub fn level_for(&self, count: u32) -> u8 {
+        if count == 0 {
+            0
+        } else if self.exceeds_max(count) {
+            4
+        } else {
+            count_to_level(count, self.thresholds)
+        }
+    }
+
+    pub fn exceeds_max(&self, count: u32) -> bool {
+        self.max_total > 0 && count > self.max_total
     }
 }
 
@@ -334,12 +374,12 @@ mod tests {
     }
 
     #[test]
-    fn get_year_options_returns_last_year_and_six_years() {
+    fn get_year_options_returns_six_calendar_years() {
         let options = get_year_options(2026);
+        assert_eq!(options[0].0, YearOption::Specific(2026));
         assert_eq!(
             options,
             vec![
-                (YearOption::LastYear, "Last year".to_string()),
                 (YearOption::Specific(2026), "2026".to_string()),
                 (YearOption::Specific(2025), "2025".to_string()),
                 (YearOption::Specific(2024), "2024".to_string()),
@@ -486,5 +526,70 @@ mod tests {
                 assert_eq!(cell.day_of_week as usize, idx);
             }
         }
+    }
+
+    fn grid_with_totals(totals: &[(&str, u32)]) -> CalendarGrid {
+        let cell = |date: &str, total: u32, in_range: bool| CalendarCell {
+            date: date.to_string(),
+            day_of_week: 0,
+            in_range,
+            is_future: false,
+            existing_count: 0,
+            existing_level: 0,
+            planned_count: 0,
+            total_count: total,
+            display_level: 0,
+            locked: false,
+        };
+        CalendarGrid {
+            weeks: vec![totals
+                .iter()
+                .map(|(date, total)| cell(date, *total, !date.starts_with("out")))
+                .collect()],
+            month_labels: Vec::new(),
+            range_start: String::new(),
+            range_end: String::new(),
+            total_existing: 0,
+            total_planned: 0,
+        }
+    }
+
+    #[test]
+    fn level_scale_from_max_20() {
+        let scale = LevelScale::from_grid(&grid_with_totals(&[("2026-01-01", 20)]));
+        assert_eq!(scale.thresholds, [5, 10, 15]);
+        assert_eq!(scale.max_total, 20);
+        assert_eq!(scale.preset_counts(), [5, 10, 15, 20]);
+        assert_eq!(scale.level_for(0), 0);
+        assert_eq!(scale.level_for(8), 2);
+        assert_eq!(scale.level_for(21), 4);
+        assert!(scale.exceeds_max(21));
+        assert!(!scale.exceeds_max(20));
+    }
+
+    #[test]
+    fn level_scale_small_max_uses_1_2_3() {
+        let scale = LevelScale::from_grid(&grid_with_totals(&[("2026-01-01", 3)]));
+        assert_eq!(scale.preset_counts(), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn level_scale_empty_grid_uses_default_thresholds() {
+        let scale = LevelScale::from_grid(&grid_with_totals(&[("2026-01-01", 0)]));
+        assert_eq!(scale.thresholds, [1, 3, 6]);
+        assert_eq!(scale.max_total, 0);
+        assert_eq!(scale.preset_counts(), [1, 3, 6, 7]);
+        assert!(!scale.exceeds_max(50));
+        assert_eq!(scale.level_for(50), 4);
+    }
+
+    #[test]
+    fn level_scale_ignores_out_of_range_cells() {
+        let scale = LevelScale::from_grid(&grid_with_totals(&[
+            ("out-2025-12-31", 100),
+            ("2026-01-01", 4),
+        ]));
+        assert_eq!(scale.max_total, 4);
+        assert_eq!(scale.thresholds, [1, 2, 3]);
     }
 }

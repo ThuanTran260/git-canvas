@@ -113,6 +113,13 @@ pub fn apply_brush(draft: &mut BTreeMap<String, u32>, date: &str, brush_count: u
     true
 }
 
+/// Adds `delta` to a cell's planned count, clamped to 0..=50; 0 removes the entry.
+pub fn adjust_cell(draft: &mut BTreeMap<String, u32>, date: &str, delta: i32) -> bool {
+    let current = draft.get(date).copied().unwrap_or(0);
+    let next = (i64::from(current) + i64::from(delta)).clamp(0, 50) as u32;
+    apply_brush(draft, date, next)
+}
+
 pub fn paint_cell(
     draft: &mut BTreeMap<String, u32>,
     date: &str,
@@ -185,6 +192,7 @@ fn login_of(account: Option<&GitHubAccountStatus>) -> Option<&str> {
 pub fn boot_fetch_request(
     account: Option<&GitHubAccountStatus>,
     user_interacted: bool,
+    current_year: i32,
 ) -> Option<BootFetchParams> {
     if user_interacted {
         return None;
@@ -192,7 +200,7 @@ pub fn boot_fetch_request(
     let login = login_of(account)?;
     Some(BootFetchParams {
         target_username: login.to_string(),
-        target_year: YearOption::LastYear,
+        target_year: YearOption::Specific(current_year),
         target_auth_mode: AuthMode::Gh,
         persist_username: false,
     })
@@ -627,20 +635,35 @@ mod tests {
     }
 
     #[test]
+    fn adjust_cell_clamps_and_removes_zero() {
+        let mut draft = BTreeMap::new();
+        assert!(adjust_cell(&mut draft, "2026-01-01", 1));
+        assert_eq!(draft.get("2026-01-01"), Some(&1));
+        assert!(adjust_cell(&mut draft, "2026-01-01", -1));
+        assert!(!draft.contains_key("2026-01-01"));
+        assert!(!adjust_cell(&mut draft, "2026-01-01", -1));
+        draft.insert("2026-01-02".to_string(), 50);
+        assert!(!adjust_cell(&mut draft, "2026-01-02", 1));
+        assert_eq!(draft.get("2026-01-02"), Some(&50));
+        assert!(adjust_cell(&mut draft, "2026-01-02", -100));
+        assert!(!draft.contains_key("2026-01-02"));
+    }
+
+    #[test]
     fn boot_fetch_request_and_startup_identity() {
         let octo = account(Some("octocat"));
         assert_eq!(
-            boot_fetch_request(Some(&octo), false),
+            boot_fetch_request(Some(&octo), false, 2026),
             Some(BootFetchParams {
                 target_username: "octocat".to_string(),
-                target_year: YearOption::LastYear,
+                target_year: YearOption::Specific(2026),
                 target_auth_mode: AuthMode::Gh,
                 persist_username: false,
             })
         );
-        assert_eq!(boot_fetch_request(Some(&octo), true), None);
-        assert_eq!(boot_fetch_request(Some(&account(None)), false), None);
-        assert_eq!(boot_fetch_request(None, false), None);
+        assert_eq!(boot_fetch_request(Some(&octo), true, 2026), None);
+        assert_eq!(boot_fetch_request(Some(&account(None)), false, 2026), None);
+        assert_eq!(boot_fetch_request(None, false, 2026), None);
 
         assert_eq!(
             startup_identity(false, " saved ", Some(&octo), Some(&octo)),

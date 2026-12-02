@@ -1164,7 +1164,7 @@ impl App {
 
                 if !self.boot_fetch_dispatched && !self.sync_loading {
                     if let Some(params) =
-                        boot_fetch_request(Some(&account), self.user_interacted_sync)
+                        boot_fetch_request(Some(&account), self.user_interacted_sync, self.today.year())
                     {
                         self.boot_fetch_dispatched = true;
                         self.sync_loading = true;
