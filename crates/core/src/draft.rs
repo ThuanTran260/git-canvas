@@ -113,10 +113,14 @@ pub fn apply_brush(draft: &mut BTreeMap<String, u32>, date: &str, brush_count: u
     true
 }
 
-/// Adds `delta` to a cell's planned count, clamped to 0..=50; 0 removes the entry.
+/// Largest planned commit count a single cell can hold.
+pub const MAX_PLANNED_COUNT: u32 = 50;
+
+/// Adds `delta` to a cell's planned count, clamped to 0..=MAX_PLANNED_COUNT; 0 removes the entry.
 pub fn adjust_cell(draft: &mut BTreeMap<String, u32>, date: &str, delta: i32) -> bool {
     let current = draft.get(date).copied().unwrap_or(0);
-    let next = (i64::from(current) + i64::from(delta)).clamp(0, 50) as u32;
+    let next = (i64::from(current) + i64::from(delta))
+        .clamp(0, i64::from(MAX_PLANNED_COUNT)) as u32;
     apply_brush(draft, date, next)
 }
 
@@ -632,6 +636,14 @@ mod tests {
         ));
         assert!(!is_large_batch_confirmed(Some(600), Some("k1"), None, "k1"));
         assert!(!is_large_batch_confirmed(None, None, Some(&preview), "k1"));
+    }
+
+    #[test]
+    fn adjust_cell_clamps_at_max_planned_count() {
+        let mut draft = BTreeMap::new();
+        assert!(adjust_cell(&mut draft, "2026-01-01", i32::MAX));
+        assert_eq!(draft.get("2026-01-01").copied(), Some(MAX_PLANNED_COUNT));
+        assert!(!adjust_cell(&mut draft, "2026-01-01", 1));
     }
 
     #[test]

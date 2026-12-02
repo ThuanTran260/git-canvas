@@ -120,10 +120,14 @@ pub fn find_adjacent_grid_cell<'a>(
 }
 
 fn compute_quartile_thresholds(counts: &[u32]) -> [u32; 3] {
-    let max = match counts.iter().copied().filter(|&c| c > 0).max() {
-        Some(m) => m,
-        None => return [1, 3, 6],
-    };
+    thresholds_for_max(counts.iter().copied().max().unwrap_or(0))
+}
+
+/// Level boundaries for a grid whose largest in-range total is `max` (0 = no data).
+fn thresholds_for_max(max: u32) -> [u32; 3] {
+    if max == 0 {
+        return [1, 3, 6];
+    }
     if max <= 4 {
         return [1, 2, 3];
     }
@@ -185,8 +189,12 @@ impl LevelScale {
         }
     }
 
+    /// True when painting `count` would raise the max enough to move the thresholds,
+    /// i.e. make other cells look lighter.
     pub fn exceeds_max(&self, count: u32) -> bool {
-        self.max_total > 0 && count > self.max_total
+        self.max_total > 0
+            && count > self.max_total
+            && thresholds_for_max(count) != self.thresholds
     }
 }
 
@@ -591,5 +599,21 @@ mod tests {
         ]));
         assert_eq!(scale.max_total, 4);
         assert_eq!(scale.thresholds, [1, 2, 3]);
+    }
+
+    #[test]
+    fn exceeds_max_ignores_steps_that_keep_the_thresholds() {
+        // Max 3 -> 4 keeps thresholds [1, 2, 3]: painting 4 dims nothing.
+        let small = LevelScale::from_grid(&grid_with_totals(&[("2026-01-01", 3)]));
+        assert!(!small.exceeds_max(4));
+        assert_eq!(small.level_for(4), 4);
+        assert!(small.exceeds_max(5));
+        // Max 7 -> 8 keeps thresholds [2, 4, 6]; 9 moves them to [3, 5, 7].
+        let seven = LevelScale::from_grid(&grid_with_totals(&[("2026-01-01", 7)]));
+        assert!(!seven.exceeds_max(8));
+        assert!(seven.exceeds_max(9));
+        // Max 20 -> 21 moves the thresholds, so it still warns.
+        let twenty = LevelScale::from_grid(&grid_with_totals(&[("2026-01-01", 20)]));
+        assert!(twenty.exceeds_max(21));
     }
 }
