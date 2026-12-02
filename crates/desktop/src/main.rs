@@ -99,11 +99,26 @@ fn show_startup_error_dialog(description: &str) {
         .show();
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    report_startup_error(run(), show_startup_error_dialog)
+/// Runs the app and reports a startup error. `run` parks the single-instance guard in the slot
+/// it is given, and the guard is dropped only after the error dialog is closed, so an installer
+/// keeps seeing the mutex while the dialog is open.
+fn run_and_report_startup_error<E: std::fmt::Display>(
+    run: impl FnOnce(&mut Option<SingleInstance>) -> Result<(), E>,
+    show: impl FnOnce(&str),
+) -> Result<(), E> {
+    let mut instance_guard = None;
+    let result = report_startup_error(run(&mut instance_guard), show);
+    drop(instance_guard);
+    result
 }
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    run_and_report_startup_error(run, show_startup_error_dialog)
+}
+
+fn run(
+    instance_guard: &mut Option<SingleInstance>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let instance = acquire_single_instance(SINGLE_INSTANCE_ID)
         .map_err(std::io::Error::other)?;
     if !instance.is_single() {
@@ -115,7 +130,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .show();
         return Ok(());
     }
-    let _instance_guard = instance;
+    *instance_guard = Some(instance);
 
     let services = build_app_services().map_err(std::io::Error::other)?;
 
@@ -176,6 +191,32 @@ mod tests {
         });
         assert_eq!(result, Err("renderer unavailable".to_string()));
         assert_eq!(shown.as_deref(), Some("renderer unavailable"));
+    }
+
+    #[test]
+    fn instance_guard_outlives_the_startup_error_dialog() {
+        let name = format!(
+            "com.thuantran.github-contribution-filler.test.guard.{}.{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let mut held_while_dialog_open = None;
+
+        let result = run_and_report_startup_error(
+            |slot| {
+                *slot = Some(acquire_single_instance(&name).expect("acquire"));
+                Err("renderer unavailable".to_string())
+            },
+            |_| {
+                let probe = acquire_single_instance(&name).expect("probe acquire");
+                held_while_dialog_open = Some(!probe.is_single());
+            },
+        );
+
+        assert_eq!(result, Err("renderer unavailable".to_string()));
+        assert_eq!(held_while_dialog_open, Some(true), "guard was dropped before the dialog");
+        let after = acquire_single_instance(&name).expect("re-acquire");
+        assert!(after.is_single(), "guard must be released once the dialog is closed");
     }
 
     #[test]
