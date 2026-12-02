@@ -6,6 +6,7 @@ use iced::widget::canvas;
 use iced::{keyboard, Color, Element, Length, Point, Rectangle, Size, Theme};
 
 use crate::theme::{colors, UI_FONT};
+use crate::views::paint_toolbar::wheel_notch;
 
 pub const LEFT_LABEL_WIDTH: f32 = 34.0;
 pub const TOP_LABEL_HEIGHT: f32 = 20.0;
@@ -215,22 +216,6 @@ impl<'a, Message> HeatmapCanvas<'a, Message> {
     }
 }
 
-/// Sign of a wheel delta: vertical axis first, horizontal as fallback (Shift+wheel
-/// is reported on the x axis by some platforms). Returns 0 when there is no movement.
-fn wheel_notch(delta: mouse::ScrollDelta) -> i32 {
-    let (x, y) = match delta {
-        mouse::ScrollDelta::Lines { x, y } | mouse::ScrollDelta::Pixels { x, y } => (x, y),
-    };
-    let axis = if y != 0.0 { y } else { x };
-    if axis > 0.0 {
-        1
-    } else if axis < 0.0 {
-        -1
-    } else {
-        0
-    }
-}
-
 pub fn heatmap_canvas<'a, Message: 'a>(
     program: HeatmapCanvas<'a, Message>,
     height: f32,
@@ -375,6 +360,8 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
             canvas::Event::Window(iced::window::Event::Unfocused) => {
                 state.drag_mode = None;
                 state.last_painted_date = None;
+                // A modifier released while another window had focus is never reported.
+                state.modifiers = keyboard::Modifiers::default();
                 if self.focus_active {
                     Some(canvas::Action::publish((self.on_blur)()))
                 } else {
@@ -1075,13 +1062,67 @@ mod tests {
             Some((TestMsg::AdjustCell(date.clone(), -1), iced::event::Status::Captured))
         );
         let pixels = canvas::Event::Mouse(mouse::Event::WheelScrolled {
-            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: 24.0 },
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: 45.0 },
         });
         let px = run_wheel(&program, &mut state, &pixels, at);
         assert_eq!(
             px,
             Some((TestMsg::AdjustCell(date, 1), iced::event::Status::Captured))
         );
+    }
+
+    #[test]
+    fn small_pixel_scroll_is_ignored_like_the_toolbar() {
+        use iced::widget::canvas::Program;
+        let grid = test_grid_2025();
+        let caches = HeatmapCaches::new();
+        let (w, d) = first_editable(&grid);
+        let at = cell_center(&grid, w, d);
+        let program = wheel_program(&grid, &caches, false);
+        let small = canvas::Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: 24.0 },
+        });
+        for modifiers in [keyboard::Modifiers::SHIFT, keyboard::Modifiers::CTRL] {
+            let mut state = HeatmapState {
+                modifiers,
+                ..HeatmapState::default()
+            };
+            assert!(program
+                .update(&mut state, &small, WHEEL_BOUNDS, mouse::Cursor::Available(at))
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn window_unfocused_resets_modifiers() {
+        use iced::widget::canvas::Program;
+        let grid = test_grid_2025();
+        let caches = HeatmapCaches::new();
+        let (w, d) = first_editable(&grid);
+        let at = cell_center(&grid, w, d);
+        let program = wheel_program(&grid, &caches, false);
+        let mut state = HeatmapState {
+            modifiers: keyboard::Modifiers::SHIFT,
+            ..HeatmapState::default()
+        };
+
+        let action = program.update(
+            &mut state,
+            &canvas::Event::Window(iced::window::Event::Unfocused),
+            WHEEL_BOUNDS,
+            mouse::Cursor::Unavailable,
+        );
+        assert!(action.is_none());
+        assert_eq!(state.modifiers, keyboard::Modifiers::empty());
+        // A Shift released outside the app must not keep adjusting cells.
+        assert!(program
+            .update(
+                &mut state,
+                &lines_wheel(0.0, 1.0),
+                WHEEL_BOUNDS,
+                mouse::Cursor::Available(at),
+            )
+            .is_none());
     }
 
     #[test]

@@ -4,9 +4,11 @@ use std::time::{Duration, Instant};
 
 use chrono::{Datelike, NaiveDate};
 use git_canvas_core::autofill::{generate_auto_fill_draft, AutoFillParams};
-use git_canvas_core::calendar::{build_calendar_grid, CalendarGrid, YearOption};
+use git_canvas_core::calendar::{
+    build_calendar_grid, get_year_options, CalendarGrid, LevelScale, YearOption,
+};
 use git_canvas_core::draft::{
-    auto_fill_changed_nothing, boot_fetch_request, contribution_lock_from, form_value,
+    adjust_cell, auto_fill_changed_nothing, boot_fetch_request, contribution_lock_from, form_value,
     is_author_save_disabled, is_batch_pushed, is_large_batch_confirmed, is_origin_save_disabled,
     keep_for_repo, paint_cell, preview_input_key, startup_identity, validate_schedule,
     visible_plan_from, ContributionLock,
@@ -31,7 +33,7 @@ use git_canvas_core::workflow::{
     WorkflowSession,
 };
 use iced::widget::{
-    column, container, image, operation, responsive, row, scrollable, space, text, text_editor,
+    button, column, container, image, operation, responsive, row, scrollable, space, text, text_editor,
     Stack,
 };
 use iced::{Alignment, Border, Element, Length, Subscription, Task};
@@ -56,6 +58,7 @@ use crate::views::steps::step_push::{can_push_now, step_push, StepPushProps};
 use crate::views::steps::step_repo::{
     focus_target_id, step_repo, RepoPickOption, StepRepoProps,
 };
+use crate::views::steps::segmented_button_style;
 use crate::views::steps::step_sync::{step_sync, StepSyncProps, YearChoice};
 use crate::widgets::heatmap::{heatmap_canvas, HeatmapCaches, HeatmapCanvas};
 use crate::widgets::hold_button::HoldConfirmState;
@@ -81,8 +84,6 @@ pub enum Message {
     HeatmapErase(String),
     HeatmapFocusDate(String),
     HeatmapBlur,
-    // Payload is read once Task 4 wires the handler; drop the allow then.
-    #[allow(dead_code)]
     HeatmapAdjustCell(String, i32),
     SetBrushCount(u32),
     StepBrushCount(i32),
@@ -287,7 +288,7 @@ fn window_focus_event(
 impl App {
     pub fn boot(services: Arc<AppServices>) -> (Self, Task<Message>) {
         let today = chrono::Local::now().date_naive();
-        let year_option = YearOption::LastYear;
+        let year_option = YearOption::Specific(today.year());
         let fetched_days = BTreeMap::new();
         let draft_counts = BTreeMap::new();
         let only_empty_cells = true;
@@ -576,6 +577,27 @@ impl App {
     fn invalidate_preview(&mut self) {
         self.preview = None;
         self.confirmed_large_batch = None;
+    }
+
+    /// Shade preset counts, the brush's current level and the max-exceeded warning,
+    /// all derived from the grid that is on screen.
+    fn toolbar_levels(&self) -> ([u32; 4], u8, Option<u32>) {
+        let scale = LevelScale::from_grid(&self.heatmap_grid);
+        (
+            scale.preset_counts(),
+            scale.level_for(self.brush_count),
+            scale
+                .exceeds_max(self.brush_count)
+                .then_some(scale.max_total),
+        )
+    }
+
+    /// Years offered in the heatmap card's year list, newest first.
+    fn year_list_options(&self) -> Vec<YearOption> {
+        get_year_options(self.today.year())
+            .into_iter()
+            .map(|(option, _)| option)
+            .collect()
     }
 
     /// "Only empty cells" lock derived from the live username, year and fetched data.
@@ -956,13 +978,19 @@ impl App {
             Message::HeatmapBlur => {
                 self.heatmap_focus_active = false;
             }
-            Message::HeatmapAdjustCell(..) => {
-                // Wired in Task 4.
+            Message::HeatmapAdjustCell(date, delta) => {
+                // Wheel adjust leaves keyboard focus alone: the cursor, not focus, picks the cell.
+                if !self.session.is_repo_busy() && adjust_cell(&mut self.draft_counts, &date, delta)
+                {
+                    self.invalidate_preview();
+                    self.rebuild_heatmap_grid();
+                }
             }
             Message::SetBrushCount(count) => {
                 self.heatmap_focus_active = false;
                 self.brush_count = count.clamp(MIN_BRUSH_COUNT, MAX_BRUSH_COUNT);
             }
+            Message::StepBrushCount(0) => {}
             Message::StepBrushCount(delta) => {
                 self.heatmap_focus_active = false;
                 self.brush_count = step_brush_count(self.brush_count, delta);
@@ -2062,11 +2090,23 @@ impl App {
             168.0,
         );
 
+        let mut year_list = column![].spacing(4).width(Length::Shrink);
+        for option in self.year_list_options() {
+            year_list = year_list.push(
+                button(text(option.label()).size(12))
+                    .padding([5, 10])
+                    .width(Length::Fill)
+                    .style(segmented_button_style(option == self.year_option))
+                    .on_press(Message::SelectYear(YearChoice { option })),
+            );
+        }
+
+        let (level_counts, brush_level, exceeds_max) = self.toolbar_levels();
         let toolbar = paint_toolbar(PaintToolbarProps {
             brush_count: self.brush_count,
-            level_counts: [1, 2, 3, 4],
-            brush_level: 0,
-            exceeds_max: None,
+            level_counts,
+            brush_level,
+            exceeds_max,
             only_empty_cells: self.only_empty_cells,
             busy: self.session.is_repo_busy(),
             draft_is_empty: self.draft_counts.is_empty(),
@@ -2083,7 +2123,9 @@ impl App {
         container(
             column![
                 container(header_row).padding([12, 16]),
-                container(heatmap_view).padding([0, 16]),
+                row![container(heatmap_view).width(Length::Fill), year_list]
+                    .spacing(12)
+                    .padding([0, 16]),
                 container(toolbar).padding([8, 16]),
             ]
             .spacing(6)
@@ -2576,7 +2618,7 @@ mod tests {
         let _ = app.update(Message::PatInput("ghp_ok_token".to_string()));
         let _ = app.update(Message::SyncCompleted(Ok(ContributionsResponse {
             username: "octocat".to_string(),
-            year: "last-year".to_string(),
+            year: chrono::Local::now().year().to_string(),
             source: ContributionsSource::Graphql,
             includes_private: true,
             is_estimated_count: false,
@@ -2960,7 +3002,7 @@ mod tests {
     fn sample_sync(username: &str, days: &[(&str, u32)]) -> ContributionsResponse {
         ContributionsResponse {
             username: username.to_string(),
-            year: "last-year".to_string(),
+            year: chrono::Local::now().year().to_string(),
             source: ContributionsSource::Graphql,
             includes_private: true,
             is_estimated_count: false,
@@ -3378,7 +3420,7 @@ mod tests {
         assert_eq!(app.today, real_today);
         assert_eq!(
             app.heatmap_grid.range_end,
-            real_today.format("%Y-%m-%d").to_string()
+            format!("{:04}-12-31", real_today.year())
         );
         assert!(app.preview.is_none());
     }
@@ -3498,5 +3540,133 @@ mod tests {
         assert!(app.last_push_summary.is_some());
         assert!(app.anim.push_glow > 0.0);
         assert_eq!(app.session.running_activity(), None);
+    }
+
+    /// A synced response for `year` with four in-year days so the level scale is 5/10/15/20.
+    fn synced_year_with_max_20(app: &App, year: i32) -> ContributionsResponse {
+        let _ = app;
+        let days = [
+            (format!("{year}-01-05"), 5),
+            (format!("{year}-01-06"), 10),
+            (format!("{year}-01-07"), 15),
+            (format!("{year}-01-08"), 20),
+        ];
+        let refs: Vec<(&str, u32)> = days.iter().map(|(d, c)| (d.as_str(), *c)).collect();
+        let mut sync = sample_sync("octocat", &refs);
+        sync.year = year.to_string();
+        sync
+    }
+
+    #[test]
+    fn default_year_is_current_calendar_year() {
+        let (app, _) = App::boot(test_services());
+        assert_eq!(app.year_option, YearOption::Specific(app.today.year()));
+        assert_eq!(
+            app.heatmap_grid.range_start,
+            format!("{:04}-01-01", app.today.year())
+        );
+    }
+
+    #[test]
+    fn preset_click_sets_brush_to_level_count() {
+        let (mut app, _) = App::boot(test_services());
+        app.sync_username_input = "octocat".to_string();
+        app.sync_result = Some(synced_year_with_max_20(&app, app.today.year()));
+        app.rebuild_heatmap_grid();
+
+        let (counts, _, _) = app.toolbar_levels();
+        assert_eq!(counts, [5, 10, 15, 20]);
+        let _ = app.update(Message::SetBrushCount(counts[2]));
+        assert_eq!(app.brush_count, 15);
+    }
+
+    #[test]
+    fn toolbar_props_follow_brush_count() {
+        let (mut app, _) = App::boot(test_services());
+        app.sync_username_input = "octocat".to_string();
+        app.sync_result = Some(synced_year_with_max_20(&app, app.today.year()));
+        app.rebuild_heatmap_grid();
+
+        let _ = app.update(Message::SetBrushCount(21));
+        assert_eq!(app.toolbar_levels(), ([5, 10, 15, 20], 4, Some(20)));
+        let _ = app.update(Message::SetBrushCount(20));
+        assert_eq!(app.toolbar_levels(), ([5, 10, 15, 20], 4, None));
+        let _ = app.update(Message::SetBrushCount(7));
+        assert_eq!(app.toolbar_levels(), ([5, 10, 15, 20], 2, None));
+        let _ = app.update(Message::SetBrushCount(0));
+        assert_eq!(app.toolbar_levels().1, 0);
+    }
+
+    #[test]
+    fn adjust_cell_updates_draft_and_grid() {
+        let (mut app, _) = App::boot(test_services());
+        let date = app.today.format("%Y-%m-%d").to_string();
+        app.preview = Some(sample_preview_for_app());
+
+        let _ = app.update(Message::HeatmapAdjustCell(date.clone(), 1));
+        let _ = app.update(Message::HeatmapAdjustCell(date.clone(), 1));
+        assert_eq!(app.draft_counts.get(&date).copied(), Some(2));
+        assert_eq!(app.heatmap_grid.total_planned, 2);
+        assert!(app.preview.is_none());
+
+        let _ = app.update(Message::HeatmapAdjustCell(date.clone(), -5));
+        assert!(!app.draft_counts.contains_key(&date));
+        assert_eq!(app.heatmap_grid.total_planned, 0);
+    }
+
+    #[test]
+    fn adjust_cell_ignored_while_busy() {
+        let (mut app, _) = App::boot(test_services());
+        let date = app.today.format("%Y-%m-%d").to_string();
+        app.session.activity_start(ActivityKind::Push);
+        app.preview = Some(sample_preview_for_app());
+
+        let _ = app.update(Message::HeatmapAdjustCell(date.clone(), 1));
+        assert!(app.draft_counts.is_empty());
+        assert_eq!(app.heatmap_grid.total_planned, 0);
+        assert!(app.preview.is_some());
+    }
+
+    #[test]
+    fn year_switch_recomputes_level_presets() {
+        let (mut app, _) = App::boot(test_services());
+        let year = app.today.year();
+        let _ = app.update(Message::SetAuthMode(AuthMode::Public));
+        app.sync_username_input = "octocat".to_string();
+        app.sync_result = Some(synced_year_with_max_20(&app, year - 1));
+        app.rebuild_heatmap_grid();
+        // The synced data is for another year, so the current year has no scale yet.
+        assert_eq!(app.toolbar_levels().0, [1, 3, 6, 7]);
+
+        let _ = app.update(Message::SelectYear(YearChoice {
+            option: YearOption::Specific(year - 1),
+        }));
+        assert_eq!(app.toolbar_levels().0, [5, 10, 15, 20]);
+    }
+
+    #[test]
+    fn year_list_lists_current_and_five_previous() {
+        let (app, _) = App::boot(test_services());
+        let year = app.today.year();
+        let listed: Vec<YearOption> = app.year_list_options();
+        assert_eq!(listed.len(), 6);
+        assert_eq!(listed.first(), Some(&YearOption::Specific(year)));
+        assert_eq!(listed.last(), Some(&YearOption::Specific(year - 5)));
+        assert!(!listed.contains(&YearOption::LastYear));
+    }
+
+    #[test]
+    fn step_brush_zero_is_a_strict_noop() {
+        let (mut app, _) = App::boot(test_services());
+        let _ = app.update(Message::HeatmapFocusDate("2026-05-01".to_string()));
+        assert!(app.heatmap_focus_active);
+        let before = app.brush_count;
+
+        let _ = app.update(Message::StepBrushCount(0));
+        assert!(app.heatmap_focus_active);
+        assert_eq!(app.brush_count, before);
+
+        let _ = app.update(Message::StepBrushCount(1));
+        assert!(!app.heatmap_focus_active);
     }
 }
