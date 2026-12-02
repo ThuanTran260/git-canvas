@@ -1,4 +1,5 @@
 use git_canvas_core::draft::{is_batch_pushed, validate_schedule};
+use git_canvas_core::git::unsafe_repo_config_message;
 use git_canvas_core::models::{PlannedCommit, PreviewResponse, RepoStatus};
 use git_canvas_core::workflow::StepId;
 use iced::widget::{
@@ -53,15 +54,40 @@ pub fn commit_action_gating(
     }
 }
 
-pub fn repo_health_warning(repo_ready: bool, email_mismatch: bool) -> Option<&'static str> {
+/// The message names why the repo is not ready, so the user knows what to fix in Step 2.
+pub fn repo_health_warning(
+    repo_status: Option<&RepoStatus>,
+    repo_ready: bool,
+    email_mismatch: bool,
+) -> Option<String> {
     if !repo_ready {
-        Some("Repo đích chưa sẵn sàng — hãy chọn hoặc khởi tạo git repository ở Bước 2.")
+        let message = match repo_status {
+            Some(status) => match status.unsafe_config_key.as_deref() {
+                Some(key) => unsafe_repo_config_message(key),
+                None if status.is_git_repo && status.is_detached_head => {
+                    "Repo đang ở trạng thái detached HEAD — hãy checkout một nhánh ở Bước 2."
+                        .to_string()
+                }
+                None if status.is_git_repo
+                    && (status.author_name.trim().is_empty()
+                        || status.author_email.trim().is_empty()) =>
+                {
+                    "Repo chưa có user.name/user.email — hãy lưu Author ở Bước 2.".to_string()
+                }
+                None => REPO_NOT_READY_MESSAGE.to_string(),
+            },
+            None => REPO_NOT_READY_MESSAGE.to_string(),
+        };
+        Some(message)
     } else if email_mismatch {
-        Some("Email tác giả git lệch với GitHub — commit có thể không lên ô xanh.")
+        Some("Email tác giả git lệch với GitHub — commit có thể không lên ô xanh.".to_string())
     } else {
         None
     }
 }
+
+const REPO_NOT_READY_MESSAGE: &str =
+    "Repo đích chưa sẵn sàng — hãy chọn hoặc khởi tạo git repository ở Bước 2.";
 
 pub fn visible_preview_rows(preview: &PreviewResponse) -> (&[PlannedCommit], Option<String>) {
     let shown = preview.commits.len().min(PREVIEW_DISPLAY_LIMIT);
@@ -154,7 +180,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
     ]
     .spacing(10);
 
-    if let Some(warning) = repo_health_warning(props.repo_ready, props.email_mismatch) {
+    if let Some(warning) = repo_health_warning(props.repo_status, props.repo_ready, props.email_mismatch) {
         content = content.push(
             container(
                 row![
@@ -683,9 +709,46 @@ mod tests {
     #[test]
     fn repo_health_warning_triggers_on_unready_repo_or_email_mismatch() {
         let _ = colors::WARNING;
-        assert!(repo_health_warning(false, false).is_some());
-        assert!(repo_health_warning(true, true).is_some());
-        assert!(repo_health_warning(true, false).is_none());
+        assert!(repo_health_warning(None, false, false).is_some());
+        let ready = sample_repo_status(false, false);
+        assert!(repo_health_warning(Some(&ready), true, true).is_some());
+        assert!(repo_health_warning(Some(&ready), true, false).is_none());
+    }
+
+    #[test]
+    fn repo_health_warning_names_the_cause_of_an_unready_repo() {
+        let fallback =
+            "Repo đích chưa sẵn sàng — hãy chọn hoặc khởi tạo git repository ở Bước 2.";
+
+        let mut refused = sample_repo_status(false, false);
+        refused.branch = None;
+        refused.unsafe_config_key = Some("include.path".to_string());
+        assert_eq!(
+            repo_health_warning(Some(&refused), false, false),
+            Some(unsafe_repo_config_message("include.path"))
+        );
+
+        let mut detached = sample_repo_status(false, false);
+        detached.is_detached_head = true;
+        assert_eq!(
+            repo_health_warning(Some(&detached), false, false).as_deref(),
+            Some("Repo đang ở trạng thái detached HEAD — hãy checkout một nhánh ở Bước 2.")
+        );
+
+        let mut no_author = sample_repo_status(false, false);
+        no_author.author_email = " ".to_string();
+        assert_eq!(
+            repo_health_warning(Some(&no_author), false, false).as_deref(),
+            Some("Repo chưa có user.name/user.email — hãy lưu Author ở Bước 2.")
+        );
+
+        let mut not_a_repo = sample_repo_status(false, false);
+        not_a_repo.is_git_repo = false;
+        assert_eq!(
+            repo_health_warning(Some(&not_a_repo), false, false).as_deref(),
+            Some(fallback)
+        );
+        assert_eq!(repo_health_warning(None, false, false).as_deref(), Some(fallback));
     }
 
     #[test]
