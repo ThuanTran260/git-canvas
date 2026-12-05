@@ -14,7 +14,6 @@ use single_instance::SingleInstance;
 
 mod anim;
 mod app;
-#[allow(dead_code)] // Temporary: the heatmap and app start using the pool in later tasks.
 mod cell_fx;
 mod icons;
 mod pending;

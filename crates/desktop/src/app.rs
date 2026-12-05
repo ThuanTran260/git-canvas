@@ -40,7 +40,7 @@ use iced::widget::{
 use iced::{Alignment, Border, Element, Length, Subscription, Task};
 
 use crate::anim::AnimState;
-use crate::cell_fx::PaintOrigin;
+use crate::cell_fx::{CellFx, CellKey, FxKind, PaintOrigin};
 use crate::pending::PendingPush;
 use crate::theme::{self, colors};
 use crate::views::autofill_modal::{
@@ -65,7 +65,9 @@ use crate::views::steps::step_repo::{
 };
 use crate::views::steps::{segmented_button_style, Stagger};
 use crate::views::steps::step_sync::{step_sync, StepSyncProps, YearChoice};
-use crate::widgets::heatmap::{heatmap_canvas, HeatmapCaches, HeatmapCanvas};
+use crate::widgets::heatmap::{
+    find_cell_coords, heatmap_canvas, FxView, HeatmapCaches, HeatmapCanvas,
+};
 use crate::widgets::hold_button::HoldConfirmState;
 use crate::widgets::timeline::progress_timeline;
 use crate::widgets::toast::{toast_stack, ToastKind, ToastStack};
@@ -273,6 +275,12 @@ pub struct App {
     pub grid_revision: u64,
     pub heatmap_grid: CalendarGrid,
     pub heatmap_caches: HeatmapCaches,
+    /// Cell effects drawn over the heatmap; frames run only while it holds entries.
+    pub cell_fx: CellFx,
+    /// The instant the heatmap samples `cell_fx` at: the latest frame or spawn.
+    pub fx_now: Instant,
+    /// The year whose fetch should play the cascade once its data lands.
+    pub cascade_pending_year: Option<YearOption>,
     pub heatmap_focus_active: bool,
     pub focused_date: Option<String>,
     pub autofill_modal: AutoFillModalState,
@@ -428,6 +436,9 @@ impl App {
             grid_revision: 1,
             heatmap_grid,
             heatmap_caches: HeatmapCaches::new(),
+            cell_fx: CellFx::new(0x9E37_79B9),
+            fx_now: Instant::now(),
+            cascade_pending_year: None,
             heatmap_focus_active: false,
             focused_date,
             autofill_modal: AutoFillModalState::default(),
@@ -886,6 +897,12 @@ impl App {
         {
             self.boot_splash_dismissed = true;
             self.anim.dismiss_boot_splash();
+            // A year-switch cascade that landed in the same update already reveals the grid.
+            if self.sync_result.is_some()
+                && !self.cell_fx.live_kinds().contains(&FxKind::Cascade)
+            {
+                self.spawn_cascade_now();
+            }
         }
     }
 
@@ -1091,6 +1108,28 @@ impl App {
         self.grid_revision = self.grid_revision.saturating_add(1);
     }
 
+    /// The grid position of `date` and the level it is drawn at, if it is on screen.
+    fn visible_cell(&self, date: &str) -> Option<(CellKey, u8)> {
+        let (week, day) = find_cell_coords(&self.heatmap_grid, date)?;
+        Some(((week, day), self.heatmap_grid.weeks[week][day].display_level))
+    }
+
+    fn cell_level(&self, (week, day): CellKey) -> u8 {
+        self.heatmap_grid.weeks[week][day].display_level
+    }
+
+    /// The spawn instant for a new cell effect; the heatmap samples effects at it.
+    fn fx_spawn_now(&mut self) -> Instant {
+        let now = Instant::now();
+        self.fx_now = now;
+        now
+    }
+
+    fn spawn_cascade_now(&mut self) {
+        let now = self.fx_spawn_now();
+        self.cell_fx.spawn_cascade(now, self.heatmap_grid.weeks.len());
+    }
+
     /// Redraws the grid after the effective username may have moved, dropping a preview
     /// built from inputs that no longer hold.
     fn refresh_after_identity_change(&mut self, key_before: &str) {
@@ -1136,6 +1175,7 @@ impl App {
             || self.session.running_activity().is_some()
             || self.is_any_holding()
             || self.toasts.has_expiring()
+            || !self.cell_fx.is_empty()
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -1179,6 +1219,7 @@ impl App {
             Message::ToggleReducedMotion => {
                 self.heatmap_focus_active = false;
                 self.anim.set_reduced_motion(!self.anim.reduced_motion);
+                self.cell_fx.set_reduced_motion(self.anim.reduced_motion);
             }
             Message::ToggleDrawer(tab) => {
                 self.heatmap_focus_active = false;
@@ -1218,10 +1259,11 @@ impl App {
                     return iced::window::close(id);
                 }
             }
-            Message::HeatmapPaint(date, _origin) => {
+            Message::HeatmapPaint(date, origin) => {
                 self.heatmap_focus_active = true;
                 self.focused_date = Some(date.clone());
                 let brush = self.brush_count.clamp(MIN_BRUSH_COUNT, MAX_BRUSH_COUNT);
+                let before = self.visible_cell(&date);
                 if paint_cell(
                     &mut self.draft_counts,
                     &date,
@@ -1230,14 +1272,25 @@ impl App {
                 ) {
                     self.invalidate_preview();
                     self.rebuild_heatmap_grid();
+                    if let Some((cell, old_level)) = before {
+                        let new_level = self.cell_level(cell);
+                        let now = self.fx_spawn_now();
+                        self.cell_fx.spawn_paint(now, cell, old_level, new_level, origin);
+                    }
                 }
             }
             Message::HeatmapErase(date) => {
                 self.heatmap_focus_active = true;
                 self.focused_date = Some(date.clone());
+                let before = self.visible_cell(&date);
                 if paint_cell(&mut self.draft_counts, &date, 0, self.session.is_repo_busy()) {
                     self.invalidate_preview();
                     self.rebuild_heatmap_grid();
+                    if let Some((cell, old_level)) = before {
+                        let new_level = self.cell_level(cell);
+                        let now = self.fx_spawn_now();
+                        self.cell_fx.spawn_erase(now, cell, old_level, new_level);
+                    }
                 }
             }
             Message::HeatmapFocusDate(date) => {
@@ -1249,10 +1302,16 @@ impl App {
             }
             Message::HeatmapAdjustCell(date, delta) => {
                 // Wheel adjust leaves keyboard focus alone: the cursor, not focus, picks the cell.
+                let before = self.visible_cell(&date);
                 if !self.session.is_repo_busy() && adjust_cell(&mut self.draft_counts, &date, delta)
                 {
                     self.invalidate_preview();
                     self.rebuild_heatmap_grid();
+                    if let Some((cell, old_level)) = before {
+                        let new_level = self.cell_level(cell);
+                        let now = self.fx_spawn_now();
+                        self.cell_fx.spawn_adjust(now, cell, old_level, new_level, delta);
+                    }
                 }
             }
             Message::SetBrushCount(count) => {
@@ -1514,14 +1573,27 @@ impl App {
                 self.year_option = choice.option;
                 self.invalidate_preview();
                 self.rebuild_heatmap_grid();
-                if self.auth_mode != AuthMode::Pat {
-                    if self.sync_loading {
-                        // Also covers the boot fetch, which has no result to refetch yet.
-                        self.year_refetch_pending = true;
-                    } else if self.sync_result.is_some() {
-                        return self.refetch_selected_year();
-                    }
+                let mut task = Task::none();
+                let fetches_year = if self.auth_mode == AuthMode::Pat {
+                    false
+                } else if self.sync_loading {
+                    // Also covers the boot fetch, which has no result to refetch yet.
+                    self.year_refetch_pending = true;
+                    true
+                } else if self.sync_result.is_some() {
+                    task = self.refetch_selected_year();
+                    self.sync_loading
+                } else {
+                    false
+                };
+                if fetches_year {
+                    // The cascade waits for this year's data instead of revealing stale cells.
+                    self.cascade_pending_year = Some(self.year_option);
+                } else {
+                    self.cascade_pending_year = None;
+                    self.spawn_cascade_now();
                 }
+                return task;
             }
             Message::SubmitFetch => {
                 self.heatmap_focus_active = false;
@@ -1564,13 +1636,20 @@ impl App {
                             resp.total_contributions, resp.username
                         );
                         self.pending_push.reconcile(&resp.days);
+                        let cascade = self.cascade_pending_year == Some(self.year_option)
+                            && resp.year == self.year_option.as_api_string();
                         self.sync_result = Some(resp);
                         self.invalidate_preview();
                         self.rebuild_heatmap_grid();
+                        if cascade {
+                            self.cascade_pending_year = None;
+                            self.spawn_cascade_now();
+                        }
                         self.toasts.push(ToastKind::Success, msg, Instant::now());
                     }
                     Err(err) => {
                         self.session.activity_end(ActivityKind::Sync, false);
+                        self.cascade_pending_year = None;
                         self.sync_error = Some(err.clone());
                         self.toasts.push(ToastKind::Error, err, Instant::now());
                     }
@@ -2150,7 +2229,13 @@ impl App {
                         .set_repo_counters(resp.status.total_commit_count, resp.status.ahead_count);
                     self.anim.trigger_push_glow();
                     self.repo_status = Some(resp.status.clone());
-                    self.on_push_success_pending();
+                    let pushed: Vec<(CellKey, u8)> = self
+                        .on_push_success_pending()
+                        .iter()
+                        .filter_map(|date| self.visible_cell(date))
+                        .collect();
+                    let now = self.fx_spawn_now();
+                    self.cell_fx.spawn_celebration(now, pushed);
                     let msg = format!(
                         "Đã push {} commit lên {} ({}).",
                         resp.pushed_commit_count,
@@ -2212,14 +2297,34 @@ impl App {
                 self.toasts.dismiss(id);
             }
             Message::AnimationTick(now) => {
+                self.fx_now = now;
+                self.cell_fx.prune(now);
                 let mut tasks = Vec::new();
                 if self.clear_draft_hold.advance(now) && !self.year_draft_is_empty() {
                     let (start, end) = get_range_for_year(self.year_option, self.today);
+                    let drafted: Vec<(CellKey, u8)> = self
+                        .heatmap_grid
+                        .weeks
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(week, days)| {
+                            days.iter()
+                                .enumerate()
+                                .filter(|(_, cell)| cell.planned_count > 0)
+                                .map(move |(day, cell)| ((week, day), cell.display_level))
+                        })
+                        .collect();
                     self.draft_counts.retain(|date, _| {
                         date.as_str() < start.as_str() || date.as_str() > end.as_str()
                     });
                     self.invalidate_preview();
                     self.rebuild_heatmap_grid();
+                    let cleared = drafted
+                        .into_iter()
+                        .map(|(cell, old_level)| (cell, old_level, self.cell_level(cell)))
+                        .collect();
+                    let fx_now = self.fx_spawn_now();
+                    self.cell_fx.spawn_clear_all(fx_now, cleared);
                     self.toasts.push(
                         ToastKind::Info,
                         "Đã xóa toàn bộ ô nháp của năm đang xem.",
@@ -2370,7 +2475,10 @@ impl App {
                 focus_active: self.heatmap_focus_active,
                 focused_date: self.focused_date.as_deref(),
                 caches: &self.heatmap_caches,
-                fx: None,
+                fx: Some(FxView {
+                    fx: &self.cell_fx,
+                    now: self.fx_now,
+                }),
                 pending_dates: &self.pending_dates,
                 on_paint: Box::new(Message::HeatmapPaint),
                 on_erase: Box::new(Message::HeatmapErase),
@@ -4737,5 +4845,169 @@ mod tests {
         });
         assert_eq!(app.repo_status.as_ref().map(|s| s.ahead_count), Some(5));
         assert_eq!(app.created_this_session(), None);
+    }
+
+    fn sync_for_year(username: &str, year: i32) -> ContributionsResponse {
+        ContributionsResponse {
+            year: year.to_string(),
+            ..sample_sync(username, &[])
+        }
+    }
+
+    fn choose_year(year: i32) -> Message {
+        Message::SelectYear(YearChoice {
+            option: YearOption::Specific(year),
+        })
+    }
+
+    #[test]
+    fn paint_spawns_effect_then_frames_stop() {
+        let mut app = settled_boot_app();
+        let now = Instant::now();
+        let _ = app.update(Message::HeatmapPaint(days_ago(&app, 1), PaintOrigin::Press));
+
+        assert!(!app.cell_fx.is_empty());
+        assert_eq!(app.cell_fx.live_kinds(), vec![FxKind::Paint]);
+        assert!(app.needs_animation_frames());
+
+        let _ = app.update(Message::AnimationTick(now + Duration::from_secs(2)));
+        assert!(app.cell_fx.is_empty());
+        assert!(!app.needs_animation_frames());
+    }
+
+    #[test]
+    fn reduced_motion_paint_spawns_nothing() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::ToggleReducedMotion);
+        let date = days_ago(&app, 1);
+        let _ = app.update(Message::HeatmapPaint(date.clone(), PaintOrigin::Press));
+
+        assert!(app.draft_counts.contains_key(&date), "the paint itself still lands");
+        assert!(app.cell_fx.is_empty());
+    }
+
+    #[test]
+    fn erase_and_adjust_spawn_their_effects() {
+        let mut app = settled_boot_app();
+        let date = days_ago(&app, 1);
+        let _ = app.update(Message::HeatmapAdjustCell(date.clone(), 1));
+        let _ = app.update(Message::HeatmapErase(date.clone()));
+        // Erasing an empty cell changes nothing and spawns nothing.
+        let _ = app.update(Message::HeatmapErase(date));
+
+        assert_eq!(app.cell_fx.live_kinds(), vec![FxKind::Adjust, FxKind::Erase]);
+    }
+
+    #[test]
+    fn select_year_without_refetch_cascades_now() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::SetAuthMode(AuthMode::Pat));
+        let _ = app.update(choose_year(app.today.year() - 1));
+
+        assert!(!app.sync_loading);
+        assert_eq!(app.cascade_pending_year, None);
+        assert_eq!(app.cell_fx.live_kinds(), vec![FxKind::Cascade]);
+    }
+
+    #[test]
+    fn select_year_refetch_cascades_on_matching_sync_only() {
+        let mut app = synced_ready_app();
+        let year = app.today.year();
+        let _ = app.update(choose_year(year - 1));
+        assert!(app.sync_loading);
+        // Picked while that fetch is in flight: fetched once it lands.
+        let _ = app.update(choose_year(year - 2));
+        assert_eq!(app.cascade_pending_year, Some(YearOption::Specific(year - 2)));
+        assert!(app.cell_fx.is_empty(), "no cascade before the data arrives");
+
+        let _ = app.update(Message::SyncCompleted(Ok(sync_for_year("octocat", year - 1))));
+        assert!(app.sync_loading, "follow-up fetch for the selected year");
+        assert!(!app.cell_fx.live_kinds().contains(&FxKind::Cascade));
+
+        let _ = app.update(Message::SyncCompleted(Ok(sync_for_year("octocat", year - 2))));
+        assert_eq!(app.cell_fx.live_kinds(), vec![FxKind::Cascade]);
+        assert_eq!(app.cascade_pending_year, None);
+    }
+
+    #[test]
+    fn sync_error_clears_cascade_flag() {
+        let mut app = synced_ready_app();
+        let year = app.today.year() - 1;
+        let _ = app.update(choose_year(year));
+        assert_eq!(app.cascade_pending_year, Some(YearOption::Specific(year)));
+
+        let _ = app.update(Message::SyncCompleted(Err("network error".to_string())));
+        assert_eq!(app.cascade_pending_year, None);
+
+        let _ = app.update(Message::SubmitFetch);
+        assert!(app.sync_loading);
+        let _ = app.update(Message::SyncCompleted(Ok(sync_for_year("octocat", year))));
+        assert!(!app.cell_fx.live_kinds().contains(&FxKind::Cascade));
+    }
+
+    #[test]
+    fn boot_splash_dismissal_cascades_once() {
+        let (mut app, _) = App::boot(test_services());
+        let _ = app.update(Message::RepoConfigLoaded(Ok(sample_config_and_status(
+            r"C:\ContribFillerTests\default-repo",
+            0,
+        ))));
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(Some("me"))));
+        assert!(app.cell_fx.is_empty(), "the splash still covers the grid");
+
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("me", &[]))));
+        assert!(app.boot_splash_dismissed);
+        assert_eq!(app.cell_fx.live_kinds(), vec![FxKind::Cascade]);
+
+        // Later settles never replay the boot cascade.
+        let _ = app.update(Message::SubmitFetch);
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("me", &[]))));
+        assert_eq!(app.cell_fx.live_kinds(), vec![FxKind::Cascade]);
+    }
+
+    #[test]
+    fn push_success_celebrates_visible_pushed_days() {
+        let mut app = synced_ready_app();
+        let d1 = days_ago(&app, 1);
+        let d2 = days_ago(&app, 2);
+        app.pending_push
+            .record_batch("b1", BTreeMap::from([(d1, 2), (d2, 3)]));
+        app.rebuild_heatmap_grid();
+
+        app.session.activity_start(ActivityKind::Push);
+        let _ = app.update(push_ok());
+
+        assert!(app.cell_fx.live_kinds().contains(&FxKind::Celebration));
+    }
+
+    #[test]
+    fn push_failure_keeps_pending_and_spawns_nothing() {
+        let mut app = synced_ready_app();
+        let d = days_ago(&app, 1);
+        app.pending_push
+            .record_batch("b1", BTreeMap::from([(d.clone(), 3)]));
+        app.rebuild_heatmap_grid();
+
+        app.session.activity_start(ActivityKind::Push);
+        let _ = app.update(Message::PushCompleted(Err("push rejected".to_string())));
+
+        assert_eq!(app.pending_dates, BTreeSet::from([d]));
+        assert!(app.cell_fx.is_empty());
+    }
+
+    #[test]
+    fn clear_draft_shatters_visible_cells() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::ToggleOnlyEmptyCells);
+        app.draft_counts.insert(days_ago(&app, 1), 4);
+        app.draft_counts.insert(days_ago(&app, 3), 2);
+        app.rebuild_heatmap_grid();
+
+        let t0 = Instant::now();
+        app.clear_draft_hold.start(t0);
+        let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(950)));
+
+        assert!(app.year_draft_is_empty());
+        assert!(app.cell_fx.live_kinds().contains(&FxKind::ClearAll));
     }
 }
