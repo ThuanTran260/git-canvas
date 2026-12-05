@@ -10,6 +10,10 @@ const STAGE_SLIDE_MAX_PX: f32 = 24.0;
 const PUSH_GLOW_DURATION_SECS: f32 = 1.0;
 const SPINNER_PERIOD_NORMAL_SECS: f32 = 1.0;
 const SPINNER_PERIOD_REDUCED_SECS: f32 = 6.0;
+const BOOT_SPLASH_FADE_SECS: f32 = 0.28;
+const DRAWER_SLIDE_SECS: f32 = 0.24;
+const DRAWER_TAB_SLIDE_SECS: f32 = 0.18;
+const DRAWER_TAB_SLIDE_MAX_PX: f32 = 16.0;
 
 #[derive(Debug, Clone, Default)]
 pub struct AnimState {
@@ -23,11 +27,56 @@ pub struct AnimState {
     pub ahead_target: f32,
     pub push_glow: f32,
     pub spinner_phase: f32,
+    pub boot_splash_alpha: f32,
+    pub boot_splash_target: f32,
+    pub drawer_progress: f32,
+    pub drawer_target: f32,
+    pub drawer_content_slide: f32,
     pub reduced_motion: bool,
     pub last_tick: Option<Instant>,
 }
 
+/// Cubic ease-out in the direction of travel: rising values use `1 - (1 - x)^3`,
+/// falling values use `x^3`, so both directions start fast and settle slowly.
+fn ease_out_cubic_toward(value: f32, target: f32) -> f32 {
+    let x = value.clamp(0.0, 1.0);
+    if target >= value {
+        1.0 - (1.0 - x).powi(3)
+    } else {
+        x.powi(3)
+    }
+}
+
+/// Moves `value` toward `target` by at most `step`, snapping onto `target` once within `SETTLE_EPSILON`.
+fn step_toward(value: f32, target: f32, step: f32) -> f32 {
+    if (target - value).abs() <= SETTLE_EPSILON {
+        return target;
+    }
+    let next = if target > value {
+        (value + step).min(target)
+    } else {
+        (value - step).max(target)
+    };
+    if (target - next).abs() <= SETTLE_EPSILON {
+        target
+    } else {
+        next
+    }
+}
+
 impl AnimState {
+    fn boot_splash_moving(&self) -> bool {
+        (self.boot_splash_target - self.boot_splash_alpha).abs() > SETTLE_EPSILON
+    }
+
+    fn drawer_moving(&self) -> bool {
+        (self.drawer_target - self.drawer_progress).abs() > SETTLE_EPSILON
+    }
+
+    fn drawer_tab_moving(&self) -> bool {
+        self.drawer_content_slide.abs() > SETTLE_EPSILON
+    }
+
     fn ring_moving(&self) -> bool {
         (self.ring_target - self.ring_pos).abs() > SETTLE_EPSILON
             || self.ring_vel.abs() > SETTLE_EPSILON
@@ -49,7 +98,7 @@ impl AnimState {
         self.push_glow > SETTLE_EPSILON
     }
 
-    /// Returns `true` only while spring, slide, counter, or one-shot glow transitions are in flight.
+    /// Returns `true` only while spring, slide, counter, one-shot glow, boot splash, or drawer transitions are in flight.
     /// When `false` (and no background spinner/hold is running), no frame subscription is attached.
     pub fn is_active(&self) -> bool {
         self.ring_moving()
@@ -57,6 +106,9 @@ impl AnimState {
             || self.commits_moving()
             || self.ahead_moving()
             || self.glow_moving()
+            || self.boot_splash_moving()
+            || self.drawer_moving()
+            || self.drawer_tab_moving()
     }
 
     pub fn tick(&mut self, now: Instant, has_running_activity: bool) {
@@ -72,6 +124,9 @@ impl AnimState {
                 self.step_slide(dt);
                 self.step_counters(dt);
                 self.step_glow(dt);
+                self.step_boot_splash(dt);
+                self.step_drawer(dt);
+                self.step_drawer_tab(dt);
             }
         }
 
@@ -149,6 +204,88 @@ impl AnimState {
         self.ahead_anim.round().max(0.0) as u32
     }
 
+    // used by the drawer/boot splash wiring (Tasks 5-6)
+    #[allow(dead_code)]
+    /// Creates the state for app startup, with the boot splash fully visible.
+    pub fn for_boot() -> Self {
+        Self {
+            boot_splash_alpha: 1.0,
+            boot_splash_target: 1.0,
+            ..Self::default()
+        }
+    }
+
+    // used by the drawer/boot splash wiring (Tasks 5-6)
+    #[allow(dead_code)]
+    /// Starts the boot splash fade-out. Snaps immediately when reduced motion is enabled.
+    pub fn dismiss_boot_splash(&mut self) {
+        self.boot_splash_target = 0.0;
+        if self.reduced_motion {
+            self.boot_splash_alpha = self.boot_splash_target;
+        }
+    }
+
+    // used by the drawer/boot splash wiring (Tasks 5-6)
+    #[allow(dead_code)]
+    /// Animates the drawer open or closed. Snaps immediately when reduced motion is enabled.
+    pub fn set_drawer_open(&mut self, open: bool) {
+        self.drawer_target = if open { 1.0 } else { 0.0 };
+        if self.reduced_motion {
+            self.drawer_progress = self.drawer_target;
+        }
+    }
+
+    // used by the drawer/boot splash wiring (Tasks 5-6)
+    #[allow(dead_code)]
+    /// Starts the drawer content slide for a tab switch. Reduced motion skips the slide.
+    pub fn start_drawer_tab_switch(&mut self, direction: Direction) {
+        if self.reduced_motion {
+            self.drawer_content_slide = 0.0;
+        } else {
+            self.drawer_content_slide = match direction {
+                Direction::Forward => 1.0,
+                Direction::Backward => -1.0,
+            };
+        }
+    }
+
+    // used by the drawer/boot splash wiring (Tasks 5-6)
+    #[allow(dead_code)]
+    pub fn is_boot_splash_visible(&self) -> bool {
+        self.boot_splash_alpha > SETTLE_EPSILON
+    }
+
+    // used by the drawer/boot splash wiring (Tasks 5-6)
+    #[allow(dead_code)]
+    pub fn is_drawer_visible(&self) -> bool {
+        self.drawer_progress > SETTLE_EPSILON
+    }
+
+    // used by the drawer/boot splash wiring (Tasks 5-6)
+    #[allow(dead_code)]
+    /// Returns the cubic ease-out boot splash opacity (`0.0..=1.0`).
+    pub fn boot_splash_eased(&self) -> f32 {
+        ease_out_cubic_toward(self.boot_splash_alpha, self.boot_splash_target)
+    }
+
+    // used by the drawer/boot splash wiring (Tasks 5-6)
+    #[allow(dead_code)]
+    /// Returns the cubic ease-out drawer progress (`0.0..=1.0`).
+    pub fn drawer_eased(&self) -> f32 {
+        ease_out_cubic_toward(self.drawer_progress, self.drawer_target)
+    }
+
+    // used by the drawer/boot splash wiring (Tasks 5-6)
+    #[allow(dead_code)]
+    /// Returns the cubic ease-out drawer content offset in logical pixels (`±16px -> 0`).
+    pub fn drawer_content_offset_px(&self) -> f32 {
+        if self.drawer_content_slide == 0.0 {
+            return 0.0;
+        }
+        let mag = self.drawer_content_slide.abs().clamp(0.0, 1.0);
+        self.drawer_content_slide.signum() * mag * mag * mag * DRAWER_TAB_SLIDE_MAX_PX
+    }
+
     fn snap_all(&mut self) {
         self.ring_pos = self.ring_target;
         self.ring_vel = 0.0;
@@ -156,6 +293,9 @@ impl AnimState {
         self.commits_anim = self.commits_target;
         self.ahead_anim = self.ahead_target;
         self.push_glow = 0.0;
+        self.boot_splash_alpha = self.boot_splash_target;
+        self.drawer_progress = self.drawer_target;
+        self.drawer_content_slide = 0.0;
         self.last_tick = None;
     }
 
@@ -224,6 +364,30 @@ impl AnimState {
         if !self.glow_moving() {
             self.push_glow = 0.0;
         }
+    }
+
+    fn step_boot_splash(&mut self, dt: f32) {
+        self.boot_splash_alpha = step_toward(
+            self.boot_splash_alpha,
+            self.boot_splash_target,
+            dt / BOOT_SPLASH_FADE_SECS,
+        );
+    }
+
+    fn step_drawer(&mut self, dt: f32) {
+        self.drawer_progress = step_toward(
+            self.drawer_progress,
+            self.drawer_target,
+            dt / DRAWER_SLIDE_SECS,
+        );
+    }
+
+    fn step_drawer_tab(&mut self, dt: f32) {
+        self.drawer_content_slide = step_toward(
+            self.drawer_content_slide,
+            0.0,
+            dt / DRAWER_TAB_SLIDE_SECS,
+        );
     }
 }
 
@@ -323,5 +487,84 @@ mod tests {
         assert_eq!(anim.spinner_phase, 0.0);
         assert!(!anim.is_active());
         assert!(anim.last_tick.is_none());
+    }
+
+    #[test]
+    fn boot_splash_fades_out_and_settles_to_idle() {
+        let mut anim = AnimState::for_boot();
+        assert!(anim.is_boot_splash_visible());
+        assert!(!anim.is_active());
+
+        anim.dismiss_boot_splash();
+        assert!(anim.is_active());
+
+        let t0 = Instant::now();
+        for i in 0..25 {
+            anim.tick(t0 + Duration::from_millis(i * 16), false);
+        }
+
+        assert_eq!(anim.boot_splash_alpha, 0.0);
+        assert!(!anim.is_boot_splash_visible());
+        assert!(!anim.is_active());
+    }
+
+    #[test]
+    fn drawer_opens_closes_and_tab_switches_smoothly() {
+        let mut anim = AnimState::default();
+        let t0 = Instant::now();
+
+        anim.set_drawer_open(true);
+        assert!(anim.is_active());
+        for i in 0..=40 {
+            anim.tick(t0 + Duration::from_millis(i * 16), false);
+        }
+        assert_eq!(anim.drawer_progress, 1.0);
+        assert!(anim.is_drawer_visible());
+        assert!(!anim.is_active());
+
+        let t1 = t0 + Duration::from_secs(1);
+        anim.start_drawer_tab_switch(Direction::Forward);
+        assert!(anim.is_active());
+        assert_eq!(anim.drawer_content_offset_px(), 16.0);
+        anim.tick(t1, false);
+        anim.tick(t1 + Duration::from_millis(16), false);
+        let mid = anim.drawer_content_offset_px();
+        assert!(mid > 0.0 && mid < 16.0, "mid offset={mid}");
+        for i in 2..=30 {
+            anim.tick(t1 + Duration::from_millis(i * 16), false);
+        }
+        assert_eq!(anim.drawer_content_offset_px(), 0.0);
+        assert!(!anim.is_active());
+
+        let t2 = t1 + Duration::from_secs(1);
+        anim.set_drawer_open(false);
+        assert!(anim.is_active());
+        for i in 0..=40 {
+            anim.tick(t2 + Duration::from_millis(i * 16), false);
+        }
+        assert_eq!(anim.drawer_progress, 0.0);
+        assert!(!anim.is_drawer_visible());
+        assert!(!anim.is_active());
+        assert!(anim.last_tick.is_none());
+    }
+
+    #[test]
+    fn reduced_motion_snaps_boot_splash_and_drawer() {
+        let mut anim = AnimState::for_boot();
+        anim.set_reduced_motion(true);
+
+        anim.dismiss_boot_splash();
+        assert_eq!(anim.boot_splash_alpha, 0.0);
+        assert!(!anim.is_boot_splash_visible());
+        assert!(!anim.is_active());
+
+        anim.set_drawer_open(true);
+        assert_eq!(anim.drawer_progress, 1.0);
+        assert!(anim.is_drawer_visible());
+        assert!(!anim.is_active());
+
+        anim.start_drawer_tab_switch(Direction::Backward);
+        assert_eq!(anim.drawer_content_offset_px(), 0.0);
+        assert!(!anim.is_active());
     }
 }
