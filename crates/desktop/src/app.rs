@@ -58,7 +58,7 @@ use crate::views::paint_toolbar::{
 use crate::views::slim_header::{slim_header, RepoChipTone, SlimHeaderProps};
 use crate::views::steps::step_commits::{step_commits, StepCommitsProps};
 use crate::views::steps::step_paint::{step_paint, StepPaintProps};
-use crate::views::steps::step_push::{can_push_now, step_push, StepPushProps};
+use crate::views::steps::step_push::{can_push_now, passed_check_count, step_push, StepPushProps};
 use crate::views::steps::step_repo::{
     focus_target_id, step_repo, RepoPickOption, StepRepoProps,
 };
@@ -2437,6 +2437,13 @@ impl App {
                     preview: self.preview.as_ref(),
                     confirmed_large_batch: self.is_large_batch_confirmed_now(),
                     undo_hold: &self.undo_hold,
+                    ahead_count: self.repo_status.as_ref().map_or(0, |s| s.ahead_count),
+                    created_this_session: self.last_created_batch.as_ref().map(|b| b.commit_count),
+                    passed_checks: passed_check_count(self.repo_status.as_ref(), self.just_pushed),
+                    can_push: can_push_now(self.repo_status.as_ref(), self.status_unconfirmed),
+                    action_hold: &self.action_hold,
+                    on_action_hold_start: Message::ActionHoldStart,
+                    on_action_hold_cancel: Message::CancelAllHolds,
                     schedule_expanded: self.schedule_expanded,
                     saved_start_hour,
                     saved_end_hour,
@@ -3851,6 +3858,36 @@ mod tests {
         app.action_hold.start(t1);
         let _ = app.update(Message::AnimationTick(t1 + Duration::from_millis(1150)));
         assert_eq!(app.session.running_activity(), Some(ActivityKind::Push));
+    }
+
+    fn app_on_step4_with_commits_ahead() -> App {
+        let (mut app, _) = app_with_ready_repo_and_draft();
+        if let Some(status) = app.repo_status.as_mut() {
+            status.ahead_count = 2;
+        }
+        app.session.selected_step_id = StepId::Commits;
+        app
+    }
+
+    #[test]
+    fn step4_hold_push_starts_push_when_allowed() {
+        let mut app = app_on_step4_with_commits_ahead();
+        assert!(can_push_now(app.repo_status.as_ref(), app.status_unconfirmed));
+
+        let _ = app.update(Message::ActionHoldStart);
+        assert!(app.action_hold.is_holding());
+        let _ = app.update(Message::AnimationTick(Instant::now() + Duration::from_millis(1200)));
+        assert_eq!(app.session.running_activity(), Some(ActivityKind::Push));
+    }
+
+    #[test]
+    fn step4_hold_push_blocked_when_status_unconfirmed() {
+        let mut app = app_on_step4_with_commits_ahead();
+        app.status_unconfirmed = true;
+
+        let _ = app.update(Message::ActionHoldStart);
+        let _ = app.update(Message::AnimationTick(Instant::now() + Duration::from_millis(1200)));
+        assert_eq!(app.session.running_activity(), None);
     }
 
     #[test]

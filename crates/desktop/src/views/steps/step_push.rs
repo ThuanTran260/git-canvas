@@ -2,7 +2,7 @@ use git_canvas_core::draft::is_batch_pushed;
 use git_canvas_core::models::{PushRepoResponse, RepoStatus};
 use git_canvas_core::workflow::StepId;
 use iced::widget::{button, column, container, row, space, svg, text};
-use iced::{Alignment, Background, Border, Color, Element, Length};
+use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 
 use crate::icons;
 use crate::theme::{self, colors};
@@ -129,6 +129,53 @@ pub fn build_push_checklist(status: Option<&RepoStatus>, just_pushed: bool) -> V
     vec![item1, item2, item3, item4]
 }
 
+pub fn passed_check_count(status: Option<&RepoStatus>, just_pushed: bool) -> usize {
+    build_push_checklist(status, just_pushed)
+        .iter()
+        .filter(|item| item.state == PushCheckState::Ok)
+        .count()
+}
+
+pub fn checklist_title(passed: usize) -> String {
+    format!("Kiểm tra an toàn 4 lớp · {passed}/4 đạt")
+}
+
+pub fn push_ready_line(ahead_count: u32, branch: Option<&str>) -> String {
+    match branch {
+        Some(branch) => format!("{ahead_count} commit sẵn sàng push lên origin/{branch}"),
+        None => format!("{ahead_count} commit sẵn sàng push lên origin"),
+    }
+}
+
+/// The single push hold button shared by Steps 4 and 5; both send the same
+/// hold messages, so the app's `can_push_now` guard covers either entry point.
+pub fn push_hold_button<'a, Message: Clone + 'a>(
+    state: &HoldConfirmState,
+    on_start: Message,
+    on_cancel: Message,
+    disabled: bool,
+) -> Element<'a, Message> {
+    hold_confirm_button(
+        HoldConfirmButton::new(state, "Giữ để Push", "Đang xác nhận Push…", on_start, on_cancel)
+            .tone(HoldTone::Primary)
+            .disabled(disabled),
+        Length::Fixed(165.0),
+    )
+}
+
+/// Green card used for "Push hoàn tất" and the Step 4 commits-waiting banner.
+pub fn success_card_style(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba8(0x23, 0x86, 0x36, 0.14))),
+        border: Border {
+            color: colors::ACCENT_GREEN.scale_alpha(0.5),
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
 pub fn can_push_repo(status: Option<&RepoStatus>) -> bool {
     status.is_some_and(|s| {
         s.is_git_repo
@@ -218,11 +265,42 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
         .color(colors::TEXT_PRIMARY.scale_alpha(stagger.alpha(0)))
         .into()];
 
-    let mut checklist_col = column![
-        text("Kiểm tra an toàn 4 lớp trước khi Push")
-            .size(13)
-            .color(colors::TEXT_PRIMARY),
-    ]
+    // The push action leads; the checklist below explains why it is enabled or not.
+    let ahead_count = props.repo_status.map_or(0, |s| s.ahead_count);
+    let action_title = if ahead_count > 0 && !props.just_pushed {
+        push_ready_line(
+            ahead_count,
+            props.repo_status.and_then(|s| s.branch.as_deref()),
+        )
+    } else {
+        "Đẩy commit lên remote origin".to_string()
+    };
+    let push_btn = push_hold_button(
+        props.action_hold,
+        props.on_action_hold_start,
+        props.on_action_hold_cancel,
+        props.busy || !can_push,
+    );
+    blocks.push(sub_card(
+        row![
+            column![
+                text(action_title).size(13).color(colors::TEXT_PRIMARY),
+                text("Giữ nút 1.1 giây để xác nhận push an toàn (không dùng force).")
+                    .size(11)
+                    .color(colors::TEXT_MUTED),
+            ]
+            .spacing(2),
+            space::horizontal(),
+            push_btn,
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    ));
+
+    let passed = passed_check_count(props.repo_status, props.just_pushed);
+    let mut checklist_col = column![text(checklist_title(passed))
+        .size(13)
+        .color(colors::TEXT_PRIMARY)]
     .spacing(8);
     for item in &checklist {
         checklist_col = checklist_col.push(check_row(item));
@@ -283,37 +361,6 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
         );
     }
 
-    let push_btn = hold_confirm_button(
-        HoldConfirmButton::new(
-            props.action_hold,
-            "Giữ để Push",
-            "Đang xác nhận Push…",
-            props.on_action_hold_start,
-            props.on_action_hold_cancel,
-        )
-        .tone(HoldTone::Primary)
-        .disabled(props.busy || !can_push),
-        Length::Fixed(165.0),
-    );
-
-    blocks.push(sub_card(
-        row![
-            column![
-                text("Đẩy commit lên remote origin")
-                    .size(13)
-                    .color(colors::TEXT_PRIMARY),
-                text("Giữ nút 1.1 giây để xác nhận push an toàn (không dùng force).")
-                    .size(11)
-                    .color(colors::TEXT_MUTED),
-            ]
-            .spacing(2),
-            space::horizontal(),
-            push_btn,
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    ));
-
     if props.just_pushed {
         let summary_text = match props.last_push_summary {
             Some(summary) => format!(
@@ -339,10 +386,13 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
                             .size(13)
                             .color(colors::ACCENT_GREEN),
                         text(summary_text).size(12).color(colors::TEXT_PRIMARY),
+                        text("GitHub có thể mất vài phút để cập nhật biểu đồ contribution.")
+                            .size(12)
+                            .color(colors::TEXT_MUTED),
                     ]
                     .spacing(2),
                     space::horizontal(),
-                    button(text("Fetch lại biểu đồ GitHub").size(12))
+                    button(text("Làm mới biểu đồ").size(12))
                         .padding([6, 12])
                         .style(theme::primary_button_style)
                         .on_press(props.on_refetch_after_push),
@@ -352,15 +402,7 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
             )
             .padding(12)
             .width(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgba8(0x23, 0x86, 0x36, 0.14))),
-                border: Border {
-                    color: colors::ACCENT_GREEN.scale_alpha(0.5),
-                    width: 1.0,
-                    radius: 8.0.into(),
-                },
-                ..container::Style::default()
-            })
+            .style(success_card_style)
             .into(),
         );
     }
@@ -415,6 +457,29 @@ mod tests {
         refused.unsafe_config_key = Some("filter.x.clean".to_string());
         let checklist = build_push_checklist(Some(&refused), false);
         assert!(checklist.iter().all(|item| item.state != PushCheckState::Ok));
+    }
+
+    #[test]
+    fn push_ready_line_names_branch() {
+        assert_eq!(
+            push_ready_line(3, Some("main")),
+            "3 commit sẵn sàng push lên origin/main"
+        );
+        assert_eq!(push_ready_line(3, None), "3 commit sẵn sàng push lên origin");
+    }
+
+    #[test]
+    fn passed_check_count_counts_ok_rows() {
+        let ready = status_with(true, true, Some("https://github.com/octo/repo.git"), 2, true);
+        assert_eq!(passed_check_count(Some(&ready), false), 4);
+
+        let dirty = status_with(true, false, Some("https://github.com/octo/repo.git"), 2, true);
+        assert_eq!(passed_check_count(Some(&dirty), false), 3);
+    }
+
+    #[test]
+    fn checklist_title_shows_passed_count() {
+        assert_eq!(checklist_title(3), "Kiểm tra an toàn 4 lớp · 3/4 đạt");
     }
 
     #[test]
