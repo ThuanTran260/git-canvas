@@ -2807,14 +2807,13 @@ mod tests {
     fn step3_tiles_report_draft_stats() {
         let (mut app, _) = App::boot(test_services());
         app.only_empty_cells = false;
-        let today = app.today.format("%Y-%m-%d").to_string();
-        let yesterday = (app.today - chrono::Duration::days(1))
-            .format("%Y-%m-%d")
-            .to_string();
+        // A fixed mid-year day, so both painted days sit inside the viewed year.
+        app.year_option = YearOption::Specific(2026);
+        app.apply_today(NaiveDate::from_ymd_opt(2026, 6, 15).expect("date"));
         let _ = app.update(Message::SetBrushCount(4));
-        let _ = app.update(Message::HeatmapPaint(yesterday));
+        let _ = app.update(Message::HeatmapPaint("2026-06-14".to_string()));
         let _ = app.update(Message::SetBrushCount(9));
-        let _ = app.update(Message::HeatmapPaint(today));
+        let _ = app.update(Message::HeatmapPaint("2026-06-15".to_string()));
 
         let props = app.step_paint_props();
         assert_eq!(
