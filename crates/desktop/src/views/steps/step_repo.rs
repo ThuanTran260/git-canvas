@@ -12,7 +12,7 @@ use iced::{Alignment, Element, Length};
 
 use crate::theme::{self, colors};
 use crate::views::steps::{
-    banner, input_style, pick_list_menu_style, pick_list_style, status_pill, sub_card,
+    banner, input_style, pick_list_menu_style, pick_list_style, status_pill, sub_card, Stagger,
 };
 
 pub const REPO_PATH_INPUT_ID: &str = "repo-path-input";
@@ -106,6 +106,7 @@ pub struct StepRepoProps<'a, Message> {
     pub on_select_gh_repo: fn(RepoPickOption) -> Message,
     pub on_refresh_repos: Message,
     pub on_select_step: fn(StepId) -> Message,
+    pub stagger: Stagger,
 }
 
 pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> Element<'a, Message> {
@@ -128,12 +129,11 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
         .unwrap_or("");
     let current_remote_url = form_value(props.remote_url_draft, saved_remote_url);
 
-    let mut content = column![
-        text("Bước 2 — Repo đích & Email")
-            .size(16)
-            .color(colors::TEXT_PRIMARY),
-    ]
-    .spacing(12);
+    let stagger = props.stagger;
+    let mut blocks: Vec<Element<'a, Message>> = vec![text("Bước 2 — Repo đích & Email")
+        .size(16)
+        .color(colors::TEXT_PRIMARY.scale_alpha(stagger.alpha(0)))
+        .into()];
 
     if !props.config_loaded {
         let error_msg = props
@@ -153,7 +153,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
             retry_btn = retry_btn.on_press(props.on_retry_config);
         }
 
-        content = content.push(sub_card(
+        blocks.push(sub_card(
             row![
                 text(error_msg).size(12).color(colors::DANGER),
                 space::horizontal(),
@@ -226,7 +226,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
     if repo_unbound {
         repo_block = repo_block.push(banner(UNBOUND_REPO_HINT, colors::WARNING));
     }
-    content = content.push(sub_card(repo_block));
+    blocks.push(sub_card(repo_block));
 
     // Block 2: Author & Email
     let fallback_acc = unauthenticated_account();
@@ -301,7 +301,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
     if repo_unbound {
         author_block = author_block.push(banner(UNBOUND_REPO_HINT, colors::WARNING));
     }
-    content = content.push(sub_card(author_block));
+    blocks.push(sub_card(author_block));
 
     // Block 3: Integrated GitHub Origin
     let existing_remote = props
@@ -454,10 +454,10 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
     if repo_unbound {
         origin_block = origin_block.push(banner(UNBOUND_REPO_HINT, colors::WARNING));
     }
-    content = content.push(sub_card(origin_block));
+    blocks.push(sub_card(origin_block));
 
     if props.step2_done {
-        content = content.push(
+        blocks.push(
             row![
                 space::horizontal(),
                 button(text("Tiếp sang Bước 3: Tô biểu đồ →").size(12))
@@ -465,11 +465,19 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
                     .style(theme::primary_button_style)
                     .on_press((props.on_select_step)(StepId::Paint)),
             ]
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Center)
+            .into(),
         );
     }
 
-    content.into()
+    column(
+        blocks
+            .into_iter()
+            .enumerate()
+            .map(|(block, content)| stagger.block(block, content)),
+    )
+    .spacing(12)
+    .into()
 }
 
 #[cfg(test)]

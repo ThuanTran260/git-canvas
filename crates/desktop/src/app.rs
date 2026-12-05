@@ -29,39 +29,45 @@ use git_canvas_core::services::{
 };
 use git_canvas_core::storage::DEFAULT_TEMPLATES;
 use git_canvas_core::workflow::{
-    compute_workflow_state, is_repo_ready, resolve_target_repo_meta, ActivityKind,
+    activity_label, compute_workflow_state, is_repo_ready, resolve_target_repo_meta, ActivityKind,
     ComputedWorkflow, Direction, RepoFocusTarget, StepId, StepState, WorkflowInput,
     WorkflowSession,
 };
 use iced::widget::{
-    button, column, container, image, operation, responsive, row, scrollable, space, text,
-    text_editor, Stack,
+    button, column, container, image, operation, row, scrollable, space, text, text_editor,
+    Stack,
 };
 use iced::{Alignment, Border, Element, Length, Subscription, Task};
 
 use crate::anim::AnimState;
+use crate::cell_fx::{CellFx, CellKey, FxKind, PaintOrigin};
+use crate::pending::PendingPush;
 use crate::theme::{self, colors};
 use crate::views::autofill_modal::{
     autofill_modal_overlay, default_modal_state, parse_autofill_form, AutoFillModalProps,
     AutoFillModalState,
 };
-use crate::views::guide_zone::{
-    apply_window_resize, guide_zone_layout, responsive_chrome_state, should_use_drawer,
-    GuideZoneProps,
+use crate::views::guide_zone::{drawer_overlay, DrawerOverlayProps, DrawerTab};
+use crate::views::loading::{
+    activity_status_strip, boot_phases, boot_splash_overlay, heatmap_loading_overlay,
+    preview_skeleton,
 };
 use crate::views::paint_toolbar::{
-    paint_toolbar, step_brush_count, PaintToolbarProps, MAX_BRUSH_COUNT, MIN_BRUSH_COUNT,
+    next_action, paint_toolbar, step_brush_count, PaintToolbarProps, MAX_BRUSH_COUNT,
+    MIN_BRUSH_COUNT,
 };
-use crate::views::slim_header::{slim_header, SlimHeaderProps};
+use crate::views::slim_header::{slim_header, RepoChipTone, SlimHeaderProps};
 use crate::views::steps::step_commits::{step_commits, StepCommitsProps};
 use crate::views::steps::step_paint::{step_paint, StepPaintProps};
-use crate::views::steps::step_push::{can_push_now, step_push, StepPushProps};
+use crate::views::steps::step_push::{can_push_now, passed_check_count, step_push, StepPushProps};
 use crate::views::steps::step_repo::{
     focus_target_id, step_repo, RepoPickOption, StepRepoProps,
 };
-use crate::views::steps::segmented_button_style;
+use crate::views::steps::{segmented_button_style, Stagger};
 use crate::views::steps::step_sync::{step_sync, StepSyncProps, YearChoice};
-use crate::widgets::heatmap::{heatmap_canvas, HeatmapCaches, HeatmapCanvas};
+use crate::widgets::heatmap::{
+    find_cell_coords, heatmap_canvas, FxView, HeatmapCaches, HeatmapCanvas,
+};
 use crate::widgets::hold_button::HoldConfirmState;
 use crate::widgets::timeline::progress_timeline;
 use crate::widgets::toast::{toast_stack, ToastKind, ToastStack};
@@ -105,19 +111,22 @@ fn heatmap_with_year_list<'a>(
 const CLEAR_DRAFT_HOLD_DURATION: Duration = Duration::from_millis(900);
 const UNDO_HOLD_DURATION: Duration = Duration::from_millis(900);
 const ACTION_HOLD_DURATION: Duration = Duration::from_millis(1100);
-const DEFAULT_WINDOW_WIDTH: f32 = 1360.0;
+/// Top padding of the main layout; the drawer layer starts this far down so its header gap
+/// lines up with the header row.
+const MAIN_PADDING_Y: f32 = 12.0;
+const MAIN_PADDING_X: f32 = 18.0;
 
 #[derive(Debug, Clone)]
 pub enum Message {
     SelectStep(StepId),
     FocusRepoStep(RepoFocusTarget),
     ToggleReducedMotion,
-    ToggleGuideDrawer,
-    CloseGuideDrawer,
-    WindowResized(f32),
+    ToggleDrawer(DrawerTab),
+    SelectDrawerTab(DrawerTab),
+    CloseDrawer,
     WindowFocused,
     CloseRequested(iced::window::Id),
-    HeatmapPaint(String),
+    HeatmapPaint(String, PaintOrigin),
     HeatmapErase(String),
     HeatmapFocusDate(String),
     HeatmapBlur,
@@ -172,6 +181,8 @@ pub enum Message {
     SaveSchedule,
     ScheduleSaved(Result<ConfigAndStatusResponse, String>),
     GeneratePreview,
+    /// The paint toolbar's next-step CTA: go to Step 4 and preview the draft.
+    ProceedToCommitsFromDraft,
     PreviewCompleted(Result<PreviewResponse, String>),
     ClearPreview,
     ToggleLargeBatchConfirm(bool),
@@ -213,6 +224,8 @@ pub struct App {
     pub identity_touched: bool,
     pub user_interacted_sync: bool,
     pub boot_fetch_dispatched: bool,
+    /// Startup finished once; the boot splash never comes back after this.
+    pub boot_splash_dismissed: bool,
     pub account_status: Option<GitHubAccountStatus>,
     pub avatar_url_loaded: Option<String>,
     pub avatar_handle: Option<image::Handle>,
@@ -250,21 +263,33 @@ pub struct App {
     pub schedule_templates_editor: text_editor::Content,
     pub fetched_days: BTreeMap<String, DayContribution>,
     pub draft_counts: BTreeMap<String, u32>,
-    /// Days sent to the in-flight Execute; cleared from the draft once it succeeds.
-    pub executing_dates: BTreeSet<String>,
+    /// Commits per day sent to the in-flight Execute; cleared from the draft and
+    /// recorded as pending once it succeeds.
+    pub executing_counts: BTreeMap<String, u32>,
+    /// Commits created locally but not pushed yet, plus pushed days GitHub has not shown.
+    pub pending_push: PendingPush,
+    /// Days whose commits are queued for the next push; drawn with a pending marker.
+    pub pending_dates: BTreeSet<String>,
     pub brush_count: u32,
     pub only_empty_cells: bool,
     pub grid_revision: u64,
     pub heatmap_grid: CalendarGrid,
     pub heatmap_caches: HeatmapCaches,
+    /// Cell effects drawn over the heatmap; frames run only while it holds entries.
+    pub cell_fx: CellFx,
+    /// The instant the heatmap samples `cell_fx` at: the latest frame or spawn.
+    pub fx_now: Instant,
+    /// The year whose fetch should play the cascade once its data lands.
+    pub cascade_pending_year: Option<YearOption>,
     pub heatmap_focus_active: bool,
     pub focused_date: Option<String>,
     pub autofill_modal: AutoFillModalState,
     pub clear_draft_hold: HoldConfirmState,
     pub undo_hold: HoldConfirmState,
     pub action_hold: HoldConfirmState,
-    pub window_width: f32,
-    pub guide_drawer_open: bool,
+    pub active_drawer: Option<DrawerTab>,
+    /// The tab the drawer shows while it slides closed, and the one it last opened on.
+    pub last_drawer_tab: DrawerTab,
     pub toasts: ToastStack,
 }
 
@@ -354,7 +379,7 @@ impl App {
         let app = Self {
             services,
             session: WorkflowSession::default(),
-            anim: AnimState::default(),
+            anim: AnimState::for_boot(),
             today,
             year_option,
             auth_mode: AuthMode::Gh,
@@ -368,6 +393,7 @@ impl App {
             identity_touched: false,
             user_interacted_sync: false,
             boot_fetch_dispatched: false,
+            boot_splash_dismissed: false,
             account_status: None,
             avatar_url_loaded: None,
             avatar_handle: None,
@@ -402,20 +428,25 @@ impl App {
             schedule_templates_editor: text_editor::Content::with_text(&DEFAULT_TEMPLATES.join("\n")),
             fetched_days,
             draft_counts,
-            executing_dates: BTreeSet::new(),
+            executing_counts: BTreeMap::new(),
+            pending_push: PendingPush::default(),
+            pending_dates: BTreeSet::new(),
             brush_count: 4,
             only_empty_cells,
             grid_revision: 1,
             heatmap_grid,
             heatmap_caches: HeatmapCaches::new(),
+            cell_fx: CellFx::new(0x9E37_79B9),
+            fx_now: Instant::now(),
+            cascade_pending_year: None,
             heatmap_focus_active: false,
             focused_date,
             autofill_modal: AutoFillModalState::default(),
             clear_draft_hold: HoldConfirmState::new(CLEAR_DRAFT_HOLD_DURATION),
             undo_hold: HoldConfirmState::new(UNDO_HOLD_DURATION),
             action_hold: HoldConfirmState::new(ACTION_HOLD_DURATION),
-            window_width: DEFAULT_WINDOW_WIDTH,
-            guide_drawer_open: false,
+            active_drawer: None,
+            last_drawer_tab: DrawerTab::Repo,
             toasts: ToastStack::default(),
         };
         (app, startup_task)
@@ -674,6 +705,42 @@ impl App {
         )
     }
 
+    /// Days a draft may not touch: fetched contributions under "Chỉ tô ô trống", plus
+    /// days whose commits are created but not yet shown by GitHub.
+    fn effective_locked_dates(&self) -> BTreeSet<String> {
+        let mut locked = self.current_lock().locked_dates;
+        if self.only_empty_cells && !self.pending_push.is_empty() {
+            locked.extend(self.pending_push.shaded_dates());
+        }
+        locked
+    }
+
+    /// Moves every pending day to "pushed, awaiting GitHub" and redraws the grid.
+    /// Returns the moved dates in ascending order.
+    fn on_push_success_pending(&mut self) -> Vec<String> {
+        let raw = self
+            .current_lock()
+            .matched_sync
+            .map(|s| s.days.clone())
+            .unwrap_or_default();
+        let moved = self.pending_push.mark_pushed(&raw);
+        self.rebuild_heatmap_grid();
+        moved
+    }
+
+    /// Commit count of the last batch created for the bound repo.
+    fn created_batch_count(&self) -> Option<u32> {
+        self.last_created_batch
+            .as_ref()
+            .filter(|b| b.repo_path == self.bound_repo_path())
+            .map(|b| b.commit_count)
+    }
+
+    /// The Step 4 "Đã tạo +n" figure; hidden once that batch has been pushed.
+    fn created_this_session(&self) -> Option<u32> {
+        self.created_batch_count().filter(|_| !self.just_pushed)
+    }
+
     fn preview_matches_inputs(&self) -> bool {
         self.preview_request_key.as_deref() == Some(self.current_preview_input_key().as_str())
     }
@@ -682,7 +749,7 @@ impl App {
         let lock = self.current_lock();
         let entries = visible_plan_from(
             &self.draft_counts,
-            &lock.locked_dates,
+            &self.effective_locked_dates(),
             self.year_option,
             self.today,
         );
@@ -750,6 +817,25 @@ impl App {
         self.repo_status.as_ref().is_some_and(is_repo_ready)
     }
 
+    /// Header status dot: Blocked on a hard Git problem, Ready when the repo can be used
+    /// (has a remote and no email mismatch), Attention otherwise.
+    fn repo_chip_tone(&self) -> RepoChipTone {
+        let Some(status) = self.repo_status.as_ref() else {
+            return RepoChipTone::Attention;
+        };
+        if status.unsafe_config_key.is_some()
+            || status.is_detached_head
+            || !status.is_working_tree_clean
+        {
+            return RepoChipTone::Blocked;
+        }
+        if self.repo_ready() && status.remote_url.is_some() && !self.email_mismatch() {
+            RepoChipTone::Ready
+        } else {
+            RepoChipTone::Attention
+        }
+    }
+
     fn email_mismatch(&self) -> bool {
         match (
             self.repo_status.as_ref().filter(|s| s.is_git_repo),
@@ -783,11 +869,7 @@ impl App {
         };
 
         let preview_total_commits = self.preview.as_ref().map(|p| p.total_commits);
-        let last_created_batch_count = self
-            .last_created_batch
-            .as_ref()
-            .filter(|b| b.repo_path == self.bound_repo_path())
-            .map(|b| b.commit_count);
+        let last_created_batch_count = self.created_batch_count();
 
         compute_workflow_state(&WorkflowInput {
             matched_sync_username,
@@ -806,6 +888,103 @@ impl App {
         if self.config_loaded && !self.account_loading && !self.sync_loading {
             let wf = self.compute_workflow();
             self.session.settle_startup(wf.computed_next_step_id);
+        }
+        // A failed config load still ends startup, so its error banner is not hidden.
+        if !self.boot_splash_dismissed
+            && !self.config_loading
+            && !self.account_loading
+            && !self.sync_loading
+        {
+            self.boot_splash_dismissed = true;
+            self.anim.dismiss_boot_splash();
+            // A year-switch cascade that landed in the same update already reveals the grid.
+            if self.sync_result.is_some()
+                && !self.cell_fx.live_kinds().contains(&FxKind::Cascade)
+            {
+                self.spawn_cascade_now();
+            }
+        }
+    }
+
+    /// True while the boot splash still waits on config, the gh account or the boot fetch.
+    pub fn is_boot_pending(&self) -> bool {
+        !self.boot_splash_dismissed
+            && (self.config_loading
+                || self.account_loading
+                || (self.boot_fetch_dispatched && self.sync_loading))
+    }
+
+    /// The activity shown in the stage card's status strip; a sync has the heatmap overlay.
+    fn stage_activity(&self) -> Option<ActivityKind> {
+        self.session
+            .running_activity()
+            .filter(|&kind| kind != ActivityKind::Sync)
+    }
+
+    /// Starts a preview of the visible draft, unless the repo is busy, the lock is
+    /// unverified (warns instead) or the draft is empty.
+    fn start_preview_task(&mut self) -> Task<Message> {
+        if self.session.is_repo_busy() {
+            return Task::none();
+        }
+        let lock = self.current_lock();
+        if lock.lock_unverified {
+            self.toasts.push(
+                ToastKind::Warning,
+                "Đang bật 'Chỉ tô ô trống' — hãy Fetch ở Bước 1 trước khi xem trước.",
+                Instant::now(),
+            );
+            return Task::none();
+        }
+        let entries = visible_plan_from(
+            &self.draft_counts,
+            &self.effective_locked_dates(),
+            self.year_option,
+            self.today,
+        );
+        if entries.is_empty() {
+            return Task::none();
+        }
+        let (start_hour, end_hour, templates) = self.saved_schedule_defaults();
+        self.preview_request_key = Some(self.current_preview_input_key());
+        self.session.activity_start(ActivityKind::Preview);
+        let services = Arc::clone(&self.services);
+        Task::perform(
+            async move {
+                commits_preview_service(
+                    &services,
+                    entries,
+                    Some(i32::from(start_hour)),
+                    Some(i32::from(end_hour)),
+                    Some(templates),
+                )
+                .await
+            },
+            Message::PreviewCompleted,
+        )
+    }
+
+    /// Step 3 summary figures, taken from the draft cells that would really be committed.
+    fn step_paint_props(&self) -> StepPaintProps<Message> {
+        let lock = self.current_lock();
+        let planned_entries = visible_plan_from(
+            &self.draft_counts,
+            &self.effective_locked_dates(),
+            self.year_option,
+            self.today,
+        );
+        let counts = planned_entries
+            .iter()
+            .map(|e| u32::try_from(e.count.max(0)).unwrap_or(u32::MAX));
+        StepPaintProps {
+            planned_commit_total: counts.clone().fold(0u32, u32::saturating_add),
+            planned_day_count: planned_entries.len(),
+            max_cell_count: counts.max().unwrap_or(0),
+            lock_unverified: lock.lock_unverified,
+            busy: self.session.is_repo_busy(),
+            on_open_autofill: Message::OpenAutoFillModal,
+            on_select_step: Message::SelectStep,
+            stagger: Stagger::from_anim(&self.anim),
         }
     }
 
@@ -836,6 +1015,9 @@ impl App {
         if !same_repo_path(&prev_repo_path, &next_repo_path) {
             self.status_unconfirmed = false;
             self.cancel_pending_repo_reload();
+            // Commits waiting in the old repo are not this repo's.
+            self.pending_push.clear();
+            self.rebuild_heatmap_grid();
         }
         self.last_created_batch = keep_for_repo(
             self.last_created_batch.take(),
@@ -882,30 +1064,70 @@ impl App {
 
     fn rebuild_heatmap_grid(&mut self) {
         let lock = self.current_lock();
-        let matched_days = lock
+        let raw_days = lock
             .matched_sync
             .map(|s| s.days.clone())
             .unwrap_or_default();
+        // Created-but-unpushed commits count as existing contributions.
+        let (mut merged, changed) = self.pending_push.merge_into(&raw_days);
         // The grid shows only what would really be committed: locked and out-of-range
         // draft cells stay in `draft_counts` but are neither drawn nor counted.
         let visible_draft: BTreeMap<String, u32> = visible_plan_from(
             &self.draft_counts,
-            &lock.locked_dates,
+            &self.effective_locked_dates(),
             self.year_option,
             self.today,
         )
         .into_iter()
         .map(|entry| (entry.date, u32::try_from(entry.count).unwrap_or(u32::MAX)))
         .collect();
-        self.fetched_days = matched_days;
-        self.heatmap_grid = build_calendar_grid(
-            self.year_option,
-            self.today,
-            &self.fetched_days,
-            &visible_draft,
-            self.only_empty_cells,
-        );
+        let build = |days: &BTreeMap<String, DayContribution>| {
+            build_calendar_grid(
+                self.year_option,
+                self.today,
+                days,
+                &visible_draft,
+                self.only_empty_cells,
+            )
+        };
+        let mut grid = build(&merged);
+        if !changed.is_empty() {
+            // Days raised by pending commits have no GitHub level; derive it from the
+            // grid's own scale, then build again with those levels.
+            let scale = LevelScale::from_grid(&grid);
+            for date in &changed {
+                if let Some(day) = merged.get_mut(date) {
+                    day.level = scale.level_for(day.count);
+                }
+            }
+            grid = build(&merged);
+        }
+        self.heatmap_grid = grid;
+        self.fetched_days = merged;
+        self.pending_dates = self.pending_push.pending_dates();
         self.grid_revision = self.grid_revision.saturating_add(1);
+    }
+
+    /// The grid position of `date` and the level it is drawn at, if it is on screen.
+    fn visible_cell(&self, date: &str) -> Option<(CellKey, u8)> {
+        let (week, day) = find_cell_coords(&self.heatmap_grid, date)?;
+        Some(((week, day), self.heatmap_grid.weeks[week][day].display_level))
+    }
+
+    fn cell_level(&self, (week, day): CellKey) -> u8 {
+        self.heatmap_grid.weeks[week][day].display_level
+    }
+
+    /// The spawn instant for a new cell effect; the heatmap samples effects at it.
+    fn fx_spawn_now(&mut self) -> Instant {
+        let now = Instant::now();
+        self.fx_now = now;
+        now
+    }
+
+    fn spawn_cascade_now(&mut self) {
+        let now = self.fx_spawn_now();
+        self.cell_fx.spawn_cascade(now, self.heatmap_grid.weeks.len());
     }
 
     /// Redraws the grid after the effective username may have moved, dropping a preview
@@ -929,24 +1151,41 @@ impl App {
         self.action_hold.cancel();
     }
 
+    /// Shows `tab` in the open drawer; the content glides toward Guide or back toward Repo.
+    fn switch_drawer_tab(&mut self, tab: DrawerTab) {
+        self.active_drawer = Some(tab);
+        self.last_drawer_tab = tab;
+        let direction = if tab == DrawerTab::Guide {
+            Direction::Forward
+        } else {
+            Direction::Backward
+        };
+        self.anim.start_drawer_tab_switch(direction);
+    }
+
+    /// Slides the drawer closed; it keeps showing `last_drawer_tab` until it is gone.
+    fn close_drawer(&mut self) {
+        self.active_drawer = None;
+        self.anim.set_drawer_open(false);
+    }
+
     pub fn needs_animation_frames(&self) -> bool {
         self.anim.is_active()
+            || self.is_boot_pending()
             || self.session.running_activity().is_some()
             || self.is_any_holding()
             || self.toasts.has_expiring()
+            || !self.cell_fx.is_empty()
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let mut subs = Vec::with_capacity(5);
-        subs.push(
-            iced::window::resize_events().map(|(_id, size)| Message::WindowResized(size.width)),
-        );
+        let mut subs = Vec::with_capacity(4);
         subs.push(iced::event::listen_with(window_focus_event));
         subs.push(iced::window::close_requests().map(Message::CloseRequested));
         if self.needs_animation_frames() {
             subs.push(iced::window::frames().map(Message::AnimationTick));
         }
-        if self.is_any_holding() || self.guide_drawer_open || self.autofill_modal.open {
+        if self.is_any_holding() || self.active_drawer.is_some() || self.autofill_modal.open {
             subs.push(iced::event::listen_with(active_overlay_or_hold_event));
         }
         Subscription::batch(subs)
@@ -965,7 +1204,7 @@ impl App {
             }
             Message::FocusRepoStep(target) => {
                 self.heatmap_focus_active = false;
-                self.guide_drawer_open = false;
+                self.close_drawer();
                 let prev_step = self.session.selected_step_id;
                 self.session.focus_repo_step(target);
                 if target == RepoFocusTarget::Origin {
@@ -980,22 +1219,30 @@ impl App {
             Message::ToggleReducedMotion => {
                 self.heatmap_focus_active = false;
                 self.anim.set_reduced_motion(!self.anim.reduced_motion);
+                self.cell_fx.set_reduced_motion(self.anim.reduced_motion);
             }
-            Message::ToggleGuideDrawer => {
+            Message::ToggleDrawer(tab) => {
                 self.heatmap_focus_active = false;
-                if should_use_drawer(self.window_width) {
-                    self.guide_drawer_open = !self.guide_drawer_open;
+                if self.active_drawer == Some(tab) {
+                    self.close_drawer();
+                } else if self.active_drawer.is_some() {
+                    self.switch_drawer_tab(tab);
                 } else {
-                    self.guide_drawer_open = false;
+                    self.active_drawer = Some(tab);
+                    self.last_drawer_tab = tab;
+                    self.anim.set_drawer_open(true);
                 }
             }
-            Message::CloseGuideDrawer => {
+            Message::SelectDrawerTab(tab) => {
                 self.heatmap_focus_active = false;
-                self.guide_drawer_open = false;
+                // The drawer's own tabs never close it: picking the open tab does nothing.
+                if self.active_drawer.is_some_and(|open| open != tab) {
+                    self.switch_drawer_tab(tab);
+                }
             }
-            Message::WindowResized(width) => {
-                self.window_width = width;
-                apply_window_resize(&mut self.guide_drawer_open, width);
+            Message::CloseDrawer => {
+                self.heatmap_focus_active = false;
+                self.close_drawer();
             }
             Message::WindowFocused => {
                 self.apply_today(chrono::Local::now().date_naive());
@@ -1012,10 +1259,11 @@ impl App {
                     return iced::window::close(id);
                 }
             }
-            Message::HeatmapPaint(date) => {
+            Message::HeatmapPaint(date, origin) => {
                 self.heatmap_focus_active = true;
                 self.focused_date = Some(date.clone());
                 let brush = self.brush_count.clamp(MIN_BRUSH_COUNT, MAX_BRUSH_COUNT);
+                let before = self.visible_cell(&date);
                 if paint_cell(
                     &mut self.draft_counts,
                     &date,
@@ -1024,14 +1272,25 @@ impl App {
                 ) {
                     self.invalidate_preview();
                     self.rebuild_heatmap_grid();
+                    if let Some((cell, old_level)) = before {
+                        let new_level = self.cell_level(cell);
+                        let now = self.fx_spawn_now();
+                        self.cell_fx.spawn_paint(now, cell, old_level, new_level, origin);
+                    }
                 }
             }
             Message::HeatmapErase(date) => {
                 self.heatmap_focus_active = true;
                 self.focused_date = Some(date.clone());
+                let before = self.visible_cell(&date);
                 if paint_cell(&mut self.draft_counts, &date, 0, self.session.is_repo_busy()) {
                     self.invalidate_preview();
                     self.rebuild_heatmap_grid();
+                    if let Some((cell, old_level)) = before {
+                        let new_level = self.cell_level(cell);
+                        let now = self.fx_spawn_now();
+                        self.cell_fx.spawn_erase(now, cell, old_level, new_level);
+                    }
                 }
             }
             Message::HeatmapFocusDate(date) => {
@@ -1043,10 +1302,16 @@ impl App {
             }
             Message::HeatmapAdjustCell(date, delta) => {
                 // Wheel adjust leaves keyboard focus alone: the cursor, not focus, picks the cell.
+                let before = self.visible_cell(&date);
                 if !self.session.is_repo_busy() && adjust_cell(&mut self.draft_counts, &date, delta)
                 {
                     self.invalidate_preview();
                     self.rebuild_heatmap_grid();
+                    if let Some((cell, old_level)) = before {
+                        let new_level = self.cell_level(cell);
+                        let now = self.fx_spawn_now();
+                        self.cell_fx.spawn_adjust(now, cell, old_level, new_level, delta);
+                    }
                 }
             }
             Message::SetBrushCount(count) => {
@@ -1150,7 +1415,7 @@ impl App {
                         if auto_fill_changed_nothing(
                             &self.draft_counts,
                             &next_draft,
-                            &lock.locked_dates,
+                            &self.effective_locked_dates(),
                             self.year_option,
                             self.today,
                         ) {
@@ -1307,15 +1572,30 @@ impl App {
                 self.user_interacted_sync = true;
                 self.year_option = choice.option;
                 self.invalidate_preview();
+                // Effects are keyed by grid position, so old ones would draw on the new year.
+                self.cell_fx.clear();
                 self.rebuild_heatmap_grid();
-                if self.auth_mode != AuthMode::Pat {
-                    if self.sync_loading {
-                        // Also covers the boot fetch, which has no result to refetch yet.
-                        self.year_refetch_pending = true;
-                    } else if self.sync_result.is_some() {
-                        return self.refetch_selected_year();
-                    }
+                let mut task = Task::none();
+                let fetches_year = if self.auth_mode == AuthMode::Pat {
+                    false
+                } else if self.sync_loading {
+                    // Also covers the boot fetch, which has no result to refetch yet.
+                    self.year_refetch_pending = true;
+                    true
+                } else if self.sync_result.is_some() {
+                    task = self.refetch_selected_year();
+                    self.sync_loading
+                } else {
+                    false
+                };
+                if fetches_year {
+                    // The cascade waits for this year's data instead of revealing stale cells.
+                    self.cascade_pending_year = Some(self.year_option);
+                } else {
+                    self.cascade_pending_year = None;
+                    self.spawn_cascade_now();
                 }
+                return task;
             }
             Message::SubmitFetch => {
                 self.heatmap_focus_active = false;
@@ -1357,13 +1637,21 @@ impl App {
                             "Đã đồng bộ {} contributions cho @{}.",
                             resp.total_contributions, resp.username
                         );
+                        self.pending_push.reconcile(&resp.days);
+                        let cascade = self.cascade_pending_year == Some(self.year_option)
+                            && resp.year == self.year_option.as_api_string();
                         self.sync_result = Some(resp);
                         self.invalidate_preview();
                         self.rebuild_heatmap_grid();
+                        if cascade {
+                            self.cascade_pending_year = None;
+                            self.spawn_cascade_now();
+                        }
                         self.toasts.push(ToastKind::Success, msg, Instant::now());
                     }
                     Err(err) => {
                         self.session.activity_end(ActivityKind::Sync, false);
+                        self.cascade_pending_year = None;
                         self.sync_error = Some(err.clone());
                         self.toasts.push(ToastKind::Error, err, Instant::now());
                     }
@@ -1393,6 +1681,7 @@ impl App {
                     Err(err) => {
                         self.config_loaded = false;
                         self.config_error = Some(err);
+                        self.maybe_settle_startup();
                     }
                 }
             }
@@ -1728,44 +2017,22 @@ impl App {
             },
             Message::GeneratePreview => {
                 self.heatmap_focus_active = false;
-                if self.session.is_repo_busy() {
-                    return Task::none();
+                return self.start_preview_task();
+            }
+            Message::ProceedToCommitsFromDraft => {
+                self.heatmap_focus_active = false;
+                self.close_drawer();
+                let prev_step = self.session.selected_step_id;
+                self.session.select_step(StepId::Commits);
+                if prev_step != StepId::Commits {
+                    self.anim
+                        .start_stage_transition(StepId::Commits.index(), self.session.direction);
                 }
-                let lock = self.current_lock();
-                if lock.lock_unverified {
-                    self.toasts.push(
-                        ToastKind::Warning,
-                        "Đang bật 'Chỉ tô ô trống' — hãy Fetch ở Bước 1 trước khi xem trước.",
-                        Instant::now(),
-                    );
-                    return Task::none();
+                if !self.session.is_repo_busy()
+                    && (self.preview.is_none() || !self.preview_matches_inputs())
+                {
+                    return self.start_preview_task();
                 }
-                let entries = visible_plan_from(
-                    &self.draft_counts,
-                    &lock.locked_dates,
-                    self.year_option,
-                    self.today,
-                );
-                if entries.is_empty() {
-                    return Task::none();
-                }
-                let (start_hour, end_hour, templates) = self.saved_schedule_defaults();
-                self.preview_request_key = Some(self.current_preview_input_key());
-                self.session.activity_start(ActivityKind::Preview);
-                let services = Arc::clone(&self.services);
-                return Task::perform(
-                    async move {
-                        commits_preview_service(
-                            &services,
-                            entries,
-                            Some(i32::from(start_hour)),
-                            Some(i32::from(end_hour)),
-                            Some(templates),
-                        )
-                        .await
-                    },
-                    Message::PreviewCompleted,
-                );
             }
             Message::PreviewCompleted(result) => match result {
                 Ok(preview) => {
@@ -1822,7 +2089,10 @@ impl App {
                 }
                 let commits = preview.commits.clone();
                 // Only these days get committed; every other draft cell must survive.
-                self.executing_dates = commits.iter().map(|commit| commit.date.clone()).collect();
+                self.executing_counts = BTreeMap::new();
+                for commit in &commits {
+                    *self.executing_counts.entry(commit.date.clone()).or_insert(0) += 1;
+                }
                 let repo_path = self.bound_repo_path().to_string();
                 self.session.activity_start(ActivityKind::Execute);
                 let services = Arc::clone(&self.services);
@@ -1838,8 +2108,9 @@ impl App {
                 Ok(resp) => {
                     self.session.activity_end(ActivityKind::Execute, true);
                     let count = resp.batch.commit_count;
-                    let executed = std::mem::take(&mut self.executing_dates);
-                    self.draft_counts.retain(|date, _| !executed.contains(date));
+                    let executed = std::mem::take(&mut self.executing_counts);
+                    self.draft_counts.retain(|date, _| !executed.contains_key(date));
+                    self.pending_push.record_batch(&resp.batch.id, executed);
                     self.invalidate_preview();
                     self.just_pushed = false;
                     self.last_push_summary = None;
@@ -1866,6 +2137,7 @@ impl App {
                 }
                 Err(err) => {
                     self.session.activity_end(ActivityKind::Execute, false);
+                    self.executing_counts.clear();
                     return self.recover_failed_mutation(err);
                 }
             },
@@ -1889,6 +2161,8 @@ impl App {
                 Ok(resp) => {
                     self.session.activity_end(ActivityKind::Undo, true);
                     let count = resp.undone_batch.commit_count;
+                    self.pending_push.undo_batch(&resp.undone_batch.id);
+                    self.rebuild_heatmap_grid();
                     self.last_created_batch = None;
                     self.just_pushed = false;
                     self.last_push_summary = None;
@@ -1957,6 +2231,13 @@ impl App {
                         .set_repo_counters(resp.status.total_commit_count, resp.status.ahead_count);
                     self.anim.trigger_push_glow();
                     self.repo_status = Some(resp.status.clone());
+                    let pushed: Vec<(CellKey, u8)> = self
+                        .on_push_success_pending()
+                        .iter()
+                        .filter_map(|date| self.visible_cell(date))
+                        .collect();
+                    let now = self.fx_spawn_now();
+                    self.cell_fx.spawn_celebration(now, pushed);
                     let msg = format!(
                         "Đã push {} commit lên {} ({}).",
                         resp.pushed_commit_count,
@@ -2010,7 +2291,7 @@ impl App {
             Message::EscapePressed => {
                 self.heatmap_focus_active = false;
                 self.cancel_all_holds();
-                self.guide_drawer_open = false;
+                self.close_drawer();
                 self.autofill_modal.open = false;
             }
             Message::DismissToast(id) => {
@@ -2018,14 +2299,34 @@ impl App {
                 self.toasts.dismiss(id);
             }
             Message::AnimationTick(now) => {
+                self.fx_now = now;
+                self.cell_fx.prune(now);
                 let mut tasks = Vec::new();
                 if self.clear_draft_hold.advance(now) && !self.year_draft_is_empty() {
                     let (start, end) = get_range_for_year(self.year_option, self.today);
+                    let drafted: Vec<(CellKey, u8)> = self
+                        .heatmap_grid
+                        .weeks
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(week, days)| {
+                            days.iter()
+                                .enumerate()
+                                .filter(|(_, cell)| cell.planned_count > 0)
+                                .map(move |(day, cell)| ((week, day), cell.display_level))
+                        })
+                        .collect();
                     self.draft_counts.retain(|date, _| {
                         date.as_str() < start.as_str() || date.as_str() > end.as_str()
                     });
                     self.invalidate_preview();
                     self.rebuild_heatmap_grid();
+                    let cleared = drafted
+                        .into_iter()
+                        .map(|(cell, old_level)| (cell, old_level, self.cell_level(cell)))
+                        .collect();
+                    let fx_now = self.fx_spawn_now();
+                    self.cell_fx.spawn_clear_all(fx_now, cleared);
                     self.toasts.push(
                         ToastKind::Info,
                         "Đã xóa toàn bộ ô nháp của năm đang xem.",
@@ -2071,8 +2372,10 @@ impl App {
                     }
                 }
                 self.toasts.tick(now);
-                self.anim
-                    .tick(now, self.session.running_activity().is_some());
+                // The boot splash spinner keeps turning while startup is pending.
+                let has_running_activity =
+                    self.session.running_activity().is_some() || self.is_boot_pending();
+                self.anim.tick(now, has_running_activity);
                 if !tasks.is_empty() {
                     return Task::batch(tasks);
                 }
@@ -2107,41 +2410,63 @@ impl App {
             None => format!("Chưa đồng bộ · {}", self.year_option.label()),
         };
 
-        let header_row = row![
-            column![
-                text("Contribution Heatmap")
-                    .size(15)
-                    .color(colors::TEXT_PRIMARY),
-                text("Trái: tô nháp (kéo liên tục) · Phải: xóa · Mũi tên + Space/Enter")
-                    .size(11)
-                    .color(colors::TEXT_MUTED),
-            ]
-            .spacing(2),
+        let mut header_row = row![
+            text("Contribution Heatmap")
+                .size(15)
+                .color(colors::TEXT_PRIMARY),
             space::horizontal(),
             text(sync_badge)
                 .font(theme::MONO_FONT)
                 .size(11)
                 .color(colors::TEXT_MUTED),
-            container(
-                text(format!("Nháp: {} commit", self.heatmap_grid.total_planned))
-                    .font(theme::MONO_FONT)
-                    .size(11)
-                    .color(colors::ACCENT_BLUE),
-            )
-            .padding([3, 8])
-            .style(|_| container::Style {
-                background: Some(iced::Background::Color(colors::BG_ELEVATED)),
-                border: Border {
-                    color: colors::BORDER,
-                    width: 1.0,
-                    radius: 999.0.into(),
-                },
-                ..container::Style::default()
-            }),
-            legend,
         ]
         .spacing(10)
         .align_y(Alignment::Center);
+        if self.heatmap_grid.total_planned > 0 {
+            header_row = header_row.push(
+                container(
+                    text(format!("Nháp: {} commit", self.heatmap_grid.total_planned))
+                        .font(theme::MONO_FONT)
+                        .size(11)
+                        .color(colors::ACCENT_BLUE),
+                )
+                .padding([3, 8])
+                .style(|_| container::Style {
+                    background: Some(iced::Background::Color(colors::BG_ELEVATED)),
+                    border: Border {
+                        color: colors::BORDER,
+                        width: 1.0,
+                        radius: 999.0.into(),
+                    },
+                    ..container::Style::default()
+                }),
+            );
+        }
+        let pending_total = self
+            .pending_push
+            .pending_total_between(&self.heatmap_grid.range_start, &self.heatmap_grid.range_end);
+        if pending_total > 0 {
+            header_row = header_row.push(
+                container(
+                    text(format!("Chờ push {pending_total}"))
+                        .font(theme::MONO_FONT)
+                        .size(11)
+                        .color(colors::ACCENT_GREEN),
+                )
+                .padding([3, 8])
+                .style(|_| container::Style {
+                    background: Some(iced::Background::Color(
+                        colors::ACCENT_GREEN.scale_alpha(0.14),
+                    )),
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Border::default()
+                    },
+                    ..container::Style::default()
+                }),
+            );
+        }
+        let header_row = header_row.push(legend);
 
         let heatmap_view = heatmap_canvas(
             HeatmapCanvas {
@@ -2152,6 +2477,11 @@ impl App {
                 focus_active: self.heatmap_focus_active,
                 focused_date: self.focused_date.as_deref(),
                 caches: &self.heatmap_caches,
+                fx: Some(FxView {
+                    fx: &self.cell_fx,
+                    now: self.fx_now,
+                }),
+                pending_dates: &self.pending_dates,
                 on_paint: Box::new(Message::HeatmapPaint),
                 on_erase: Box::new(Message::HeatmapErase),
                 on_focus_date: Box::new(Message::HeatmapFocusDate),
@@ -2161,8 +2491,18 @@ impl App {
             },
             168.0,
         );
+        let mut heatmap_view = Stack::new().width(Length::Fill).push(heatmap_view);
+        // The boot fetch is covered by the splash; later year loads get a local overlay.
+        if self.boot_splash_dismissed && self.sync_loading {
+            heatmap_view = heatmap_view.push(heatmap_loading_overlay(
+                self.anim.spinner_phase,
+                self.anim.reduced_motion,
+                self.year_option.label(),
+            ));
+        }
 
         let (level_counts, brush_level, exceeds_max) = self.toolbar_levels();
+        let ahead = self.repo_status.as_ref().map_or(0, |s| s.ahead_count);
         let toolbar = paint_toolbar(PaintToolbarProps {
             brush_count: self.brush_count,
             level_counts,
@@ -2170,7 +2510,11 @@ impl App {
             exceeds_max,
             only_empty_cells: self.only_empty_cells,
             busy: self.session.is_repo_busy(),
-            draft_is_empty: self.year_draft_is_empty(),
+            next_action: next_action(
+                self.heatmap_grid.total_planned,
+                ahead,
+                can_push_now(self.repo_status.as_ref(), self.status_unconfirmed),
+            ),
             clear_draft_hold: &self.clear_draft_hold,
             on_select_brush: Box::new(Message::SetBrushCount),
             on_step_brush: Box::new(Message::StepBrushCount),
@@ -2179,12 +2523,14 @@ impl App {
             on_clear_draft_hold_start: Message::ClearDraftHoldStart,
             on_clear_draft_hold_cancel: Message::CancelAllHolds,
             on_open_autofill: Message::OpenAutoFillModal,
+            on_proceed_to_commits: Message::ProceedToCommitsFromDraft,
+            on_go_to_push: Message::SelectStep(StepId::Push),
         });
 
         container(
             column![
                 container(header_row).padding([12, 16]),
-                heatmap_with_year_list(heatmap_view, &self.year_entries()),
+                heatmap_with_year_list(heatmap_view.into(), &self.year_entries()),
                 container(toolbar).padding([8, 16]),
             ]
             .spacing(6)
@@ -2198,6 +2544,7 @@ impl App {
     fn view_stage_card(&self, computed_wf: &ComputedWorkflow) -> Element<'_, Message> {
         let step = self.session.selected_step_id;
         let lock = self.current_lock();
+        let stagger = Stagger::from_anim(&self.anim);
 
         let inner: Element<'_, Message> = match step {
             StepId::Sync => step_sync(StepSyncProps {
@@ -2219,6 +2566,7 @@ impl App {
                 on_select_year: Message::SelectYear,
                 on_submit_fetch: Message::SubmitFetch,
                 on_select_step: Message::SelectStep,
+                stagger,
             }),
             StepId::Repo => {
                 let step2_done = computed_wf
@@ -2258,33 +2606,14 @@ impl App {
                     on_select_gh_repo: Message::SelectGhRepo,
                     on_refresh_repos: Message::RefreshGhRepos,
                     on_select_step: Message::SelectStep,
+                    stagger,
                 })
             }
-            StepId::Paint => {
-                let planned_entries = visible_plan_from(
-                    &self.draft_counts,
-                    &lock.locked_dates,
-                    self.year_option,
-                    self.today,
-                );
-                let planned_day_count = planned_entries.len();
-                let planned_commit_total: u32 = planned_entries
-                    .iter()
-                    .map(|e| u32::try_from(e.count.max(0)).unwrap_or(u32::MAX))
-                    .fold(0u32, u32::saturating_add);
-                step_paint(StepPaintProps {
-                    planned_commit_total,
-                    planned_day_count,
-                    lock_unverified: lock.lock_unverified,
-                    busy: self.session.is_repo_busy(),
-                    on_open_autofill: Message::OpenAutoFillModal,
-                    on_select_step: Message::SelectStep,
-                })
-            }
+            StepId::Paint => step_paint(self.step_paint_props()),
             StepId::Commits => {
                 let planned_entries = visible_plan_from(
                     &self.draft_counts,
-                    &lock.locked_dates,
+                    &self.effective_locked_dates(),
                     self.year_option,
                     self.today,
                 );
@@ -2309,6 +2638,13 @@ impl App {
                     preview: self.preview.as_ref(),
                     confirmed_large_batch: self.is_large_batch_confirmed_now(),
                     undo_hold: &self.undo_hold,
+                    ahead_count: self.repo_status.as_ref().map_or(0, |s| s.ahead_count),
+                    created_this_session: self.created_this_session(),
+                    passed_checks: passed_check_count(self.repo_status.as_ref(), self.just_pushed),
+                    can_push: can_push_now(self.repo_status.as_ref(), self.status_unconfirmed),
+                    action_hold: &self.action_hold,
+                    on_action_hold_start: Message::ActionHoldStart,
+                    on_action_hold_cancel: Message::CancelAllHolds,
                     schedule_expanded: self.schedule_expanded,
                     saved_start_hour,
                     saved_end_hour,
@@ -2330,6 +2666,7 @@ impl App {
                     on_schedule_end_input: Message::ScheduleEndInput,
                     on_schedule_templates_action: Message::ScheduleTemplatesAction,
                     on_save_schedule: Message::SaveSchedule,
+                    stagger,
                 })
             }
             StepId::Push => step_push(StepPushProps {
@@ -2345,29 +2682,29 @@ impl App {
                 on_select_step: Message::SelectStep,
                 on_refetch_after_push: Message::RefetchAfterPush,
                 on_reload_status: Message::ReloadRepoStatus,
+                stagger,
             }),
         };
 
-        let slide_px = self.anim.stage_slide_offset_px();
-        let slide_pad = if slide_px >= 0.0 {
-            iced::Padding {
-                left: slide_px,
-                right: 0.0,
-                top: 0.0,
-                bottom: 0.0,
+        let inner: Element<'_, Message> = match self.stage_activity() {
+            Some(kind) => {
+                let mut with_strip = column![activity_status_strip(
+                    activity_label(kind),
+                    self.anim.spinner_phase,
+                    self.anim.reduced_motion,
+                )]
+                .spacing(10)
+                .width(Length::Fill);
+                if kind == ActivityKind::Preview {
+                    with_strip = with_strip.push(preview_skeleton());
+                }
+                with_strip.push(inner).into()
             }
-        } else {
-            iced::Padding {
-                left: 0.0,
-                right: -slide_px,
-                top: 0.0,
-                bottom: 0.0,
-            }
+            None => inner,
         };
 
         let stage_viewport = container(
             container(scrollable(inner).width(Length::Fill))
-                .padding(slide_pad)
                 .width(Length::Fill)
                 .height(Length::Fill),
         )
@@ -2409,67 +2746,64 @@ impl App {
         let target_meta = resolve_target_repo_meta(self.repo_status.as_ref(), &self.repos);
         let is_git_repo = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
         let ahead_count = self.repo_status.as_ref().map_or(0, |s| s.ahead_count);
+        let repo_chip_tone = self.repo_chip_tone();
         let matched_sync_username = self.matched_sync().map(|s| s.username.as_str());
 
-        let main_layout = responsive(move |size| {
-            let chrome = responsive_chrome_state(size.width);
+        let header = slim_header(SlimHeaderProps {
+            auth_mode: self.auth_mode,
+            account: self.account_status.as_ref(),
+            avatar_handle: self.avatar_handle.as_ref(),
+            target_meta: target_meta.clone(),
+            is_git_repo,
+            repo_chip_tone,
+            ahead_count,
+            selected_step_id: self.session.selected_step_id,
+            active_drawer: self.active_drawer,
+            on_toggle_drawer: Message::ToggleDrawer,
+        });
+        let left_column = self.view_left_column(matched_sync_username);
 
-            let header = slim_header(SlimHeaderProps {
-                auth_mode: self.auth_mode,
-                account: self.account_status.as_ref(),
-                avatar_handle: self.avatar_handle.as_ref(),
-                reduced_motion: self.anim.reduced_motion,
-                is_narrow: chrome.show_drawer_chip,
-                target_meta: target_meta.clone(),
-                is_git_repo,
-                ahead_count,
-                selected_step_id: self.session.selected_step_id,
-                guide_drawer_open: self.guide_drawer_open,
-                on_toggle_reduced_motion: Message::ToggleReducedMotion,
-                on_toggle_guide_drawer: Message::ToggleGuideDrawer,
-            });
-
-            let left_column = self.view_left_column(matched_sync_username);
-            let workspace_body = guide_zone_layout(
-                left_column,
-                chrome.guide_mode,
-                GuideZoneProps {
-                    selected_step_id: self.session.selected_step_id,
-                    status: self.repo_status.as_ref(),
-                    meta: target_meta.clone(),
-                    account: self.account_status.as_ref(),
-                    anim: &self.anim,
-                    is_pushing: self.session.is_pushing(),
-                    guide_drawer_open: self.guide_drawer_open,
-                    on_close_drawer: Message::CloseGuideDrawer,
-                    on_focus_repo: Message::FocusRepoStep,
-                    on_open_external_url: Message::OpenExternalUrl,
-                },
-            );
-
-            container(
-                column![header, workspace_body]
-                    .spacing(14)
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            )
-            .padding([12, 18])
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(iced::Background::Color(colors::BG_CANVAS)),
-                text_color: Some(colors::TEXT_PRIMARY),
-                ..container::Style::default()
-            })
-            .into()
-        })
+        let main_layout = container(
+            column![header, left_column]
+                .spacing(14)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .padding([MAIN_PADDING_Y, MAIN_PADDING_X])
         .width(Length::Fill)
-        .height(Length::Fill);
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(iced::Background::Color(colors::BG_CANVAS)),
+            text_color: Some(colors::TEXT_PRIMARY),
+            ..container::Style::default()
+        });
 
         let mut root = Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
             .push(main_layout);
+        let drawer = drawer_overlay(DrawerOverlayProps {
+            // While sliding closed the drawer keeps showing the tab it was closed on.
+            active_tab: self.active_drawer.unwrap_or(self.last_drawer_tab),
+            selected_step_id: self.session.selected_step_id,
+            status: self.repo_status.as_ref(),
+            meta: target_meta,
+            account: self.account_status.as_ref(),
+            anim: &self.anim,
+            is_pushing: self.session.is_pushing(),
+            on_select_tab: Message::SelectDrawerTab,
+            on_close: Message::CloseDrawer,
+            on_toggle_reduced_motion: Message::ToggleReducedMotion,
+            on_focus_repo: Message::FocusRepoStep,
+            on_open_external_url: Message::OpenExternalUrl,
+        });
+        if let Some(drawer) = drawer {
+            // The drawer's own header gap starts at the header row, below the top padding.
+            root = root.push(container(drawer).padding(iced::Padding {
+                top: MAIN_PADDING_Y,
+                ..iced::Padding::ZERO
+            }));
+        }
         if self.autofill_modal.open {
             root = root.push(autofill_modal_overlay(AutoFillModalProps {
                 state: &self.autofill_modal,
@@ -2484,6 +2818,20 @@ impl App {
                 on_toggle_reduce_weekends: Message::AutoFillToggleReduceWeekends,
                 on_apply: Message::ApplyAutoFill,
             }));
+        }
+        // Pushed only while visible: its `opaque` backdrop swallows clicks even at alpha 0.
+        if self.anim.is_boot_splash_visible() {
+            root = root.push(boot_splash_overlay(
+                self.anim.boot_splash_eased(),
+                self.anim.spinner_phase,
+                self.anim.reduced_motion,
+                boot_phases(
+                    self.config_loading,
+                    self.account_loading,
+                    self.sync_loading,
+                    &self.year_option.label(),
+                ),
+            ));
         }
         if self.toasts.has_active() {
             root = root.push(toast_stack(&self.toasts, Message::DismissToast));
@@ -2523,15 +2871,202 @@ mod tests {
         })
     }
 
+    /// Ticks 16 ms frames from a fresh instant; returns the time of the last frame.
+    fn tick_frames(app: &mut App, frames: u64) -> Instant {
+        let t0 = Instant::now();
+        for i in 0..=frames {
+            let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(i * 16)));
+        }
+        t0 + Duration::from_millis(frames * 16)
+    }
+
+    /// Pins "today" to 15 June of the current year, so dates a few days back stay
+    /// inside the viewed year even when the suite runs on 1-3 January.
+    fn pin_mid_year(app: &mut App) {
+        let mid_year = NaiveDate::from_ymd_opt(app.today.year(), 6, 15).expect("date");
+        app.apply_today(mid_year);
+    }
+
+    /// A booted app whose startup has finished (config failed, no gh login) and whose
+    /// splash has faded out, so nothing animates and the selected step is still Sync.
+    fn settled_boot_app() -> App {
+        let (mut app, _) = App::boot(test_services());
+        pin_mid_year(&mut app);
+        let _ = app.update(Message::RepoConfigLoaded(Err("io err".to_string())));
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(None)));
+        tick_frames(&mut app, 25);
+        assert!(!app.needs_animation_frames(), "boot settled");
+        app
+    }
+
     #[test]
-    fn boot_starts_with_zero_idle_frame_subscription() {
-        let (app, _) = App::boot(test_services());
+    fn boot_animates_splash_and_settles_to_zero_idle_frames() {
+        let (mut app, _) = App::boot(test_services());
+        assert!(app.is_boot_pending());
+        assert!(app.anim.is_boot_splash_visible());
+        assert!(app.needs_animation_frames());
+
+        let _ = app.update(Message::RepoConfigLoaded(Ok(sample_config_and_status(
+            r"C:\ContribFillerTests\default-repo",
+            0,
+        ))));
+        assert!(app.is_boot_pending(), "still waiting on the gh account");
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(None)));
+        tick_frames(&mut app, 25);
+
+        assert!(!app.is_boot_pending());
+        assert!(!app.anim.is_boot_splash_visible());
         assert!(!app.needs_animation_frames());
     }
 
     #[test]
-    fn selecting_step_activates_frames_and_settles_to_idle() {
+    fn boot_splash_dismisses_even_when_config_load_fails() {
         let (mut app, _) = App::boot(test_services());
+        let _ = app.update(Message::RepoConfigLoaded(Err("io err".to_string())));
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(None)));
+        assert!(app.boot_splash_dismissed);
+        assert_eq!(app.anim.boot_splash_target, 0.0);
+        assert_eq!(app.config_error.as_deref(), Some("io err"));
+    }
+
+    #[test]
+    fn boot_splash_waits_for_the_boot_fetch() {
+        let (mut app, _) = App::boot(test_services());
+        let _ = app.update(Message::RepoConfigLoaded(Ok(sample_config_and_status(
+            r"C:\ContribFillerTests\default-repo",
+            0,
+        ))));
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(Some("me"))));
+        assert!(app.boot_fetch_dispatched && app.sync_loading);
+        assert!(app.is_boot_pending());
+        assert!(!app.boot_splash_dismissed);
+
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("me", &[]))));
+        assert!(!app.is_boot_pending());
+        assert!(app.boot_splash_dismissed);
+        assert_eq!(app.anim.boot_splash_target, 0.0);
+    }
+
+    /// Config and repo bound, "octocat" synced for the viewed year, so the lock is verified.
+    /// Startup has settled (no gh login) and the splash has faded out.
+    fn synced_ready_app() -> App {
+        let (mut app, _) = App::boot(test_services());
+        pin_mid_year(&mut app);
+        let _ = app.update(Message::RepoConfigLoaded(Ok(sample_config_and_status(
+            r"C:\ContribFillerTests\default-repo",
+            0,
+        ))));
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(None)));
+        tick_frames(&mut app, 25);
+        assert!(!app.is_boot_pending(), "boot settled");
+        let _ = app.update(Message::SetAuthMode(AuthMode::Public));
+        app.sync_username_input = "octocat".to_string();
+        app.sync_result = Some(sample_sync("octocat", &[]));
+        app.rebuild_heatmap_grid();
+        assert!(!app.current_lock().lock_unverified);
+        app
+    }
+
+    #[test]
+    fn proceed_to_commits_switches_step_and_starts_preview() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SelectStep(StepId::Push));
+        tick_frames(&mut app, 50);
+        assert!(!app.anim.is_stage_staggering());
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
+
+        let date = app.today.format("%Y-%m-%d").to_string();
+        let _ = app.update(Message::HeatmapPaint(date, PaintOrigin::Press));
+        let _ = app.update(Message::ProceedToCommitsFromDraft);
+
+        assert_eq!(app.session.selected_step_id, StepId::Commits);
+        assert!(app.anim.is_stage_staggering());
+        assert_eq!(app.session.running_activity(), Some(ActivityKind::Preview));
+        assert!(!app.heatmap_focus_active);
+        assert_eq!(app.active_drawer, None);
+        assert_eq!(app.anim.drawer_target, 0.0);
+
+        // A preview that still matches the draft is not regenerated.
+        let _ = app.update(Message::PreviewCompleted(Ok(sample_preview_with_commit())));
+        assert!(app.preview.is_some());
+        let _ = app.update(Message::ProceedToCommitsFromDraft);
+        assert_eq!(app.session.running_activity(), None);
+    }
+
+    #[test]
+    fn proceed_to_commits_warns_without_preview_when_lock_unverified() {
+        let mut app = settled_boot_app();
+        assert!(app.only_empty_cells);
+        assert!(app.sync_result.is_none());
+        let date = app.today.format("%Y-%m-%d").to_string();
+        let _ = app.update(Message::HeatmapPaint(date, PaintOrigin::Press));
+        assert!(!app.toasts.has_active());
+
+        let _ = app.update(Message::ProceedToCommitsFromDraft);
+
+        assert_eq!(app.session.selected_step_id, StepId::Commits);
+        assert_eq!(app.session.running_activity(), None);
+        assert!(app.toasts.has_active(), "lock warning toast");
+    }
+
+    #[test]
+    fn toggle_drawer_opens_switches_tabs_and_closes_to_idle() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Repo));
+        assert_eq!(app.active_drawer, Some(DrawerTab::Repo));
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
+        assert_eq!(app.active_drawer, Some(DrawerTab::Guide));
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
+        assert_eq!(app.active_drawer, None);
+        assert!(app.needs_animation_frames());
+
+        tick_frames(&mut app, 50);
+        assert!(!app.anim.is_drawer_visible());
+        assert!(!app.needs_animation_frames());
+    }
+
+    #[test]
+    fn step3_tiles_report_draft_stats() {
+        let (mut app, _) = App::boot(test_services());
+        app.only_empty_cells = false;
+        // A fixed mid-year day, so both painted days sit inside the viewed year.
+        app.year_option = YearOption::Specific(2026);
+        app.apply_today(NaiveDate::from_ymd_opt(2026, 6, 15).expect("date"));
+        let _ = app.update(Message::SetBrushCount(4));
+        let _ = app.update(Message::HeatmapPaint(
+            "2026-06-14".to_string(),
+            PaintOrigin::Press,
+        ));
+        let _ = app.update(Message::SetBrushCount(9));
+        let _ = app.update(Message::HeatmapPaint(
+            "2026-06-15".to_string(),
+            PaintOrigin::Press,
+        ));
+
+        let props = app.step_paint_props();
+        assert_eq!(
+            (
+                props.planned_commit_total,
+                props.planned_day_count,
+                props.max_cell_count
+            ),
+            (13, 2, 9)
+        );
+    }
+
+    #[test]
+    fn running_preview_shows_strip_but_sync_does_not() {
+        let (mut app, _) = App::boot(test_services());
+        assert!(app.stage_activity().is_none());
+        app.session.activity_start(ActivityKind::Sync);
+        assert!(app.stage_activity().is_none(), "sync has the heatmap overlay instead");
+        app.session.activity_start(ActivityKind::Preview);
+        assert_eq!(app.stage_activity(), Some(ActivityKind::Preview));
+    }
+
+    #[test]
+    fn selecting_step_activates_frames_and_settles_to_idle() {
+        let mut app = settled_boot_app();
         let _ = app.update(Message::SelectStep(StepId::Paint));
         assert!(app.needs_animation_frames());
 
@@ -2545,16 +3080,16 @@ mod tests {
 
     #[test]
     fn selecting_same_step_does_not_start_transition() {
-        let (mut app, _) = App::boot(test_services());
+        let mut app = settled_boot_app();
         assert_eq!(app.session.selected_step_id, StepId::Sync);
         let _ = app.update(Message::SelectStep(StepId::Sync));
         assert!(!app.needs_animation_frames());
-        assert_eq!(app.anim.stage_slide, 0.0);
+        assert!(!app.anim.is_stage_staggering());
     }
 
     #[test]
     fn sticky_error_toast_does_not_keep_frames_running() {
-        let (mut app, _) = App::boot(test_services());
+        let mut app = settled_boot_app();
         app.toasts
             .push(ToastKind::Error, "push failed".to_string(), Instant::now());
         assert!(app.toasts.has_active());
@@ -2563,7 +3098,7 @@ mod tests {
 
     #[test]
     fn hold_confirm_and_toast_expiry_activate_and_settles_to_idle() {
-        let (mut app, _) = App::boot(test_services());
+        let mut app = settled_boot_app();
         let _ = app.update(Message::ActionHoldStart);
         assert!(app.action_hold.is_holding());
         assert!(app.needs_animation_frames());
@@ -2600,7 +3135,10 @@ mod tests {
         let _ = app.update(Message::HeatmapBlur);
         assert!(!app.heatmap_focus_active);
 
-        let _ = app.update(Message::HeatmapPaint("2026-05-02".to_string()));
+        let _ = app.update(Message::HeatmapPaint(
+            "2026-05-02".to_string(),
+            PaintOrigin::Press,
+        ));
         assert!(app.heatmap_focus_active);
 
         let _ = app.update(Message::SelectStep(StepId::Repo));
@@ -2619,26 +3157,119 @@ mod tests {
     }
 
     #[test]
-    fn drawer_auto_closes_on_wide_resize_focus_repo_step_and_escape() {
+    fn toggle_drawer_opens_switches_tabs_and_closes() {
+        let (mut app, _) = App::boot(test_services());
+        assert_eq!(app.active_drawer, None);
+        assert_eq!(app.last_drawer_tab, DrawerTab::Repo);
+
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
+        assert_eq!(app.active_drawer, Some(DrawerTab::Guide));
+        assert_eq!(app.last_drawer_tab, DrawerTab::Guide);
+        assert_eq!(app.anim.drawer_target, 1.0);
+
+        // Another tab while open switches content and slides it backward (toward Repo).
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Repo));
+        assert_eq!(app.active_drawer, Some(DrawerTab::Repo));
+        assert_eq!(app.last_drawer_tab, DrawerTab::Repo);
+        assert_eq!(app.anim.drawer_target, 1.0);
+        assert!(app.anim.drawer_content_offset_px() < 0.0);
+
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
+        assert!(app.anim.drawer_content_offset_px() > 0.0);
+
+        // The open tab's own chip closes the drawer and keeps the last tab.
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
+        assert_eq!(app.active_drawer, None);
+        assert_eq!(app.last_drawer_tab, DrawerTab::Guide);
+        assert_eq!(app.anim.drawer_target, 0.0);
+
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Repo));
+        let _ = app.update(Message::CloseDrawer);
+        assert_eq!(app.active_drawer, None);
+        assert_eq!(app.anim.drawer_target, 0.0);
+    }
+
+    #[test]
+    fn open_drawer_leaves_header_chips_clickable() {
+        use crate::views::guide_zone::overlay_harness;
+
+        let mut app = settled_boot_app();
+        // Reduced motion snaps the drawer fully open without animation ticks.
+        let _ = app.update(Message::ToggleReducedMotion);
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Repo));
+        assert!(app.anim.is_drawer_visible());
+
+        let size = iced::Size::new(1360.0, 900.0);
+        // The whole header row, chips included, from the top padding to its bottom edge.
+        let header = overlay_harness::grid(600..1360, 12..56);
+        let messages = overlay_harness::click_each(app.view(), size, header);
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m, Message::ToggleDrawer(DrawerTab::Guide))),
+            "got {messages:?}"
+        );
+        assert!(
+            !messages.iter().any(|m| matches!(m, Message::CloseDrawer)),
+            "header clicks hit the backdrop: {messages:?}"
+        );
+    }
+
+    #[test]
+    fn boot_splash_blocks_the_workspace_until_dismissed() {
+        use crate::views::guide_zone::overlay_harness;
+
+        let size = iced::Size::new(1360.0, 900.0);
+        let header = || overlay_harness::grid(600..1360, 12..56);
+        let (mut app, _) = App::boot(test_services());
+        let messages = overlay_harness::click_each(app.view(), size, header());
+        assert!(messages.is_empty(), "clicks reached the workspace: {messages:?}");
+
+        let _ = app.update(Message::RepoConfigLoaded(Err("io err".to_string())));
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(None)));
+        tick_frames(&mut app, 25);
+        let messages = overlay_harness::click_each(app.view(), size, header());
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m, Message::ToggleDrawer(DrawerTab::Repo))),
+            "got {messages:?}"
+        );
+    }
+
+    #[test]
+    fn drawer_tabs_switch_but_never_close_or_open_the_drawer() {
         let (mut app, _) = App::boot(test_services());
 
-        // Narrow width allows drawer toggle
-        let _ = app.update(Message::WindowResized(1000.0));
-        assert_eq!(app.window_width, 1000.0);
-        let _ = app.update(Message::ToggleGuideDrawer);
-        assert!(app.guide_drawer_open);
+        // A closed drawer stays closed.
+        let _ = app.update(Message::SelectDrawerTab(DrawerTab::Guide));
+        assert_eq!(app.active_drawer, None);
+        assert_eq!(app.anim.drawer_target, 0.0);
 
-        // Resizing >= 1120.0 auto-closes drawer
-        let _ = app.update(Message::WindowResized(1120.0));
-        assert!(!app.guide_drawer_open);
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Repo));
+        let _ = app.update(Message::SelectDrawerTab(DrawerTab::Repo));
+        assert_eq!(app.active_drawer, Some(DrawerTab::Repo));
+        assert_eq!(app.anim.drawer_target, 1.0);
+        assert_eq!(app.anim.drawer_content_offset_px(), 0.0);
 
-        // FocusRepoStep clears guide_drawer_open BEFORE jumping to Step 2 and auto-expands origin editor
-        let _ = app.update(Message::WindowResized(980.0));
-        let _ = app.update(Message::ToggleGuideDrawer);
-        assert!(app.guide_drawer_open);
+        let _ = app.update(Message::SelectDrawerTab(DrawerTab::Guide));
+        assert_eq!(app.active_drawer, Some(DrawerTab::Guide));
+        assert_eq!(app.last_drawer_tab, DrawerTab::Guide);
+        assert_eq!(app.anim.drawer_target, 1.0);
+        assert!(app.anim.drawer_content_offset_px() > 0.0);
+    }
+
+    #[test]
+    fn drawer_closes_on_focus_repo_step_and_escape() {
+        let (mut app, _) = App::boot(test_services());
+
+        // FocusRepoStep closes the drawer BEFORE jumping to Step 2 and auto-expands origin editor
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Repo));
+        assert_eq!(app.active_drawer, Some(DrawerTab::Repo));
         assert!(!app.editing_origin);
         let _ = app.update(Message::FocusRepoStep(RepoFocusTarget::Origin));
-        assert!(!app.guide_drawer_open);
+        assert_eq!(app.active_drawer, None);
+        assert_eq!(app.anim.drawer_target, 0.0);
         assert!(app.editing_origin);
         assert_eq!(app.session.selected_step_id, StepId::Repo);
         assert_eq!(
@@ -2647,13 +3278,24 @@ mod tests {
         );
 
         // Escape closes open drawer and cancels any active holds
-        let _ = app.update(Message::ToggleGuideDrawer);
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
         let _ = app.update(Message::ActionHoldStart);
-        assert!(app.guide_drawer_open);
+        assert_eq!(app.active_drawer, Some(DrawerTab::Guide));
         assert!(app.action_hold.is_holding());
         let _ = app.update(Message::EscapePressed);
-        assert!(!app.guide_drawer_open);
+        assert_eq!(app.active_drawer, None);
+        assert_eq!(app.anim.drawer_target, 0.0);
         assert!(!app.action_hold.is_holding());
+    }
+
+    #[test]
+    fn reduced_motion_message_flips_the_setting() {
+        let (mut app, _) = App::boot(test_services());
+        assert!(!app.anim.reduced_motion);
+        let _ = app.update(Message::ToggleReducedMotion);
+        assert!(app.anim.reduced_motion);
+        let _ = app.update(Message::ToggleReducedMotion);
+        assert!(!app.anim.reduced_motion);
     }
 
     #[test]
@@ -2742,7 +3384,7 @@ mod tests {
         assert_eq!(app.brush_count, 4);
 
         let date = app.focused_date.clone().expect("focused date");
-        let _ = app.update(Message::HeatmapPaint(date.clone()));
+        let _ = app.update(Message::HeatmapPaint(date.clone(), PaintOrigin::Press));
         assert_eq!(app.draft_counts.get(&date).copied(), Some(4));
 
         let t0 = Instant::now();
@@ -2977,7 +3619,7 @@ mod tests {
         let (mut app, _) = App::boot(test_services());
         app.session.select_step(StepId::Commits);
         app.draft_counts.insert("2026-01-10".to_string(), 2);
-        app.executing_dates.insert("2026-01-10".to_string());
+        app.executing_counts.insert("2026-01-10".to_string(), 2);
         app.preview = Some(sample_preview_for_app());
         app.just_pushed = true;
         app.session.activity_start(ActivityKind::Execute);
@@ -3005,7 +3647,8 @@ mod tests {
         assert_eq!(app.last_created_batch, Some(batch));
         assert_eq!(app.repo_status, Some(status));
         assert_eq!(app.session.selected_step_id, StepId::Push);
-        assert!(app.anim.stage_slide > 0.0);
+        assert!(app.anim.is_stage_staggering());
+        assert!(app.anim.stage_block_offset_px(0) > 0.0);
     }
 
     #[test]
@@ -3103,6 +3746,7 @@ mod tests {
     /// A bound, ready repo with one drafted day that is inside the "last year" range.
     fn app_with_ready_repo_and_draft() -> (App, String) {
         let (mut app, _) = App::boot(test_services());
+        pin_mid_year(&mut app);
         let _ = app.update(Message::RepoConfigLoaded(Ok(sample_config_and_status(
             r"C:\ContribFillerTests\default-repo",
             0,
@@ -3345,6 +3989,7 @@ mod tests {
     fn boot_sync_matches_gh_login_when_saved_username_differs() {
         for config_first in [true, false] {
             let (mut app, _) = App::boot(test_services());
+            pin_mid_year(&mut app);
             let config = Message::RepoConfigLoaded(Ok(config_with_saved_username("someoneelse")));
             let account = Message::AccountStatusLoaded(gh_account(Some("me")));
             let (first, second) = if config_first {
@@ -3375,6 +4020,7 @@ mod tests {
     #[test]
     fn effective_username_follows_auth_mode() {
         let (mut app, _) = App::boot(test_services());
+        pin_mid_year(&mut app);
         let _ = app.update(Message::RepoConfigLoaded(Ok(config_with_saved_username(
             "someoneelse",
         ))));
@@ -3429,6 +4075,36 @@ mod tests {
         app.action_hold.start(t1);
         let _ = app.update(Message::AnimationTick(t1 + Duration::from_millis(1150)));
         assert_eq!(app.session.running_activity(), Some(ActivityKind::Push));
+    }
+
+    fn app_on_step4_with_commits_ahead() -> App {
+        let (mut app, _) = app_with_ready_repo_and_draft();
+        if let Some(status) = app.repo_status.as_mut() {
+            status.ahead_count = 2;
+        }
+        app.session.selected_step_id = StepId::Commits;
+        app
+    }
+
+    #[test]
+    fn step4_hold_push_starts_push_when_allowed() {
+        let mut app = app_on_step4_with_commits_ahead();
+        assert!(can_push_now(app.repo_status.as_ref(), app.status_unconfirmed));
+
+        let _ = app.update(Message::ActionHoldStart);
+        assert!(app.action_hold.is_holding());
+        let _ = app.update(Message::AnimationTick(Instant::now() + Duration::from_millis(1200)));
+        assert_eq!(app.session.running_activity(), Some(ActivityKind::Push));
+    }
+
+    #[test]
+    fn step4_hold_push_blocked_when_status_unconfirmed() {
+        let mut app = app_on_step4_with_commits_ahead();
+        app.status_unconfirmed = true;
+
+        let _ = app.update(Message::ActionHoldStart);
+        let _ = app.update(Message::AnimationTick(Instant::now() + Duration::from_millis(1200)));
+        assert_eq!(app.session.running_activity(), None);
     }
 
     #[test]
@@ -3833,6 +4509,24 @@ mod tests {
     }
 
     #[test]
+    fn repo_chip_tone_follows_repo_health() {
+        let (mut app, _) = App::boot(test_services());
+        app.repo_status = Some(sample_repo_status_for_app(0));
+        assert_eq!(app.repo_chip_tone(), RepoChipTone::Ready);
+
+        if let Some(status) = app.repo_status.as_mut() {
+            status.remote_url = None;
+        }
+        assert_eq!(app.repo_chip_tone(), RepoChipTone::Attention);
+
+        app.repo_status = Some(sample_repo_status_for_app(0));
+        if let Some(status) = app.repo_status.as_mut() {
+            status.is_working_tree_clean = false;
+        }
+        assert_eq!(app.repo_chip_tone(), RepoChipTone::Blocked);
+    }
+
+    #[test]
     fn execute_keeps_drafts_of_other_years_and_hidden_cells() {
         let (mut app, date) = app_with_ready_repo_and_draft();
         let year = app.today.year();
@@ -3907,5 +4601,451 @@ mod tests {
 
         let _ = app.update(Message::StepBrushCount(1));
         assert!(!app.heatmap_focus_active);
+    }
+
+    /// A date `days_ago` days before today, as `YYYY-MM-DD`.
+    fn days_ago(app: &App, days: i64) -> String {
+        (app.today - chrono::Duration::days(days))
+            .format("%Y-%m-%d")
+            .to_string()
+    }
+
+    fn grid_cell<'a>(app: &'a App, date: &str) -> &'a git_canvas_core::calendar::CalendarCell {
+        app.heatmap_grid
+            .weeks
+            .iter()
+            .flatten()
+            .find(|c| c.date == date)
+            .expect("cell in grid")
+    }
+
+    /// Drafts `count` commits on `date`, previews them and runs Execute to a successful
+    /// reply whose batch is `batch_id`.
+    fn execute_through_preview(app: &mut App, batch_id: &str, date: &str, count: u32) {
+        app.draft_counts.insert(date.to_string(), count);
+        app.rebuild_heatmap_grid();
+        let _ = app.update(Message::GeneratePreview);
+        let commits: Vec<PlannedCommit> = (0..count)
+            .map(|_| PlannedCommit {
+                date: date.to_string(),
+                ..sample_preview_with_commit().commits[0].clone()
+            })
+            .collect();
+        let _ = app.update(Message::PreviewCompleted(Ok(PreviewResponse {
+            total_commits: commits.len(),
+            commits,
+            ..sample_preview_for_app()
+        })));
+        let _ = app.update(Message::ExecuteCommits);
+        assert_eq!(app.session.running_activity(), Some(ActivityKind::Execute));
+        assert_eq!(app.executing_counts.get(date).copied(), Some(count));
+
+        let mut resp = sample_execute_response();
+        resp.batch.id = batch_id.to_string();
+        resp.batch.commit_count = count;
+        resp.status = sample_repo_status_for_app(count);
+        let _ = app.update(Message::ExecuteCommitsCompleted(Ok(resp)));
+    }
+
+    fn push_ok() -> Message {
+        Message::PushCompleted(Ok(PushRepoResponse {
+            pushed_branch: "main".to_string(),
+            pushed_commit_count: 3,
+            remote_repo_label: Some("octo/repo".to_string()),
+            status: sample_repo_status_for_app(0),
+        }))
+    }
+
+    #[test]
+    fn execute_records_pending_per_batch_and_lands_on_push() {
+        let mut app = synced_ready_app();
+        let d = days_ago(&app, 1);
+        app.sync_result = Some(sample_sync("octocat", &[(&d, 2)]));
+        app.only_empty_cells = false;
+        app.session.select_step(StepId::Commits);
+
+        execute_through_preview(&mut app, "b1", &d, 3);
+
+        assert_eq!(
+            app.pending_push.pending_counts(),
+            BTreeMap::from([(d.clone(), 3)])
+        );
+        assert!(app.executing_counts.is_empty());
+        assert_eq!(app.session.selected_step_id, StepId::Push);
+        assert_eq!(app.pending_dates, BTreeSet::from([d.clone()]));
+        let cell = grid_cell(&app, &d);
+        assert_eq!(cell.existing_count, 2 + 3);
+        assert_eq!(cell.planned_count, 0);
+        let scale = LevelScale::from_grid(&app.heatmap_grid);
+        assert_eq!(cell.existing_level, scale.level_for(5));
+        assert!(cell.existing_level > 0);
+        // Auto-fill sees the pending day as an existing contribution.
+        assert_eq!(app.fetched_days.get(&d).map(|day| day.count), Some(5));
+    }
+
+    #[test]
+    fn undo_removes_only_undone_batch() {
+        let mut app = synced_ready_app();
+        let d1 = days_ago(&app, 1);
+        let d2 = days_ago(&app, 2);
+        execute_through_preview(&mut app, "b1", &d1, 2);
+        execute_through_preview(&mut app, "b2", &d2, 4);
+        assert_eq!(app.pending_push.pending_dates().len(), 2);
+
+        let mut undone = sample_execute_response().batch;
+        undone.id = "b2".to_string();
+        undone.commit_count = 4;
+        app.session.activity_start(ActivityKind::Undo);
+        let _ = app.update(Message::UndoCommitsCompleted(Ok(UndoResponse {
+            undone_batch: undone,
+            status: sample_repo_status_for_app(2),
+        })));
+
+        assert_eq!(
+            app.pending_push.pending_counts(),
+            BTreeMap::from([(d1.clone(), 2)])
+        );
+        assert_eq!(app.pending_dates, BTreeSet::from([d1]));
+        assert_eq!(grid_cell(&app, &d2).existing_count, 0);
+    }
+
+    #[test]
+    fn repo_change_clears_pending() {
+        let mut app = synced_ready_app();
+        let d = days_ago(&app, 1);
+        execute_through_preview(&mut app, "b1", &d, 3);
+        app.pending_push.mark_pushed(&BTreeMap::new());
+        let d2 = days_ago(&app, 2);
+        execute_through_preview(&mut app, "b2", &d2, 1);
+        assert!(!app.pending_dates.is_empty());
+
+        app.session.activity_start(ActivityKind::Repo);
+        let _ = app.update(Message::RepoConfigUpdated(Ok(sample_config_and_status(
+            r"C:\ContribFillerTests\repo-b",
+            0,
+        ))));
+
+        assert!(app.pending_push.is_empty());
+        assert!(app.pending_dates.is_empty());
+        assert_eq!(grid_cell(&app, &d).existing_count, 0);
+        assert!(!grid_cell(&app, &d).locked);
+    }
+
+    #[test]
+    fn pending_day_is_locked_when_only_empty_cells() {
+        let mut app = synced_ready_app();
+        assert!(app.only_empty_cells);
+        let d = days_ago(&app, 1);
+        app.draft_counts.insert(d.clone(), 5);
+        app.rebuild_heatmap_grid();
+        let key_with_draft = app.current_preview_input_key();
+        app.draft_counts.remove(&d);
+        assert_ne!(key_with_draft, app.current_preview_input_key(), "draft on d is planned");
+
+        app.pending_push
+            .record_batch("b1", BTreeMap::from([(d.clone(), 2)]));
+        app.rebuild_heatmap_grid();
+        let key_without_draft = app.current_preview_input_key();
+        app.draft_counts.insert(d.clone(), 5);
+        app.rebuild_heatmap_grid();
+
+        assert!(grid_cell(&app, &d).locked);
+        assert_eq!(grid_cell(&app, &d).planned_count, 0);
+        assert!(app.effective_locked_dates().contains(&d));
+        assert_eq!(app.current_preview_input_key(), key_without_draft);
+
+        // Turning the lock off makes the pending day paintable again.
+        let _ = app.update(Message::ToggleOnlyEmptyCells);
+        assert!(!app.effective_locked_dates().contains(&d));
+        assert_eq!(grid_cell(&app, &d).planned_count, 5);
+    }
+
+    #[test]
+    fn push_success_keeps_counts_until_sync_catches_up() {
+        let mut app = synced_ready_app();
+        let d = days_ago(&app, 1);
+        app.sync_result = Some(sample_sync("octocat", &[(&d, 4)]));
+        app.pending_push
+            .record_batch("b1", BTreeMap::from([(d.clone(), 3)]));
+        app.rebuild_heatmap_grid();
+        assert_eq!(grid_cell(&app, &d).existing_count, 7);
+
+        app.session.activity_start(ActivityKind::Push);
+        let _ = app.update(push_ok());
+
+        assert_eq!(grid_cell(&app, &d).existing_count, 7);
+        assert!(app.pending_dates.is_empty(), "pushed days lose the pending marker");
+        assert!(grid_cell(&app, &d).locked, "awaiting days stay locked");
+
+        // GitHub still lags behind: the pushed count stays on screen.
+        app.session.activity_start(ActivityKind::Sync);
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[(&d, 5)]))));
+        assert!(!app.pending_push.is_empty());
+        assert_eq!(grid_cell(&app, &d).existing_count, 7);
+
+        app.session.activity_start(ActivityKind::Sync);
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[(&d, 7)]))));
+        assert!(app.pending_push.is_empty());
+        assert_eq!(grid_cell(&app, &d).existing_count, 7);
+    }
+
+    #[test]
+    fn push_error_leaves_pending_untouched() {
+        let mut app = synced_ready_app();
+        let d = days_ago(&app, 1);
+        app.pending_push
+            .record_batch("b1", BTreeMap::from([(d.clone(), 3)]));
+        app.rebuild_heatmap_grid();
+
+        app.session.activity_start(ActivityKind::Push);
+        let _ = app.update(Message::PushCompleted(Err("push rejected".to_string())));
+
+        assert_eq!(
+            app.pending_push.pending_counts(),
+            BTreeMap::from([(d.clone(), 3)])
+        );
+        assert_eq!(app.pending_dates, BTreeSet::from([d]));
+    }
+
+    #[test]
+    fn push_success_on_other_year_moves_all_pending() {
+        let mut app = synced_ready_app();
+        let other_year = format!("{}-06-01", app.today.year() - 1);
+        app.pending_push
+            .record_batch("b1", BTreeMap::from([(other_year.clone(), 2)]));
+        app.rebuild_heatmap_grid();
+
+        assert_eq!(app.on_push_success_pending(), vec![other_year]);
+        assert!(app.pending_push.pending_dates().is_empty());
+        assert!(app.pending_dates.is_empty());
+    }
+
+    #[test]
+    fn execute_failure_records_no_pending() {
+        let mut app = synced_ready_app();
+        let d = days_ago(&app, 1);
+        app.draft_counts.insert(d.clone(), 2);
+        app.rebuild_heatmap_grid();
+        let _ = app.update(Message::GeneratePreview);
+        let mut preview = sample_preview_with_commit();
+        preview.commits[0].date = d.clone();
+        let _ = app.update(Message::PreviewCompleted(Ok(preview)));
+        let _ = app.update(Message::ExecuteCommits);
+        assert_eq!(app.executing_counts.get(&d).copied(), Some(1));
+
+        let _ = app.update(Message::ExecuteCommitsCompleted(Err("git error".to_string())));
+
+        assert!(app.pending_push.is_empty());
+        assert!(app.pending_dates.is_empty());
+        assert!(app.executing_counts.is_empty());
+        assert_eq!(app.draft_counts.get(&d).copied(), Some(2), "draft survives a failure");
+    }
+
+    #[test]
+    fn created_banner_is_hidden_once_the_batch_is_pushed() {
+        let mut app = synced_ready_app();
+        app.session.select_step(StepId::Commits);
+        let d = days_ago(&app, 1);
+        execute_through_preview(&mut app, "b1", &d, 3);
+        assert_eq!(app.created_this_session(), Some(3));
+
+        app.session.activity_start(ActivityKind::Push);
+        let _ = app.update(push_ok());
+        assert_eq!(app.created_this_session(), None);
+
+        // Commits made outside the app show up as ahead again: still no "Đã tạo +n".
+        let _ = app.update(Message::ReloadRepoStatus);
+        let seq = app.reload_seq;
+        let _ = app.update(Message::ReloadRepoStatusCompleted {
+            seq,
+            target_repo: app.bound_repo_path().to_string(),
+            result: Ok(sample_repo_status_for_app(5)),
+        });
+        assert_eq!(app.repo_status.as_ref().map(|s| s.ahead_count), Some(5));
+        assert_eq!(app.created_this_session(), None);
+    }
+
+    fn sync_for_year(username: &str, year: i32) -> ContributionsResponse {
+        ContributionsResponse {
+            year: year.to_string(),
+            ..sample_sync(username, &[])
+        }
+    }
+
+    fn choose_year(year: i32) -> Message {
+        Message::SelectYear(YearChoice {
+            option: YearOption::Specific(year),
+        })
+    }
+
+    #[test]
+    fn paint_spawns_effect_then_frames_stop() {
+        let mut app = settled_boot_app();
+        let now = Instant::now();
+        let _ = app.update(Message::HeatmapPaint(days_ago(&app, 1), PaintOrigin::Press));
+
+        assert!(!app.cell_fx.is_empty());
+        assert_eq!(app.cell_fx.live_kinds(), vec![FxKind::Paint]);
+        assert!(app.needs_animation_frames());
+
+        let _ = app.update(Message::AnimationTick(now + Duration::from_secs(2)));
+        assert!(app.cell_fx.is_empty());
+        assert!(!app.needs_animation_frames());
+    }
+
+    #[test]
+    fn reduced_motion_paint_spawns_nothing() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::ToggleReducedMotion);
+        let date = days_ago(&app, 1);
+        let _ = app.update(Message::HeatmapPaint(date.clone(), PaintOrigin::Press));
+
+        assert!(app.draft_counts.contains_key(&date), "the paint itself still lands");
+        assert!(app.cell_fx.is_empty());
+    }
+
+    #[test]
+    fn erase_and_adjust_spawn_their_effects() {
+        let mut app = settled_boot_app();
+        let date = days_ago(&app, 1);
+        let _ = app.update(Message::HeatmapAdjustCell(date.clone(), 1));
+        let _ = app.update(Message::HeatmapErase(date.clone()));
+        // Erasing an empty cell changes nothing and spawns nothing.
+        let _ = app.update(Message::HeatmapErase(date));
+
+        assert_eq!(app.cell_fx.live_kinds(), vec![FxKind::Adjust, FxKind::Erase]);
+    }
+
+    #[test]
+    fn select_year_without_refetch_cascades_now() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::SetAuthMode(AuthMode::Pat));
+        let _ = app.update(choose_year(app.today.year() - 1));
+
+        assert!(!app.sync_loading);
+        assert_eq!(app.cascade_pending_year, None);
+        assert_eq!(app.cell_fx.live_kinds(), vec![FxKind::Cascade]);
+    }
+
+    #[test]
+    fn select_year_refetch_cascades_on_matching_sync_only() {
+        let mut app = synced_ready_app();
+        let year = app.today.year();
+        let _ = app.update(choose_year(year - 1));
+        assert!(app.sync_loading);
+        // Picked while that fetch is in flight: fetched once it lands.
+        let _ = app.update(choose_year(year - 2));
+        assert_eq!(app.cascade_pending_year, Some(YearOption::Specific(year - 2)));
+        assert!(app.cell_fx.is_empty(), "no cascade before the data arrives");
+
+        let _ = app.update(Message::SyncCompleted(Ok(sync_for_year("octocat", year - 1))));
+        assert!(app.sync_loading, "follow-up fetch for the selected year");
+        assert!(!app.cell_fx.live_kinds().contains(&FxKind::Cascade));
+
+        let _ = app.update(Message::SyncCompleted(Ok(sync_for_year("octocat", year - 2))));
+        assert_eq!(app.cell_fx.live_kinds(), vec![FxKind::Cascade]);
+        assert_eq!(app.cascade_pending_year, None);
+    }
+
+    #[test]
+    fn sync_error_clears_cascade_flag() {
+        let mut app = synced_ready_app();
+        let year = app.today.year() - 1;
+        let _ = app.update(choose_year(year));
+        assert_eq!(app.cascade_pending_year, Some(YearOption::Specific(year)));
+
+        let _ = app.update(Message::SyncCompleted(Err("network error".to_string())));
+        assert_eq!(app.cascade_pending_year, None);
+
+        let _ = app.update(Message::SubmitFetch);
+        assert!(app.sync_loading);
+        let _ = app.update(Message::SyncCompleted(Ok(sync_for_year("octocat", year))));
+        assert!(!app.cell_fx.live_kinds().contains(&FxKind::Cascade));
+    }
+
+    #[test]
+    fn boot_splash_dismissal_cascades_once() {
+        let (mut app, _) = App::boot(test_services());
+        let _ = app.update(Message::RepoConfigLoaded(Ok(sample_config_and_status(
+            r"C:\ContribFillerTests\default-repo",
+            0,
+        ))));
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(Some("me"))));
+        assert!(app.cell_fx.is_empty(), "the splash still covers the grid");
+
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("me", &[]))));
+        assert!(app.boot_splash_dismissed);
+        assert_eq!(app.cell_fx.live_kinds(), vec![FxKind::Cascade]);
+
+        // Later settles never replay the boot cascade.
+        let _ = app.update(Message::SubmitFetch);
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("me", &[]))));
+        assert_eq!(app.cell_fx.live_kinds(), vec![FxKind::Cascade]);
+    }
+
+    #[test]
+    fn push_success_celebrates_visible_pushed_days() {
+        let mut app = synced_ready_app();
+        let d1 = days_ago(&app, 1);
+        let d2 = days_ago(&app, 2);
+        app.pending_push
+            .record_batch("b1", BTreeMap::from([(d1, 2), (d2, 3)]));
+        app.rebuild_heatmap_grid();
+
+        app.session.activity_start(ActivityKind::Push);
+        let _ = app.update(push_ok());
+
+        assert!(app.cell_fx.live_kinds().contains(&FxKind::Celebration));
+    }
+
+    #[test]
+    fn push_failure_keeps_pending_and_spawns_nothing() {
+        let mut app = synced_ready_app();
+        let d = days_ago(&app, 1);
+        app.pending_push
+            .record_batch("b1", BTreeMap::from([(d.clone(), 3)]));
+        app.rebuild_heatmap_grid();
+
+        app.session.activity_start(ActivityKind::Push);
+        let _ = app.update(Message::PushCompleted(Err("push rejected".to_string())));
+
+        assert_eq!(app.pending_dates, BTreeSet::from([d]));
+        assert!(app.cell_fx.is_empty());
+    }
+
+    #[test]
+    fn clear_draft_shatters_visible_cells() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::ToggleOnlyEmptyCells);
+        app.draft_counts.insert(days_ago(&app, 1), 4);
+        app.draft_counts.insert(days_ago(&app, 3), 2);
+        app.rebuild_heatmap_grid();
+
+        let t0 = Instant::now();
+        app.clear_draft_hold.start(t0);
+        let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(950)));
+
+        assert!(app.year_draft_is_empty());
+        assert!(app.cell_fx.live_kinds().contains(&FxKind::ClearAll));
+    }
+
+    #[test]
+    fn select_year_drops_running_effects_of_the_old_year() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::ToggleOnlyEmptyCells);
+        app.draft_counts.insert(days_ago(&app, 3), 2);
+        app.rebuild_heatmap_grid();
+        let t0 = Instant::now();
+        app.clear_draft_hold.start(t0);
+        let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(950)));
+        let _ = app.update(Message::HeatmapPaint(days_ago(&app, 1), PaintOrigin::Press));
+        let kinds = app.cell_fx.live_kinds();
+        assert!(kinds.contains(&FxKind::Paint) && kinds.contains(&FxKind::ClearAll));
+
+        // PAT mode cannot refetch, so the year switch cascades right away.
+        let _ = app.update(Message::SetAuthMode(AuthMode::Pat));
+        let _ = app.update(choose_year(app.today.year() - 1));
+
+        assert_eq!(app.cell_fx.live_kinds(), vec![FxKind::Cascade]);
     }
 }

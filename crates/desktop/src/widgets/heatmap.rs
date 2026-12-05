@@ -1,16 +1,23 @@
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+use std::time::Instant;
 
 use git_canvas_core::calendar::{find_adjacent_grid_cell, CalendarCell, CalendarGrid, GridDirection};
 use iced::mouse;
 use iced::widget::canvas;
-use iced::{keyboard, Color, Element, Length, Point, Rectangle, Size, Theme};
+use iced::{keyboard, Color, Element, Length, Point, Rectangle, Size, Theme, Vector};
 
+use crate::cell_fx::{CellFx, CellKey, CellModifier, FxGeometry, FxShape, PaintOrigin};
 use crate::theme::{colors, UI_FONT};
 use crate::widgets::wheel::wheel_notch;
 
 pub const LEFT_LABEL_WIDTH: f32 = 34.0;
 pub const TOP_LABEL_HEIGHT: f32 = 20.0;
 pub const CELL_GAP: f32 = 3.0;
+
+const CELL_RADIUS: f32 = 2.5;
+const MARKER_INSET: f32 = 2.8;
+const GLINT_WIDTH_RATIO: f32 = 0.45;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeatmapLayout {
@@ -83,6 +90,68 @@ pub fn hit_test_cell(
     } else {
         None
     }
+}
+
+pub fn find_cell_coords(grid: &CalendarGrid, date: &str) -> Option<(usize, usize)> {
+    for (week_idx, week) in grid.weeks.iter().enumerate() {
+        for (day_idx, cell) in week.iter().enumerate() {
+            if cell.date == date {
+                return Some((week_idx, day_idx));
+            }
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellMarker {
+    None,
+    Draft,
+    Pending,
+}
+
+/// A draft marker wins over a pending one; out-of-range cells carry neither.
+pub fn cell_marker(cell: &CalendarCell, pending: bool) -> CellMarker {
+    if !cell.in_range {
+        CellMarker::None
+    } else if cell.planned_count > 0 {
+        CellMarker::Draft
+    } else if pending {
+        CellMarker::Pending
+    } else {
+        CellMarker::None
+    }
+}
+
+/// Applies a modifier to a cell's base colour and rect (scale about the rect centre).
+pub fn apply_modifier(base: Color, rect: Rectangle, m: CellModifier) -> (Color, Rectangle) {
+    let fill = m.fill.unwrap_or(base);
+    let w = m.white_mix.clamp(0.0, 1.0);
+    let color = Color {
+        r: fill.r + (1.0 - fill.r) * w,
+        g: fill.g + (1.0 - fill.g) * w,
+        b: fill.b + (1.0 - fill.b) * w,
+        a: fill.a * m.alpha,
+    };
+    if m.scale == 1.0 {
+        return (color, rect);
+    }
+    let center = rect.center();
+    let size = Size::new(rect.width * m.scale, rect.height * m.scale);
+    let top_left = Point::new(center.x - size.width / 2.0, center.y - size.height / 2.0);
+    (color, Rectangle::new(top_left, size))
+}
+
+/// A running effect pool and the instant to sample it at.
+#[derive(Clone, Copy)]
+pub struct FxView<'a> {
+    pub fx: &'a CellFx,
+    pub now: Instant,
+}
+
+/// `true` while effects run, so the grid must be redrawn live every frame.
+pub fn grid_is_live(fx: Option<FxView<'_>>) -> bool {
+    fx.is_some_and(|view| view.fx.is_active(view.now))
 }
 
 pub fn format_cell_tooltip(cell: &CalendarCell) -> String {
@@ -171,7 +240,11 @@ pub struct HeatmapCanvas<'a, Message> {
     pub focus_active: bool,
     pub focused_date: Option<&'a str>,
     pub caches: &'a HeatmapCaches,
-    pub on_paint: Box<dyn Fn(String) -> Message + 'a>,
+    /// Drawn live only while the pool is active; `None` keeps the cached grid.
+    pub fx: Option<FxView<'a>>,
+    /// Changes always come with a `grid_revision` bump, which clears the grid cache.
+    pub pending_dates: &'a BTreeSet<String>,
+    pub on_paint: Box<dyn Fn(String, PaintOrigin) -> Message + 'a>,
     pub on_erase: Box<dyn Fn(String) -> Message + 'a>,
     pub on_focus_date: Box<dyn Fn(String) -> Message + 'a>,
     pub on_blur: Box<dyn Fn() -> Message + 'a>,
@@ -184,19 +257,8 @@ impl<'a, Message> HeatmapCanvas<'a, Message> {
         self.grid.weeks.get(week_idx).and_then(|w| w.get(day_idx))
     }
 
-    fn find_cell_coords(&self, date: &str) -> Option<(usize, usize)> {
-        for (week_idx, week) in self.grid.weeks.iter().enumerate() {
-            for (day_idx, cell) in week.iter().enumerate() {
-                if cell.date == date {
-                    return Some((week_idx, day_idx));
-                }
-            }
-        }
-        None
-    }
-
     fn find_cell_by_date(&self, date: &str) -> Option<&'a CalendarCell> {
-        let (w, d) = self.find_cell_coords(date)?;
+        let (w, d) = find_cell_coords(self.grid, date)?;
         self.cell_at(w, d)
     }
 
@@ -280,7 +342,10 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
                             state.last_painted_date = Some(cell.date.clone());
                             self.caches.overlay_cache.clear();
                             Some(
-                                canvas::Action::publish((self.on_paint)(cell.date.clone()))
+                                canvas::Action::publish((self.on_paint)(
+                                    cell.date.clone(),
+                                    PaintOrigin::Press,
+                                ))
                                     .and_capture(),
                             )
                         } else {
@@ -332,7 +397,9 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
                             {
                                 state.last_painted_date = Some(cell.date.clone());
                                 let msg = match drag_mode {
-                                    DragMode::Paint => (self.on_paint)(cell.date.clone()),
+                                    DragMode::Paint => {
+                                        (self.on_paint)(cell.date.clone(), PaintOrigin::Drag)
+                                    }
                                     DragMode::Erase => (self.on_erase)(cell.date.clone()),
                                 };
                                 return Some(canvas::Action::publish(msg).and_capture());
@@ -421,7 +488,10 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
                                 .is_some_and(|c| c.in_range && !c.locked)
                             {
                                 return Some(
-                                    canvas::Action::publish((self.on_paint)(date.to_string()))
+                                    canvas::Action::publish((self.on_paint)(
+                                        date.to_string(),
+                                        PaintOrigin::Keyboard,
+                                    ))
                                         .and_capture(),
                                 );
                             }
@@ -483,10 +553,27 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
             .prepare_overlay(state.hovered_cell, self.focus_active, self.focused_date);
 
         let layout = compute_heatmap_layout(bounds.size(), self.grid.weeks.len());
+        let live = self.fx.filter(|view| grid_is_live(Some(*view)));
+        let geo = FxGeometry {
+            weeks: self.grid.weeks.len(),
+            pitch_px: layout.pitch(),
+            cell_px: layout.cell_size,
+        };
 
-        let grid_geometry = self.caches.grid_cache.draw(renderer, bounds.size(), |frame| {
-            draw_grid_layer(frame, self.grid, layout);
-        });
+        let grid_geometry = match live {
+            Some(view) => {
+                let mut frame = canvas::Frame::new(renderer, bounds.size());
+                draw_grid_layer(&mut frame, self.grid, self.pending_dates, layout, |cell| {
+                    view.fx.modifier(view.now, cell, geo)
+                });
+                frame.into_geometry()
+            }
+            None => self.caches.grid_cache.draw(renderer, bounds.size(), |frame| {
+                draw_grid_layer(frame, self.grid, self.pending_dates, layout, |_| {
+                    CellModifier::IDENTITY
+                });
+            }),
+        };
 
         let overlay_geometry =
             self.caches
@@ -501,7 +588,15 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
                     );
                 });
 
-        vec![grid_geometry, overlay_geometry]
+        let mut layers = vec![grid_geometry, overlay_geometry];
+        if let Some(view) = live {
+            let mut frame = canvas::Frame::new(renderer, bounds.size());
+            for shape in view.fx.shapes(view.now, geo) {
+                draw_fx_shape(&mut frame, shape, layout);
+            }
+            layers.push(frame.into_geometry());
+        }
+        layers
     }
 
     fn mouse_interaction(
@@ -531,7 +626,13 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
     }
 }
 
-fn draw_grid_layer(frame: &mut canvas::Frame, grid: &CalendarGrid, layout: HeatmapLayout) {
+fn draw_grid_layer(
+    frame: &mut canvas::Frame,
+    grid: &CalendarGrid,
+    pending_dates: &BTreeSet<String>,
+    layout: HeatmapLayout,
+    modifier: impl Fn(CellKey) -> CellModifier,
+) {
     for month in &grid.month_labels {
         let x = layout.origin_x + (month.week_index as f32) * layout.pitch();
         frame.fill_text(canvas::Text {
@@ -561,9 +662,10 @@ fn draw_grid_layer(frame: &mut canvas::Frame, grid: &CalendarGrid, layout: Heatm
     for (week_idx, week) in grid.weeks.iter().enumerate() {
         for (day_idx, cell) in week.iter().enumerate() {
             let top_left = layout.cell_top_left(week_idx, day_idx);
-            let rect_path = canvas::Path::rounded_rectangle(top_left, cell_size, 2.5.into());
 
             if !cell.in_range {
+                let rect_path =
+                    canvas::Path::rounded_rectangle(top_left, cell_size, CELL_RADIUS.into());
                 frame.fill(&rect_path, colors::BG_CANVAS.scale_alpha(0.4));
                 frame.stroke(
                     &rect_path,
@@ -574,49 +676,198 @@ fn draw_grid_layer(frame: &mut canvas::Frame, grid: &CalendarGrid, layout: Heatm
                 continue;
             }
 
-            let fill_color = colors::HEATMAP_LEVELS[cell.display_level.min(4) as usize];
+            let m = modifier((week_idx, day_idx));
+            if m.alpha <= 0.0 {
+                continue;
+            }
+            let base = colors::HEATMAP_LEVELS[cell.display_level.min(4) as usize];
+            let (fill_color, rect) = apply_modifier(base, Rectangle::new(top_left, cell_size), m);
+            let side = rect.width;
+            let rect_path = canvas::Path::rounded_rectangle(
+                rect.position(),
+                rect.size(),
+                (CELL_RADIUS * m.scale.min(1.0)).into(),
+            );
             frame.fill(&rect_path, fill_color);
 
-            if cell.planned_count > 0 {
-                frame.stroke(
-                    &rect_path,
-                    canvas::Stroke::default()
-                        .with_color(colors::ACCENT_BLUE.scale_alpha(0.8))
-                        .with_width(1.2),
-                );
-                let dot = canvas::Path::circle(
-                    Point::new(
-                        top_left.x + layout.cell_size - 2.8,
-                        top_left.y + 2.8,
-                    ),
-                    1.6,
-                );
-                frame.fill(&dot, colors::ACCENT_BLUE);
-            } else {
-                let border_alpha = if cell.locked { 0.5 } else { 0.45 };
-                frame.stroke(
-                    &rect_path,
-                    canvas::Stroke::default()
-                        .with_color(colors::BORDER.scale_alpha(border_alpha))
-                        .with_width(1.0),
-                );
+            let marker_at = Point::new(rect.x + side - MARKER_INSET, rect.y + MARKER_INSET);
+            match cell_marker(cell, pending_dates.contains(&cell.date)) {
+                CellMarker::Draft => {
+                    frame.stroke(
+                        &rect_path,
+                        canvas::Stroke::default()
+                            .with_color(colors::ACCENT_BLUE.scale_alpha(0.8 * m.alpha))
+                            .with_width(1.2),
+                    );
+                    let dot = canvas::Path::circle(marker_at, 1.6);
+                    frame.fill(&dot, colors::ACCENT_BLUE.scale_alpha(m.alpha));
+                }
+                CellMarker::Pending => {
+                    let stroke = canvas::Stroke::default()
+                        .with_color(colors::ACCENT_GREEN.scale_alpha(m.alpha))
+                        .with_width(1.0);
+                    frame.stroke(&rect_path, stroke);
+                    frame.stroke(&canvas::Path::circle(marker_at, 1.8), stroke);
+                }
+                CellMarker::None => {
+                    let border_alpha = if cell.locked { 0.5 } else { 0.45 };
+                    frame.stroke(
+                        &rect_path,
+                        canvas::Stroke::default()
+                            .with_color(colors::BORDER.scale_alpha(border_alpha * m.alpha))
+                            .with_width(1.0),
+                    );
+                }
             }
 
             if cell.locked {
-                let inset = 2.5_f32.min(layout.cell_size * 0.25);
+                let inset = 2.5_f32.min(side * 0.25);
                 let hatch = canvas::Path::line(
-                    Point::new(top_left.x + inset, top_left.y + layout.cell_size - inset),
-                    Point::new(top_left.x + layout.cell_size - inset, top_left.y + inset),
+                    Point::new(rect.x + inset, rect.y + side - inset),
+                    Point::new(rect.x + side - inset, rect.y + inset),
                 );
                 frame.stroke(
                     &hatch,
                     canvas::Stroke::default()
-                        .with_color(colors::TEXT_MUTED.scale_alpha(0.28))
+                        .with_color(colors::TEXT_MUTED.scale_alpha(0.28 * m.alpha))
                         .with_width(1.0),
                 );
             }
         }
     }
+}
+
+fn cell_center_point(layout: HeatmapLayout, cell: CellKey) -> Point {
+    let top_left = layout.cell_top_left(cell.0, cell.1);
+    let half = layout.cell_size / 2.0;
+    Point::new(top_left.x + half, top_left.y + half)
+}
+
+fn draw_fx_shape(frame: &mut canvas::Frame, shape: FxShape, layout: HeatmapLayout) {
+    match shape {
+        FxShape::Ink {
+            cell,
+            side_px,
+            radius_px,
+            color,
+        } => {
+            let c = cell_center_point(layout, cell);
+            let half = side_px / 2.0;
+            let path = canvas::Path::rounded_rectangle(
+                Point::new(c.x - half, c.y - half),
+                Size::new(side_px, side_px),
+                (radius_px).into(),
+            );
+            frame.fill(&path, color);
+        }
+        FxShape::Glint { cell, pos, alpha } => {
+            let top_left = layout.cell_top_left(cell.0, cell.1);
+            let band = glint_band(layout.cell_size, pos);
+            if band.len() >= 3 {
+                let path = canvas::Path::new(|b| {
+                    b.move_to(top_left + Vector::new(band[0].x, band[0].y));
+                    for p in &band[1..] {
+                        b.line_to(top_left + Vector::new(p.x, p.y));
+                    }
+                    b.close();
+                });
+                frame.fill(&path, Color::WHITE.scale_alpha(alpha));
+            }
+        }
+        FxShape::Ring {
+            cell,
+            outset_px,
+            stroke_px,
+            radius_px,
+            color,
+        } => {
+            let top_left = layout.cell_top_left(cell.0, cell.1);
+            let side = layout.cell_size + 2.0 * outset_px;
+            let path = canvas::Path::rounded_rectangle(
+                Point::new(top_left.x - outset_px, top_left.y - outset_px),
+                Size::new(side, side),
+                (radius_px).into(),
+            );
+            frame.stroke(
+                &path,
+                canvas::Stroke::default()
+                    .with_color(color)
+                    .with_width(stroke_px),
+            );
+        }
+        FxShape::Particle {
+            cell,
+            dx,
+            dy,
+            size_px,
+            angle_rad,
+            color,
+        } => {
+            let c = cell_center_point(layout, cell);
+            frame.with_save(|frame| {
+                frame.translate(Vector::new(c.x + dx, c.y + dy));
+                frame.rotate(angle_rad);
+                let half = size_px / 2.0;
+                frame.fill_rectangle(
+                    Point::new(-half, -half),
+                    Size::new(size_px, size_px),
+                    color,
+                );
+            });
+        }
+        FxShape::Label {
+            cell,
+            text,
+            dy_px,
+            color,
+        } => {
+            let c = cell_center_point(layout, cell);
+            frame.fill_text(canvas::Text {
+                content: text,
+                position: Point::new(c.x, c.y + dy_px),
+                color,
+                size: 11.0.into(),
+                font: UI_FONT,
+                align_x: iced::widget::text::Alignment::Center,
+                align_y: iced::alignment::Vertical::Center,
+                ..Default::default()
+            });
+        }
+    }
+}
+
+/// The 135° glint band for `pos` in `0..1`, clipped analytically to the
+/// `side`-px cell square (cell-local coordinates), so no renderer clip is needed.
+fn glint_band(side: f32, pos: f32) -> Vec<Point> {
+    let width = side * GLINT_WIDTH_RATIO;
+    // The band is `lo <= x + y <= hi`, sweeping from the top-left corner to the bottom-right.
+    let mid = -width / 2.0 + (2.0 * side + width) * pos;
+    let (lo, hi) = (mid - width / 2.0, mid + width / 2.0);
+    let square = vec![
+        Point::new(0.0, 0.0),
+        Point::new(side, 0.0),
+        Point::new(side, side),
+        Point::new(0.0, side),
+    ];
+    let above_lo = clip_half_plane(&square, |p| p.x + p.y - lo);
+    clip_half_plane(&above_lo, |p| hi - (p.x + p.y))
+}
+
+/// Sutherland–Hodgman step: keeps the part of `poly` where `dist(p) >= 0`.
+fn clip_half_plane(poly: &[Point], dist: impl Fn(Point) -> f32) -> Vec<Point> {
+    let mut out = Vec::with_capacity(poly.len() + 1);
+    for (i, &a) in poly.iter().enumerate() {
+        let b = poly[(i + 1) % poly.len()];
+        let (da, db) = (dist(a), dist(b));
+        if da >= 0.0 {
+            out.push(a);
+        }
+        if (da >= 0.0) != (db >= 0.0) {
+            let t = da / (da - db);
+            out.push(Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t));
+        }
+    }
+    out
 }
 
 fn draw_overlay_layer<Message>(
@@ -628,7 +879,7 @@ fn draw_overlay_layer<Message>(
 ) {
     if program.focus_active {
         if let Some(date) = program.effective_focused_date() {
-            if let Some((col, row)) = program.find_cell_coords(date) {
+            if let Some((col, row)) = find_cell_coords(program.grid, date) {
                 let top_left = layout.cell_top_left(col, row);
                 let focus_rect = canvas::Path::rounded_rectangle(
                     Point::new(top_left.x - 1.5, top_left.y - 1.5),
@@ -706,6 +957,8 @@ fn draw_overlay_layer<Message>(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     fn sample_layout() -> HeatmapLayout {
@@ -801,13 +1054,15 @@ mod tests {
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum TestMsg {
-        Paint(String),
+        Paint(String, PaintOrigin),
         Erase(String),
         Focus(String),
         Blur,
         AdjustCell(String, i32),
         StepBrush(i32),
     }
+
+    static NO_PENDING: BTreeSet<String> = BTreeSet::new();
 
     fn test_grid_2025() -> CalendarGrid {
         use std::collections::BTreeMap;
@@ -857,6 +1112,8 @@ mod tests {
             focus_active,
             focused_date,
             caches: &caches,
+            fx: None,
+            pending_dates: &NO_PENDING,
             on_paint: Box::new(TestMsg::Paint),
             on_erase: Box::new(TestMsg::Erase),
             on_focus_date: Box::new(TestMsg::Focus),
@@ -950,6 +1207,8 @@ mod tests {
             focus_active: true,
             focused_date: Some("2024-06-15"),
             caches: &caches,
+            fx: None,
+            pending_dates: &NO_PENDING,
             on_paint: Box::new(TestMsg::Paint),
             on_erase: Box::new(TestMsg::Erase),
             on_focus_date: Box::new(TestMsg::Focus),
@@ -992,6 +1251,8 @@ mod tests {
             focus_active: false,
             focused_date: None,
             caches,
+            fx: None,
+            pending_dates: &NO_PENDING,
             on_paint: Box::new(TestMsg::Paint),
             on_erase: Box::new(TestMsg::Erase),
             on_focus_date: Box::new(TestMsg::Focus),
@@ -1331,5 +1592,174 @@ mod tests {
             mouse::Cursor::Unavailable,
         );
         assert_eq!(state.modifiers, keyboard::Modifiers::SHIFT);
+    }
+
+    fn published(action: Option<canvas::Action<TestMsg>>) -> Option<TestMsg> {
+        action.and_then(|a| a.into_inner().0)
+    }
+
+    #[test]
+    fn press_drag_and_keyboard_report_paint_origin() {
+        use iced::widget::canvas::Program;
+
+        let grid = test_grid_2025();
+        let caches = HeatmapCaches::new();
+        let (w, d) = first_editable(&grid);
+        assert!(w + 1 < grid.weeks.len());
+        let date = grid.weeks[w][d].date.clone();
+        let next = grid.weeks[w + 1][d].date.clone();
+        let program = wheel_program(&grid, &caches, false);
+        let mut state = HeatmapState::default();
+
+        let press = program.update(
+            &mut state,
+            &canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            WHEEL_BOUNDS,
+            mouse::Cursor::Available(cell_center(&grid, w, d)),
+        );
+        assert_eq!(
+            published(press),
+            Some(TestMsg::Paint(date.clone(), PaintOrigin::Press))
+        );
+
+        let at = cell_center(&grid, w + 1, d);
+        let drag = program.update(
+            &mut state,
+            &canvas::Event::Mouse(mouse::Event::CursorMoved { position: at }),
+            WHEEL_BOUNDS,
+            mouse::Cursor::Available(at),
+        );
+        assert_eq!(published(drag), Some(TestMsg::Paint(next, PaintOrigin::Drag)));
+
+        let focused = HeatmapCanvas {
+            focus_active: true,
+            focused_date: Some(date.as_str()),
+            ..wheel_program(&grid, &caches, false)
+        };
+        let key = focused.update(
+            &mut HeatmapState::default(),
+            &key_pressed_event(keyboard::key::Named::Space),
+            WHEEL_BOUNDS,
+            mouse::Cursor::Unavailable,
+        );
+        assert_eq!(
+            published(key),
+            Some(TestMsg::Paint(date.clone(), PaintOrigin::Keyboard))
+        );
+    }
+
+    #[test]
+    fn cell_marker_prefers_draft_and_needs_range() {
+        let grid = test_grid_2025();
+        let (w, d) = first_editable(&grid);
+        let base = grid.weeks[w][d].clone();
+        let draft = CalendarCell {
+            planned_count: 2,
+            ..base.clone()
+        };
+        assert_eq!(cell_marker(&draft, true), CellMarker::Draft);
+        assert_eq!(cell_marker(&base, true), CellMarker::Pending);
+        assert_eq!(cell_marker(&base, false), CellMarker::None);
+        let out_of_range = CalendarCell {
+            in_range: false,
+            ..base
+        };
+        assert_eq!(cell_marker(&out_of_range, true), CellMarker::None);
+    }
+
+    #[test]
+    fn apply_modifier_scales_whitens_and_overrides() {
+        let rect = Rectangle::new(Point::new(10.0, 10.0), Size::new(12.0, 12.0));
+        let black = Color::BLACK;
+
+        let (color, scaled) = apply_modifier(
+            black,
+            rect,
+            CellModifier {
+                scale: 1.5,
+                ..CellModifier::IDENTITY
+            },
+        );
+        assert_eq!(color, black);
+        assert_eq!(
+            scaled,
+            Rectangle::new(Point::new(7.0, 7.0), Size::new(18.0, 18.0))
+        );
+
+        let (whitened, same) = apply_modifier(
+            black,
+            rect,
+            CellModifier {
+                white_mix: 0.5,
+                ..CellModifier::IDENTITY
+            },
+        );
+        assert_eq!(whitened, Color::from_rgb(0.5, 0.5, 0.5));
+        assert_eq!(same, rect);
+
+        let override_color = Color::from_rgb(0.2, 0.4, 0.6);
+        let (filled, _) = apply_modifier(
+            black,
+            rect,
+            CellModifier {
+                fill: Some(override_color),
+                ..CellModifier::IDENTITY
+            },
+        );
+        assert_eq!(filled, override_color);
+
+        let (faded, _) = apply_modifier(
+            black,
+            rect,
+            CellModifier {
+                alpha: 0.5,
+                ..CellModifier::IDENTITY
+            },
+        );
+        assert_eq!(faded, Color { a: 0.5, ..black });
+
+        assert_eq!(
+            apply_modifier(black, rect, CellModifier::IDENTITY),
+            (black, rect)
+        );
+    }
+
+    #[test]
+    fn grid_live_only_while_effects_run() {
+        let now = Instant::now();
+        assert!(!grid_is_live(None));
+
+        let mut fx = CellFx::new(7);
+        assert!(!grid_is_live(Some(FxView { fx: &fx, now })));
+
+        fx.spawn_paint(now, (0, 3), 0, 2, PaintOrigin::Press);
+        assert!(grid_is_live(Some(FxView { fx: &fx, now })));
+        let later = now + Duration::from_millis(700);
+        assert!(!grid_is_live(Some(FxView { fx: &fx, now: later })));
+    }
+
+    #[test]
+    fn glint_band_stays_inside_the_cell() {
+        let side = 12.0;
+        let mid = glint_band(side, 0.5);
+        assert!(mid.len() >= 3, "a mid-sweep glint must cover part of the cell");
+        for p in &mid {
+            assert!((0.0..=side).contains(&p.x) && (0.0..=side).contains(&p.y));
+        }
+        assert!(polygon_area(&mid) > 1.0);
+        // At the ends of the sweep the band only touches a corner: nothing visible.
+        assert!(polygon_area(&glint_band(side, 0.0)) < 1e-4);
+        assert!(polygon_area(&glint_band(side, 1.0)) < 1e-4);
+    }
+
+    fn polygon_area(poly: &[Point]) -> f32 {
+        let n = poly.len();
+        let twice: f32 = (0..n)
+            .map(|i| {
+                let (a, b) = (poly[i], poly[(i + 1) % n]);
+                a.x * b.y - b.x * a.y
+            })
+            .sum();
+        twice.abs() / 2.0
     }
 }

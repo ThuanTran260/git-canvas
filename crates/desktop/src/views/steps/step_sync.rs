@@ -9,7 +9,7 @@ use iced::{Alignment, Element, Length};
 use crate::theme::{self, colors};
 use crate::views::steps::{
     banner, input_style, pick_list_menu_style, pick_list_style, segmented_button_style,
-    status_pill, sub_card,
+    status_pill, sub_card, Stagger,
 };
 
 pub const SYNC_USERNAME_INPUT_ID: &str = "sync-username-input";
@@ -45,6 +45,7 @@ pub struct StepSyncProps<'a, Message> {
     pub on_select_year: fn(YearChoice) -> Message,
     pub on_submit_fetch: Message,
     pub on_select_step: fn(StepId) -> Message,
+    pub stagger: Stagger,
 }
 
 fn source_label(source: ContributionsSource) -> &'static str {
@@ -152,14 +153,15 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
         .spacing(8)
         .align_y(Alignment::Center);
 
-    let mut content = column![
+    let stagger = props.stagger;
+    let mut blocks: Vec<Element<'a, Message>> = vec![
         text("Bước 1 — Đồng bộ GitHub")
             .size(16)
-            .color(colors::TEXT_PRIMARY),
-        source_bar,
-        query_row,
-    ]
-    .spacing(10);
+            .color(colors::TEXT_PRIMARY.scale_alpha(stagger.alpha(0)))
+            .into(),
+        source_bar.into(),
+        query_row.into(),
+    ];
 
     if props.auth_mode == AuthMode::Pat {
         let mut pat_field = text_input("ghp_...", props.pat_input)
@@ -187,11 +189,11 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
             ]
             .spacing(8),
         );
-        content = content.push(pat_box);
+        blocks.push(pat_box);
     }
 
     if let Some(err) = props.sync_error {
-        content = content.push(banner(err, colors::DANGER));
+        blocks.push(banner(err, colors::DANGER));
     }
 
     if let Some(sync) = props.matched_sync {
@@ -242,8 +244,15 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
             .spacing(10)
             .align_y(Alignment::Center),
         );
-        content = content.push(readout);
+        blocks.push(readout);
     }
 
-    content.into()
+    column(
+        blocks
+            .into_iter()
+            .enumerate()
+            .map(|(block, content)| stagger.block(block, content)),
+    )
+    .spacing(10)
+    .into()
 }

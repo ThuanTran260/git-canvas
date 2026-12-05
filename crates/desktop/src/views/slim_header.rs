@@ -5,6 +5,22 @@ use iced::{Alignment, Background, Border, Element, Length};
 
 use crate::icons;
 use crate::theme::{self, colors};
+use crate::views::guide_zone::DrawerTab;
+
+pub const HEADER_HEIGHT_PX: f32 = 44.0;
+const CHIP_HEIGHT_PX: f32 = 30.0;
+const CHIP_RADIUS_PX: f32 = 8.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoChipTone {
+    Ready,
+    Attention,
+    Blocked,
+}
+
+pub fn ahead_pill_text(ahead_count: u32) -> Option<String> {
+    (ahead_count > 0).then(|| format!("↑{ahead_count}"))
+}
 
 pub fn repo_chip_label(meta: &TargetRepoMeta, is_git_repo: bool) -> String {
     if !is_git_repo {
@@ -28,15 +44,41 @@ pub struct SlimHeaderProps<'a, Message> {
     pub auth_mode: AuthMode,
     pub account: Option<&'a GitHubAccountStatus>,
     pub avatar_handle: Option<&'a image::Handle>,
-    pub reduced_motion: bool,
-    pub is_narrow: bool,
     pub target_meta: TargetRepoMeta,
     pub is_git_repo: bool,
+    pub repo_chip_tone: RepoChipTone,
     pub ahead_count: u32,
     pub selected_step_id: StepId,
-    pub guide_drawer_open: bool,
-    pub on_toggle_reduced_motion: Message,
-    pub on_toggle_guide_drawer: Message,
+    pub active_drawer: Option<DrawerTab>,
+    pub on_toggle_drawer: fn(DrawerTab) -> Message,
+}
+
+/// Chip look shared by the Repo and Guide buttons: 30 px tall, radius 8. An open chip gets a
+/// blue border and a faint blue fill; a closed chip uses the neutral border and surface.
+fn chip_style(open: bool) -> button::Style {
+    let (background, border_color) = if open {
+        (colors::ACCENT_BLUE.scale_alpha(0.12), colors::ACCENT_BLUE)
+    } else {
+        (colors::BG_SURFACE, colors::BORDER)
+    };
+    button::Style {
+        background: Some(Background::Color(background)),
+        text_color: colors::TEXT_PRIMARY,
+        border: Border {
+            color: border_color,
+            width: 1.0,
+            radius: CHIP_RADIUS_PX.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+fn status_dot_color(tone: RepoChipTone) -> iced::Color {
+    match tone {
+        RepoChipTone::Ready => colors::ACCENT_GREEN,
+        RepoChipTone::Attention => colors::WARNING,
+        RepoChipTone::Blocked => colors::DANGER,
+    }
 }
 
 fn monogram_char(login: &str) -> String {
@@ -158,73 +200,88 @@ pub fn slim_header<'a, Message: Clone + 'a>(
         ),
     };
 
-    let motion_label = if props.reduced_motion {
-        "Reduced Motion: ON"
-    } else {
-        "Reduced Motion"
-    };
+    let repo_open = props.active_drawer == Some(DrawerTab::Repo);
+    let guide_open = props.active_drawer == Some(DrawerTab::Guide);
 
-    let motion_btn = button(
-        row![
-            svg(icons::reduced_motion_handle())
-                .width(13)
-                .height(13)
-                .style(move |_, _| svg::Style {
-                    color: Some(if props.reduced_motion {
-                        colors::ACCENT_BLUE
-                    } else {
-                        colors::TEXT_MUTED
-                    }),
-                }),
-            text(motion_label).size(12).color(if props.reduced_motion {
-                colors::TEXT_PRIMARY
-            } else {
-                colors::TEXT_MUTED
-            }),
-        ]
-        .spacing(5)
-        .align_y(Alignment::Center),
-    )
-    .padding([5, 10])
-    .style(theme::secondary_button_style)
-    .on_press(props.on_toggle_reduced_motion);
-
-    let mut right_row = row![].spacing(8).align_y(Alignment::Center);
-
-    if props.is_narrow {
-        let chip_repo = repo_chip_label(&props.target_meta, props.is_git_repo);
-        let drawer_text = format!(
-            "{chip_repo} · ↑{} · Hướng dẫn {}/5",
-            props.ahead_count,
-            props.selected_step_id.as_u8()
-        );
-        let drawer_btn = button(
-            row![
-                svg(icons::folder_handle())
-                    .width(13)
-                    .height(13)
-                    .style(|_, _| svg::Style {
-                        color: Some(colors::ACCENT_BLUE),
-                    }),
-                text(drawer_text).size(12).color(colors::TEXT_PRIMARY),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding([5, 10])
-        .style(move |theme, status| {
-            let mut style = theme::secondary_button_style(theme, status);
-            if props.guide_drawer_open {
-                style.border.color = colors::ACCENT_BLUE;
-            }
-            style
+    let repo_dot: Element<'a, Message> = container(space())
+        .width(7)
+        .height(7)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(status_dot_color(props.repo_chip_tone))),
+            border: Border {
+                radius: 3.5.into(),
+                ..Border::default()
+            },
+            ..container::Style::default()
         })
-        .on_press(props.on_toggle_guide_drawer);
+        .into();
 
-        right_row = right_row.push(drawer_btn);
+    let mut repo_content = row![
+        repo_dot,
+        svg(icons::folder_handle())
+            .width(13)
+            .height(13)
+            .style(|_, _| svg::Style {
+                color: Some(colors::TEXT_MUTED),
+            }),
+        text(repo_chip_label(&props.target_meta, props.is_git_repo))
+            .size(12)
+            .color(colors::TEXT_PRIMARY),
+    ]
+    .spacing(6)
+    .height(Length::Fill)
+    .align_y(Alignment::Center);
+
+    if let Some(ahead) = ahead_pill_text(props.ahead_count) {
+        repo_content = repo_content.push(
+            container(
+                text(ahead)
+                    .font(theme::MONO_FONT)
+                    .size(11)
+                    .color(colors::ACCENT_BLUE),
+            )
+            .padding([1, 6])
+            .style(|_| container::Style {
+                background: Some(Background::Color(colors::ACCENT_BLUE.scale_alpha(0.14))),
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Border::default()
+                },
+                ..container::Style::default()
+            }),
+        );
     }
 
-    right_row = right_row.push(motion_btn);
+    let repo_btn = button(repo_content)
+        .padding([0, 10])
+        .height(Length::Fixed(CHIP_HEIGHT_PX))
+        .style(move |_, _| chip_style(repo_open))
+        .on_press((props.on_toggle_drawer)(DrawerTab::Repo));
+
+    let guide_btn = button(
+        row![
+            svg(icons::help_handle())
+                .width(13)
+                .height(13)
+                .style(|_, _| svg::Style {
+                    color: Some(colors::TEXT_MUTED),
+                }),
+            text(format!("Hướng dẫn · {}/5", props.selected_step_id.as_u8()))
+                .size(12)
+                .color(colors::TEXT_PRIMARY),
+        ]
+        .spacing(6)
+        .height(Length::Fill)
+        .align_y(Alignment::Center),
+    )
+    .padding([0, 10])
+    .height(Length::Fixed(CHIP_HEIGHT_PX))
+    .style(move |_, _| chip_style(guide_open))
+    .on_press((props.on_toggle_drawer)(DrawerTab::Guide));
+
+    let right_row = row![repo_btn, guide_btn]
+        .spacing(8)
+        .align_y(Alignment::Center);
 
     container(
         row![
@@ -240,7 +297,7 @@ pub fn slim_header<'a, Message: Clone + 'a>(
         .align_y(Alignment::Center),
     )
     .width(Length::Fill)
-    .height(Length::Fixed(40.0))
+    .height(Length::Fixed(HEADER_HEIGHT_PX))
     .align_y(Alignment::Center)
     .into()
 }
@@ -287,5 +344,11 @@ mod tests {
             repo_leaf_name: None,
         };
         assert_eq!(repo_chip_label(&empty_git_repo, true), "Chưa có repo");
+    }
+
+    #[test]
+    fn ahead_pill_only_when_ahead() {
+        assert_eq!(ahead_pill_text(0), None);
+        assert_eq!(ahead_pill_text(4), Some("↑4".to_string()));
     }
 }

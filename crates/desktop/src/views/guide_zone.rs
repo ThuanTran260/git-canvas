@@ -1,54 +1,43 @@
 use git_canvas_core::models::{GitHubAccountStatus, RepoStatus};
 use git_canvas_core::workflow::{RepoFocusTarget, StepId, TargetRepoMeta};
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::widget::{Operation, Tree, Widget};
+use iced::advanced::{mouse, overlay, renderer, Clipboard, Renderer as _, Shell};
 use iced::widget::{
-    button, column, container, mouse_area, opaque, row, scrollable, space, text, Stack,
+    button, column, container, mouse_area, opaque, row, scrollable, space, svg, text, toggler,
 };
-use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Vector};
+use iced::{
+    Alignment, Background, Border, Color, Element, Event, Length, Padding, Rectangle, Renderer,
+    Shadow, Size, Theme, Vector,
+};
 
 use crate::anim::AnimState;
+use crate::icons;
 use crate::theme::{self, colors};
+use crate::views::slim_header::HEADER_HEIGHT_PX;
 use crate::views::target_repo_card::{target_repo_card, TargetRepoCardProps};
 
-pub const DRAWER_BREAKPOINT_PX: f32 = 1120.0;
-pub const WIDE_SIDEBAR_WIDTH_PX: f32 = 336.0;
-pub const DRAWER_WIDTH_PX: f32 = 348.0;
+pub const DRAWER_WIDTH_PX: f32 = 360.0;
+/// At or below this eased progress the drawer is not drawn at all.
+const DRAWER_HIDDEN_PROGRESS: f32 = 0.002;
+const STEP_BADGE_PX: f32 = 20.0;
+const KEYCAP_COLUMN_PX: f32 = 112.0;
 
-pub fn should_use_drawer(width: f32) -> bool {
-    width < DRAWER_BREAKPOINT_PX
-}
+/// Heatmap interactions listed in the Guide tab: keycap label, then what it does.
+const SHORTCUTS: [(&str, &str); 6] = [
+    ("Chuột trái", "Tô nháp, kéo để tô liên tục"),
+    ("Chuột phải", "Xóa nháp của ô"),
+    ("Shift + cuộn", "Chỉnh số commit của ô"),
+    ("Ctrl + cuộn", "Đổi cỡ cọ"),
+    ("← ↑ → ↓", "Di chuyển giữa các ô"),
+    ("Space / Enter", "Tô ô đang chọn"),
+];
 
-pub fn apply_window_resize(guide_drawer_open: &mut bool, width: f32) {
-    if !should_use_drawer(width) {
-        *guide_drawer_open = false;
-    }
-}
-
+/// Which drawer is open: the repo target card or the step guide. Shared by the header chips.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GuideLayoutMode {
-    WideSidebar,
-    NarrowDrawer,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResponsiveChromeState {
-    pub show_drawer_chip: bool,
-    pub guide_mode: GuideLayoutMode,
-}
-
-pub fn resolve_guide_layout_mode(viewport_width: f32) -> GuideLayoutMode {
-    if should_use_drawer(viewport_width) {
-        GuideLayoutMode::NarrowDrawer
-    } else {
-        GuideLayoutMode::WideSidebar
-    }
-}
-
-pub fn responsive_chrome_state(viewport_width: f32) -> ResponsiveChromeState {
-    let guide_mode = resolve_guide_layout_mode(viewport_width);
-    ResponsiveChromeState {
-        show_drawer_chip: guide_mode == GuideLayoutMode::NarrowDrawer,
-        guide_mode,
-    }
+pub enum DrawerTab {
+    Repo,
+    Guide,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,93 +77,194 @@ pub fn step_guide(step: StepId) -> StepGuide {
         StepId::Push => StepGuide {
             step_label: "HƯỚNG DẪN BƯỚC 5/5",
             title: "Push lên GitHub",
-            explanation: "Kiểm tra lại remote origin và số commit đang chờ ở thẻ Repo đích bên dưới. Giữ nút xác nhận để push an toàn qua 4 lớp bảo vệ lên GitHub.",
+            explanation: "Kiểm tra lại remote origin và số commit đang chờ ở tab Repo đích. Giữ nút xác nhận để push an toàn qua 4 lớp bảo vệ lên GitHub.",
             next_tip: "Sau khi push xong, quay lại Bước 1 để làm mới và xem biểu đồ mới.",
         },
     }
 }
 
 #[derive(Clone)]
-pub struct GuideZoneProps<'a, Message> {
+pub struct DrawerOverlayProps<'a, Message> {
+    pub active_tab: DrawerTab,
     pub selected_step_id: StepId,
     pub status: Option<&'a RepoStatus>,
     pub meta: TargetRepoMeta,
     pub account: Option<&'a GitHubAccountStatus>,
     pub anim: &'a AnimState,
     pub is_pushing: bool,
-    pub guide_drawer_open: bool,
-    pub on_close_drawer: Message,
+    pub on_select_tab: fn(DrawerTab) -> Message,
+    pub on_close: Message,
+    pub on_toggle_reduced_motion: Message,
     pub on_focus_repo: fn(RepoFocusTarget) -> Message,
     pub on_open_external_url: fn(String) -> Message,
 }
 
-fn step_guide_card<'a, Message: Clone + 'a>(
-    step: StepId,
-    show_close: bool,
-    on_close: Message,
-) -> Element<'a, Message> {
-    let guide = step_guide(step);
-
-    let mut header = row![
-        text(guide.step_label).size(11).color(colors::ACCENT_BLUE),
-        space::horizontal(),
-    ]
-    .align_y(Alignment::Center);
-
-    if show_close {
-        header = header.push(
-            button(text("Đóng").size(11))
-                .padding([4, 9])
-                .style(theme::secondary_button_style)
-                .on_press(on_close),
-        );
+/// The slide-over drawer layer, laid out over the whole window.
+///
+/// A header-high gap at the top lets the header chips stay clickable; below it the dimmed
+/// backdrop and the drawer panel swallow every mouse and wheel event. Returns `None` while
+/// the drawer is fully closed.
+pub fn drawer_overlay<'a, Message: Clone + 'a>(
+    props: DrawerOverlayProps<'a, Message>,
+) -> Option<Element<'a, Message>> {
+    if !props.anim.is_drawer_visible() {
+        return None;
+    }
+    let progress = props.anim.drawer_eased().clamp(0.0, 1.0);
+    if progress <= DRAWER_HIDDEN_PROGRESS {
+        return None;
     }
 
-    let tip_box = container(
-        text(guide.next_tip)
-            .size(11)
-            .color(colors::ACCENT_BLUE),
+    let backdrop = mouse_area(
+        container(space().width(Length::Fill).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color::from_rgba8(
+                    0,
+                    0,
+                    0,
+                    0.56 * progress,
+                ))),
+                ..container::Style::default()
+            }),
     )
-    .padding([8, 10])
-    .width(Length::Fill)
+    .on_press(props.on_close.clone());
+
+    // A tab switch glides the content sideways while the header stays put.
+    let offset = props.anim.drawer_content_offset_px();
+    let tab_body = match props.active_tab {
+        DrawerTab::Repo => repo_tab(&props),
+        DrawerTab::Guide => guide_tab(&props),
+    };
+    let content_slot = container(tab_body)
+        .padding(Padding {
+            left: offset.max(0.0),
+            right: (-offset).max(0.0),
+            ..Padding::ZERO
+        })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true);
+
+    let left_border = container(space().width(Length::Fixed(1.0)).height(Length::Fill))
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(colors::BORDER)),
+            ..container::Style::default()
+        });
+    let panel_body = container(column![drawer_header(&props), content_slot].spacing(12))
+        .padding(14)
+        .width(Length::Fill)
+        .height(Length::Fill);
+    let drawer_inner = container(row![left_border, panel_body])
+        .width(Length::Fixed(DRAWER_WIDTH_PX))
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(colors::BG_CANVAS)),
+            shadow: Shadow {
+                color: Color::from_rgba8(0, 0, 0, 0.55 * progress),
+                offset: Vector::new(-4.0, 0.0),
+                blur_radius: 20.0 * progress,
+            },
+            ..container::Style::default()
+        });
+
+    let clipped_slot = Element::new(PanelSlot {
+        panel: drawer_inner.into(),
+        panel_width: DRAWER_WIDTH_PX,
+        visible_width: (DRAWER_WIDTH_PX * progress).max(1.0),
+    });
+
+    // No mouse button or wheel event may reach the layout underneath the drawer.
+    let blocking = opaque(
+        row![backdrop, clipped_slot]
+            .width(Length::Fill)
+            .height(Length::Fill),
+    );
+
+    Some(
+        column![space().height(Length::Fixed(HEADER_HEIGHT_PX)), blocking]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+    )
+}
+
+/// Segmented `Repo đích` / `Hướng dẫn` tabs and the close button.
+fn drawer_header<'a, Message: Clone + 'a>(
+    props: &DrawerOverlayProps<'a, Message>,
+) -> Element<'a, Message> {
+    let tabs = container(
+        row![
+            drawer_tab_button("Repo đích", DrawerTab::Repo, props),
+            drawer_tab_button("Hướng dẫn", DrawerTab::Guide, props),
+        ]
+        .spacing(2),
+    )
+    .padding(2)
     .style(|_| container::Style {
-        background: Some(Background::Color(colors::ACCENT_BLUE.scale_alpha(0.08))),
+        background: Some(Background::Color(colors::BG_SURFACE)),
         border: Border {
-            color: colors::ACCENT_BLUE.scale_alpha(0.35),
+            color: colors::BORDER,
             width: 1.0,
-            radius: 6.0.into(),
+            radius: 8.0.into(),
         },
         ..container::Style::default()
     });
 
-    container(
-        column![
-            header,
-            text(guide.title).size(15).color(colors::TEXT_PRIMARY),
-            text(guide.explanation)
-                .size(12)
-                .color(colors::TEXT_MUTED),
-            tip_box,
+    let close = button(
+        row![
+            svg(icons::close_handle())
+                .width(12)
+                .height(12)
+                .style(|_, _| svg::Style {
+                    color: Some(colors::TEXT_MUTED),
+                }),
+            text("Đóng").size(12),
         ]
-        .spacing(8),
+        .spacing(5)
+        .align_y(Alignment::Center),
     )
-    .padding(14)
-    .width(Length::Fill)
-    .style(theme::card_style)
-    .into()
+    .padding([5, 10])
+    .style(theme::secondary_button_style)
+    .on_press(props.on_close.clone());
+
+    row![tabs, space::horizontal(), close]
+        .align_y(Alignment::Center)
+        .into()
 }
 
-fn guide_sidebar_content<'a, Message: Clone + 'a>(
-    props: &GuideZoneProps<'a, Message>,
-    show_close: bool,
+fn drawer_tab_button<'a, Message: Clone + 'a>(
+    label: &'a str,
+    tab: DrawerTab,
+    props: &DrawerOverlayProps<'a, Message>,
 ) -> Element<'a, Message> {
-    let guide_card = step_guide_card(
-        props.selected_step_id,
-        show_close,
-        props.on_close_drawer.clone(),
-    );
+    let selected = props.active_tab == tab;
+    button(text(label).size(12))
+        .padding([5, 12])
+        .style(move |_, status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: selected.then_some(Background::Color(colors::BG_ELEVATED)),
+                text_color: if selected || hovered {
+                    colors::TEXT_PRIMARY
+                } else {
+                    colors::TEXT_MUTED
+                },
+                border: Border {
+                    radius: 6.0.into(),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            }
+        })
+        .on_press((props.on_select_tab)(tab))
+        .into()
+}
 
-    let repo_card = target_repo_card(TargetRepoCardProps {
+fn repo_tab<'a, Message: Clone + 'a>(props: &DrawerOverlayProps<'a, Message>) -> Element<'a, Message> {
+    let card = target_repo_card(TargetRepoCardProps {
         status: props.status,
         meta: &props.meta,
         account: props.account,
@@ -183,84 +273,380 @@ fn guide_sidebar_content<'a, Message: Clone + 'a>(
         on_focus_repo: Box::new(props.on_focus_repo),
         on_open_external_url: Box::new(props.on_open_external_url),
     });
+    scrollable(card).height(Length::Fill).into()
+}
 
-    scrollable(
-        column![guide_card, repo_card]
+/// Step guide and shortcuts scroll; the Reduced Motion switch stays pinned at the bottom.
+fn guide_tab<'a, Message: Clone + 'a>(props: &DrawerOverlayProps<'a, Message>) -> Element<'a, Message> {
+    let body = scrollable(
+        column![step_stepper(props.selected_step_id), shortcuts_card()]
             .spacing(14)
             .width(Length::Fill),
     )
+    .height(Length::Fill);
+
+    column![
+        body,
+        reduced_motion_row(
+            props.anim.reduced_motion,
+            props.on_toggle_reduced_motion.clone()
+        ),
+    ]
+    .spacing(12)
     .height(Length::Fill)
     .into()
 }
 
-pub fn guide_zone_layout<'a, Message: Clone + 'a>(
-    left_view: Element<'a, Message>,
-    mode: GuideLayoutMode,
-    props: GuideZoneProps<'a, Message>,
-) -> Element<'a, Message> {
-    let left_column = container(left_view)
-        .width(Length::Fill)
-        .height(Length::Fill);
+/// The five steps as a vertical stepper: the current step is expanded, the others show
+/// their title only.
+fn step_stepper<'a, Message: 'a>(selected: StepId) -> Element<'a, Message> {
+    let steps = StepId::all();
+    let last = steps.len() - 1;
+    let mut list = column![text(step_guide(selected).step_label)
+        .size(11)
+        .color(colors::ACCENT_BLUE)]
+    .spacing(10);
 
-    match mode {
-        GuideLayoutMode::WideSidebar => {
-            let right_column = container(guide_sidebar_content(&props, false))
-                .width(Length::Fixed(WIDE_SIDEBAR_WIDTH_PX))
-                .height(Length::Fill);
+    for (index, step) in steps.into_iter().enumerate() {
+        let current = step == selected;
+        let guide = step_guide(step);
 
-            row![left_column, right_column]
-                .spacing(16)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        }
-        GuideLayoutMode::NarrowDrawer => {
-            let mut stack = Stack::new()
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .push(left_column);
-
-            if props.guide_drawer_open {
-                let backdrop = mouse_area(
-                    container(space::Space::new().width(Length::Fill).height(Length::Fill))
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .style(|_| container::Style {
-                            background: Some(Background::Color(Color::from_rgba8(0, 0, 0, 0.58))),
-                            ..container::Style::default()
-                        }),
-                )
-                .on_press(props.on_close_drawer.clone());
-
-                let drawer_panel = container(guide_sidebar_content(&props, true))
-                    .padding(14)
-                    .width(Length::Fixed(DRAWER_WIDTH_PX))
+        let mut rail = column![step_badge(step, current)]
+            .spacing(4)
+            .width(Length::Fixed(STEP_BADGE_PX))
+            .height(Length::Fill)
+            .align_x(Alignment::Center);
+        if index < last {
+            rail = rail.push(
+                container(space().width(Length::Fixed(1.0)).height(Length::Fill))
                     .height(Length::Fill)
                     .style(|_| container::Style {
-                        background: Some(Background::Color(colors::BG_CANVAS)),
-                        border: Border {
-                            color: colors::BORDER,
-                            width: 1.0,
-                            radius: 10.0.into(),
-                        },
-                        shadow: Shadow {
-                            color: Color::from_rgba8(0, 0, 0, 0.55),
-                            offset: Vector::new(-4.0, 0.0),
-                            blur_radius: 20.0,
-                        },
+                        background: Some(Background::Color(colors::BORDER)),
                         ..container::Style::default()
-                    });
-
-                let overlay = row![backdrop, drawer_panel]
-                    .width(Length::Fill)
-                    .height(Length::Fill);
-
-                // No mouse button or wheel event may reach the column underneath.
-                stack = stack.push(opaque(overlay));
-            }
-
-            stack.into()
+                    }),
+            );
         }
+
+        let body: Element<'a, Message> = if current {
+            column![
+                text(guide.title).size(13).color(colors::TEXT_PRIMARY),
+                text(guide.explanation).size(12).color(colors::TEXT_MUTED),
+                next_tip_box(guide.next_tip),
+            ]
+            .spacing(6)
+            .into()
+        } else {
+            text(guide.title).size(12).color(colors::TEXT_MUTED).into()
+        };
+
+        list = list.push(
+            row![
+                rail,
+                container(body)
+                    .padding(Padding {
+                        top: 1.0,
+                        bottom: if index < last { 6.0 } else { 0.0 },
+                        ..Padding::ZERO
+                    })
+                    .width(Length::Fill),
+            ]
+            .spacing(10),
+        );
+    }
+
+    container(list)
+        .padding(14)
+        .width(Length::Fill)
+        .style(theme::card_style)
+        .into()
+}
+
+fn step_badge<'a, Message: 'a>(step: StepId, current: bool) -> Element<'a, Message> {
+    let (fill, edge, label) = if current {
+        (colors::ACCENT_BLUE, colors::ACCENT_BLUE, colors::BG_CANVAS)
+    } else {
+        (colors::BG_ELEVATED, colors::BORDER, colors::TEXT_MUTED)
+    };
+    container(text(step.as_u8().to_string()).size(11).color(label))
+        .width(Length::Fixed(STEP_BADGE_PX))
+        .height(Length::Fixed(STEP_BADGE_PX))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(fill)),
+            border: Border {
+                color: edge,
+                width: 1.0,
+                radius: (STEP_BADGE_PX / 2.0).into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn next_tip_box<'a, Message: 'a>(tip: &'a str) -> Element<'a, Message> {
+    container(text(tip).size(11).color(colors::ACCENT_BLUE))
+        .padding([8, 10])
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(colors::ACCENT_BLUE.scale_alpha(0.08))),
+            border: Border {
+                color: colors::ACCENT_BLUE.scale_alpha(0.35),
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn keycap<'a, Message: 'a>(label: &'a str) -> Element<'a, Message> {
+    container(
+        text(label)
+            .font(theme::MONO_FONT)
+            .size(11)
+            .color(colors::TEXT_PRIMARY),
+    )
+    .padding([1, 6])
+    .style(|_| container::Style {
+        background: Some(Background::Color(colors::BG_ELEVATED)),
+        border: Border {
+            color: colors::BORDER,
+            width: 1.0,
+            radius: 4.0.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+fn shortcuts_card<'a, Message: 'a>() -> Element<'a, Message> {
+    let mut list = column![text("Phím tắt trên biểu đồ")
+        .size(11)
+        .color(colors::TEXT_MUTED)]
+    .spacing(8);
+    for (keys, action) in SHORTCUTS {
+        list = list.push(
+            row![
+                container(keycap(keys)).width(Length::Fixed(KEYCAP_COLUMN_PX)),
+                text(action).size(12).color(colors::TEXT_MUTED),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
+    }
+    container(list)
+        .padding(14)
+        .width(Length::Fill)
+        .style(theme::card_style)
+        .into()
+}
+
+fn reduced_motion_row<'a, Message: Clone + 'a>(
+    enabled: bool,
+    on_toggle: Message,
+) -> Element<'a, Message> {
+    let labels = column![
+        text("Giảm chuyển động").size(13).color(colors::TEXT_PRIMARY),
+        text("Tắt hiệu ứng trượt, mờ dần và đếm số")
+            .size(11)
+            .color(colors::TEXT_MUTED),
+    ]
+    .spacing(2)
+    .width(Length::Fill);
+
+    container(
+        row![
+            svg(icons::reduced_motion_handle())
+                .width(16)
+                .height(16)
+                .style(|_, _| svg::Style {
+                    color: Some(colors::TEXT_MUTED),
+                }),
+            labels,
+            toggler(enabled)
+                .size(18)
+                .on_toggle(move |_| on_toggle.clone()),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .padding([10, 12])
+    .width(Length::Fill)
+    .style(theme::card_style)
+    .into()
+}
+
+/// Shows the left `visible_width` of a panel that is always laid out `panel_width` wide.
+///
+/// iced clamps a child's fixed width to its parent's limits, so a narrow clipped container
+/// would squeeze the panel and re-wrap its text on every frame of the slide. The panel is
+/// clipped at the slot's right edge only, so its shadow still falls on the backdrop.
+struct PanelSlot<'a, Message> {
+    panel: Element<'a, Message>,
+    panel_width: f32,
+    visible_width: f32,
+}
+
+/// The cursor as the panel sees it: gone over the part of the panel that is clipped away.
+fn clipped_cursor(slot: Rectangle, cursor: mouse::Cursor) -> mouse::Cursor {
+    match cursor {
+        mouse::Cursor::Available(at) | mouse::Cursor::Levitating(at)
+            if at.x > slot.x + slot.width =>
+        {
+            mouse::Cursor::Unavailable
+        }
+        _ => cursor,
+    }
+}
+
+/// Everything left of the slot's right edge inside `viewport`.
+fn clip_right_of(slot: Rectangle, viewport: &Rectangle) -> Rectangle {
+    Rectangle {
+        width: (slot.x + slot.width - viewport.x).clamp(0.0, viewport.width),
+        ..*viewport
+    }
+}
+
+impl<Message> Widget<Message, Theme, Renderer> for PanelSlot<'_, Message> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.panel)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.panel));
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(self.visible_width), Length::Fill)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let limits = limits
+            .width(Length::Fixed(self.visible_width))
+            .height(Length::Fill);
+        let height = limits.max().height;
+        let panel_limits = layout::Limits::new(
+            Size::new(self.panel_width, 0.0),
+            Size::new(self.panel_width, height),
+        );
+        let panel = self
+            .panel
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, &panel_limits);
+        let size = limits.resolve(Length::Fixed(self.visible_width), Length::Fill, panel.size());
+        layout::Node::with_children(size, vec![panel])
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let slot = layout.bounds();
+        let clip = clip_right_of(slot, viewport);
+        let Some(panel_layout) = layout.children().next() else {
+            return;
+        };
+        renderer.with_layer(clip, |renderer| {
+            self.panel.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                panel_layout,
+                clipped_cursor(slot, cursor),
+                &clip,
+            );
+        });
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        if let Some(panel_layout) = layout.children().next() {
+            self.panel
+                .as_widget_mut()
+                .operate(&mut tree.children[0], panel_layout, renderer, operation);
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let slot = layout.bounds();
+        if let Some(panel_layout) = layout.children().next() {
+            self.panel.as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                panel_layout,
+                clipped_cursor(slot, cursor),
+                renderer,
+                clipboard,
+                shell,
+                &clip_right_of(slot, viewport),
+            );
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        let slot = layout.bounds();
+        layout.children().next().map_or(mouse::Interaction::None, |panel_layout| {
+            self.panel.as_widget().mouse_interaction(
+                &tree.children[0],
+                panel_layout,
+                clipped_cursor(slot, cursor),
+                &clip_right_of(slot, viewport),
+                renderer,
+            )
+        })
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        let panel_layout = layout.children().next()?;
+        self.panel.as_widget_mut().overlay(
+            &mut tree.children[0],
+            panel_layout,
+            renderer,
+            viewport,
+            translation,
+        )
     }
 }
 
@@ -268,6 +654,8 @@ pub fn guide_zone_layout<'a, Message: Clone + 'a>(
 #[cfg(test)]
 pub(crate) mod overlay_harness {
     use iced::{mouse, Element, Event, Point, Size};
+    use iced_runtime::core::layout::{Limits, Node};
+    use iced_runtime::core::widget::Tree;
     use iced_runtime::user_interface::{Cache, UserInterface};
 
     pub(crate) const BUTTONS: [mouse::Button; 3] = [
@@ -311,15 +699,28 @@ pub(crate) mod overlay_harness {
             .collect()
     }
 
+    /// The layout tree of `view` laid out at `size`.
+    pub(crate) fn layout<Message>(mut view: Element<'_, Message>, size: Size) -> Node {
+        let renderer = renderer();
+        let mut tree = Tree::new(view.as_widget());
+        view.as_widget_mut()
+            .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size))
+    }
+
+    fn renderer() -> iced::Renderer {
+        iced_renderer::fallback::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            crate::theme::UI_FONT,
+            iced::Pixels(16.0),
+        ))
+    }
+
     fn dispatch<Message>(
         view: Element<'_, Message>,
         size: Size,
         points: impl IntoIterator<Item = Point>,
         events: &[Event],
     ) -> Vec<Message> {
-        let mut renderer: iced::Renderer = iced_renderer::fallback::Renderer::Secondary(
-            iced_tiny_skia::Renderer::new(crate::theme::UI_FONT, iced::Pixels(16.0)),
-        );
+        let mut renderer = renderer();
         let mut ui = UserInterface::build(view, size, Cache::new(), &mut renderer);
         let mut clipboard = iced_runtime::core::clipboard::Null;
         let mut messages = Vec::new();
@@ -339,52 +740,83 @@ pub(crate) mod overlay_harness {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced::widget::Stack;
     use iced::{Element, Point, Size};
 
     #[derive(Debug, Clone, PartialEq)]
     enum TestMsg {
         Under,
         Close,
+        SelectTab(DrawerTab),
+        ToggleReducedMotion,
         Focus,
         Url,
     }
 
     const SIZE: Size = Size::new(1000.0, 800.0);
 
-    /// An open drawer over a layer that reports every press as `Under`.
-    fn open_drawer(anim: &AnimState) -> Element<'_, TestMsg> {
+    /// A drawer opening toward fully open, frozen at `progress`.
+    fn anim_at(progress: f32) -> AnimState {
+        AnimState {
+            drawer_progress: progress,
+            drawer_target: 1.0,
+            ..AnimState::default()
+        }
+    }
+
+    fn props(anim: &AnimState, tab: DrawerTab) -> DrawerOverlayProps<'_, TestMsg> {
+        DrawerOverlayProps {
+            active_tab: tab,
+            selected_step_id: StepId::Push,
+            status: None,
+            meta: git_canvas_core::workflow::resolve_target_repo_meta(None, &[]),
+            account: None,
+            anim,
+            is_pushing: false,
+            on_select_tab: TestMsg::SelectTab,
+            on_close: TestMsg::Close,
+            on_toggle_reduced_motion: TestMsg::ToggleReducedMotion,
+            on_focus_repo: |_| TestMsg::Focus,
+            on_open_external_url: |_| TestMsg::Url,
+        }
+    }
+
+    /// The drawer layer stacked over a layer that reports every press as `Under`.
+    fn drawer_over_under(anim: &AnimState, tab: DrawerTab) -> Element<'_, TestMsg> {
         let under = mouse_area(space::Space::new().width(Length::Fill).height(Length::Fill))
             .on_press(TestMsg::Under)
             .on_right_press(TestMsg::Under)
             .on_middle_press(TestMsg::Under);
-        guide_zone_layout(
-            under.into(),
-            GuideLayoutMode::NarrowDrawer,
-            GuideZoneProps {
-                selected_step_id: StepId::Push,
-                status: None,
-                meta: git_canvas_core::workflow::resolve_target_repo_meta(None, &[]),
-                account: None,
-                anim,
-                is_pushing: false,
-                guide_drawer_open: true,
-                on_close_drawer: TestMsg::Close,
-                on_focus_repo: |_| TestMsg::Focus,
-                on_open_external_url: |_| TestMsg::Url,
-            },
-        )
+        let drawer = drawer_overlay(props(anim, tab)).expect("an open drawer renders");
+        Stack::new()
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .push(under)
+            .push(drawer)
+            .into()
+    }
+
+    #[test]
+    fn drawer_returns_none_when_closed() {
+        let anim = AnimState::default();
+        assert!(drawer_overlay(props(&anim, DrawerTab::Repo)).is_none());
     }
 
     #[test]
     fn drawer_swallows_clicks() {
-        let anim = AnimState::default();
+        let anim = anim_at(1.0);
         // Blank spots: the drawer padding (panel) and the dimmed backdrop.
         let panel = Point::new(SIZE.width - DRAWER_WIDTH_PX + 6.0, 400.0);
         let backdrop = Point::new(100.0, 400.0);
 
         for button in overlay_harness::BUTTONS {
             for at in [panel, backdrop] {
-                let messages = overlay_harness::press(open_drawer(&anim), SIZE, at, button);
+                let messages = overlay_harness::press(
+                    drawer_over_under(&anim, DrawerTab::Repo),
+                    SIZE,
+                    at,
+                    button,
+                );
                 assert!(
                     !messages.contains(&TestMsg::Under),
                     "{button:?} at {at:?} reached the layer below: {messages:?}"
@@ -395,38 +827,97 @@ mod tests {
 
     #[test]
     fn drawer_backdrop_click_closes() {
-        let anim = AnimState::default();
+        let anim = anim_at(1.0);
         let backdrop = Point::new(100.0, 400.0);
-        let messages = overlay_harness::click_each(open_drawer(&anim), SIZE, [backdrop]);
+        let messages = overlay_harness::click_each(
+            drawer_over_under(&anim, DrawerTab::Repo),
+            SIZE,
+            [backdrop],
+        );
         assert_eq!(messages, vec![TestMsg::Close]);
     }
 
     #[test]
-    fn drawer_close_button_still_works() {
-        let anim = AnimState::default();
-        // Only the top of the panel: the backdrop ends left of this area.
-        let header = overlay_harness::grid(660..1000, 0..120);
-        let messages = overlay_harness::click_each(open_drawer(&anim), SIZE, header);
+    fn drawer_close_button_and_tab_switch_work() {
+        let anim = anim_at(1.0);
+        // Only the drawer's own header row: the backdrop ends left of this area.
+        let header = overlay_harness::grid(650..1000, 44..110);
+        let messages = overlay_harness::click_each(
+            drawer_over_under(&anim, DrawerTab::Repo),
+            SIZE,
+            header,
+        );
+        assert!(messages.contains(&TestMsg::SelectTab(DrawerTab::Repo)), "got {messages:?}");
+        assert!(messages.contains(&TestMsg::SelectTab(DrawerTab::Guide)), "got {messages:?}");
         assert!(messages.contains(&TestMsg::Close), "got {messages:?}");
         assert!(!messages.contains(&TestMsg::Under), "got {messages:?}");
     }
 
     #[test]
-    fn drawer_breakpoint_and_resize_auto_close() {
-        assert!(should_use_drawer(1119.0));
-        assert!(!should_use_drawer(1120.0));
-        assert!(!should_use_drawer(1360.0));
+    fn guide_tab_exposes_reduced_motion_toggle() {
+        let anim = anim_at(1.0);
+        // The switch row is pinned to the bottom of the Guide tab.
+        let footer = overlay_harness::grid(650..1000, 700..800);
+        let messages = overlay_harness::click_each(
+            drawer_over_under(&anim, DrawerTab::Guide),
+            SIZE,
+            footer,
+        );
+        assert!(messages.contains(&TestMsg::ToggleReducedMotion), "got {messages:?}");
+        assert!(!messages.contains(&TestMsg::Under), "got {messages:?}");
+    }
 
-        let mut open = true;
-        apply_window_resize(&mut open, 1024.0);
-        assert!(open);
+    #[test]
+    fn drawer_leaves_header_clickable() {
+        let anim = anim_at(1.0);
+        let header = overlay_harness::click_each(
+            drawer_over_under(&anim, DrawerTab::Repo),
+            SIZE,
+            [Point::new(500.0, 20.0)],
+        );
+        assert_eq!(header, vec![TestMsg::Under]);
 
-        apply_window_resize(&mut open, 1200.0);
-        assert!(!open);
+        let backdrop = overlay_harness::click_each(
+            drawer_over_under(&anim, DrawerTab::Repo),
+            SIZE,
+            [Point::new(500.0, 200.0)],
+        );
+        assert_eq!(backdrop, vec![TestMsg::Close]);
+    }
 
-        let mut open_at_edge = true;
-        apply_window_resize(&mut open_at_edge, 1120.0);
-        assert!(!open_at_edge);
+    #[test]
+    fn half_open_drawer_keeps_full_panel_width() {
+        let anim = anim_at(0.5);
+        let visible = DRAWER_WIDTH_PX * anim.drawer_eased();
+        let root = overlay_harness::layout(drawer_over_under(&anim, DrawerTab::Guide), SIZE);
+
+        // Stack -> drawer column -> opaque row -> slot -> panel.
+        let drawer = &root.children()[1];
+        let row = &drawer.children()[1];
+        let slot = &row.children()[1];
+        let panel = &slot.children()[0];
+
+        assert!(
+            (slot.size().width - visible).abs() < 0.5,
+            "slot {} vs visible {visible}",
+            slot.size().width
+        );
+        assert!(slot.size().width < DRAWER_WIDTH_PX - 1.0);
+        assert_eq!(panel.size().width, DRAWER_WIDTH_PX);
+    }
+
+    #[test]
+    fn half_open_drawer_routes_clicks_to_visible_panel() {
+        let anim = anim_at(0.5);
+        let slot_left = (SIZE.width - DRAWER_WIDTH_PX * anim.drawer_eased()) as u16;
+        let header = overlay_harness::grid(slot_left..1000, 44..110);
+        let messages = overlay_harness::click_each(
+            drawer_over_under(&anim, DrawerTab::Repo),
+            SIZE,
+            header,
+        );
+        assert!(messages.contains(&TestMsg::SelectTab(DrawerTab::Repo)), "got {messages:?}");
+        assert!(!messages.contains(&TestMsg::Under), "got {messages:?}");
     }
 
     #[test]
@@ -437,21 +928,6 @@ mod tests {
             assert!(!guide.title.is_empty());
             assert!(!guide.explanation.is_empty());
             assert!(!guide.next_tip.is_empty());
-        }
-    }
-
-    #[test]
-    fn responsive_chrome_state_has_zero_dead_zone_across_breakpoint() {
-        let narrow = responsive_chrome_state(1119.0);
-        assert!(narrow.show_drawer_chip);
-        assert_eq!(narrow.guide_mode, GuideLayoutMode::NarrowDrawer);
-
-        // Previously [1120.0, 1156.0) had a 36px dead zone where SlimHeader hid the drawer
-        // chip while inner padded responsive(< 1120.0) hid the sidebar.
-        for width in [1120.0_f32, 1138.0, 1155.0, 1156.0] {
-            let wide = responsive_chrome_state(width);
-            assert!(!wide.show_drawer_chip, "width={width}");
-            assert_eq!(wide.guide_mode, GuideLayoutMode::WideSidebar, "width={width}");
         }
     }
 }
