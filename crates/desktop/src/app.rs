@@ -47,12 +47,12 @@ use crate::views::autofill_modal::{
 };
 use crate::views::guide_zone::{
     apply_window_resize, guide_zone_layout, responsive_chrome_state, should_use_drawer,
-    GuideZoneProps,
+    DrawerTab, GuideZoneProps,
 };
 use crate::views::paint_toolbar::{
     paint_toolbar, step_brush_count, PaintToolbarProps, MAX_BRUSH_COUNT, MIN_BRUSH_COUNT,
 };
-use crate::views::slim_header::{slim_header, SlimHeaderProps};
+use crate::views::slim_header::{slim_header, RepoChipTone, SlimHeaderProps};
 use crate::views::steps::step_commits::{step_commits, StepCommitsProps};
 use crate::views::steps::step_paint::{step_paint, StepPaintProps};
 use crate::views::steps::step_push::{can_push_now, step_push, StepPushProps};
@@ -107,10 +107,16 @@ const UNDO_HOLD_DURATION: Duration = Duration::from_millis(900);
 const ACTION_HOLD_DURATION: Duration = Duration::from_millis(1100);
 const DEFAULT_WINDOW_WIDTH: f32 = 1360.0;
 
+/// Interim header callback until Task 5 replaces the guide drawer toggle with per-tab drawers.
+fn toggle_drawer_placeholder(_tab: DrawerTab) -> Message {
+    Message::ToggleGuideDrawer
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     SelectStep(StepId),
     FocusRepoStep(RepoFocusTarget),
+    #[allow(dead_code)] // re-wired from the Guide drawer in Task 5
     ToggleReducedMotion,
     ToggleGuideDrawer,
     CloseGuideDrawer,
@@ -748,6 +754,25 @@ impl App {
 
     fn repo_ready(&self) -> bool {
         self.repo_status.as_ref().is_some_and(is_repo_ready)
+    }
+
+    /// Header status dot: Blocked on a hard Git problem, Ready when the repo can be used
+    /// (has a remote and no email mismatch), Attention otherwise.
+    fn repo_chip_tone(&self) -> RepoChipTone {
+        let Some(status) = self.repo_status.as_ref() else {
+            return RepoChipTone::Attention;
+        };
+        if status.unsafe_config_key.is_some()
+            || status.is_detached_head
+            || !status.is_working_tree_clean
+        {
+            return RepoChipTone::Blocked;
+        }
+        if self.repo_ready() && status.remote_url.is_some() && !self.email_mismatch() {
+            RepoChipTone::Ready
+        } else {
+            RepoChipTone::Attention
+        }
     }
 
     fn email_mismatch(&self) -> bool {
@@ -2411,6 +2436,7 @@ impl App {
         let target_meta = resolve_target_repo_meta(self.repo_status.as_ref(), &self.repos);
         let is_git_repo = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
         let ahead_count = self.repo_status.as_ref().map_or(0, |s| s.ahead_count);
+        let repo_chip_tone = self.repo_chip_tone();
         let matched_sync_username = self.matched_sync().map(|s| s.username.as_str());
 
         let main_layout = responsive(move |size| {
@@ -2420,15 +2446,13 @@ impl App {
                 auth_mode: self.auth_mode,
                 account: self.account_status.as_ref(),
                 avatar_handle: self.avatar_handle.as_ref(),
-                reduced_motion: self.anim.reduced_motion,
-                is_narrow: chrome.show_drawer_chip,
                 target_meta: target_meta.clone(),
                 is_git_repo,
+                repo_chip_tone,
                 ahead_count,
                 selected_step_id: self.session.selected_step_id,
-                guide_drawer_open: self.guide_drawer_open,
-                on_toggle_reduced_motion: Message::ToggleReducedMotion,
-                on_toggle_guide_drawer: Message::ToggleGuideDrawer,
+                active_drawer: None,
+                on_toggle_drawer: toggle_drawer_placeholder,
             });
 
             let left_column = self.view_left_column(matched_sync_username);
@@ -3832,6 +3856,24 @@ mod tests {
         let busy =
             overlay_harness::click_each(year_row_with_placeholder_heatmap(&app), size, area);
         assert!(busy.is_empty(), "got {busy:?}");
+    }
+
+    #[test]
+    fn repo_chip_tone_follows_repo_health() {
+        let (mut app, _) = App::boot(test_services());
+        app.repo_status = Some(sample_repo_status_for_app(0));
+        assert_eq!(app.repo_chip_tone(), RepoChipTone::Ready);
+
+        if let Some(status) = app.repo_status.as_mut() {
+            status.remote_url = None;
+        }
+        assert_eq!(app.repo_chip_tone(), RepoChipTone::Attention);
+
+        app.repo_status = Some(sample_repo_status_for_app(0));
+        if let Some(status) = app.repo_status.as_mut() {
+            status.is_working_tree_clean = false;
+        }
+        assert_eq!(app.repo_chip_tone(), RepoChipTone::Blocked);
     }
 
     #[test]

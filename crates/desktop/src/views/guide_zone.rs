@@ -23,6 +23,13 @@ pub fn apply_window_resize(guide_drawer_open: &mut bool, width: f32) {
     }
 }
 
+/// Which drawer is open: the repo target card or the step guide. Shared by the header chips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawerTab {
+    Repo,
+    Guide,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuideLayoutMode {
     WideSidebar,
@@ -31,6 +38,7 @@ pub enum GuideLayoutMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResponsiveChromeState {
+    #[allow(dead_code)] // removed in Task 5
     pub show_drawer_chip: bool,
     pub guide_mode: GuideLayoutMode,
 }
