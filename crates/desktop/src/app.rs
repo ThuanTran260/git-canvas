@@ -34,8 +34,8 @@ use git_canvas_core::workflow::{
     WorkflowSession,
 };
 use iced::widget::{
-    button, column, container, image, operation, responsive, row, scrollable, space, text,
-    text_editor, Stack,
+    button, column, container, image, operation, row, scrollable, space, text, text_editor,
+    Stack,
 };
 use iced::{Alignment, Border, Element, Length, Subscription, Task};
 
@@ -45,10 +45,7 @@ use crate::views::autofill_modal::{
     autofill_modal_overlay, default_modal_state, parse_autofill_form, AutoFillModalProps,
     AutoFillModalState,
 };
-use crate::views::guide_zone::{
-    apply_window_resize, guide_zone_layout, responsive_chrome_state, should_use_drawer,
-    DrawerTab, GuideZoneProps,
-};
+use crate::views::guide_zone::{drawer_overlay, DrawerOverlayProps, DrawerTab};
 use crate::views::paint_toolbar::{
     paint_toolbar, step_brush_count, PaintToolbarProps, MAX_BRUSH_COUNT, MIN_BRUSH_COUNT,
 };
@@ -105,22 +102,19 @@ fn heatmap_with_year_list<'a>(
 const CLEAR_DRAFT_HOLD_DURATION: Duration = Duration::from_millis(900);
 const UNDO_HOLD_DURATION: Duration = Duration::from_millis(900);
 const ACTION_HOLD_DURATION: Duration = Duration::from_millis(1100);
-const DEFAULT_WINDOW_WIDTH: f32 = 1360.0;
-
-/// Interim header callback until Task 5 replaces the guide drawer toggle with per-tab drawers.
-fn toggle_drawer_placeholder(_tab: DrawerTab) -> Message {
-    Message::ToggleGuideDrawer
-}
+/// Top padding of the main layout; the drawer layer starts this far down so its header gap
+/// lines up with the header row.
+const MAIN_PADDING_Y: f32 = 12.0;
+const MAIN_PADDING_X: f32 = 18.0;
 
 #[derive(Debug, Clone)]
 pub enum Message {
     SelectStep(StepId),
     FocusRepoStep(RepoFocusTarget),
-    #[allow(dead_code)] // re-wired from the Guide drawer in Task 5
     ToggleReducedMotion,
-    ToggleGuideDrawer,
-    CloseGuideDrawer,
-    WindowResized(f32),
+    ToggleDrawer(DrawerTab),
+    SelectDrawerTab(DrawerTab),
+    CloseDrawer,
     WindowFocused,
     CloseRequested(iced::window::Id),
     HeatmapPaint(String),
@@ -269,8 +263,9 @@ pub struct App {
     pub clear_draft_hold: HoldConfirmState,
     pub undo_hold: HoldConfirmState,
     pub action_hold: HoldConfirmState,
-    pub window_width: f32,
-    pub guide_drawer_open: bool,
+    pub active_drawer: Option<DrawerTab>,
+    /// The tab the drawer shows while it slides closed, and the one it last opened on.
+    pub last_drawer_tab: DrawerTab,
     pub toasts: ToastStack,
 }
 
@@ -420,8 +415,8 @@ impl App {
             clear_draft_hold: HoldConfirmState::new(CLEAR_DRAFT_HOLD_DURATION),
             undo_hold: HoldConfirmState::new(UNDO_HOLD_DURATION),
             action_hold: HoldConfirmState::new(ACTION_HOLD_DURATION),
-            window_width: DEFAULT_WINDOW_WIDTH,
-            guide_drawer_open: false,
+            active_drawer: None,
+            last_drawer_tab: DrawerTab::Repo,
             toasts: ToastStack::default(),
         };
         (app, startup_task)
@@ -954,6 +949,24 @@ impl App {
         self.action_hold.cancel();
     }
 
+    /// Shows `tab` in the open drawer; the content glides toward Guide or back toward Repo.
+    fn switch_drawer_tab(&mut self, tab: DrawerTab) {
+        self.active_drawer = Some(tab);
+        self.last_drawer_tab = tab;
+        let direction = if tab == DrawerTab::Guide {
+            Direction::Forward
+        } else {
+            Direction::Backward
+        };
+        self.anim.start_drawer_tab_switch(direction);
+    }
+
+    /// Slides the drawer closed; it keeps showing `last_drawer_tab` until it is gone.
+    fn close_drawer(&mut self) {
+        self.active_drawer = None;
+        self.anim.set_drawer_open(false);
+    }
+
     pub fn needs_animation_frames(&self) -> bool {
         self.anim.is_active()
             || self.session.running_activity().is_some()
@@ -962,16 +975,13 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let mut subs = Vec::with_capacity(5);
-        subs.push(
-            iced::window::resize_events().map(|(_id, size)| Message::WindowResized(size.width)),
-        );
+        let mut subs = Vec::with_capacity(4);
         subs.push(iced::event::listen_with(window_focus_event));
         subs.push(iced::window::close_requests().map(Message::CloseRequested));
         if self.needs_animation_frames() {
             subs.push(iced::window::frames().map(Message::AnimationTick));
         }
-        if self.is_any_holding() || self.guide_drawer_open || self.autofill_modal.open {
+        if self.is_any_holding() || self.active_drawer.is_some() || self.autofill_modal.open {
             subs.push(iced::event::listen_with(active_overlay_or_hold_event));
         }
         Subscription::batch(subs)
@@ -990,7 +1000,7 @@ impl App {
             }
             Message::FocusRepoStep(target) => {
                 self.heatmap_focus_active = false;
-                self.guide_drawer_open = false;
+                self.close_drawer();
                 let prev_step = self.session.selected_step_id;
                 self.session.focus_repo_step(target);
                 if target == RepoFocusTarget::Origin {
@@ -1006,21 +1016,28 @@ impl App {
                 self.heatmap_focus_active = false;
                 self.anim.set_reduced_motion(!self.anim.reduced_motion);
             }
-            Message::ToggleGuideDrawer => {
+            Message::ToggleDrawer(tab) => {
                 self.heatmap_focus_active = false;
-                if should_use_drawer(self.window_width) {
-                    self.guide_drawer_open = !self.guide_drawer_open;
+                if self.active_drawer == Some(tab) {
+                    self.close_drawer();
+                } else if self.active_drawer.is_some() {
+                    self.switch_drawer_tab(tab);
                 } else {
-                    self.guide_drawer_open = false;
+                    self.active_drawer = Some(tab);
+                    self.last_drawer_tab = tab;
+                    self.anim.set_drawer_open(true);
                 }
             }
-            Message::CloseGuideDrawer => {
+            Message::SelectDrawerTab(tab) => {
                 self.heatmap_focus_active = false;
-                self.guide_drawer_open = false;
+                // The drawer's own tabs never close it: picking the open tab does nothing.
+                if self.active_drawer.is_some_and(|open| open != tab) {
+                    self.switch_drawer_tab(tab);
+                }
             }
-            Message::WindowResized(width) => {
-                self.window_width = width;
-                apply_window_resize(&mut self.guide_drawer_open, width);
+            Message::CloseDrawer => {
+                self.heatmap_focus_active = false;
+                self.close_drawer();
             }
             Message::WindowFocused => {
                 self.apply_today(chrono::Local::now().date_naive());
@@ -2035,7 +2052,7 @@ impl App {
             Message::EscapePressed => {
                 self.heatmap_focus_active = false;
                 self.cancel_all_holds();
-                self.guide_drawer_open = false;
+                self.close_drawer();
                 self.autofill_modal.open = false;
             }
             Message::DismissToast(id) => {
@@ -2439,63 +2456,61 @@ impl App {
         let repo_chip_tone = self.repo_chip_tone();
         let matched_sync_username = self.matched_sync().map(|s| s.username.as_str());
 
-        let main_layout = responsive(move |size| {
-            let chrome = responsive_chrome_state(size.width);
+        let header = slim_header(SlimHeaderProps {
+            auth_mode: self.auth_mode,
+            account: self.account_status.as_ref(),
+            avatar_handle: self.avatar_handle.as_ref(),
+            target_meta: target_meta.clone(),
+            is_git_repo,
+            repo_chip_tone,
+            ahead_count,
+            selected_step_id: self.session.selected_step_id,
+            active_drawer: self.active_drawer,
+            on_toggle_drawer: Message::ToggleDrawer,
+        });
+        let left_column = self.view_left_column(matched_sync_username);
 
-            let header = slim_header(SlimHeaderProps {
-                auth_mode: self.auth_mode,
-                account: self.account_status.as_ref(),
-                avatar_handle: self.avatar_handle.as_ref(),
-                target_meta: target_meta.clone(),
-                is_git_repo,
-                repo_chip_tone,
-                ahead_count,
-                selected_step_id: self.session.selected_step_id,
-                active_drawer: None,
-                on_toggle_drawer: toggle_drawer_placeholder,
-            });
-
-            let left_column = self.view_left_column(matched_sync_username);
-            let workspace_body = guide_zone_layout(
-                left_column,
-                chrome.guide_mode,
-                GuideZoneProps {
-                    selected_step_id: self.session.selected_step_id,
-                    status: self.repo_status.as_ref(),
-                    meta: target_meta.clone(),
-                    account: self.account_status.as_ref(),
-                    anim: &self.anim,
-                    is_pushing: self.session.is_pushing(),
-                    guide_drawer_open: self.guide_drawer_open,
-                    on_close_drawer: Message::CloseGuideDrawer,
-                    on_focus_repo: Message::FocusRepoStep,
-                    on_open_external_url: Message::OpenExternalUrl,
-                },
-            );
-
-            container(
-                column![header, workspace_body]
-                    .spacing(14)
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            )
-            .padding([12, 18])
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(iced::Background::Color(colors::BG_CANVAS)),
-                text_color: Some(colors::TEXT_PRIMARY),
-                ..container::Style::default()
-            })
-            .into()
-        })
+        let main_layout = container(
+            column![header, left_column]
+                .spacing(14)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .padding([MAIN_PADDING_Y, MAIN_PADDING_X])
         .width(Length::Fill)
-        .height(Length::Fill);
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(iced::Background::Color(colors::BG_CANVAS)),
+            text_color: Some(colors::TEXT_PRIMARY),
+            ..container::Style::default()
+        });
 
         let mut root = Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
             .push(main_layout);
+        let drawer = drawer_overlay(DrawerOverlayProps {
+            // While sliding closed the drawer keeps showing the tab it was closed on.
+            active_tab: self.active_drawer.unwrap_or(self.last_drawer_tab),
+            selected_step_id: self.session.selected_step_id,
+            status: self.repo_status.as_ref(),
+            meta: target_meta,
+            account: self.account_status.as_ref(),
+            anim: &self.anim,
+            is_pushing: self.session.is_pushing(),
+            on_select_tab: Message::SelectDrawerTab,
+            on_close: Message::CloseDrawer,
+            on_toggle_reduced_motion: Message::ToggleReducedMotion,
+            on_focus_repo: Message::FocusRepoStep,
+            on_open_external_url: Message::OpenExternalUrl,
+        });
+        if let Some(drawer) = drawer {
+            // The drawer's own header gap starts at the header row, below the top padding.
+            root = root.push(container(drawer).padding(iced::Padding {
+                top: MAIN_PADDING_Y,
+                ..iced::Padding::ZERO
+            }));
+        }
         if self.autofill_modal.open {
             root = root.push(autofill_modal_overlay(AutoFillModalProps {
                 state: &self.autofill_modal,
@@ -2645,26 +2660,97 @@ mod tests {
     }
 
     #[test]
-    fn drawer_auto_closes_on_wide_resize_focus_repo_step_and_escape() {
+    fn toggle_drawer_opens_switches_tabs_and_closes() {
+        let (mut app, _) = App::boot(test_services());
+        assert_eq!(app.active_drawer, None);
+        assert_eq!(app.last_drawer_tab, DrawerTab::Repo);
+
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
+        assert_eq!(app.active_drawer, Some(DrawerTab::Guide));
+        assert_eq!(app.last_drawer_tab, DrawerTab::Guide);
+        assert_eq!(app.anim.drawer_target, 1.0);
+
+        // Another tab while open switches content and slides it backward (toward Repo).
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Repo));
+        assert_eq!(app.active_drawer, Some(DrawerTab::Repo));
+        assert_eq!(app.last_drawer_tab, DrawerTab::Repo);
+        assert_eq!(app.anim.drawer_target, 1.0);
+        assert!(app.anim.drawer_content_offset_px() < 0.0);
+
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
+        assert!(app.anim.drawer_content_offset_px() > 0.0);
+
+        // The open tab's own chip closes the drawer and keeps the last tab.
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
+        assert_eq!(app.active_drawer, None);
+        assert_eq!(app.last_drawer_tab, DrawerTab::Guide);
+        assert_eq!(app.anim.drawer_target, 0.0);
+
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Repo));
+        let _ = app.update(Message::CloseDrawer);
+        assert_eq!(app.active_drawer, None);
+        assert_eq!(app.anim.drawer_target, 0.0);
+    }
+
+    #[test]
+    fn open_drawer_leaves_header_chips_clickable() {
+        use crate::views::guide_zone::overlay_harness;
+
+        let (mut app, _) = App::boot(test_services());
+        // Reduced motion snaps the drawer fully open without animation ticks.
+        let _ = app.update(Message::ToggleReducedMotion);
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Repo));
+        assert!(app.anim.is_drawer_visible());
+
+        let size = iced::Size::new(1360.0, 900.0);
+        // The whole header row, chips included, from the top padding to its bottom edge.
+        let header = overlay_harness::grid(600..1360, 12..56);
+        let messages = overlay_harness::click_each(app.view(), size, header);
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m, Message::ToggleDrawer(DrawerTab::Guide))),
+            "got {messages:?}"
+        );
+        assert!(
+            !messages.iter().any(|m| matches!(m, Message::CloseDrawer)),
+            "header clicks hit the backdrop: {messages:?}"
+        );
+    }
+
+    #[test]
+    fn drawer_tabs_switch_but_never_close_or_open_the_drawer() {
         let (mut app, _) = App::boot(test_services());
 
-        // Narrow width allows drawer toggle
-        let _ = app.update(Message::WindowResized(1000.0));
-        assert_eq!(app.window_width, 1000.0);
-        let _ = app.update(Message::ToggleGuideDrawer);
-        assert!(app.guide_drawer_open);
+        // A closed drawer stays closed.
+        let _ = app.update(Message::SelectDrawerTab(DrawerTab::Guide));
+        assert_eq!(app.active_drawer, None);
+        assert_eq!(app.anim.drawer_target, 0.0);
 
-        // Resizing >= 1120.0 auto-closes drawer
-        let _ = app.update(Message::WindowResized(1120.0));
-        assert!(!app.guide_drawer_open);
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Repo));
+        let _ = app.update(Message::SelectDrawerTab(DrawerTab::Repo));
+        assert_eq!(app.active_drawer, Some(DrawerTab::Repo));
+        assert_eq!(app.anim.drawer_target, 1.0);
+        assert_eq!(app.anim.drawer_content_offset_px(), 0.0);
 
-        // FocusRepoStep clears guide_drawer_open BEFORE jumping to Step 2 and auto-expands origin editor
-        let _ = app.update(Message::WindowResized(980.0));
-        let _ = app.update(Message::ToggleGuideDrawer);
-        assert!(app.guide_drawer_open);
+        let _ = app.update(Message::SelectDrawerTab(DrawerTab::Guide));
+        assert_eq!(app.active_drawer, Some(DrawerTab::Guide));
+        assert_eq!(app.last_drawer_tab, DrawerTab::Guide);
+        assert_eq!(app.anim.drawer_target, 1.0);
+        assert!(app.anim.drawer_content_offset_px() > 0.0);
+    }
+
+    #[test]
+    fn drawer_closes_on_focus_repo_step_and_escape() {
+        let (mut app, _) = App::boot(test_services());
+
+        // FocusRepoStep closes the drawer BEFORE jumping to Step 2 and auto-expands origin editor
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Repo));
+        assert_eq!(app.active_drawer, Some(DrawerTab::Repo));
         assert!(!app.editing_origin);
         let _ = app.update(Message::FocusRepoStep(RepoFocusTarget::Origin));
-        assert!(!app.guide_drawer_open);
+        assert_eq!(app.active_drawer, None);
+        assert_eq!(app.anim.drawer_target, 0.0);
         assert!(app.editing_origin);
         assert_eq!(app.session.selected_step_id, StepId::Repo);
         assert_eq!(
@@ -2673,13 +2759,24 @@ mod tests {
         );
 
         // Escape closes open drawer and cancels any active holds
-        let _ = app.update(Message::ToggleGuideDrawer);
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
         let _ = app.update(Message::ActionHoldStart);
-        assert!(app.guide_drawer_open);
+        assert_eq!(app.active_drawer, Some(DrawerTab::Guide));
         assert!(app.action_hold.is_holding());
         let _ = app.update(Message::EscapePressed);
-        assert!(!app.guide_drawer_open);
+        assert_eq!(app.active_drawer, None);
+        assert_eq!(app.anim.drawer_target, 0.0);
         assert!(!app.action_hold.is_holding());
+    }
+
+    #[test]
+    fn reduced_motion_message_flips_the_setting() {
+        let (mut app, _) = App::boot(test_services());
+        assert!(!app.anim.reduced_motion);
+        let _ = app.update(Message::ToggleReducedMotion);
+        assert!(app.anim.reduced_motion);
+        let _ = app.update(Message::ToggleReducedMotion);
+        assert!(!app.anim.reduced_motion);
     }
 
     #[test]

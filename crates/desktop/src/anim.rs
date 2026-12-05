@@ -239,8 +239,6 @@ impl AnimState {
         }
     }
 
-    // used by the drawer/boot splash wiring (Tasks 5-6)
-    #[allow(dead_code)]
     /// Animates the drawer open or closed. Snaps immediately when reduced motion is enabled.
     pub fn set_drawer_open(&mut self, open: bool) {
         let new_target = if open { 1.0 } else { 0.0 };
@@ -254,8 +252,6 @@ impl AnimState {
         }
     }
 
-    // used by the drawer/boot splash wiring (Tasks 5-6)
-    #[allow(dead_code)]
     /// Starts the drawer content slide for a tab switch. Reduced motion skips the slide.
     pub fn start_drawer_tab_switch(&mut self, direction: Direction) {
         if self.reduced_motion {
@@ -274,8 +270,6 @@ impl AnimState {
         self.boot_splash_alpha > SETTLE_EPSILON
     }
 
-    // used by the drawer/boot splash wiring (Tasks 5-6)
-    #[allow(dead_code)]
     pub fn is_drawer_visible(&self) -> bool {
         self.drawer_progress > SETTLE_EPSILON
     }
@@ -287,15 +281,11 @@ impl AnimState {
         ease_out_cubic_toward(self.boot_splash_alpha, self.boot_splash_target)
     }
 
-    // used by the drawer/boot splash wiring (Tasks 5-6)
-    #[allow(dead_code)]
     /// Returns the cubic ease-out drawer progress (`0.0..=1.0`).
     pub fn drawer_eased(&self) -> f32 {
         ease_out_cubic_toward(self.drawer_progress, self.drawer_target)
     }
 
-    // used by the drawer/boot splash wiring (Tasks 5-6)
-    #[allow(dead_code)]
     /// Returns the cubic ease-out drawer content offset in logical pixels (`±16px -> 0`).
     pub fn drawer_content_offset_px(&self) -> f32 {
         if self.drawer_content_slide == 0.0 {
