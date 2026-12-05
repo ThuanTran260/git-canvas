@@ -34,7 +34,6 @@ pub struct BootPhase {
 }
 
 /// The three startup rows (config, GitHub account, contribution graph).
-#[allow(dead_code)] // wired in Task 6
 pub fn boot_phases(
     config_loading: bool,
     account_loading: bool,
@@ -203,7 +202,6 @@ fn phase_row<'a, Message: 'a>(
 }
 
 /// Full-window startup splash. `alpha` fades every colour, including the backdrop.
-#[allow(dead_code)] // wired in Task 6
 pub fn boot_splash_overlay<'a, Message: Clone + 'a>(
     alpha: f32,
     spinner_phase: f32,
@@ -266,7 +264,6 @@ pub fn boot_splash_overlay<'a, Message: Clone + 'a>(
 }
 
 /// Translucent scrim with a spinner pill, laid over the heatmap while a year loads.
-#[allow(dead_code)] // wired in Task 6
 pub fn heatmap_loading_overlay<'a, Message: Clone + 'a>(
     spinner_phase: f32,
     reduced_motion: bool,
@@ -306,7 +303,6 @@ pub fn heatmap_loading_overlay<'a, Message: Clone + 'a>(
 }
 
 /// Slim status strip shown at the top of the stage card while an activity runs.
-#[allow(dead_code)] // wired in Task 6
 pub fn activity_status_strip<'a, Message: Clone + 'a>(
     label: &'a str,
     spinner_phase: f32,
@@ -335,7 +331,6 @@ pub fn activity_status_strip<'a, Message: Clone + 'a>(
 }
 
 /// Four grey placeholder bars shown while a preview is generating.
-#[allow(dead_code)] // wired in Task 6
 pub fn preview_skeleton<'a, Message: 'a>() -> Element<'a, Message> {
     let bar = |percent: u16| {
         row![

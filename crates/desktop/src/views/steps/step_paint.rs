@@ -1,6 +1,6 @@
 use git_canvas_core::workflow::StepId;
-use iced::widget::{button, column, row, space, text};
-use iced::{Alignment, Element};
+use iced::widget::{button, column, container, row, space, text};
+use iced::{Alignment, Background, Border, Element, Length};
 
 use crate::theme::{self, colors};
 use crate::views::steps::{banner, sub_card};
@@ -8,6 +8,8 @@ use crate::views::steps::{banner, sub_card};
 pub struct StepPaintProps<Message> {
     pub planned_commit_total: u32,
     pub planned_day_count: usize,
+    /// The largest visible draft count on any one day.
+    pub max_cell_count: u32,
     pub lock_unverified: bool,
     pub busy: bool,
     pub on_open_autofill: Message,
@@ -16,21 +18,13 @@ pub struct StepPaintProps<Message> {
 
 pub fn step_paint<'a, Message: Clone + 'a>(props: StepPaintProps<Message>) -> Element<'a, Message> {
     let summary_view: Element<'a, Message> = if props.planned_commit_total > 0 {
-        sub_card(
-            row![
-                text(format!(
-                    "{} commit trên {} ngày",
-                    props.planned_commit_total, props.planned_day_count
-                ))
-                .size(13)
-                .color(colors::TEXT_PRIMARY),
-                space::horizontal(),
-                text("Sẵn sàng tạo commit nháp")
-                    .size(11)
-                    .color(colors::ACCENT_GREEN),
-            ]
-            .align_y(Alignment::Center),
-        )
+        row![
+            stat_tile(props.planned_commit_total.to_string(), "commit nháp"),
+            stat_tile(props.planned_day_count.to_string(), "số ngày được tô"),
+            stat_tile(props.max_cell_count.to_string(), "ô đậm nhất"),
+        ]
+        .spacing(10)
+        .into()
     } else {
         sub_card(
             text("Kéo chuột trên biểu đồ ở trên hoặc dùng Auto-fill để lên kế hoạch commit.")
@@ -73,4 +67,30 @@ pub fn step_paint<'a, Message: Clone + 'a>(props: StepPaintProps<Message>) -> El
     );
 
     content.into()
+}
+
+/// One draft figure: a large mono value over a small muted caption.
+fn stat_tile<'a, Message: 'a>(value: String, caption: &'a str) -> Element<'a, Message> {
+    container(
+        column![
+            text(value)
+                .font(theme::MONO_FONT)
+                .size(18)
+                .color(colors::TEXT_PRIMARY),
+            text(caption).size(11).color(colors::TEXT_MUTED),
+        ]
+        .spacing(2),
+    )
+    .padding(10)
+    .width(Length::FillPortion(1))
+    .style(|_| container::Style {
+        background: Some(Background::Color(colors::BG_CANVAS)),
+        border: Border {
+            color: colors::BORDER,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
 }

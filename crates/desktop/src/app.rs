@@ -29,7 +29,7 @@ use git_canvas_core::services::{
 };
 use git_canvas_core::storage::DEFAULT_TEMPLATES;
 use git_canvas_core::workflow::{
-    compute_workflow_state, is_repo_ready, resolve_target_repo_meta, ActivityKind,
+    activity_label, compute_workflow_state, is_repo_ready, resolve_target_repo_meta, ActivityKind,
     ComputedWorkflow, Direction, RepoFocusTarget, StepId, StepState, WorkflowInput,
     WorkflowSession,
 };
@@ -46,6 +46,10 @@ use crate::views::autofill_modal::{
     AutoFillModalState,
 };
 use crate::views::guide_zone::{drawer_overlay, DrawerOverlayProps, DrawerTab};
+use crate::views::loading::{
+    activity_status_strip, boot_phases, boot_splash_overlay, heatmap_loading_overlay,
+    preview_skeleton,
+};
 use crate::views::paint_toolbar::{
     paint_toolbar, step_brush_count, PaintToolbarProps, MAX_BRUSH_COUNT, MIN_BRUSH_COUNT,
 };
@@ -172,6 +176,8 @@ pub enum Message {
     SaveSchedule,
     ScheduleSaved(Result<ConfigAndStatusResponse, String>),
     GeneratePreview,
+    /// The paint toolbar's next-step CTA: go to Step 4 and preview the draft.
+    ProceedToCommitsFromDraft,
     PreviewCompleted(Result<PreviewResponse, String>),
     ClearPreview,
     ToggleLargeBatchConfirm(bool),
@@ -213,6 +219,8 @@ pub struct App {
     pub identity_touched: bool,
     pub user_interacted_sync: bool,
     pub boot_fetch_dispatched: bool,
+    /// Startup finished once; the boot splash never comes back after this.
+    pub boot_splash_dismissed: bool,
     pub account_status: Option<GitHubAccountStatus>,
     pub avatar_url_loaded: Option<String>,
     pub avatar_handle: Option<image::Handle>,
@@ -355,7 +363,7 @@ impl App {
         let app = Self {
             services,
             session: WorkflowSession::default(),
-            anim: AnimState::default(),
+            anim: AnimState::for_boot(),
             today,
             year_option,
             auth_mode: AuthMode::Gh,
@@ -369,6 +377,7 @@ impl App {
             identity_touched: false,
             user_interacted_sync: false,
             boot_fetch_dispatched: false,
+            boot_splash_dismissed: false,
             account_status: None,
             avatar_url_loaded: None,
             avatar_handle: None,
@@ -827,6 +836,96 @@ impl App {
             let wf = self.compute_workflow();
             self.session.settle_startup(wf.computed_next_step_id);
         }
+        // A failed config load still ends startup, so its error banner is not hidden.
+        if !self.boot_splash_dismissed
+            && !self.config_loading
+            && !self.account_loading
+            && !self.sync_loading
+        {
+            self.boot_splash_dismissed = true;
+            self.anim.dismiss_boot_splash();
+        }
+    }
+
+    /// True while the boot splash still waits on config, the gh account or the boot fetch.
+    pub fn is_boot_pending(&self) -> bool {
+        !self.boot_splash_dismissed
+            && (self.config_loading
+                || self.account_loading
+                || (self.boot_fetch_dispatched && self.sync_loading))
+    }
+
+    /// The activity shown in the stage card's status strip; a sync has the heatmap overlay.
+    fn stage_activity(&self) -> Option<ActivityKind> {
+        self.session
+            .running_activity()
+            .filter(|&kind| kind != ActivityKind::Sync)
+    }
+
+    /// Starts a preview of the visible draft, unless the repo is busy, the lock is
+    /// unverified (warns instead) or the draft is empty.
+    fn start_preview_task(&mut self) -> Task<Message> {
+        if self.session.is_repo_busy() {
+            return Task::none();
+        }
+        let lock = self.current_lock();
+        if lock.lock_unverified {
+            self.toasts.push(
+                ToastKind::Warning,
+                "Đang bật 'Chỉ tô ô trống' — hãy Fetch ở Bước 1 trước khi xem trước.",
+                Instant::now(),
+            );
+            return Task::none();
+        }
+        let entries = visible_plan_from(
+            &self.draft_counts,
+            &lock.locked_dates,
+            self.year_option,
+            self.today,
+        );
+        if entries.is_empty() {
+            return Task::none();
+        }
+        let (start_hour, end_hour, templates) = self.saved_schedule_defaults();
+        self.preview_request_key = Some(self.current_preview_input_key());
+        self.session.activity_start(ActivityKind::Preview);
+        let services = Arc::clone(&self.services);
+        Task::perform(
+            async move {
+                commits_preview_service(
+                    &services,
+                    entries,
+                    Some(i32::from(start_hour)),
+                    Some(i32::from(end_hour)),
+                    Some(templates),
+                )
+                .await
+            },
+            Message::PreviewCompleted,
+        )
+    }
+
+    /// Step 3 summary figures, taken from the draft cells that would really be committed.
+    fn step_paint_props(&self) -> StepPaintProps<Message> {
+        let lock = self.current_lock();
+        let planned_entries = visible_plan_from(
+            &self.draft_counts,
+            &lock.locked_dates,
+            self.year_option,
+            self.today,
+        );
+        let counts = planned_entries
+            .iter()
+            .map(|e| u32::try_from(e.count.max(0)).unwrap_or(u32::MAX));
+        StepPaintProps {
+            planned_commit_total: counts.clone().fold(0u32, u32::saturating_add),
+            planned_day_count: planned_entries.len(),
+            max_cell_count: counts.max().unwrap_or(0),
+            lock_unverified: lock.lock_unverified,
+            busy: self.session.is_repo_busy(),
+            on_open_autofill: Message::OpenAutoFillModal,
+            on_select_step: Message::SelectStep,
+        }
     }
 
     fn apply_config_and_status(&mut self, resp: ConfigAndStatusResponse, clear_drafts: bool) {
@@ -969,6 +1068,7 @@ impl App {
 
     pub fn needs_animation_frames(&self) -> bool {
         self.anim.is_active()
+            || self.is_boot_pending()
             || self.session.running_activity().is_some()
             || self.is_any_holding()
             || self.toasts.has_expiring()
@@ -1435,6 +1535,7 @@ impl App {
                     Err(err) => {
                         self.config_loaded = false;
                         self.config_error = Some(err);
+                        self.maybe_settle_startup();
                     }
                 }
             }
@@ -1770,44 +1871,22 @@ impl App {
             },
             Message::GeneratePreview => {
                 self.heatmap_focus_active = false;
-                if self.session.is_repo_busy() {
-                    return Task::none();
+                return self.start_preview_task();
+            }
+            Message::ProceedToCommitsFromDraft => {
+                self.heatmap_focus_active = false;
+                self.close_drawer();
+                let prev_step = self.session.selected_step_id;
+                self.session.select_step(StepId::Commits);
+                if prev_step != StepId::Commits {
+                    self.anim
+                        .start_stage_transition(StepId::Commits.index(), self.session.direction);
                 }
-                let lock = self.current_lock();
-                if lock.lock_unverified {
-                    self.toasts.push(
-                        ToastKind::Warning,
-                        "Đang bật 'Chỉ tô ô trống' — hãy Fetch ở Bước 1 trước khi xem trước.",
-                        Instant::now(),
-                    );
-                    return Task::none();
+                if !self.session.is_repo_busy()
+                    && (self.preview.is_none() || !self.preview_matches_inputs())
+                {
+                    return self.start_preview_task();
                 }
-                let entries = visible_plan_from(
-                    &self.draft_counts,
-                    &lock.locked_dates,
-                    self.year_option,
-                    self.today,
-                );
-                if entries.is_empty() {
-                    return Task::none();
-                }
-                let (start_hour, end_hour, templates) = self.saved_schedule_defaults();
-                self.preview_request_key = Some(self.current_preview_input_key());
-                self.session.activity_start(ActivityKind::Preview);
-                let services = Arc::clone(&self.services);
-                return Task::perform(
-                    async move {
-                        commits_preview_service(
-                            &services,
-                            entries,
-                            Some(i32::from(start_hour)),
-                            Some(i32::from(end_hour)),
-                            Some(templates),
-                        )
-                        .await
-                    },
-                    Message::PreviewCompleted,
-                );
             }
             Message::PreviewCompleted(result) => match result {
                 Ok(preview) => {
@@ -2113,8 +2192,10 @@ impl App {
                     }
                 }
                 self.toasts.tick(now);
-                self.anim
-                    .tick(now, self.session.running_activity().is_some());
+                // The boot splash spinner keeps turning while startup is pending.
+                let has_running_activity =
+                    self.session.running_activity().is_some() || self.is_boot_pending();
+                self.anim.tick(now, has_running_activity);
                 if !tasks.is_empty() {
                     return Task::batch(tasks);
                 }
@@ -2149,41 +2230,39 @@ impl App {
             None => format!("Chưa đồng bộ · {}", self.year_option.label()),
         };
 
-        let header_row = row![
-            column![
-                text("Contribution Heatmap")
-                    .size(15)
-                    .color(colors::TEXT_PRIMARY),
-                text("Trái: tô nháp (kéo liên tục) · Phải: xóa · Mũi tên + Space/Enter")
-                    .size(11)
-                    .color(colors::TEXT_MUTED),
-            ]
-            .spacing(2),
+        let mut header_row = row![
+            text("Contribution Heatmap")
+                .size(15)
+                .color(colors::TEXT_PRIMARY),
             space::horizontal(),
             text(sync_badge)
                 .font(theme::MONO_FONT)
                 .size(11)
                 .color(colors::TEXT_MUTED),
-            container(
-                text(format!("Nháp: {} commit", self.heatmap_grid.total_planned))
-                    .font(theme::MONO_FONT)
-                    .size(11)
-                    .color(colors::ACCENT_BLUE),
-            )
-            .padding([3, 8])
-            .style(|_| container::Style {
-                background: Some(iced::Background::Color(colors::BG_ELEVATED)),
-                border: Border {
-                    color: colors::BORDER,
-                    width: 1.0,
-                    radius: 999.0.into(),
-                },
-                ..container::Style::default()
-            }),
-            legend,
         ]
         .spacing(10)
         .align_y(Alignment::Center);
+        if self.heatmap_grid.total_planned > 0 {
+            header_row = header_row.push(
+                container(
+                    text(format!("Nháp: {} commit", self.heatmap_grid.total_planned))
+                        .font(theme::MONO_FONT)
+                        .size(11)
+                        .color(colors::ACCENT_BLUE),
+                )
+                .padding([3, 8])
+                .style(|_| container::Style {
+                    background: Some(iced::Background::Color(colors::BG_ELEVATED)),
+                    border: Border {
+                        color: colors::BORDER,
+                        width: 1.0,
+                        radius: 999.0.into(),
+                    },
+                    ..container::Style::default()
+                }),
+            );
+        }
+        let header_row = header_row.push(legend);
 
         let heatmap_view = heatmap_canvas(
             HeatmapCanvas {
@@ -2203,6 +2282,15 @@ impl App {
             },
             168.0,
         );
+        let mut heatmap_view = Stack::new().width(Length::Fill).push(heatmap_view);
+        // The boot fetch is covered by the splash; later year loads get a local overlay.
+        if self.boot_splash_dismissed && self.sync_loading {
+            heatmap_view = heatmap_view.push(heatmap_loading_overlay(
+                self.anim.spinner_phase,
+                self.anim.reduced_motion,
+                self.year_option.label(),
+            ));
+        }
 
         let (level_counts, brush_level, exceeds_max) = self.toolbar_levels();
         let toolbar = paint_toolbar(PaintToolbarProps {
@@ -2221,14 +2309,13 @@ impl App {
             on_clear_draft_hold_start: Message::ClearDraftHoldStart,
             on_clear_draft_hold_cancel: Message::CancelAllHolds,
             on_open_autofill: Message::OpenAutoFillModal,
-            // Temporary: Task 6 replaces this with a dedicated proceed message.
-            on_proceed_to_commits: Message::SelectStep(StepId::Commits),
+            on_proceed_to_commits: Message::ProceedToCommitsFromDraft,
         });
 
         container(
             column![
                 container(header_row).padding([12, 16]),
-                heatmap_with_year_list(heatmap_view, &self.year_entries()),
+                heatmap_with_year_list(heatmap_view.into(), &self.year_entries()),
                 container(toolbar).padding([8, 16]),
             ]
             .spacing(6)
@@ -2304,27 +2391,7 @@ impl App {
                     on_select_step: Message::SelectStep,
                 })
             }
-            StepId::Paint => {
-                let planned_entries = visible_plan_from(
-                    &self.draft_counts,
-                    &lock.locked_dates,
-                    self.year_option,
-                    self.today,
-                );
-                let planned_day_count = planned_entries.len();
-                let planned_commit_total: u32 = planned_entries
-                    .iter()
-                    .map(|e| u32::try_from(e.count.max(0)).unwrap_or(u32::MAX))
-                    .fold(0u32, u32::saturating_add);
-                step_paint(StepPaintProps {
-                    planned_commit_total,
-                    planned_day_count,
-                    lock_unverified: lock.lock_unverified,
-                    busy: self.session.is_repo_busy(),
-                    on_open_autofill: Message::OpenAutoFillModal,
-                    on_select_step: Message::SelectStep,
-                })
-            }
+            StepId::Paint => step_paint(self.step_paint_props()),
             StepId::Commits => {
                 let planned_entries = visible_plan_from(
                     &self.draft_counts,
@@ -2407,6 +2474,23 @@ impl App {
                 top: 0.0,
                 bottom: 0.0,
             }
+        };
+
+        let inner: Element<'_, Message> = match self.stage_activity() {
+            Some(kind) => {
+                let mut with_strip = column![activity_status_strip(
+                    activity_label(kind),
+                    self.anim.spinner_phase,
+                    self.anim.reduced_motion,
+                )]
+                .spacing(10)
+                .width(Length::Fill);
+                if kind == ActivityKind::Preview {
+                    with_strip = with_strip.push(preview_skeleton());
+                }
+                with_strip.push(inner).into()
+            }
+            None => inner,
         };
 
         let stage_viewport = container(
@@ -2526,6 +2610,20 @@ impl App {
                 on_apply: Message::ApplyAutoFill,
             }));
         }
+        // Pushed only while visible: its `opaque` backdrop swallows clicks even at alpha 0.
+        if self.anim.is_boot_splash_visible() {
+            root = root.push(boot_splash_overlay(
+                self.anim.boot_splash_eased(),
+                self.anim.spinner_phase,
+                self.anim.reduced_motion,
+                boot_phases(
+                    self.config_loading,
+                    self.account_loading,
+                    self.sync_loading,
+                    &self.year_option.label(),
+                ),
+            ));
+        }
         if self.toasts.has_active() {
             root = root.push(toast_stack(&self.toasts, Message::DismissToast));
         }
@@ -2564,15 +2662,184 @@ mod tests {
         })
     }
 
+    /// Ticks 16 ms frames from a fresh instant; returns the time of the last frame.
+    fn tick_frames(app: &mut App, frames: u64) -> Instant {
+        let t0 = Instant::now();
+        for i in 0..=frames {
+            let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(i * 16)));
+        }
+        t0 + Duration::from_millis(frames * 16)
+    }
+
+    /// A booted app whose startup has finished (config failed, no gh login) and whose
+    /// splash has faded out, so nothing animates and the selected step is still Sync.
+    fn settled_boot_app() -> App {
+        let (mut app, _) = App::boot(test_services());
+        let _ = app.update(Message::RepoConfigLoaded(Err("io err".to_string())));
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(None)));
+        tick_frames(&mut app, 25);
+        assert!(!app.needs_animation_frames(), "boot settled");
+        app
+    }
+
     #[test]
-    fn boot_starts_with_zero_idle_frame_subscription() {
-        let (app, _) = App::boot(test_services());
+    fn boot_animates_splash_and_settles_to_zero_idle_frames() {
+        let (mut app, _) = App::boot(test_services());
+        assert!(app.is_boot_pending());
+        assert!(app.anim.is_boot_splash_visible());
+        assert!(app.needs_animation_frames());
+
+        let _ = app.update(Message::RepoConfigLoaded(Ok(sample_config_and_status(
+            r"C:\ContribFillerTests\default-repo",
+            0,
+        ))));
+        assert!(app.is_boot_pending(), "still waiting on the gh account");
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(None)));
+        tick_frames(&mut app, 25);
+
+        assert!(!app.is_boot_pending());
+        assert!(!app.anim.is_boot_splash_visible());
         assert!(!app.needs_animation_frames());
     }
 
     #[test]
-    fn selecting_step_activates_frames_and_settles_to_idle() {
+    fn boot_splash_dismisses_even_when_config_load_fails() {
         let (mut app, _) = App::boot(test_services());
+        let _ = app.update(Message::RepoConfigLoaded(Err("io err".to_string())));
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(None)));
+        assert!(app.boot_splash_dismissed);
+        assert_eq!(app.anim.boot_splash_target, 0.0);
+        assert_eq!(app.config_error.as_deref(), Some("io err"));
+    }
+
+    #[test]
+    fn boot_splash_waits_for_the_boot_fetch() {
+        let (mut app, _) = App::boot(test_services());
+        let _ = app.update(Message::RepoConfigLoaded(Ok(sample_config_and_status(
+            r"C:\ContribFillerTests\default-repo",
+            0,
+        ))));
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(Some("me"))));
+        assert!(app.boot_fetch_dispatched && app.sync_loading);
+        assert!(app.is_boot_pending());
+        assert!(!app.boot_splash_dismissed);
+
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("me", &[]))));
+        assert!(!app.is_boot_pending());
+        assert!(app.boot_splash_dismissed);
+        assert_eq!(app.anim.boot_splash_target, 0.0);
+    }
+
+    /// Config and repo bound, "octocat" synced for the viewed year, so the lock is verified.
+    fn synced_ready_app() -> App {
+        let (mut app, _) = App::boot(test_services());
+        let _ = app.update(Message::RepoConfigLoaded(Ok(sample_config_and_status(
+            r"C:\ContribFillerTests\default-repo",
+            0,
+        ))));
+        let _ = app.update(Message::SetAuthMode(AuthMode::Public));
+        app.sync_username_input = "octocat".to_string();
+        app.sync_result = Some(sample_sync("octocat", &[]));
+        app.rebuild_heatmap_grid();
+        assert!(!app.current_lock().lock_unverified);
+        app
+    }
+
+    #[test]
+    fn proceed_to_commits_switches_step_and_starts_preview() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SelectStep(StepId::Push));
+        tick_frames(&mut app, 50);
+        assert_eq!(app.anim.stage_slide, 0.0);
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
+
+        let date = app.today.format("%Y-%m-%d").to_string();
+        let _ = app.update(Message::HeatmapPaint(date));
+        let _ = app.update(Message::ProceedToCommitsFromDraft);
+
+        assert_eq!(app.session.selected_step_id, StepId::Commits);
+        assert_ne!(app.anim.stage_slide, 0.0);
+        assert_eq!(app.session.running_activity(), Some(ActivityKind::Preview));
+        assert!(!app.heatmap_focus_active);
+        assert_eq!(app.active_drawer, None);
+        assert_eq!(app.anim.drawer_target, 0.0);
+
+        // A preview that still matches the draft is not regenerated.
+        let _ = app.update(Message::PreviewCompleted(Ok(sample_preview_with_commit())));
+        assert!(app.preview.is_some());
+        let _ = app.update(Message::ProceedToCommitsFromDraft);
+        assert_eq!(app.session.running_activity(), None);
+    }
+
+    #[test]
+    fn proceed_to_commits_warns_without_preview_when_lock_unverified() {
+        let mut app = settled_boot_app();
+        assert!(app.only_empty_cells);
+        assert!(app.sync_result.is_none());
+        let date = app.today.format("%Y-%m-%d").to_string();
+        let _ = app.update(Message::HeatmapPaint(date));
+        assert!(!app.toasts.has_active());
+
+        let _ = app.update(Message::ProceedToCommitsFromDraft);
+
+        assert_eq!(app.session.selected_step_id, StepId::Commits);
+        assert_eq!(app.session.running_activity(), None);
+        assert!(app.toasts.has_active(), "lock warning toast");
+    }
+
+    #[test]
+    fn toggle_drawer_opens_switches_tabs_and_closes_to_idle() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Repo));
+        assert_eq!(app.active_drawer, Some(DrawerTab::Repo));
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
+        assert_eq!(app.active_drawer, Some(DrawerTab::Guide));
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
+        assert_eq!(app.active_drawer, None);
+        assert!(app.needs_animation_frames());
+
+        tick_frames(&mut app, 50);
+        assert!(!app.anim.is_drawer_visible());
+        assert!(!app.needs_animation_frames());
+    }
+
+    #[test]
+    fn step3_tiles_report_draft_stats() {
+        let (mut app, _) = App::boot(test_services());
+        app.only_empty_cells = false;
+        let today = app.today.format("%Y-%m-%d").to_string();
+        let yesterday = (app.today - chrono::Duration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        let _ = app.update(Message::SetBrushCount(4));
+        let _ = app.update(Message::HeatmapPaint(yesterday));
+        let _ = app.update(Message::SetBrushCount(9));
+        let _ = app.update(Message::HeatmapPaint(today));
+
+        let props = app.step_paint_props();
+        assert_eq!(
+            (
+                props.planned_commit_total,
+                props.planned_day_count,
+                props.max_cell_count
+            ),
+            (13, 2, 9)
+        );
+    }
+
+    #[test]
+    fn running_preview_shows_strip_but_sync_does_not() {
+        let (mut app, _) = App::boot(test_services());
+        assert!(app.stage_activity().is_none());
+        app.session.activity_start(ActivityKind::Sync);
+        assert!(app.stage_activity().is_none(), "sync has the heatmap overlay instead");
+        app.session.activity_start(ActivityKind::Preview);
+        assert_eq!(app.stage_activity(), Some(ActivityKind::Preview));
+    }
+
+    #[test]
+    fn selecting_step_activates_frames_and_settles_to_idle() {
+        let mut app = settled_boot_app();
         let _ = app.update(Message::SelectStep(StepId::Paint));
         assert!(app.needs_animation_frames());
 
@@ -2586,7 +2853,7 @@ mod tests {
 
     #[test]
     fn selecting_same_step_does_not_start_transition() {
-        let (mut app, _) = App::boot(test_services());
+        let mut app = settled_boot_app();
         assert_eq!(app.session.selected_step_id, StepId::Sync);
         let _ = app.update(Message::SelectStep(StepId::Sync));
         assert!(!app.needs_animation_frames());
@@ -2595,7 +2862,7 @@ mod tests {
 
     #[test]
     fn sticky_error_toast_does_not_keep_frames_running() {
-        let (mut app, _) = App::boot(test_services());
+        let mut app = settled_boot_app();
         app.toasts
             .push(ToastKind::Error, "push failed".to_string(), Instant::now());
         assert!(app.toasts.has_active());
@@ -2604,7 +2871,7 @@ mod tests {
 
     #[test]
     fn hold_confirm_and_toast_expiry_activate_and_settles_to_idle() {
-        let (mut app, _) = App::boot(test_services());
+        let mut app = settled_boot_app();
         let _ = app.update(Message::ActionHoldStart);
         assert!(app.action_hold.is_holding());
         assert!(app.needs_animation_frames());
@@ -2696,7 +2963,7 @@ mod tests {
     fn open_drawer_leaves_header_chips_clickable() {
         use crate::views::guide_zone::overlay_harness;
 
-        let (mut app, _) = App::boot(test_services());
+        let mut app = settled_boot_app();
         // Reduced motion snaps the drawer fully open without animation ticks.
         let _ = app.update(Message::ToggleReducedMotion);
         let _ = app.update(Message::ToggleDrawer(DrawerTab::Repo));
@@ -2715,6 +2982,28 @@ mod tests {
         assert!(
             !messages.iter().any(|m| matches!(m, Message::CloseDrawer)),
             "header clicks hit the backdrop: {messages:?}"
+        );
+    }
+
+    #[test]
+    fn boot_splash_blocks_the_workspace_until_dismissed() {
+        use crate::views::guide_zone::overlay_harness;
+
+        let size = iced::Size::new(1360.0, 900.0);
+        let header = || overlay_harness::grid(600..1360, 12..56);
+        let (mut app, _) = App::boot(test_services());
+        let messages = overlay_harness::click_each(app.view(), size, header());
+        assert!(messages.is_empty(), "clicks reached the workspace: {messages:?}");
+
+        let _ = app.update(Message::RepoConfigLoaded(Err("io err".to_string())));
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(None)));
+        tick_frames(&mut app, 25);
+        let messages = overlay_harness::click_each(app.view(), size, header());
+        assert!(
+            messages
+                .iter()
+                .any(|m| matches!(m, Message::ToggleDrawer(DrawerTab::Repo))),
+            "got {messages:?}"
         );
     }
 

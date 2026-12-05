@@ -217,8 +217,6 @@ impl AnimState {
         self.ahead_anim.round().max(0.0) as u32
     }
 
-    // used by the drawer/boot splash wiring (Tasks 5-6)
-    #[allow(dead_code)]
     /// Creates the state for app startup, with the boot splash fully visible.
     pub fn for_boot() -> Self {
         Self {
@@ -228,8 +226,6 @@ impl AnimState {
         }
     }
 
-    // used by the drawer/boot splash wiring (Tasks 5-6)
-    #[allow(dead_code)]
     /// Starts the boot splash fade-out. Snaps immediately when reduced motion is enabled.
     /// The splash only ever fades out, so its progress is not remapped on reversal (there is no reverse path).
     pub fn dismiss_boot_splash(&mut self) {
@@ -264,8 +260,6 @@ impl AnimState {
         }
     }
 
-    // used by the drawer/boot splash wiring (Tasks 5-6)
-    #[allow(dead_code)]
     pub fn is_boot_splash_visible(&self) -> bool {
         self.boot_splash_alpha > SETTLE_EPSILON
     }
@@ -274,8 +268,6 @@ impl AnimState {
         self.drawer_progress > SETTLE_EPSILON
     }
 
-    // used by the drawer/boot splash wiring (Tasks 5-6)
-    #[allow(dead_code)]
     /// Returns the cubic ease-out boot splash opacity (`0.0..=1.0`).
     pub fn boot_splash_eased(&self) -> f32 {
         ease_out_cubic_toward(self.boot_splash_alpha, self.boot_splash_target)
