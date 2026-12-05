@@ -52,7 +52,8 @@ use crate::views::loading::{
     preview_skeleton,
 };
 use crate::views::paint_toolbar::{
-    paint_toolbar, step_brush_count, PaintToolbarProps, MAX_BRUSH_COUNT, MIN_BRUSH_COUNT,
+    next_action, paint_toolbar, step_brush_count, PaintToolbarProps, MAX_BRUSH_COUNT,
+    MIN_BRUSH_COUNT,
 };
 use crate::views::slim_header::{slim_header, RepoChipTone, SlimHeaderProps};
 use crate::views::steps::step_commits::{step_commits, StepCommitsProps};
@@ -2299,6 +2300,7 @@ impl App {
         }
 
         let (level_counts, brush_level, exceeds_max) = self.toolbar_levels();
+        let ahead = self.repo_status.as_ref().map_or(0, |s| s.ahead_count);
         let toolbar = paint_toolbar(PaintToolbarProps {
             brush_count: self.brush_count,
             level_counts,
@@ -2306,7 +2308,11 @@ impl App {
             exceeds_max,
             only_empty_cells: self.only_empty_cells,
             busy: self.session.is_repo_busy(),
-            planned_commit_total: self.heatmap_grid.total_planned,
+            next_action: next_action(
+                self.heatmap_grid.total_planned,
+                ahead,
+                can_push_now(self.repo_status.as_ref(), self.status_unconfirmed),
+            ),
             clear_draft_hold: &self.clear_draft_hold,
             on_select_brush: Box::new(Message::SetBrushCount),
             on_step_brush: Box::new(Message::StepBrushCount),
@@ -2316,6 +2322,7 @@ impl App {
             on_clear_draft_hold_cancel: Message::CancelAllHolds,
             on_open_autofill: Message::OpenAutoFillModal,
             on_proceed_to_commits: Message::ProceedToCommitsFromDraft,
+            on_go_to_push: Message::SelectStep(StepId::Push),
         });
 
         container(

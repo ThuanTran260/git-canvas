@@ -39,9 +39,34 @@ pub fn warning_line(exceeds_max: Option<u32>) -> Option<String> {
     exceeds_max.map(exceeds_max_text)
 }
 
-/// Label for the next-step button; `None` while the draft is empty.
-pub fn proceed_cta_label(planned_commit_total: u32) -> Option<String> {
-    (planned_commit_total > 0).then(|| format!("Tiếp tục: Tạo {planned_commit_total} commit →"))
+/// The single next step the paint toolbar offers on its right side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NextAction {
+    /// The draft holds commits that still have to be created.
+    CreateCommits(u32),
+    /// Commits are waiting on the remote and can be pushed now.
+    GoToPush(u32),
+    /// Nothing to act on yet: show how to paint.
+    Hint,
+}
+
+/// A draft comes first, then pending pushes, then the hint.
+pub fn next_action(planned_commit_total: u32, ahead_count: u32, can_push: bool) -> NextAction {
+    if planned_commit_total > 0 {
+        NextAction::CreateCommits(planned_commit_total)
+    } else if ahead_count > 0 && can_push {
+        NextAction::GoToPush(ahead_count)
+    } else {
+        NextAction::Hint
+    }
+}
+
+pub fn next_action_label(action: &NextAction) -> String {
+    match action {
+        NextAction::CreateCommits(count) => format!("Tiếp tục: Tạo {count} commit →"),
+        NextAction::GoToPush(count) => format!("Tiếp tục: Push {count} commit →"),
+        NextAction::Hint => "Kéo trên biểu đồ để tô · chuột phải để xóa".to_string(),
+    }
 }
 
 /// Caption next to the count: erase, the preset it matches, or the nearest one above it.
@@ -67,7 +92,7 @@ pub struct PaintToolbarProps<'a, Message> {
     pub exceeds_max: Option<u32>,
     pub only_empty_cells: bool,
     pub busy: bool,
-    pub planned_commit_total: u32,
+    pub next_action: NextAction,
     pub clear_draft_hold: &'a HoldConfirmState,
     pub on_select_brush: Box<dyn Fn(u32) -> Message + 'a>,
     pub on_step_brush: Box<dyn Fn(i32) -> Message + 'a>,
@@ -77,6 +102,7 @@ pub struct PaintToolbarProps<'a, Message> {
     pub on_clear_draft_hold_cancel: Message,
     pub on_open_autofill: Message,
     pub on_proceed_to_commits: Message,
+    pub on_go_to_push: Message,
 }
 
 const SWATCH_SIZE: f32 = 26.0;
@@ -130,6 +156,21 @@ fn swatch<'a, Message: 'a>(index: usize, selected: bool) -> Element<'a, Message>
             None => container::Style::default(),
         })
         .into()
+}
+
+/// Green call-to-action button; inert while the repo is busy.
+fn next_cta<'a, Message: Clone + 'a>(
+    label: String,
+    on_press: Message,
+    busy: bool,
+) -> Element<'a, Message> {
+    let mut btn = button(text(label).size(12))
+        .padding([6, 12])
+        .style(theme::primary_button_style);
+    if !busy {
+        btn = btn.on_press(on_press);
+    }
+    btn.into()
 }
 
 pub fn paint_toolbar<'a, Message: Clone + 'a>(
@@ -235,9 +276,10 @@ pub fn paint_toolbar<'a, Message: Clone + 'a>(
         autofill_btn = autofill_btn.on_press(props.on_open_autofill);
     }
 
-    // The right side stays calm until there is a draft to act on.
-    let next_actions: Element<'a, Message> = match proceed_cta_label(props.planned_commit_total) {
-        Some(label) => {
+    // The right side always shows the single next action.
+    let label = next_action_label(&props.next_action);
+    let next_actions: Element<'a, Message> = match props.next_action {
+        NextAction::CreateCommits(_) => {
             let clear_btn = hold_confirm_button(
                 HoldConfirmButton::new(
                     props.clear_draft_hold,
@@ -250,21 +292,13 @@ pub fn paint_toolbar<'a, Message: Clone + 'a>(
                 .disabled(props.busy),
                 Length::Fixed(94.0),
             );
-            let mut proceed_btn = button(text(label).size(12))
-                .padding([6, 12])
-                .style(theme::primary_button_style);
-            if !props.busy {
-                proceed_btn = proceed_btn.on_press(props.on_proceed_to_commits);
-            }
-            row![clear_btn, proceed_btn]
+            row![clear_btn, next_cta(label, props.on_proceed_to_commits, props.busy)]
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .into()
         }
-        None => text("Kéo trên biểu đồ để tô · chuột phải để xóa")
-            .size(12)
-            .color(colors::TEXT_MUTED)
-            .into(),
+        NextAction::GoToPush(_) => next_cta(label, props.on_go_to_push, props.busy),
+        NextAction::Hint => text(label).size(12).color(colors::TEXT_MUTED).into(),
     };
 
     let hairline = container(space::Space::new().width(Length::Fill).height(1))
@@ -311,11 +345,12 @@ mod tests {
         HoldCancel,
         OpenAutofill,
         Proceed,
+        GoToPush,
     }
 
     const SIZE: Size = Size::new(1400.0, 80.0);
 
-    fn toolbar(hold: &HoldConfirmState, planned_commit_total: u32) -> Element<'_, TestMsg> {
+    fn toolbar(hold: &HoldConfirmState, next_action: NextAction) -> Element<'_, TestMsg> {
         paint_toolbar(PaintToolbarProps {
             brush_count: 16,
             level_counts: [16, 32, 48, 63],
@@ -323,7 +358,7 @@ mod tests {
             exceeds_max: None,
             only_empty_cells: false,
             busy: false,
-            planned_commit_total,
+            next_action,
             clear_draft_hold: hold,
             on_select_brush: Box::new(TestMsg::Brush),
             on_step_brush: Box::new(TestMsg::Step),
@@ -333,6 +368,7 @@ mod tests {
             on_clear_draft_hold_cancel: TestMsg::HoldCancel,
             on_open_autofill: TestMsg::OpenAutofill,
             on_proceed_to_commits: TestMsg::Proceed,
+            on_go_to_push: TestMsg::GoToPush,
         })
     }
 
@@ -341,22 +377,53 @@ mod tests {
     }
 
     #[test]
-    fn proceed_cta_label_only_present_when_draft_non_empty() {
-        assert_eq!(proceed_cta_label(0), None);
+    fn next_action_prefers_draft_then_push_then_hint() {
+        assert_eq!(next_action(4, 2, true), NextAction::CreateCommits(4));
+        assert_eq!(next_action(0, 2, true), NextAction::GoToPush(2));
+        assert_eq!(next_action(0, 2, false), NextAction::Hint);
+        assert_eq!(next_action(0, 0, true), NextAction::Hint);
         assert_eq!(
-            proceed_cta_label(4),
-            Some("Tiếp tục: Tạo 4 commit →".to_string())
+            next_action_label(&NextAction::CreateCommits(4)),
+            "Tiếp tục: Tạo 4 commit →"
+        );
+        assert_eq!(
+            next_action_label(&NextAction::GoToPush(2)),
+            "Tiếp tục: Push 2 commit →"
+        );
+        assert_eq!(
+            next_action_label(&NextAction::Hint),
+            "Kéo trên biểu đồ để tô · chuột phải để xóa"
         );
     }
 
     #[test]
-    fn toolbar_emits_proceed_only_when_draft_non_empty() {
+    fn toolbar_emits_proceed_only_for_create_action() {
         let hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
-        let with_draft = overlay_harness::click_each(toolbar(&hold, 4), SIZE, right_half());
+        let with_draft = overlay_harness::click_each(
+            toolbar(&hold, NextAction::CreateCommits(4)),
+            SIZE,
+            right_half(),
+        );
         assert!(with_draft.contains(&TestMsg::Proceed), "got {with_draft:?}");
 
-        let empty = overlay_harness::click_each(toolbar(&hold, 0), SIZE, right_half());
-        assert!(!empty.contains(&TestMsg::Proceed), "got {empty:?}");
+        let hint = overlay_harness::click_each(
+            toolbar(&hold, NextAction::Hint),
+            SIZE,
+            right_half(),
+        );
+        assert!(!hint.contains(&TestMsg::Proceed), "got {hint:?}");
+    }
+
+    #[test]
+    fn toolbar_emits_go_to_push_for_push_action() {
+        let hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
+        let pushes = overlay_harness::click_each(
+            toolbar(&hold, NextAction::GoToPush(3)),
+            SIZE,
+            right_half(),
+        );
+        assert!(pushes.contains(&TestMsg::GoToPush), "got {pushes:?}");
+        assert!(!pushes.contains(&TestMsg::Proceed), "got {pushes:?}");
     }
 
     #[test]
