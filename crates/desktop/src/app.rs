@@ -2170,7 +2170,7 @@ impl App {
             exceeds_max,
             only_empty_cells: self.only_empty_cells,
             busy: self.session.is_repo_busy(),
-            draft_is_empty: self.year_draft_is_empty(),
+            planned_commit_total: self.heatmap_grid.total_planned,
             clear_draft_hold: &self.clear_draft_hold,
             on_select_brush: Box::new(Message::SetBrushCount),
             on_step_brush: Box::new(Message::StepBrushCount),
@@ -2179,6 +2179,8 @@ impl App {
             on_clear_draft_hold_start: Message::ClearDraftHoldStart,
             on_clear_draft_hold_cancel: Message::CancelAllHolds,
             on_open_autofill: Message::OpenAutoFillModal,
+            // Temporary: Task 6 replaces this with a dedicated proceed message.
+            on_proceed_to_commits: Message::SelectStep(StepId::Commits),
         });
 
         container(
