@@ -458,11 +458,32 @@ mod tests {
     }
 
     #[test]
-    fn stage_blocks_backward_are_negative() {
+    fn stage_blocks_backward_are_negative_then_settle() {
         let mut anim = AnimState::default();
         anim.start_stage_transition(0, Direction::Backward);
         assert!(anim.is_stage_staggering());
         assert!(anim.stage_block_offset_px(0) < 0.0);
+
+        let t0 = Instant::now();
+        anim.tick(t0, false);
+        anim.tick(t0 + Duration::from_millis(16), false);
+        let first = anim.stage_block_offset_px(0);
+        let second = anim.stage_block_offset_px(1);
+        assert!(second < first && first < 0.0, "offset(0)={first} offset(1)={second}");
+        assert!(second >= -STAGE_BLOCK_SLIDE_PX, "offset(1)={second}");
+
+        for i in 2..=38 {
+            anim.tick(t0 + Duration::from_millis(i * 16), false);
+        }
+
+        assert_eq!(anim.ring_pos, 0.0);
+        for block in 0..STAGE_MAX_BLOCKS + 2 {
+            assert_eq!(anim.stage_block_offset_px(block), 0.0, "block {block}");
+            assert_eq!(anim.stage_block_alpha(block), 1.0, "block {block}");
+        }
+        assert!(!anim.is_stage_staggering());
+        assert!(!anim.is_active());
+        assert!(anim.last_tick.is_none());
     }
 
     #[test]

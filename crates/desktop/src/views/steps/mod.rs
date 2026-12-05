@@ -1,6 +1,12 @@
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::widget::{Operation, Tree, Widget};
+use iced::advanced::{mouse, overlay, renderer, Clipboard, Renderer as _, Shell};
 use iced::overlay::menu;
 use iced::widget::{button, container, pick_list, text, text_editor, text_input};
-use iced::{Background, Border, Color, Element, Length, Padding, Shadow, Theme, Vector};
+use iced::{
+    Background, Border, Color, Element, Event, Length, Rectangle, Renderer, Shadow, Size, Theme,
+    Vector,
+};
 
 use crate::anim::{AnimState, STAGE_MAX_BLOCKS};
 use crate::theme::colors;
@@ -42,19 +48,194 @@ impl Stagger {
         self.alphas[Self::slot(block)]
     }
 
-    /// Wraps `content` so it sits `offset` pixels right of (or left of, when negative) its resting place.
+    /// Wraps `content` so it is drawn `offset` pixels right of (or left of, when negative) its
+    /// resting place, without changing its layout.
     pub fn block<'a, M: 'a>(
         &self,
         block: usize,
         content: impl Into<Element<'a, M>>,
     ) -> Element<'a, M> {
-        let offset = self.offsets[Self::slot(block)];
-        let padding = if offset >= 0.0 {
-            Padding::ZERO.left(offset)
-        } else {
-            Padding::ZERO.right(-offset)
+        Element::new(SlideX {
+            content: content.into(),
+            offset: self.offsets[Self::slot(block)],
+        })
+    }
+}
+
+/// Draws `content` shifted horizontally by `offset` pixels while keeping its layout in place,
+/// so a sliding block neither squeezes nor re-wraps. Input is mapped back through the same
+/// shift, so clicks land on what is drawn. The widget tree has the same shape at any offset.
+struct SlideX<'a, Message> {
+    content: Element<'a, Message>,
+    offset: f32,
+}
+
+impl<Message> SlideX<'_, Message> {
+    fn shift(&self) -> Vector {
+        Vector::new(self.offset, 0.0)
+    }
+
+    /// The cursor in the content's unshifted coordinates.
+    fn content_cursor(&self, cursor: mouse::Cursor) -> mouse::Cursor {
+        cursor - self.shift()
+    }
+
+    /// The viewport in the content's unshifted coordinates.
+    fn content_viewport(&self, viewport: &Rectangle) -> Rectangle {
+        Rectangle {
+            x: viewport.x - self.offset,
+            ..*viewport
+        }
+    }
+}
+
+impl<Message> Widget<Message, Theme, Renderer> for SlideX<'_, Message> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let content = self
+            .content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits);
+        layout::Node::with_children(content.size(), vec![content])
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let Some(content_layout) = layout.children().next() else {
+            return;
         };
-        container(content).padding(padding).into()
+        if self.offset == 0.0 {
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                content_layout,
+                cursor,
+                viewport,
+            );
+            return;
+        }
+        let cursor = self.content_cursor(cursor);
+        let viewport = self.content_viewport(viewport);
+        renderer.with_translation(self.shift(), |renderer| {
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                content_layout,
+                cursor,
+                &viewport,
+            );
+        });
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        if let Some(content_layout) = layout.children().next() {
+            self.content
+                .as_widget_mut()
+                .operate(&mut tree.children[0], content_layout, renderer, operation);
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let cursor = self.content_cursor(cursor);
+        let viewport = self.content_viewport(viewport);
+        if let Some(content_layout) = layout.children().next() {
+            self.content.as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                content_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                &viewport,
+            );
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        layout.children().next().map_or(mouse::Interaction::None, |content_layout| {
+            self.content.as_widget().mouse_interaction(
+                &tree.children[0],
+                content_layout,
+                self.content_cursor(cursor),
+                &self.content_viewport(viewport),
+                renderer,
+            )
+        })
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        let content_layout = layout.children().next()?;
+        let shift = self.shift();
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            content_layout,
+            renderer,
+            viewport,
+            translation + shift,
+        )
     }
 }
 
@@ -233,7 +414,66 @@ pub(crate) fn sub_card<'a, Message: 'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::views::guide_zone::overlay_harness;
     use git_canvas_core::workflow::Direction;
+    use iced::widget::{column, row, space};
+    use iced::{Point, Size};
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum TestMsg {
+        Hit,
+    }
+
+    const SIZE: Size = Size::new(400.0, 200.0);
+
+    /// Every block shifted by `offset` pixels, fully opaque.
+    fn shifted(offset: f32) -> Stagger {
+        Stagger {
+            offsets: [offset; STAGE_MAX_BLOCKS],
+            alphas: [1.0; STAGE_MAX_BLOCKS],
+        }
+    }
+
+    /// A 100x40 button laid out at x = 50..150 inside a block shifted by `offset`.
+    fn shifted_button(offset: f32) -> Element<'static, TestMsg> {
+        let target = button(space())
+            .width(100)
+            .height(40)
+            .on_press(TestMsg::Hit);
+        row![space().width(50), shifted(offset).block(0, target)].into()
+    }
+
+    #[test]
+    fn shifted_block_is_clicked_where_it_is_drawn() {
+        // Backward: drawn at x = 32..132.
+        let hit = overlay_harness::click_each(shifted_button(-18.0), SIZE, [Point::new(40.0, 20.0)]);
+        assert_eq!(hit, vec![TestMsg::Hit]);
+        let miss =
+            overlay_harness::click_each(shifted_button(-18.0), SIZE, [Point::new(140.0, 20.0)]);
+        assert!(miss.is_empty(), "{miss:?}");
+
+        // Forward: drawn at x = 68..168.
+        let hit =
+            overlay_harness::click_each(shifted_button(18.0), SIZE, [Point::new(160.0, 20.0)]);
+        assert_eq!(hit, vec![TestMsg::Hit]);
+        let miss = overlay_harness::click_each(shifted_button(18.0), SIZE, [Point::new(60.0, 20.0)]);
+        assert!(miss.is_empty(), "{miss:?}");
+    }
+
+    #[test]
+    fn shifted_fill_block_keeps_its_laid_out_width() {
+        for offset in [18.0, -18.0] {
+            let fill: Element<'static, TestMsg> = shifted(offset).block(
+                0,
+                column![space().width(Length::Fill).height(20)].width(Length::Fill),
+            );
+            let root = overlay_harness::layout(fill, SIZE);
+            assert_eq!(root.size().width, SIZE.width, "offset {offset}");
+            let content = &root.children()[0];
+            assert_eq!(content.bounds().x, 0.0, "offset {offset}");
+            assert_eq!(content.bounds().width, SIZE.width, "offset {offset}");
+        }
+    }
 
     #[test]
     fn stagger_from_idle_anim_is_settled() {
