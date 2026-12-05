@@ -229,6 +229,7 @@ pub fn slim_header<'a, Message: Clone + 'a>(
             .color(colors::TEXT_PRIMARY),
     ]
     .spacing(6)
+    .height(Length::Fill)
     .align_y(Alignment::Center);
 
     if let Some(ahead) = ahead_pill_text(props.ahead_count) {
@@ -270,6 +271,7 @@ pub fn slim_header<'a, Message: Clone + 'a>(
                 .color(colors::TEXT_PRIMARY),
         ]
         .spacing(6)
+        .height(Length::Fill)
         .align_y(Alignment::Center),
     )
     .padding([0, 10])
