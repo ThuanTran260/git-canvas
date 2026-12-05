@@ -44,9 +44,12 @@ pub fn proceed_cta_label(planned_commit_total: u32) -> Option<String> {
     (planned_commit_total > 0).then(|| format!("Tiếp tục: Tạo {planned_commit_total} commit →"))
 }
 
-/// Caption next to the count: the preset it matches, or the nearest one above it.
+/// Caption next to the count: erase, the preset it matches, or the nearest one above it.
 pub fn brush_caption(brush_count: u32, level_counts: [u32; 4]) -> String {
     const NAMES: [&str; 4] = ["Nhạt", "Vừa", "Đậm", "Rất đậm"];
+    if brush_count == 0 {
+        return "commit/ô · Xóa".to_string();
+    }
     if let Some(index) = level_counts.iter().position(|&count| count == brush_count) {
         return format!("commit/ô · {}", NAMES[index]);
     }
@@ -359,6 +362,7 @@ mod tests {
     #[test]
     fn brush_caption_names_presets_and_custom() {
         let levels = [16, 32, 48, 63];
+        assert_eq!(brush_caption(0, levels), "commit/ô · Xóa");
         assert_eq!(brush_caption(16, levels), "commit/ô · Nhạt");
         assert_eq!(brush_caption(20, levels), "commit/ô · Vừa (tùy chỉnh)");
         assert_eq!(brush_caption(63, levels), "commit/ô · Rất đậm");
