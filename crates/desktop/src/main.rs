@@ -15,6 +15,7 @@ use single_instance::SingleInstance;
 mod anim;
 mod app;
 mod icons;
+mod pending;
 mod theme;
 pub mod views;
 pub mod widgets;
