@@ -2878,10 +2878,18 @@ mod tests {
         t0 + Duration::from_millis(frames * 16)
     }
 
+    /// Pins "today" to 15 June of the current year, so dates a few days back stay
+    /// inside the viewed year even when the suite runs on 1-3 January.
+    fn pin_mid_year(app: &mut App) {
+        let mid_year = NaiveDate::from_ymd_opt(app.today.year(), 6, 15).expect("date");
+        app.apply_today(mid_year);
+    }
+
     /// A booted app whose startup has finished (config failed, no gh login) and whose
     /// splash has faded out, so nothing animates and the selected step is still Sync.
     fn settled_boot_app() -> App {
         let (mut app, _) = App::boot(test_services());
+        pin_mid_year(&mut app);
         let _ = app.update(Message::RepoConfigLoaded(Err("io err".to_string())));
         let _ = app.update(Message::AccountStatusLoaded(gh_account(None)));
         tick_frames(&mut app, 25);
@@ -2938,12 +2946,17 @@ mod tests {
     }
 
     /// Config and repo bound, "octocat" synced for the viewed year, so the lock is verified.
+    /// Startup has settled (no gh login) and the splash has faded out.
     fn synced_ready_app() -> App {
         let (mut app, _) = App::boot(test_services());
+        pin_mid_year(&mut app);
         let _ = app.update(Message::RepoConfigLoaded(Ok(sample_config_and_status(
             r"C:\ContribFillerTests\default-repo",
             0,
         ))));
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(None)));
+        tick_frames(&mut app, 25);
+        assert!(!app.is_boot_pending(), "boot settled");
         let _ = app.update(Message::SetAuthMode(AuthMode::Public));
         app.sync_username_input = "octocat".to_string();
         app.sync_result = Some(sample_sync("octocat", &[]));
@@ -3731,6 +3744,7 @@ mod tests {
     /// A bound, ready repo with one drafted day that is inside the "last year" range.
     fn app_with_ready_repo_and_draft() -> (App, String) {
         let (mut app, _) = App::boot(test_services());
+        pin_mid_year(&mut app);
         let _ = app.update(Message::RepoConfigLoaded(Ok(sample_config_and_status(
             r"C:\ContribFillerTests\default-repo",
             0,
@@ -3973,6 +3987,7 @@ mod tests {
     fn boot_sync_matches_gh_login_when_saved_username_differs() {
         for config_first in [true, false] {
             let (mut app, _) = App::boot(test_services());
+            pin_mid_year(&mut app);
             let config = Message::RepoConfigLoaded(Ok(config_with_saved_username("someoneelse")));
             let account = Message::AccountStatusLoaded(gh_account(Some("me")));
             let (first, second) = if config_first {
@@ -4003,6 +4018,7 @@ mod tests {
     #[test]
     fn effective_username_follows_auth_mode() {
         let (mut app, _) = App::boot(test_services());
+        pin_mid_year(&mut app);
         let _ = app.update(Message::RepoConfigLoaded(Ok(config_with_saved_username(
             "someoneelse",
         ))));
