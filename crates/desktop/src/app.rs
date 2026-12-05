@@ -62,7 +62,7 @@ use crate::views::steps::step_push::{can_push_now, step_push, StepPushProps};
 use crate::views::steps::step_repo::{
     focus_target_id, step_repo, RepoPickOption, StepRepoProps,
 };
-use crate::views::steps::segmented_button_style;
+use crate::views::steps::{segmented_button_style, Stagger};
 use crate::views::steps::step_sync::{step_sync, StepSyncProps, YearChoice};
 use crate::widgets::heatmap::{heatmap_canvas, HeatmapCaches, HeatmapCanvas};
 use crate::widgets::hold_button::HoldConfirmState;
@@ -930,6 +930,7 @@ impl App {
             busy: self.session.is_repo_busy(),
             on_open_autofill: Message::OpenAutoFillModal,
             on_select_step: Message::SelectStep,
+            stagger: Stagger::from_anim(&self.anim),
         }
     }
 
@@ -2342,6 +2343,7 @@ impl App {
     fn view_stage_card(&self, computed_wf: &ComputedWorkflow) -> Element<'_, Message> {
         let step = self.session.selected_step_id;
         let lock = self.current_lock();
+        let stagger = Stagger::from_anim(&self.anim);
 
         let inner: Element<'_, Message> = match step {
             StepId::Sync => step_sync(StepSyncProps {
@@ -2363,6 +2365,7 @@ impl App {
                 on_select_year: Message::SelectYear,
                 on_submit_fetch: Message::SubmitFetch,
                 on_select_step: Message::SelectStep,
+                stagger,
             }),
             StepId::Repo => {
                 let step2_done = computed_wf
@@ -2402,6 +2405,7 @@ impl App {
                     on_select_gh_repo: Message::SelectGhRepo,
                     on_refresh_repos: Message::RefreshGhRepos,
                     on_select_step: Message::SelectStep,
+                    stagger,
                 })
             }
             StepId::Paint => step_paint(self.step_paint_props()),
@@ -2454,6 +2458,7 @@ impl App {
                     on_schedule_end_input: Message::ScheduleEndInput,
                     on_schedule_templates_action: Message::ScheduleTemplatesAction,
                     on_save_schedule: Message::SaveSchedule,
+                    stagger,
                 })
             }
             StepId::Push => step_push(StepPushProps {
@@ -2469,24 +2474,8 @@ impl App {
                 on_select_step: Message::SelectStep,
                 on_refetch_after_push: Message::RefetchAfterPush,
                 on_reload_status: Message::ReloadRepoStatus,
+                stagger,
             }),
-        };
-
-        let slide_px = self.anim.stage_slide_offset_px();
-        let slide_pad = if slide_px >= 0.0 {
-            iced::Padding {
-                left: slide_px,
-                right: 0.0,
-                top: 0.0,
-                bottom: 0.0,
-            }
-        } else {
-            iced::Padding {
-                left: 0.0,
-                right: -slide_px,
-                top: 0.0,
-                bottom: 0.0,
-            }
         };
 
         let inner: Element<'_, Message> = match self.stage_activity() {
@@ -2508,7 +2497,6 @@ impl App {
 
         let stage_viewport = container(
             container(scrollable(inner).width(Length::Fill))
-                .padding(slide_pad)
                 .width(Length::Fill)
                 .height(Length::Fill),
         )
@@ -2763,7 +2751,7 @@ mod tests {
         let mut app = synced_ready_app();
         let _ = app.update(Message::SelectStep(StepId::Push));
         tick_frames(&mut app, 50);
-        assert_eq!(app.anim.stage_slide, 0.0);
+        assert!(!app.anim.is_stage_staggering());
         let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
 
         let date = app.today.format("%Y-%m-%d").to_string();
@@ -2771,7 +2759,7 @@ mod tests {
         let _ = app.update(Message::ProceedToCommitsFromDraft);
 
         assert_eq!(app.session.selected_step_id, StepId::Commits);
-        assert_ne!(app.anim.stage_slide, 0.0);
+        assert!(app.anim.is_stage_staggering());
         assert_eq!(app.session.running_activity(), Some(ActivityKind::Preview));
         assert!(!app.heatmap_focus_active);
         assert_eq!(app.active_drawer, None);
@@ -2875,7 +2863,7 @@ mod tests {
         assert_eq!(app.session.selected_step_id, StepId::Sync);
         let _ = app.update(Message::SelectStep(StepId::Sync));
         assert!(!app.needs_animation_frames());
-        assert_eq!(app.anim.stage_slide, 0.0);
+        assert!(!app.anim.is_stage_staggering());
     }
 
     #[test]
@@ -3438,7 +3426,8 @@ mod tests {
         assert_eq!(app.last_created_batch, Some(batch));
         assert_eq!(app.repo_status, Some(status));
         assert_eq!(app.session.selected_step_id, StepId::Push);
-        assert!(app.anim.stage_slide > 0.0);
+        assert!(app.anim.is_stage_staggering());
+        assert!(app.anim.stage_block_offset_px(0) > 0.0);
     }
 
     #[test]

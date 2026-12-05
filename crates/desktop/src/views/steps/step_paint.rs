@@ -3,7 +3,7 @@ use iced::widget::{button, column, container, row, space, text};
 use iced::{Alignment, Background, Border, Element, Length};
 
 use crate::theme::{self, colors};
-use crate::views::steps::{banner, sub_card};
+use crate::views::steps::{banner, sub_card, Stagger};
 
 pub struct StepPaintProps<Message> {
     pub planned_commit_total: u32,
@@ -14,6 +14,7 @@ pub struct StepPaintProps<Message> {
     pub busy: bool,
     pub on_open_autofill: Message,
     pub on_select_step: fn(StepId) -> Message,
+    pub stagger: Stagger,
 }
 
 pub fn step_paint<'a, Message: Clone + 'a>(props: StepPaintProps<Message>) -> Element<'a, Message> {
@@ -33,16 +34,17 @@ pub fn step_paint<'a, Message: Clone + 'a>(props: StepPaintProps<Message>) -> El
         )
     };
 
-    let mut content = column![
+    let stagger = props.stagger;
+    let mut blocks: Vec<Element<'a, Message>> = vec![
         text("Bước 3 — Tô & Auto-fill")
             .size(16)
-            .color(colors::TEXT_PRIMARY),
+            .color(colors::TEXT_PRIMARY.scale_alpha(stagger.alpha(0)))
+            .into(),
         summary_view,
-    ]
-    .spacing(10);
+    ];
 
     if props.lock_unverified {
-        content = content.push(banner(
+        blocks.push(banner(
             "Đang bật 'Chỉ tô ô trống' nhưng chưa có dữ liệu khớp cho tài khoản/năm đang chọn — hãy Fetch ở Bước 1 trước khi xem trước hoặc Auto-fill.",
             colors::WARNING,
         ));
@@ -60,13 +62,21 @@ pub fn step_paint<'a, Message: Clone + 'a>(props: StepPaintProps<Message>) -> El
         .style(theme::primary_button_style)
         .on_press((props.on_select_step)(StepId::Commits));
 
-    content = content.push(
+    blocks.push(
         row![autofill_btn, space::horizontal(), next_btn]
             .spacing(10)
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Center)
+            .into(),
     );
 
-    content.into()
+    column(
+        blocks
+            .into_iter()
+            .enumerate()
+            .map(|(block, content)| stagger.block(block, content)),
+    )
+    .spacing(10)
+    .into()
 }
 
 /// One draft figure: a large mono value over a small muted caption.

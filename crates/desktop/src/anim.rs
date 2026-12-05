@@ -5,8 +5,6 @@ use git_canvas_core::workflow::Direction;
 const SETTLE_EPSILON: f32 = 0.002;
 const SPRING_OMEGA: f32 = 28.0;
 const COUNTER_LERP_RATE: f32 = 26.0;
-const STAGE_SLIDE_DURATION_SECS: f32 = 0.22;
-const STAGE_SLIDE_MAX_PX: f32 = 24.0;
 const PUSH_GLOW_DURATION_SECS: f32 = 1.0;
 const SPINNER_PERIOD_NORMAL_SECS: f32 = 1.0;
 const SPINNER_PERIOD_REDUCED_SECS: f32 = 6.0;
@@ -15,12 +13,24 @@ const DRAWER_SLIDE_SECS: f32 = 0.24;
 const DRAWER_TAB_SLIDE_SECS: f32 = 0.18;
 const DRAWER_TAB_SLIDE_MAX_PX: f32 = 16.0;
 
+/// Horizontal distance each step block travels while entering.
+pub const STAGE_BLOCK_SLIDE_PX: f32 = 18.0;
+/// Duration of one block's entrance.
+pub const STAGE_BLOCK_SECS: f32 = 0.26;
+/// Delay added per block index.
+pub const STAGE_BLOCK_STAGGER_SECS: f32 = 0.045;
+/// Number of distinct stagger slots; blocks past the last slot share its delay.
+pub const STAGE_MAX_BLOCKS: usize = 8;
+
 #[derive(Debug, Clone, Default)]
 pub struct AnimState {
     pub ring_pos: f32,
     pub ring_target: f32,
     pub ring_vel: f32,
-    pub stage_slide: f32,
+    /// Seconds since the current step transition started; `None` once every block has settled.
+    pub stage_elapsed: Option<f32>,
+    /// `+1.0` when blocks enter from the right (forward), `-1.0` from the left (backward).
+    pub stage_sign: f32,
     pub commits_anim: f32,
     pub commits_target: f32,
     pub ahead_anim: f32,
@@ -95,10 +105,6 @@ impl AnimState {
             || self.ring_vel.abs() > SETTLE_EPSILON
     }
 
-    fn slide_moving(&self) -> bool {
-        self.stage_slide.abs() > SETTLE_EPSILON
-    }
-
     fn commits_moving(&self) -> bool {
         (self.commits_target - self.commits_anim).abs() > SETTLE_EPSILON
     }
@@ -111,11 +117,11 @@ impl AnimState {
         self.push_glow > SETTLE_EPSILON
     }
 
-    /// Returns `true` only while spring, slide, counter, one-shot glow, boot splash, or drawer transitions are in flight.
+    /// Returns `true` only while spring, stagger, counter, one-shot glow, boot splash, or drawer transitions are in flight.
     /// When `false` (and no background spinner/hold is running), no frame subscription is attached.
     pub fn is_active(&self) -> bool {
         self.ring_moving()
-            || self.slide_moving()
+            || self.is_stage_staggering()
             || self.commits_moving()
             || self.ahead_moving()
             || self.glow_moving()
@@ -134,7 +140,7 @@ impl AnimState {
                 self.snap_all();
             } else {
                 self.step_spring(dt);
-                self.step_slide(dt);
+                self.step_stage(dt);
                 self.step_counters(dt);
                 self.step_glow(dt);
                 self.step_boot_splash(dt);
@@ -169,9 +175,10 @@ impl AnimState {
         if self.reduced_motion {
             self.ring_pos = target;
             self.ring_vel = 0.0;
-            self.stage_slide = 0.0;
+            self.stage_elapsed = None;
         } else {
-            self.stage_slide = match direction {
+            self.stage_elapsed = Some(0.0);
+            self.stage_sign = match direction {
                 Direction::Forward => 1.0,
                 Direction::Backward => -1.0,
             };
@@ -200,13 +207,31 @@ impl AnimState {
         }
     }
 
-    /// Returns the cubic ease-out horizontal stage slide offset in logical pixels (`±24px -> 0`).
-    pub fn stage_slide_offset_px(&self) -> f32 {
-        if self.stage_slide == 0.0 {
+    pub fn is_stage_staggering(&self) -> bool {
+        self.stage_elapsed.is_some()
+    }
+
+    /// Eased entrance progress (`0.0..=1.0`) of step block `block`; `1.0` when settled.
+    fn stage_block_eased(&self, block: usize) -> f32 {
+        let Some(elapsed) = self.stage_elapsed else {
+            return 1.0;
+        };
+        let slot = block.min(STAGE_MAX_BLOCKS - 1) as f32;
+        let p = ((elapsed - STAGE_BLOCK_STAGGER_SECS * slot) / STAGE_BLOCK_SECS).clamp(0.0, 1.0);
+        ease_out_cubic_toward(p, 1.0)
+    }
+
+    /// Returns the horizontal offset of step block `block` in logical pixels (`±18px -> 0`).
+    pub fn stage_block_offset_px(&self, block: usize) -> f32 {
+        if self.stage_elapsed.is_none() {
             return 0.0;
         }
-        let mag = self.stage_slide.abs().clamp(0.0, 1.0);
-        self.stage_slide.signum() * mag * mag * mag * STAGE_SLIDE_MAX_PX
+        self.stage_sign * STAGE_BLOCK_SLIDE_PX * (1.0 - self.stage_block_eased(block))
+    }
+
+    /// Returns the opacity of step block `block` (`0.0..=1.0`); `1.0` when settled.
+    pub fn stage_block_alpha(&self, block: usize) -> f32 {
+        self.stage_block_eased(block)
     }
 
     pub fn commits_display(&self) -> u32 {
@@ -290,7 +315,7 @@ impl AnimState {
     fn snap_all(&mut self) {
         self.ring_pos = self.ring_target;
         self.ring_vel = 0.0;
-        self.stage_slide = 0.0;
+        self.stage_elapsed = None;
         self.commits_anim = self.commits_target;
         self.ahead_anim = self.ahead_target;
         self.push_glow = 0.0;
@@ -323,20 +348,13 @@ impl AnimState {
         }
     }
 
-    fn step_slide(&mut self, dt: f32) {
-        if !self.slide_moving() {
-            self.stage_slide = 0.0;
+    fn step_stage(&mut self, dt: f32) {
+        let Some(elapsed) = self.stage_elapsed else {
             return;
-        }
-        let delta = dt / STAGE_SLIDE_DURATION_SECS;
-        if self.stage_slide > 0.0 {
-            self.stage_slide = (self.stage_slide - delta).max(0.0);
-        } else {
-            self.stage_slide = (self.stage_slide + delta).min(0.0);
-        }
-        if !self.slide_moving() {
-            self.stage_slide = 0.0;
-        }
+        };
+        let elapsed = elapsed + dt;
+        let total = STAGE_BLOCK_SECS + STAGE_BLOCK_STAGGER_SECS * (STAGE_MAX_BLOCKS - 1) as f32;
+        self.stage_elapsed = (elapsed < total).then_some(elapsed);
     }
 
     fn step_counters(&mut self, dt: f32) {
@@ -405,14 +423,23 @@ mod tests {
     }
 
     #[test]
-    fn stage_transition_converges_and_settles_to_idle() {
+    fn stage_blocks_stagger_then_settle() {
         let mut anim = AnimState::default();
         let t0 = Instant::now();
         anim.start_stage_transition(2, Direction::Forward);
         assert!(anim.is_active());
-        assert!(anim.stage_slide_offset_px() > 0.0);
+        assert!(anim.is_stage_staggering());
 
-        for i in 1..=50 {
+        anim.tick(t0, false);
+        anim.tick(t0 + Duration::from_millis(16), false);
+        let first = anim.stage_block_offset_px(0);
+        let second = anim.stage_block_offset_px(1);
+        assert!(first > 0.0, "offset(0)={first}");
+        assert!(first < second, "offset(0)={first} offset(1)={second}");
+        assert!(second <= STAGE_BLOCK_SLIDE_PX, "offset(1)={second}");
+        assert!(anim.stage_block_alpha(0) > 0.0 && anim.stage_block_alpha(0) < 1.0);
+
+        for i in 2..=38 {
             anim.tick(t0 + Duration::from_millis(i * 16), false);
         }
 
@@ -421,20 +448,21 @@ mod tests {
             "ring_pos={}",
             anim.ring_pos
         );
-        assert_eq!(anim.stage_slide, 0.0);
-        assert_eq!(anim.stage_slide_offset_px(), 0.0);
+        for block in 0..STAGE_MAX_BLOCKS + 2 {
+            assert_eq!(anim.stage_block_offset_px(block), 0.0, "block {block}");
+            assert_eq!(anim.stage_block_alpha(block), 1.0, "block {block}");
+        }
+        assert!(!anim.is_stage_staggering());
         assert!(!anim.is_active());
         assert!(anim.last_tick.is_none());
+    }
 
-        // Backward direction offsets negatively before settling back to 0.
+    #[test]
+    fn stage_blocks_backward_are_negative() {
+        let mut anim = AnimState::default();
         anim.start_stage_transition(0, Direction::Backward);
-        assert!(anim.is_active());
-        assert!(anim.stage_slide_offset_px() < 0.0);
-        let t1 = t0 + Duration::from_secs(1);
-        anim.tick(t1, false);
-        anim.tick(t1 + Duration::from_millis(800), false);
-        assert_eq!(anim.ring_pos, 0.0);
-        assert!(!anim.is_active());
+        assert!(anim.is_stage_staggering());
+        assert!(anim.stage_block_offset_px(0) < 0.0);
     }
 
     #[test]
@@ -463,7 +491,8 @@ mod tests {
 
         anim.start_stage_transition(3, Direction::Backward);
         assert!((anim.ring_pos - 3.0).abs() <= f32::EPSILON);
-        assert_eq!(anim.stage_slide, 0.0);
+        assert!(!anim.is_stage_staggering());
+        assert_eq!(anim.stage_block_offset_px(0), 0.0);
         assert!(!anim.is_active());
 
         anim.set_repo_counters(42, 7);

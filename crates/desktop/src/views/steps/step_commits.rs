@@ -8,7 +8,9 @@ use iced::widget::{
 use iced::{Alignment, Background, Border, Element, Length};
 
 use crate::theme::{self, colors};
-use crate::views::steps::{banner, input_style, status_pill, sub_card, text_editor_style};
+use crate::views::steps::{
+    banner, input_style, status_pill, sub_card, text_editor_style, Stagger,
+};
 use crate::widgets::hold_button::{hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone};
 
 pub const PREVIEW_DISPLAY_LIMIT: usize = 250;
@@ -157,6 +159,7 @@ pub struct StepCommitsProps<'a, Message> {
     pub on_schedule_end_input: fn(String) -> Message,
     pub on_schedule_templates_action: fn(text_editor::Action) -> Message,
     pub on_save_schedule: Message,
+    pub stagger: Stagger,
 }
 
 pub fn step_commits<'a, Message: Clone + 'a>(
@@ -173,15 +176,14 @@ pub fn step_commits<'a, Message: Clone + 'a>(
         props.repo_status,
     );
 
-    let mut content = column![
-        text("Bước 4 — Xem trước & tạo commit")
-            .size(16)
-            .color(colors::TEXT_PRIMARY),
-    ]
-    .spacing(10);
+    let stagger = props.stagger;
+    let mut blocks: Vec<Element<'a, Message>> = vec![text("Bước 4 — Xem trước & tạo commit")
+        .size(16)
+        .color(colors::TEXT_PRIMARY.scale_alpha(stagger.alpha(0)))
+        .into()];
 
     if let Some(warning) = repo_health_warning(props.repo_status, props.repo_ready, props.email_mismatch) {
-        content = content.push(
+        blocks.push(
             container(
                 row![
                     text(warning).size(12).color(colors::WARNING),
@@ -204,7 +206,8 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                     radius: 6.0.into(),
                 },
                 ..container::Style::default()
-            }),
+            })
+            .into(),
         );
     }
 
@@ -217,7 +220,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
         if reload_enabled {
             reload_btn = reload_btn.on_press(props.on_reload_status);
         }
-        content = content.push(
+        blocks.push(
             container(
                 row![
                     text("Trạng thái repo chưa được xác nhận sau lỗi thao tác gần nhất — hãy tải lại trạng thái trước khi tạo/hoàn tác commit.")
@@ -239,7 +242,8 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                     radius: 6.0.into(),
                 },
                 ..container::Style::default()
-            }),
+            })
+            .into(),
         );
     }
 
@@ -288,7 +292,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
             props.planned_commit_total
         )
     };
-    content = content.push(sub_card(
+    blocks.push(sub_card(
         column![
             text(plan_caption).size(12).color(colors::TEXT_MUTED),
             action_row,
@@ -398,7 +402,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
             preview_block = preview_block.push(text(caption).size(11).color(colors::TEXT_MUTED));
         }
 
-        content = content.push(sub_card(preview_block));
+        blocks.push(sub_card(preview_block));
     }
 
     // Collapsible ScheduleSettings
@@ -502,10 +506,10 @@ pub fn step_commits<'a, Message: Clone + 'a>(
             row![space::horizontal(), save_schedule_btn].align_y(Alignment::Center),
         );
     }
-    content = content.push(sub_card(schedule_block));
+    blocks.push(sub_card(schedule_block));
 
     // Manual inspection commands box
-    content = content.push(sub_card(
+    blocks.push(sub_card(
         column![
             text("Lệnh kiểm tra thủ công (terminal)")
                 .size(12)
@@ -542,7 +546,14 @@ pub fn step_commits<'a, Message: Clone + 'a>(
         .spacing(6),
     ));
 
-    content.into()
+    column(
+        blocks
+            .into_iter()
+            .enumerate()
+            .map(|(block, content)| stagger.block(block, content)),
+    )
+    .spacing(10)
+    .into()
 }
 
 #[cfg(test)]

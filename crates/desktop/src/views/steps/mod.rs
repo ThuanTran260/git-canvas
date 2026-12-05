@@ -1,7 +1,8 @@
 use iced::overlay::menu;
 use iced::widget::{button, container, pick_list, text, text_editor, text_input};
-use iced::{Background, Border, Color, Element, Length, Shadow, Theme, Vector};
+use iced::{Background, Border, Color, Element, Length, Padding, Shadow, Theme, Vector};
 
+use crate::anim::{AnimState, STAGE_MAX_BLOCKS};
 use crate::theme::colors;
 
 pub mod step_commits;
@@ -9,6 +10,53 @@ pub mod step_paint;
 pub mod step_push;
 pub mod step_repo;
 pub mod step_sync;
+
+/// Per-block entrance offsets and opacities for a step view, sampled from `AnimState`.
+/// Block 0 is the step title; each following top-level block takes the next index.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stagger {
+    offsets: [f32; STAGE_MAX_BLOCKS],
+    alphas: [f32; STAGE_MAX_BLOCKS],
+}
+
+impl Stagger {
+    pub fn from_anim(anim: &AnimState) -> Self {
+        Self {
+            offsets: std::array::from_fn(|block| anim.stage_block_offset_px(block)),
+            alphas: std::array::from_fn(|block| anim.stage_block_alpha(block)),
+        }
+    }
+
+    pub fn settled() -> Self {
+        Self {
+            offsets: [0.0; STAGE_MAX_BLOCKS],
+            alphas: [1.0; STAGE_MAX_BLOCKS],
+        }
+    }
+
+    fn slot(block: usize) -> usize {
+        block.min(STAGE_MAX_BLOCKS - 1)
+    }
+
+    pub fn alpha(&self, block: usize) -> f32 {
+        self.alphas[Self::slot(block)]
+    }
+
+    /// Wraps `content` so it sits `offset` pixels right of (or left of, when negative) its resting place.
+    pub fn block<'a, M: 'a>(
+        &self,
+        block: usize,
+        content: impl Into<Element<'a, M>>,
+    ) -> Element<'a, M> {
+        let offset = self.offsets[Self::slot(block)];
+        let padding = if offset >= 0.0 {
+            Padding::ZERO.left(offset)
+        } else {
+            Padding::ZERO.right(-offset)
+        };
+        container(content).padding(padding).into()
+    }
+}
 
 pub(crate) fn input_style(_theme: &Theme, status: text_input::Status) -> text_input::Style {
     let border_color = match status {
@@ -180,4 +228,28 @@ pub(crate) fn sub_card<'a, Message: 'a>(
             ..container::Style::default()
         })
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use git_canvas_core::workflow::Direction;
+
+    #[test]
+    fn stagger_from_idle_anim_is_settled() {
+        let stagger = Stagger::from_anim(&AnimState::default());
+        assert_eq!(stagger, Stagger::settled());
+        assert_eq!(stagger.alpha(0), 1.0);
+    }
+
+    #[test]
+    fn stagger_blocks_past_the_last_slot_share_its_values() {
+        let mut anim = AnimState::default();
+        anim.start_stage_transition(1, Direction::Forward);
+        let stagger = Stagger::from_anim(&anim);
+        let last = STAGE_MAX_BLOCKS - 1;
+        assert_eq!(stagger.alpha(0), 0.0);
+        assert_eq!(stagger.alpha(last + 3), stagger.alpha(last));
+        assert_eq!(stagger.offsets[last], anim.stage_block_offset_px(last + 3));
+    }
 }

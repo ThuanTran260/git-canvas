@@ -7,7 +7,7 @@ use iced::{Alignment, Background, Border, Color, Element, Length};
 use crate::icons;
 use crate::theme::{self, colors};
 use crate::views::steps::step_commits::reload_status_button_state;
-use crate::views::steps::{status_pill, sub_card};
+use crate::views::steps::{status_pill, sub_card, Stagger};
 use crate::widgets::hold_button::{hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +158,7 @@ pub struct StepPushProps<'a, Message> {
     pub on_select_step: fn(StepId) -> Message,
     pub on_refetch_after_push: Message,
     pub on_reload_status: Message,
+    pub stagger: Stagger,
 }
 
 fn check_row<'a, Message: 'a>(item: &PushCheckItem) -> Element<'a, Message> {
@@ -211,12 +212,11 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
         .and_then(|s| s.remote_url.as_ref())
         .is_some();
 
-    let mut content = column![
-        text("Bước 5 — Push lên GitHub")
-            .size(16)
-            .color(colors::TEXT_PRIMARY),
-    ]
-    .spacing(10);
+    let stagger = props.stagger;
+    let mut blocks: Vec<Element<'a, Message>> = vec![text("Bước 5 — Push lên GitHub")
+        .size(16)
+        .color(colors::TEXT_PRIMARY.scale_alpha(stagger.alpha(0)))
+        .into()];
 
     let mut checklist_col = column![
         text("Kiểm tra an toàn 4 lớp trước khi Push")
@@ -227,10 +227,10 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
     for item in &checklist {
         checklist_col = checklist_col.push(check_row(item));
     }
-    content = content.push(sub_card(checklist_col));
+    blocks.push(sub_card(checklist_col));
 
     if !is_git_repo || !has_remote {
-        content = content.push(
+        blocks.push(
             container(
                 row![
                     text("Chưa đủ điều kiện push: cần khởi tạo repo và gắn Origin ở Bước 2.")
@@ -255,7 +255,8 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
                     radius: 6.0.into(),
                 },
                 ..container::Style::default()
-            }),
+            })
+            .into(),
         );
     }
 
@@ -268,7 +269,7 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
         if reload_enabled {
             reload_btn = reload_btn.on_press(props.on_reload_status);
         }
-        content = content.push(
+        blocks.push(
             row![
                 text("Trạng thái repo chưa được xác nhận sau lỗi thao tác gần nhất — hãy tải lại trạng thái trước khi push.")
                     .size(12)
@@ -277,7 +278,8 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
                 reload_btn,
             ]
             .spacing(8)
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Center)
+            .into(),
         );
     }
 
@@ -294,7 +296,7 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
         Length::Fixed(165.0),
     );
 
-    content = content.push(sub_card(
+    blocks.push(sub_card(
         row![
             column![
                 text("Đẩy commit lên remote origin")
@@ -323,7 +325,7 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
             None => "Đã đồng bộ commit lên GitHub thành công.".to_string(),
         };
 
-        content = content.push(
+        blocks.push(
             container(
                 row![
                     svg(icons::check_handle())
@@ -358,11 +360,19 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
                     radius: 8.0.into(),
                 },
                 ..container::Style::default()
-            }),
+            })
+            .into(),
         );
     }
 
-    content.into()
+    column(
+        blocks
+            .into_iter()
+            .enumerate()
+            .map(|(block, content)| stagger.block(block, content)),
+    )
+    .spacing(10)
+    .into()
 }
 
 #[cfg(test)]
