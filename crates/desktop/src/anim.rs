@@ -47,6 +47,19 @@ fn ease_out_cubic_toward(value: f32, target: f32) -> f32 {
     }
 }
 
+/// Remaps `progress` when the target flips mid-flight, so that the new curve starts from the
+/// eased value the old curve had just produced. Without this the drawer jumps on reversal.
+fn remap_progress_on_flip(progress: f32, old_target: f32, new_target: f32) -> f32 {
+    let eased = ease_out_cubic_toward(progress, old_target);
+    if new_target >= 1.0 {
+        // Inverse of the rising curve `1 - (1 - p)^3`.
+        1.0 - (1.0 - eased).cbrt()
+    } else {
+        // Inverse of the falling curve `p^3`.
+        eased.cbrt()
+    }
+}
+
 /// Moves `value` toward `target` by at most `step`, snapping onto `target` once within `SETTLE_EPSILON`.
 fn step_toward(value: f32, target: f32, step: f32) -> f32 {
     if (target - value).abs() <= SETTLE_EPSILON {
@@ -218,6 +231,7 @@ impl AnimState {
     // used by the drawer/boot splash wiring (Tasks 5-6)
     #[allow(dead_code)]
     /// Starts the boot splash fade-out. Snaps immediately when reduced motion is enabled.
+    /// The splash only ever fades out, so its progress is not remapped on reversal (there is no reverse path).
     pub fn dismiss_boot_splash(&mut self) {
         self.boot_splash_target = 0.0;
         if self.reduced_motion {
@@ -229,7 +243,12 @@ impl AnimState {
     #[allow(dead_code)]
     /// Animates the drawer open or closed. Snaps immediately when reduced motion is enabled.
     pub fn set_drawer_open(&mut self, open: bool) {
-        self.drawer_target = if open { 1.0 } else { 0.0 };
+        let new_target = if open { 1.0 } else { 0.0 };
+        if new_target != self.drawer_target {
+            self.drawer_progress =
+                remap_progress_on_flip(self.drawer_progress, self.drawer_target, new_target);
+            self.drawer_target = new_target;
+        }
         if self.reduced_motion {
             self.drawer_progress = self.drawer_target;
         }
@@ -566,5 +585,90 @@ mod tests {
         anim.start_drawer_tab_switch(Direction::Backward);
         assert_eq!(anim.drawer_content_offset_px(), 0.0);
         assert!(!anim.is_active());
+    }
+
+    #[test]
+    fn drawer_eased_endpoints_and_midflight_are_strictly_between() {
+        let mut anim = AnimState::default();
+        assert_eq!(anim.drawer_eased(), 0.0);
+
+        let t0 = Instant::now();
+        anim.set_drawer_open(true);
+        let mut mid = None;
+        for i in 0..=40 {
+            anim.tick(t0 + Duration::from_millis(i * 16), false);
+            if i == 4 {
+                mid = Some(anim.drawer_eased());
+            }
+        }
+
+        let mid = mid.expect("mid-flight sample taken");
+        assert!(mid > 0.0 && mid < 1.0, "mid eased={mid}");
+        assert_eq!(anim.drawer_eased(), 1.0);
+    }
+
+    #[test]
+    fn drawer_reversal_keeps_eased_value_continuous() {
+        // Opening, then closing mid-flight.
+        let mut anim = AnimState::default();
+        let t0 = Instant::now();
+        anim.set_drawer_open(true);
+        for i in 0..=4 {
+            anim.tick(t0 + Duration::from_millis(i * 16), false);
+        }
+        let before = anim.drawer_eased();
+        assert!(before > 0.0 && before < 1.0, "before={before}");
+
+        anim.set_drawer_open(false);
+        assert!(
+            (anim.drawer_eased() - before).abs() <= 1e-4,
+            "eased jumped from {before} to {}",
+            anim.drawer_eased()
+        );
+
+        let t1 = t0 + Duration::from_millis(4 * 16);
+        let mut prev = anim.drawer_eased();
+        for i in 1..=5 {
+            anim.tick(t1 + Duration::from_millis(i * 16), false);
+            let cur = anim.drawer_eased();
+            assert!(cur < prev, "frame {i}: {cur} not below {prev}");
+            prev = cur;
+        }
+    }
+
+    #[test]
+    fn drawer_reversal_reopen_keeps_eased_value_continuous() {
+        // Fully open, then closing and reopening mid-flight.
+        let mut anim = AnimState::default();
+        let t0 = Instant::now();
+        anim.set_drawer_open(true);
+        for i in 0..=40 {
+            anim.tick(t0 + Duration::from_millis(i * 16), false);
+        }
+        assert_eq!(anim.drawer_progress, 1.0);
+
+        let t1 = t0 + Duration::from_secs(1);
+        anim.set_drawer_open(false);
+        for i in 0..=4 {
+            anim.tick(t1 + Duration::from_millis(i * 16), false);
+        }
+        let before = anim.drawer_eased();
+        assert!(before > 0.0 && before < 1.0, "before={before}");
+
+        anim.set_drawer_open(true);
+        assert!(
+            (anim.drawer_eased() - before).abs() <= 1e-4,
+            "eased jumped from {before} to {}",
+            anim.drawer_eased()
+        );
+
+        let t2 = t1 + Duration::from_millis(4 * 16);
+        let mut prev = anim.drawer_eased();
+        for i in 1..=5 {
+            anim.tick(t2 + Duration::from_millis(i * 16), false);
+            let cur = anim.drawer_eased();
+            assert!(cur > prev, "frame {i}: {cur} not above {prev}");
+            prev = cur;
+        }
     }
 }
