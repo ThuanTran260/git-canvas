@@ -12,7 +12,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use git_canvas_core::models::DayContribution;
 
 /// Commits waiting for a push, plus days already pushed but not yet confirmed.
-/// Not wired into `app.rs` until Task 7, so dead-code warnings are allowed until then.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PendingPush {
     /// Batch id to (date to commits), in creation order.
@@ -21,7 +20,6 @@ pub struct PendingPush {
     awaiting: BTreeMap<String, (u32, u32)>,
 }
 
-#[allow(dead_code)]
 impl PendingPush {
     /// Records a batch. Zero-count days are dropped; an empty result adds no entry.
     pub fn record_batch(&mut self, batch_id: &str, counts: BTreeMap<String, u32>) {

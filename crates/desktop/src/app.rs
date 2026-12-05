@@ -41,6 +41,7 @@ use iced::{Alignment, Border, Element, Length, Subscription, Task};
 
 use crate::anim::AnimState;
 use crate::cell_fx::PaintOrigin;
+use crate::pending::PendingPush;
 use crate::theme::{self, colors};
 use crate::views::autofill_modal::{
     autofill_modal_overlay, default_modal_state, parse_autofill_form, AutoFillModalProps,
@@ -260,8 +261,11 @@ pub struct App {
     pub schedule_templates_editor: text_editor::Content,
     pub fetched_days: BTreeMap<String, DayContribution>,
     pub draft_counts: BTreeMap<String, u32>,
-    /// Days sent to the in-flight Execute; cleared from the draft once it succeeds.
-    pub executing_dates: BTreeSet<String>,
+    /// Commits per day sent to the in-flight Execute; cleared from the draft and
+    /// recorded as pending once it succeeds.
+    pub executing_counts: BTreeMap<String, u32>,
+    /// Commits created locally but not pushed yet, plus pushed days GitHub has not shown.
+    pub pending_push: PendingPush,
     /// Days whose commits are queued for the next push; drawn with a pending marker.
     pub pending_dates: BTreeSet<String>,
     pub brush_count: u32,
@@ -416,7 +420,8 @@ impl App {
             schedule_templates_editor: text_editor::Content::with_text(&DEFAULT_TEMPLATES.join("\n")),
             fetched_days,
             draft_counts,
-            executing_dates: BTreeSet::new(),
+            executing_counts: BTreeMap::new(),
+            pending_push: PendingPush::default(),
             pending_dates: BTreeSet::new(),
             brush_count: 4,
             only_empty_cells,
@@ -689,6 +694,42 @@ impl App {
         )
     }
 
+    /// Days a draft may not touch: fetched contributions under "Chỉ tô ô trống", plus
+    /// days whose commits are created but not yet shown by GitHub.
+    fn effective_locked_dates(&self) -> BTreeSet<String> {
+        let mut locked = self.current_lock().locked_dates;
+        if self.only_empty_cells && !self.pending_push.is_empty() {
+            locked.extend(self.pending_push.shaded_dates());
+        }
+        locked
+    }
+
+    /// Moves every pending day to "pushed, awaiting GitHub" and redraws the grid.
+    /// Returns the moved dates in ascending order.
+    fn on_push_success_pending(&mut self) -> Vec<String> {
+        let raw = self
+            .current_lock()
+            .matched_sync
+            .map(|s| s.days.clone())
+            .unwrap_or_default();
+        let moved = self.pending_push.mark_pushed(&raw);
+        self.rebuild_heatmap_grid();
+        moved
+    }
+
+    /// Commit count of the last batch created for the bound repo.
+    fn created_batch_count(&self) -> Option<u32> {
+        self.last_created_batch
+            .as_ref()
+            .filter(|b| b.repo_path == self.bound_repo_path())
+            .map(|b| b.commit_count)
+    }
+
+    /// The Step 4 "Đã tạo +n" figure; hidden once that batch has been pushed.
+    fn created_this_session(&self) -> Option<u32> {
+        self.created_batch_count().filter(|_| !self.just_pushed)
+    }
+
     fn preview_matches_inputs(&self) -> bool {
         self.preview_request_key.as_deref() == Some(self.current_preview_input_key().as_str())
     }
@@ -697,7 +738,7 @@ impl App {
         let lock = self.current_lock();
         let entries = visible_plan_from(
             &self.draft_counts,
-            &lock.locked_dates,
+            &self.effective_locked_dates(),
             self.year_option,
             self.today,
         );
@@ -817,11 +858,7 @@ impl App {
         };
 
         let preview_total_commits = self.preview.as_ref().map(|p| p.total_commits);
-        let last_created_batch_count = self
-            .last_created_batch
-            .as_ref()
-            .filter(|b| b.repo_path == self.bound_repo_path())
-            .map(|b| b.commit_count);
+        let last_created_batch_count = self.created_batch_count();
 
         compute_workflow_state(&WorkflowInput {
             matched_sync_username,
@@ -884,7 +921,7 @@ impl App {
         }
         let entries = visible_plan_from(
             &self.draft_counts,
-            &lock.locked_dates,
+            &self.effective_locked_dates(),
             self.year_option,
             self.today,
         );
@@ -915,7 +952,7 @@ impl App {
         let lock = self.current_lock();
         let planned_entries = visible_plan_from(
             &self.draft_counts,
-            &lock.locked_dates,
+            &self.effective_locked_dates(),
             self.year_option,
             self.today,
         );
@@ -961,6 +998,9 @@ impl App {
         if !same_repo_path(&prev_repo_path, &next_repo_path) {
             self.status_unconfirmed = false;
             self.cancel_pending_repo_reload();
+            // Commits waiting in the old repo are not this repo's.
+            self.pending_push.clear();
+            self.rebuild_heatmap_grid();
         }
         self.last_created_batch = keep_for_repo(
             self.last_created_batch.take(),
@@ -1007,29 +1047,47 @@ impl App {
 
     fn rebuild_heatmap_grid(&mut self) {
         let lock = self.current_lock();
-        let matched_days = lock
+        let raw_days = lock
             .matched_sync
             .map(|s| s.days.clone())
             .unwrap_or_default();
+        // Created-but-unpushed commits count as existing contributions.
+        let (mut merged, changed) = self.pending_push.merge_into(&raw_days);
         // The grid shows only what would really be committed: locked and out-of-range
         // draft cells stay in `draft_counts` but are neither drawn nor counted.
         let visible_draft: BTreeMap<String, u32> = visible_plan_from(
             &self.draft_counts,
-            &lock.locked_dates,
+            &self.effective_locked_dates(),
             self.year_option,
             self.today,
         )
         .into_iter()
         .map(|entry| (entry.date, u32::try_from(entry.count).unwrap_or(u32::MAX)))
         .collect();
-        self.fetched_days = matched_days;
-        self.heatmap_grid = build_calendar_grid(
-            self.year_option,
-            self.today,
-            &self.fetched_days,
-            &visible_draft,
-            self.only_empty_cells,
-        );
+        let build = |days: &BTreeMap<String, DayContribution>| {
+            build_calendar_grid(
+                self.year_option,
+                self.today,
+                days,
+                &visible_draft,
+                self.only_empty_cells,
+            )
+        };
+        let mut grid = build(&merged);
+        if !changed.is_empty() {
+            // Days raised by pending commits have no GitHub level; derive it from the
+            // grid's own scale, then build again with those levels.
+            let scale = LevelScale::from_grid(&grid);
+            for date in &changed {
+                if let Some(day) = merged.get_mut(date) {
+                    day.level = scale.level_for(day.count);
+                }
+            }
+            grid = build(&merged);
+        }
+        self.heatmap_grid = grid;
+        self.fetched_days = merged;
+        self.pending_dates = self.pending_push.pending_dates();
         self.grid_revision = self.grid_revision.saturating_add(1);
     }
 
@@ -1298,7 +1356,7 @@ impl App {
                         if auto_fill_changed_nothing(
                             &self.draft_counts,
                             &next_draft,
-                            &lock.locked_dates,
+                            &self.effective_locked_dates(),
                             self.year_option,
                             self.today,
                         ) {
@@ -1505,6 +1563,7 @@ impl App {
                             "Đã đồng bộ {} contributions cho @{}.",
                             resp.total_contributions, resp.username
                         );
+                        self.pending_push.reconcile(&resp.days);
                         self.sync_result = Some(resp);
                         self.invalidate_preview();
                         self.rebuild_heatmap_grid();
@@ -1949,7 +2008,10 @@ impl App {
                 }
                 let commits = preview.commits.clone();
                 // Only these days get committed; every other draft cell must survive.
-                self.executing_dates = commits.iter().map(|commit| commit.date.clone()).collect();
+                self.executing_counts = BTreeMap::new();
+                for commit in &commits {
+                    *self.executing_counts.entry(commit.date.clone()).or_insert(0) += 1;
+                }
                 let repo_path = self.bound_repo_path().to_string();
                 self.session.activity_start(ActivityKind::Execute);
                 let services = Arc::clone(&self.services);
@@ -1965,8 +2027,9 @@ impl App {
                 Ok(resp) => {
                     self.session.activity_end(ActivityKind::Execute, true);
                     let count = resp.batch.commit_count;
-                    let executed = std::mem::take(&mut self.executing_dates);
-                    self.draft_counts.retain(|date, _| !executed.contains(date));
+                    let executed = std::mem::take(&mut self.executing_counts);
+                    self.draft_counts.retain(|date, _| !executed.contains_key(date));
+                    self.pending_push.record_batch(&resp.batch.id, executed);
                     self.invalidate_preview();
                     self.just_pushed = false;
                     self.last_push_summary = None;
@@ -1993,6 +2056,7 @@ impl App {
                 }
                 Err(err) => {
                     self.session.activity_end(ActivityKind::Execute, false);
+                    self.executing_counts.clear();
                     return self.recover_failed_mutation(err);
                 }
             },
@@ -2016,6 +2080,8 @@ impl App {
                 Ok(resp) => {
                     self.session.activity_end(ActivityKind::Undo, true);
                     let count = resp.undone_batch.commit_count;
+                    self.pending_push.undo_batch(&resp.undone_batch.id);
+                    self.rebuild_heatmap_grid();
                     self.last_created_batch = None;
                     self.just_pushed = false;
                     self.last_push_summary = None;
@@ -2084,6 +2150,7 @@ impl App {
                         .set_repo_counters(resp.status.total_commit_count, resp.status.ahead_count);
                     self.anim.trigger_push_glow();
                     self.repo_status = Some(resp.status.clone());
+                    self.on_push_success_pending();
                     let msg = format!(
                         "Đã push {} commit lên {} ({}).",
                         resp.pushed_commit_count,
@@ -2268,6 +2335,30 @@ impl App {
                 }),
             );
         }
+        let pending_total = self
+            .pending_push
+            .pending_total_between(&self.heatmap_grid.range_start, &self.heatmap_grid.range_end);
+        if pending_total > 0 {
+            header_row = header_row.push(
+                container(
+                    text(format!("Chờ push {pending_total}"))
+                        .font(theme::MONO_FONT)
+                        .size(11)
+                        .color(colors::ACCENT_GREEN),
+                )
+                .padding([3, 8])
+                .style(|_| container::Style {
+                    background: Some(iced::Background::Color(
+                        colors::ACCENT_GREEN.scale_alpha(0.14),
+                    )),
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Border::default()
+                    },
+                    ..container::Style::default()
+                }),
+            );
+        }
         let header_row = header_row.push(legend);
 
         let heatmap_view = heatmap_canvas(
@@ -2412,7 +2503,7 @@ impl App {
             StepId::Commits => {
                 let planned_entries = visible_plan_from(
                     &self.draft_counts,
-                    &lock.locked_dates,
+                    &self.effective_locked_dates(),
                     self.year_option,
                     self.today,
                 );
@@ -2438,7 +2529,7 @@ impl App {
                     confirmed_large_batch: self.is_large_batch_confirmed_now(),
                     undo_hold: &self.undo_hold,
                     ahead_count: self.repo_status.as_ref().map_or(0, |s| s.ahead_count),
-                    created_this_session: self.last_created_batch.as_ref().map(|b| b.commit_count),
+                    created_this_session: self.created_this_session(),
                     passed_checks: passed_check_count(self.repo_status.as_ref(), self.just_pushed),
                     can_push: can_push_now(self.repo_status.as_ref(), self.status_unconfirmed),
                     action_hold: &self.action_hold,
@@ -3405,7 +3496,7 @@ mod tests {
         let (mut app, _) = App::boot(test_services());
         app.session.select_step(StepId::Commits);
         app.draft_counts.insert("2026-01-10".to_string(), 2);
-        app.executing_dates.insert("2026-01-10".to_string());
+        app.executing_counts.insert("2026-01-10".to_string(), 2);
         app.preview = Some(sample_preview_for_app());
         app.just_pushed = true;
         app.session.activity_start(ActivityKind::Execute);
@@ -4384,5 +4475,267 @@ mod tests {
 
         let _ = app.update(Message::StepBrushCount(1));
         assert!(!app.heatmap_focus_active);
+    }
+
+    /// A date `days_ago` days before today, as `YYYY-MM-DD`.
+    fn days_ago(app: &App, days: i64) -> String {
+        (app.today - chrono::Duration::days(days))
+            .format("%Y-%m-%d")
+            .to_string()
+    }
+
+    fn grid_cell<'a>(app: &'a App, date: &str) -> &'a git_canvas_core::calendar::CalendarCell {
+        app.heatmap_grid
+            .weeks
+            .iter()
+            .flatten()
+            .find(|c| c.date == date)
+            .expect("cell in grid")
+    }
+
+    /// Drafts `count` commits on `date`, previews them and runs Execute to a successful
+    /// reply whose batch is `batch_id`.
+    fn execute_through_preview(app: &mut App, batch_id: &str, date: &str, count: u32) {
+        app.draft_counts.insert(date.to_string(), count);
+        app.rebuild_heatmap_grid();
+        let _ = app.update(Message::GeneratePreview);
+        let commits: Vec<PlannedCommit> = (0..count)
+            .map(|_| PlannedCommit {
+                date: date.to_string(),
+                ..sample_preview_with_commit().commits[0].clone()
+            })
+            .collect();
+        let _ = app.update(Message::PreviewCompleted(Ok(PreviewResponse {
+            total_commits: commits.len(),
+            commits,
+            ..sample_preview_for_app()
+        })));
+        let _ = app.update(Message::ExecuteCommits);
+        assert_eq!(app.session.running_activity(), Some(ActivityKind::Execute));
+        assert_eq!(app.executing_counts.get(date).copied(), Some(count));
+
+        let mut resp = sample_execute_response();
+        resp.batch.id = batch_id.to_string();
+        resp.batch.commit_count = count;
+        resp.status = sample_repo_status_for_app(count);
+        let _ = app.update(Message::ExecuteCommitsCompleted(Ok(resp)));
+    }
+
+    fn push_ok() -> Message {
+        Message::PushCompleted(Ok(PushRepoResponse {
+            pushed_branch: "main".to_string(),
+            pushed_commit_count: 3,
+            remote_repo_label: Some("octo/repo".to_string()),
+            status: sample_repo_status_for_app(0),
+        }))
+    }
+
+    #[test]
+    fn execute_records_pending_per_batch_and_lands_on_push() {
+        let mut app = synced_ready_app();
+        let d = days_ago(&app, 1);
+        app.sync_result = Some(sample_sync("octocat", &[(&d, 2)]));
+        app.only_empty_cells = false;
+        app.session.select_step(StepId::Commits);
+
+        execute_through_preview(&mut app, "b1", &d, 3);
+
+        assert_eq!(
+            app.pending_push.pending_counts(),
+            BTreeMap::from([(d.clone(), 3)])
+        );
+        assert!(app.executing_counts.is_empty());
+        assert_eq!(app.session.selected_step_id, StepId::Push);
+        assert_eq!(app.pending_dates, BTreeSet::from([d.clone()]));
+        let cell = grid_cell(&app, &d);
+        assert_eq!(cell.existing_count, 2 + 3);
+        assert_eq!(cell.planned_count, 0);
+        let scale = LevelScale::from_grid(&app.heatmap_grid);
+        assert_eq!(cell.existing_level, scale.level_for(5));
+        assert!(cell.existing_level > 0);
+        // Auto-fill sees the pending day as an existing contribution.
+        assert_eq!(app.fetched_days.get(&d).map(|day| day.count), Some(5));
+    }
+
+    #[test]
+    fn undo_removes_only_undone_batch() {
+        let mut app = synced_ready_app();
+        let d1 = days_ago(&app, 1);
+        let d2 = days_ago(&app, 2);
+        execute_through_preview(&mut app, "b1", &d1, 2);
+        execute_through_preview(&mut app, "b2", &d2, 4);
+        assert_eq!(app.pending_push.pending_dates().len(), 2);
+
+        let mut undone = sample_execute_response().batch;
+        undone.id = "b2".to_string();
+        undone.commit_count = 4;
+        app.session.activity_start(ActivityKind::Undo);
+        let _ = app.update(Message::UndoCommitsCompleted(Ok(UndoResponse {
+            undone_batch: undone,
+            status: sample_repo_status_for_app(2),
+        })));
+
+        assert_eq!(
+            app.pending_push.pending_counts(),
+            BTreeMap::from([(d1.clone(), 2)])
+        );
+        assert_eq!(app.pending_dates, BTreeSet::from([d1]));
+        assert_eq!(grid_cell(&app, &d2).existing_count, 0);
+    }
+
+    #[test]
+    fn repo_change_clears_pending() {
+        let mut app = synced_ready_app();
+        let d = days_ago(&app, 1);
+        execute_through_preview(&mut app, "b1", &d, 3);
+        app.pending_push.mark_pushed(&BTreeMap::new());
+        let d2 = days_ago(&app, 2);
+        execute_through_preview(&mut app, "b2", &d2, 1);
+        assert!(!app.pending_dates.is_empty());
+
+        app.session.activity_start(ActivityKind::Repo);
+        let _ = app.update(Message::RepoConfigUpdated(Ok(sample_config_and_status(
+            r"C:\ContribFillerTests\repo-b",
+            0,
+        ))));
+
+        assert!(app.pending_push.is_empty());
+        assert!(app.pending_dates.is_empty());
+        assert_eq!(grid_cell(&app, &d).existing_count, 0);
+        assert!(!grid_cell(&app, &d).locked);
+    }
+
+    #[test]
+    fn pending_day_is_locked_when_only_empty_cells() {
+        let mut app = synced_ready_app();
+        assert!(app.only_empty_cells);
+        let d = days_ago(&app, 1);
+        app.draft_counts.insert(d.clone(), 5);
+        app.rebuild_heatmap_grid();
+        let key_with_draft = app.current_preview_input_key();
+        app.draft_counts.remove(&d);
+        assert_ne!(key_with_draft, app.current_preview_input_key(), "draft on d is planned");
+
+        app.pending_push
+            .record_batch("b1", BTreeMap::from([(d.clone(), 2)]));
+        app.rebuild_heatmap_grid();
+        let key_without_draft = app.current_preview_input_key();
+        app.draft_counts.insert(d.clone(), 5);
+        app.rebuild_heatmap_grid();
+
+        assert!(grid_cell(&app, &d).locked);
+        assert_eq!(grid_cell(&app, &d).planned_count, 0);
+        assert!(app.effective_locked_dates().contains(&d));
+        assert_eq!(app.current_preview_input_key(), key_without_draft);
+
+        // Turning the lock off makes the pending day paintable again.
+        let _ = app.update(Message::ToggleOnlyEmptyCells);
+        assert!(!app.effective_locked_dates().contains(&d));
+        assert_eq!(grid_cell(&app, &d).planned_count, 5);
+    }
+
+    #[test]
+    fn push_success_keeps_counts_until_sync_catches_up() {
+        let mut app = synced_ready_app();
+        let d = days_ago(&app, 1);
+        app.sync_result = Some(sample_sync("octocat", &[(&d, 4)]));
+        app.pending_push
+            .record_batch("b1", BTreeMap::from([(d.clone(), 3)]));
+        app.rebuild_heatmap_grid();
+        assert_eq!(grid_cell(&app, &d).existing_count, 7);
+
+        app.session.activity_start(ActivityKind::Push);
+        let _ = app.update(push_ok());
+
+        assert_eq!(grid_cell(&app, &d).existing_count, 7);
+        assert!(app.pending_dates.is_empty(), "pushed days lose the pending marker");
+        assert!(grid_cell(&app, &d).locked, "awaiting days stay locked");
+
+        // GitHub still lags behind: the pushed count stays on screen.
+        app.session.activity_start(ActivityKind::Sync);
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[(&d, 5)]))));
+        assert!(!app.pending_push.is_empty());
+        assert_eq!(grid_cell(&app, &d).existing_count, 7);
+
+        app.session.activity_start(ActivityKind::Sync);
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[(&d, 7)]))));
+        assert!(app.pending_push.is_empty());
+        assert_eq!(grid_cell(&app, &d).existing_count, 7);
+    }
+
+    #[test]
+    fn push_error_leaves_pending_untouched() {
+        let mut app = synced_ready_app();
+        let d = days_ago(&app, 1);
+        app.pending_push
+            .record_batch("b1", BTreeMap::from([(d.clone(), 3)]));
+        app.rebuild_heatmap_grid();
+
+        app.session.activity_start(ActivityKind::Push);
+        let _ = app.update(Message::PushCompleted(Err("push rejected".to_string())));
+
+        assert_eq!(
+            app.pending_push.pending_counts(),
+            BTreeMap::from([(d.clone(), 3)])
+        );
+        assert_eq!(app.pending_dates, BTreeSet::from([d]));
+    }
+
+    #[test]
+    fn push_success_on_other_year_moves_all_pending() {
+        let mut app = synced_ready_app();
+        let other_year = format!("{}-06-01", app.today.year() - 1);
+        app.pending_push
+            .record_batch("b1", BTreeMap::from([(other_year.clone(), 2)]));
+        app.rebuild_heatmap_grid();
+
+        assert_eq!(app.on_push_success_pending(), vec![other_year]);
+        assert!(app.pending_push.pending_dates().is_empty());
+        assert!(app.pending_dates.is_empty());
+    }
+
+    #[test]
+    fn execute_failure_records_no_pending() {
+        let mut app = synced_ready_app();
+        let d = days_ago(&app, 1);
+        app.draft_counts.insert(d.clone(), 2);
+        app.rebuild_heatmap_grid();
+        let _ = app.update(Message::GeneratePreview);
+        let mut preview = sample_preview_with_commit();
+        preview.commits[0].date = d.clone();
+        let _ = app.update(Message::PreviewCompleted(Ok(preview)));
+        let _ = app.update(Message::ExecuteCommits);
+        assert_eq!(app.executing_counts.get(&d).copied(), Some(1));
+
+        let _ = app.update(Message::ExecuteCommitsCompleted(Err("git error".to_string())));
+
+        assert!(app.pending_push.is_empty());
+        assert!(app.pending_dates.is_empty());
+        assert!(app.executing_counts.is_empty());
+        assert_eq!(app.draft_counts.get(&d).copied(), Some(2), "draft survives a failure");
+    }
+
+    #[test]
+    fn created_banner_is_hidden_once_the_batch_is_pushed() {
+        let mut app = synced_ready_app();
+        app.session.select_step(StepId::Commits);
+        let d = days_ago(&app, 1);
+        execute_through_preview(&mut app, "b1", &d, 3);
+        assert_eq!(app.created_this_session(), Some(3));
+
+        app.session.activity_start(ActivityKind::Push);
+        let _ = app.update(push_ok());
+        assert_eq!(app.created_this_session(), None);
+
+        // Commits made outside the app show up as ahead again: still no "Đã tạo +n".
+        let _ = app.update(Message::ReloadRepoStatus);
+        let seq = app.reload_seq;
+        let _ = app.update(Message::ReloadRepoStatusCompleted {
+            seq,
+            target_repo: app.bound_repo_path().to_string(),
+            result: Ok(sample_repo_status_for_app(5)),
+        });
+        assert_eq!(app.repo_status.as_ref().map(|s| s.ahead_count), Some(5));
+        assert_eq!(app.created_this_session(), None);
     }
 }
