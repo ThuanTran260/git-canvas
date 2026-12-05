@@ -401,3 +401,69 @@ pub fn drawer_overlay<'a, Message: Clone + 'a>(
   - Confirm `git diff --name-only main` touches ONLY `docs/**` and `crates/desktop/**` (`crates/core/**` and `contribution-repo/**` untouched).
   - Confirm `git -C contribution-repo status --short` is clean and commit count is unchanged.
   - Do NOT run `git push`.
+
+---
+
+## Amendments (2026-12-06) — apply on top of Tasks 1–7
+
+Source: spec Section 5 "Amendments After the Design Preview". Where an amendment conflicts with the task text above, the amendment wins. Execution order, worktrees and model routing for this plan and the follow-up plan live in `docs/superpowers/plans/2026-12-06-motion-and-next-action-flow.md` ("Execution Order").
+
+**Model per task:** Task 1 `haiku` · Task 2 `sonnet` · Task 3 `sonnet` · Task 4 `haiku` · Task 5 `sonnet` · Task 6 `sonnet` · Task 7 `haiku`. Each task gets one `sonnet` reviewer (spec + quality in one pass); a re-review after small fixes uses `haiku`.
+
+### A2 → Task 2 (boot splash phases)
+
+Replace `boot_status_label` with:
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhaseState { Done, Active, Pending }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootPhase { pub label: String, pub state: PhaseState }
+
+pub fn boot_phases(config_loading: bool, account_loading: bool, sync_loading: bool, year_label: &str) -> [BootPhase; 3];
+// Labels: "Đọc cấu hình repository", "Kiểm tra tài khoản GitHub", format!("Tải biểu đồ contribution {year_label}")
+// Row 1: Active if config_loading else Done. Row 2: Active if account_loading else Done.
+// Row 3: Active if sync_loading; else Pending if config_loading || account_loading; else Done.
+
+pub fn boot_splash_overlay<'a, Message: Clone + 'a>(
+    alpha: f32, spinner_phase: f32, reduced_motion: bool, phases: [BootPhase; 3],
+) -> Element<'a, Message>;
+```
+
+- Layout: 84 px spinner arc (`spinner_canvas(.., 84.0, 2.6, ACCENT_BLUE)`) stacked around a 52 px `brand_handle()`; title `Contribution Filler` 18 px; subtitle `Đang chuẩn bị không gian làm việc…` muted 12 px; the three rows (Done = `check_handle()` green 14 px, Active = `spinner_canvas(.., 14.0, 1.8, ACCENT_BLUE)`, Pending = 14 px hollow circle `BORDER` 1.5 px); `v{env!("CARGO_PKG_VERSION")}` muted 11 px at the bottom. All colours scaled by `alpha`.
+- Test `boot_status_label_follows_startup_phases` becomes `boot_phases_follow_startup_flags`: `(true,true,false)` → `[Active, Active, Pending]`; `(false,true,false)` → `[Done, Active, Pending]`; `(false,false,true)` → `[Done, Done, Active]`; `(false,false,false)` → `[Done, Done, Done]`; row 3 label for `"2025"` is `"Tải biểu đồ contribution 2025"`.
+- Also add `pub fn preview_skeleton<'a, Message: 'a>() -> Element<'a, Message>`: four `BG_ELEVATED` bars, 10 px tall, radius 4, widths 92% / 78% / 85% / 64%, spacing 8.
+- Task 6 call site: `boot_splash_overlay(.., boot_phases(self.config_loading, self.account_loading, self.sync_loading, &self.year_option.label()))`.
+
+### A3 → Task 3 (swatch tray, caption, hint)
+
+- Swatches are 26 × 26 px inside a tray container (`BG_CANVAS` fill, 1 px `BORDER`, radius 9, padding 3, spacing 4). Selected swatch: 2 px `TEXT_PRIMARY` inner ring with a 1.5 px `BG_CANVAS` gap (erase swatch: 2 px `ACCENT_BLUE`). Unselected: no ring.
+- Next to the slider: the count in a mono box (`MONO_FONT`, `BG_CANVAS`, 1 px `BORDER`, radius 6, padding `[2, 8]`) and the caption from:
+
+```rust
+pub fn brush_caption(brush_count: u32, level_counts: [u32; 4]) -> String;
+// names = ["Nhạt", "Vừa", "Đậm", "Rất đậm"]
+// If brush_count == level_counts[i] for some i → format!("commit/ô · {}", names[i]).
+// Otherwise i = first index with brush_count <= level_counts[i] (or 3) → format!("commit/ô · {} (tùy chỉnh)", names[i]).
+```
+
+- With `planned_commit_total == 0` the right side shows the muted 12 px hint `Kéo trên biểu đồ để tô · chuột phải để xóa` (the follow-up plan turns this slot into `NextAction`).
+- Extra tests: `brush_caption_names_presets_and_custom` (`level_counts = [16, 32, 48, 63]`: `16` → `"commit/ô · Nhạt"`, `20` → `"commit/ô · Vừa (tùy chỉnh)"`, `63` → `"commit/ô · Rất đậm"`, `70` → `"commit/ô · Rất đậm (tùy chỉnh)"`).
+
+### A4 → Task 4 (header 44 px, chip look, ahead pill)
+
+- `pub const HEADER_HEIGHT_PX: f32 = 44.0;` in `slim_header.rs`; chips are 30 px tall, radius 8, padding `[0, 10]`. An open chip uses a 1 px `ACCENT_BLUE` border and `ACCENT_BLUE.scale_alpha(0.12)` fill; closed chips use `BORDER` and `BG_SURFACE`.
+- `↑N` is a separate pill, not part of the label. Replace `repo_chip_display` with `pub fn ahead_pill_text(ahead_count: u32) -> Option<String>` (`0` → `None`, `4` → `Some("↑4")`), rendered as `MONO_FONT` 11 px `ACCENT_BLUE` text on `ACCENT_BLUE.scale_alpha(0.14)`, radius 6, padding `[1, 6]`. The test becomes `ahead_pill_only_when_ahead`.
+
+### A5 → Task 5 (drawer below header, Guide tab content)
+
+- The drawer layer is a column of a fixed `HEADER_HEIGHT_PX` spacer (any non-interactive widget of that height) above `opaque(row![backdrop, clipped_slot])`. The spacer is not opaque, so header chips stay clickable while the drawer is open.
+- New test `drawer_leaves_header_clickable`: stack `drawer_overlay` (progress 1.0) over a `mouse_area` that emits `TestMsg::Under`; a click at y = 20 emits `Under`; a click at y = 200 on the backdrop emits `Close` and not `Under`.
+- Guide tab: the five steps as a vertical stepper (number badge 20 px, line between badges; the current step is expanded with its `step_guide_card` text, the others show the title only); shortcuts as keycaps (`MONO_FONT` 11 px, `BG_ELEVATED`, 1 px `BORDER`, radius 4, padding `[1, 6]`) for `Chuột trái`, `Chuột phải`, `Shift + cuộn`, `Ctrl + cuộn`, `← ↑ → ↓`, `Space / Enter`; Reduced Motion is a switch row labelled `Giảm chuyển động` with the muted hint `Tắt hiệu ứng trượt, mờ dần và đếm số` (`iced::widget::toggler`, emitting `on_toggle_reduced_motion`). `guide_tab_exposes_reduced_motion_toggle` clicks the switch.
+
+### A6 → Task 6 (skeleton under the activity strip, Step 3 tiles)
+
+- When `running_activity() == Some(ActivityKind::Preview)`, render `preview_skeleton()` under the activity strip.
+- Step 3 (`views/steps/step_paint.rs`): with a draft, the summary card becomes three stat tiles in a row: `commit nháp` (`planned_commit_total`), `số ngày được tô` (`planned_day_count`), `ô đậm nhất` (new prop `max_cell_count: u32`, the largest visible draft count). Tile: `BG_CANVAS`, 1 px `BORDER`, radius 8, padding 10, value `MONO_FONT` 18 px `TEXT_PRIMARY`, caption 11 px muted. `app.rs` passes `max_cell_count` from the visible draft.
+- Extra test in `app.rs`: `step3_tiles_report_draft_stats` — paint two cells with brush 4 and 9, assert the props builder (`fn step_paint_props(&self)` extracted for testability) returns `(planned_commit_total, planned_day_count, max_cell_count) == (13, 2, 9)`.

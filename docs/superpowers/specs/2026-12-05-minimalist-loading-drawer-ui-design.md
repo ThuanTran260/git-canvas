@@ -77,3 +77,15 @@ This redesign makes the desktop app calm, spacious, and immediately obvious to o
   - Replace `guide_drawer_open: bool` with `active_drawer: Option<DrawerTab>`, `last_drawer_tab: DrawerTab`, and `boot_splash_dismissed: bool`.
   - Replace `ToggleGuideDrawer` / `CloseGuideDrawer` with `ToggleDrawer(DrawerTab)` / `CloseDrawer`, and add `ProceedToCommitsFromDraft`.
   - Wire boot splash dismissal in `maybe_settle_startup()` (including error/unauthenticated paths), heatmap loading overlay in `view_contributor_zone()`, and animated drawer overlay in `view()`.
+
+---
+
+## 5. Amendments After the Design Preview (2026-12-06)
+
+Shown in the design canvas `https://claude.ai/artifact/TzCDVbdottSrDrAYqEJNn9` (artboards 1–7); agent's calls, not objected to by the user. Follow-up motion and flow work lives in `2026-12-06-motion-and-next-action-flow-design.md`.
+
+1. **Drawer sits below the header.** The slide-over drawer and its backdrop start under the 44 px header (a non-opaque spacer row on top of the overlay layer), so both header chips stay clickable while the drawer is open. Otherwise the backdrop would swallow a click on the other chip and close the drawer instead of switching tabs, contradicting Decision 2.
+2. **Boot splash shows phases.** Replace the single status line with three rows — `Đọc cấu hình repository`, `Kiểm tra tài khoản GitHub`, `Tải biểu đồ contribution {year}` — each Done (green check), Active (14 px spinner) or Pending (hollow circle), driven by `config_loading`, `account_loading`, `sync_loading`. The large spinner becomes an 84 px arc orbiting the 52 px brand mark; subtitle `Đang chuẩn bị không gian làm việc…`; `v{version}` muted at the bottom.
+3. **Header is 44 px**, chips 30 px tall with 8 px radius; an open chip uses an `ACCENT_BLUE` border and a 12% blue fill. The Repo chip's `↑N` is a separate blue mono pill.
+4. **Paint toolbar details.** Swatches sit in a dark tray (`BG_CANVAS`, 1 px `BORDER`, 9 px radius, 3 px padding), 26 px squares; the selected one gets a 2 px `TEXT_PRIMARY` inner ring with a 1.5 px dark gap (erase: 2 px `ACCENT_BLUE`). Next to the slider: a mono count box and `commit/ô · {level name}`, adding ` (tùy chỉnh)` when the count is not a preset. With no draft and nothing to push, the right side shows the muted hint `Kéo trên biểu đồ để tô · chuột phải để xóa` instead of empty space.
+5. **Stage and Guide drawer polish.** The stage activity strip shows four grey skeleton bars under it while a preview is generating. Step 3 with a draft shows three stat tiles (commit nháp, số ngày được tô, ô đậm nhất). The Guide drawer lists the five steps as a vertical stepper (current step expanded with its guide text), shows shortcuts as keycaps, and the Reduced Motion control becomes a switch labelled `Giảm chuyển động` with the hint `Tắt hiệu ứng trượt, mờ dần và đếm số`.
