@@ -25,6 +25,10 @@ const ICON_CHEVRON_RIGHT_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/sv
 
 const ICON_REDUCED_MOTION_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#e6edf3" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="10" y1="9" x2="10" y2="15"/><line x1="14" y1="9" x2="14" y2="15"/></svg>"##;
 
+const ICON_HELP_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#e6edf3" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>"##;
+
+const ICON_CLOSE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#e6edf3" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"##;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepIconKind {
     Sync,
@@ -83,4 +87,14 @@ pub fn chevron_right_handle() -> Handle {
 
 pub fn reduced_motion_handle() -> Handle {
     Handle::from_memory(ICON_REDUCED_MOTION_SVG)
+}
+
+#[allow(dead_code)] // wired in Task 4
+pub fn help_handle() -> Handle {
+    Handle::from_memory(ICON_HELP_SVG)
+}
+
+#[allow(dead_code)] // wired in Task 5
+pub fn close_handle() -> Handle {
+    Handle::from_memory(ICON_CLOSE_SVG)
 }
