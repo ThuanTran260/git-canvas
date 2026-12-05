@@ -40,6 +40,7 @@ use iced::widget::{
 use iced::{Alignment, Border, Element, Length, Subscription, Task};
 
 use crate::anim::AnimState;
+use crate::cell_fx::PaintOrigin;
 use crate::theme::{self, colors};
 use crate::views::autofill_modal::{
     autofill_modal_overlay, default_modal_state, parse_autofill_form, AutoFillModalProps,
@@ -121,7 +122,7 @@ pub enum Message {
     CloseDrawer,
     WindowFocused,
     CloseRequested(iced::window::Id),
-    HeatmapPaint(String),
+    HeatmapPaint(String, PaintOrigin),
     HeatmapErase(String),
     HeatmapFocusDate(String),
     HeatmapBlur,
@@ -260,6 +261,8 @@ pub struct App {
     pub draft_counts: BTreeMap<String, u32>,
     /// Days sent to the in-flight Execute; cleared from the draft once it succeeds.
     pub executing_dates: BTreeSet<String>,
+    /// Days whose commits are queued for the next push; drawn with a pending marker.
+    pub pending_dates: BTreeSet<String>,
     pub brush_count: u32,
     pub only_empty_cells: bool,
     pub grid_revision: u64,
@@ -413,6 +416,7 @@ impl App {
             fetched_days,
             draft_counts,
             executing_dates: BTreeSet::new(),
+            pending_dates: BTreeSet::new(),
             brush_count: 4,
             only_empty_cells,
             grid_revision: 1,
@@ -1154,7 +1158,7 @@ impl App {
                     return iced::window::close(id);
                 }
             }
-            Message::HeatmapPaint(date) => {
+            Message::HeatmapPaint(date, _origin) => {
                 self.heatmap_focus_active = true;
                 self.focused_date = Some(date.clone());
                 let brush = self.brush_count.clamp(MIN_BRUSH_COUNT, MAX_BRUSH_COUNT);
@@ -2273,6 +2277,8 @@ impl App {
                 focus_active: self.heatmap_focus_active,
                 focused_date: self.focused_date.as_deref(),
                 caches: &self.heatmap_caches,
+                fx: None,
+                pending_dates: &self.pending_dates,
                 on_paint: Box::new(Message::HeatmapPaint),
                 on_erase: Box::new(Message::HeatmapErase),
                 on_focus_date: Box::new(Message::HeatmapFocusDate),
@@ -2754,7 +2760,7 @@ mod tests {
         let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
 
         let date = app.today.format("%Y-%m-%d").to_string();
-        let _ = app.update(Message::HeatmapPaint(date));
+        let _ = app.update(Message::HeatmapPaint(date, PaintOrigin::Press));
         let _ = app.update(Message::ProceedToCommitsFromDraft);
 
         assert_eq!(app.session.selected_step_id, StepId::Commits);
@@ -2777,7 +2783,7 @@ mod tests {
         assert!(app.only_empty_cells);
         assert!(app.sync_result.is_none());
         let date = app.today.format("%Y-%m-%d").to_string();
-        let _ = app.update(Message::HeatmapPaint(date));
+        let _ = app.update(Message::HeatmapPaint(date, PaintOrigin::Press));
         assert!(!app.toasts.has_active());
 
         let _ = app.update(Message::ProceedToCommitsFromDraft);
@@ -2811,9 +2817,15 @@ mod tests {
         app.year_option = YearOption::Specific(2026);
         app.apply_today(NaiveDate::from_ymd_opt(2026, 6, 15).expect("date"));
         let _ = app.update(Message::SetBrushCount(4));
-        let _ = app.update(Message::HeatmapPaint("2026-06-14".to_string()));
+        let _ = app.update(Message::HeatmapPaint(
+            "2026-06-14".to_string(),
+            PaintOrigin::Press,
+        ));
         let _ = app.update(Message::SetBrushCount(9));
-        let _ = app.update(Message::HeatmapPaint("2026-06-15".to_string()));
+        let _ = app.update(Message::HeatmapPaint(
+            "2026-06-15".to_string(),
+            PaintOrigin::Press,
+        ));
 
         let props = app.step_paint_props();
         assert_eq!(
@@ -2907,7 +2919,10 @@ mod tests {
         let _ = app.update(Message::HeatmapBlur);
         assert!(!app.heatmap_focus_active);
 
-        let _ = app.update(Message::HeatmapPaint("2026-05-02".to_string()));
+        let _ = app.update(Message::HeatmapPaint(
+            "2026-05-02".to_string(),
+            PaintOrigin::Press,
+        ));
         assert!(app.heatmap_focus_active);
 
         let _ = app.update(Message::SelectStep(StepId::Repo));
@@ -3153,7 +3168,7 @@ mod tests {
         assert_eq!(app.brush_count, 4);
 
         let date = app.focused_date.clone().expect("focused date");
-        let _ = app.update(Message::HeatmapPaint(date.clone()));
+        let _ = app.update(Message::HeatmapPaint(date.clone(), PaintOrigin::Press));
         assert_eq!(app.draft_counts.get(&date).copied(), Some(4));
 
         let t0 = Instant::now();
