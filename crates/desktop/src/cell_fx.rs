@@ -393,6 +393,11 @@ impl CellFx {
         }
     }
 
+    /// Drops every running effect, e.g. when the grid now shows other dates.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -959,6 +964,20 @@ mod tests {
         assert!(fx.is_empty());
         fx.spawn_erase(t0, (1, 1), 1, 0);
         assert!(fx.is_empty());
+    }
+
+    #[test]
+    fn clear_drops_every_entry() {
+        let t0 = Instant::now();
+        let mut fx = CellFx::new(7);
+        fx.spawn_paint(t0, (1, 1), 0, 1, PaintOrigin::Press);
+        fx.spawn_clear_all(t0, vec![((2, 1), 3, 0)]);
+        fx.spawn_cascade(t0, 53);
+        fx.clear();
+        assert!(fx.is_empty());
+        // Clearing does not block later spawns.
+        fx.spawn_cascade(t0, 53);
+        assert_eq!(fx.live_kinds(), vec![FxKind::Cascade]);
     }
 
     #[test]

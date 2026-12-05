@@ -1572,6 +1572,8 @@ impl App {
                 self.user_interacted_sync = true;
                 self.year_option = choice.option;
                 self.invalidate_preview();
+                // Effects are keyed by grid position, so old ones would draw on the new year.
+                self.cell_fx.clear();
                 self.rebuild_heatmap_grid();
                 let mut task = Task::none();
                 let fetches_year = if self.auth_mode == AuthMode::Pat {
@@ -5025,5 +5027,25 @@ mod tests {
 
         assert!(app.year_draft_is_empty());
         assert!(app.cell_fx.live_kinds().contains(&FxKind::ClearAll));
+    }
+
+    #[test]
+    fn select_year_drops_running_effects_of_the_old_year() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::ToggleOnlyEmptyCells);
+        app.draft_counts.insert(days_ago(&app, 3), 2);
+        app.rebuild_heatmap_grid();
+        let t0 = Instant::now();
+        app.clear_draft_hold.start(t0);
+        let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(950)));
+        let _ = app.update(Message::HeatmapPaint(days_ago(&app, 1), PaintOrigin::Press));
+        let kinds = app.cell_fx.live_kinds();
+        assert!(kinds.contains(&FxKind::Paint) && kinds.contains(&FxKind::ClearAll));
+
+        // PAT mode cannot refetch, so the year switch cascades right away.
+        let _ = app.update(Message::SetAuthMode(AuthMode::Pat));
+        let _ = app.update(choose_year(app.today.year() - 1));
+
+        assert_eq!(app.cell_fx.live_kinds(), vec![FxKind::Cascade]);
     }
 }
