@@ -15,6 +15,7 @@ use git_canvas_core::draft::{
     visible_plan_from, ContributionLock,
 };
 use git_canvas_core::gh_cli::evaluate_email_match;
+use git_canvas_core::git::SAFE_BATCH_WARNING_THRESHOLD;
 use git_canvas_core::models::{
     AuthMode, BatchRecord, ConfigAndStatusResponse, ContributionsResponse, DayContribution,
     EmailMatchStatus, ExecuteResponse, GitHubAccountStatus, GitHubRepoSummary, PickFolderResponse,
@@ -53,8 +54,8 @@ use crate::views::loading::{
     preview_skeleton,
 };
 use crate::views::paint_toolbar::{
-    next_action, paint_toolbar, step_brush_count, PaintToolbarProps, MAX_BRUSH_COUNT,
-    MIN_BRUSH_COUNT,
+    paint_toolbar, resolve_next_action, step_brush_count, NextActionInput, PaintToolbarProps,
+    MAX_BRUSH_COUNT, MIN_BRUSH_COUNT,
 };
 use crate::views::slim_header::{slim_header, RepoChipTone, SlimHeaderProps};
 use crate::views::steps::step_commits::{step_commits, StepCommitsProps};
@@ -183,6 +184,8 @@ pub enum Message {
     GeneratePreview,
     /// The paint toolbar's next-step CTA: go to Step 4 and preview the draft.
     ProceedToCommitsFromDraft,
+    /// Non-destructive return from Step 4 preview back to Step 3 editing.
+    BackToEditDraft,
     PreviewCompleted(Result<PreviewResponse, String>),
     ClearPreview,
     ToggleLargeBatchConfirm(bool),
@@ -2034,6 +2037,16 @@ impl App {
                     return self.start_preview_task();
                 }
             }
+            Message::BackToEditDraft => {
+                self.heatmap_focus_active = true;
+                self.invalidate_preview();
+                let prev_step = self.session.selected_step_id;
+                self.session.select_step(StepId::Paint);
+                if prev_step != StepId::Paint {
+                    self.anim
+                        .start_stage_transition(StepId::Paint.index(), Direction::Backward);
+                }
+            }
             Message::PreviewCompleted(result) => match result {
                 Ok(preview) => {
                     self.session.activity_end(ActivityKind::Preview, true);
@@ -2503,6 +2516,15 @@ impl App {
 
         let (level_counts, brush_level, exceeds_max) = self.toolbar_levels();
         let ahead = self.repo_status.as_ref().map_or(0, |s| s.ahead_count);
+        let has_matching_preview = self.preview.is_some() && self.preview_matches_inputs();
+        let (preview_total, exceeds_safe_threshold, safe_threshold) = match self.preview.as_ref() {
+            Some(p) if has_matching_preview => (
+                u32::try_from(p.total_commits).unwrap_or(u32::MAX),
+                p.exceeds_safe_threshold,
+                p.threshold,
+            ),
+            _ => (0, false, SAFE_BATCH_WARNING_THRESHOLD),
+        };
         let toolbar = paint_toolbar(PaintToolbarProps {
             brush_count: self.brush_count,
             level_counts,
@@ -2510,11 +2532,20 @@ impl App {
             exceeds_max,
             only_empty_cells: self.only_empty_cells,
             busy: self.session.is_repo_busy(),
-            next_action: next_action(
-                self.heatmap_grid.total_planned,
-                ahead,
-                can_push_now(self.repo_status.as_ref(), self.status_unconfirmed),
-            ),
+            next_action: resolve_next_action(NextActionInput {
+                planned_commit_total: self.heatmap_grid.total_planned,
+                has_matching_preview,
+                preview_total,
+                exceeds_safe_threshold,
+                safe_threshold,
+                confirmed_large_batch: self.is_large_batch_confirmed_now(),
+                repo_ready: self.repo_ready(),
+                status_unconfirmed: self.status_unconfirmed,
+                lock_unverified: self.current_lock().lock_unverified,
+                ahead_count: ahead,
+                can_push: can_push_now(self.repo_status.as_ref(), self.status_unconfirmed),
+                selected_step_id: self.session.selected_step_id,
+            }),
             clear_draft_hold: &self.clear_draft_hold,
             on_select_brush: Box::new(Message::SetBrushCount),
             on_step_brush: Box::new(Message::StepBrushCount),
@@ -2524,7 +2555,10 @@ impl App {
             on_clear_draft_hold_cancel: Message::CancelAllHolds,
             on_open_autofill: Message::OpenAutoFillModal,
             on_proceed_to_commits: Message::ProceedToCommitsFromDraft,
+            on_back_to_edit_draft: Message::BackToEditDraft,
+            on_execute_commits: Message::ExecuteCommits,
             on_go_to_push: Message::SelectStep(StepId::Push),
+            on_select_step: Message::SelectStep,
         });
 
         container(
@@ -2991,6 +3025,28 @@ mod tests {
         assert!(app.preview.is_some());
         let _ = app.update(Message::ProceedToCommitsFromDraft);
         assert_eq!(app.session.running_activity(), None);
+    }
+
+    #[test]
+    fn back_to_edit_draft_clears_preview_preserves_draft_and_slides_backward() {
+        let mut app = synced_ready_app();
+        let date = app.today.format("%Y-%m-%d").to_string();
+        let _ = app.update(Message::HeatmapPaint(date, PaintOrigin::Press));
+        let planned_before = app.heatmap_grid.total_planned;
+        assert!(planned_before > 0);
+
+        let _ = app.update(Message::ProceedToCommitsFromDraft);
+        let _ = app.update(Message::PreviewCompleted(Ok(sample_preview_with_commit())));
+        assert_eq!(app.session.selected_step_id, StepId::Commits);
+        assert!(app.preview.is_some());
+        tick_frames(&mut app, 50);
+
+        let _ = app.update(Message::BackToEditDraft);
+        assert!(app.preview.is_none());
+        assert_eq!(app.heatmap_grid.total_planned, planned_before);
+        assert_eq!(app.session.selected_step_id, StepId::Paint);
+        assert_eq!(app.session.direction, Direction::Backward);
+        assert!(app.heatmap_focus_active);
     }
 
     #[test]

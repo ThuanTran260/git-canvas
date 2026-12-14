@@ -1,10 +1,12 @@
 use iced::widget::{
-    button, checkbox, column, container, mouse_area, opaque, row, slider, space, stack, text,
+    button, checkbox, column, container, mouse_area, opaque, row, slider, space, stack, svg, text,
 };
-use iced::{Alignment, Background, Border, Element, Length};
+use iced::{Alignment, Background, Border, Color, Element, Length};
 
 use git_canvas_core::draft::MAX_PLANNED_COUNT;
+use git_canvas_core::workflow::StepId;
 
+use crate::icons;
 use crate::theme::{self, colors};
 use crate::widgets::hold_button::{
     hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone,
@@ -39,23 +41,90 @@ pub fn warning_line(exceeds_max: Option<u32>) -> Option<String> {
     exceeds_max.map(exceeds_max_text)
 }
 
+/// Reason the toolbar cannot execute commits directly yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecuteBlocker {
+    NeedLargeBatchConfirm { total: u32, threshold: usize },
+    NeedRepoSetup,
+    NeedReloadStatus,
+    NeedSyncFetch,
+}
+
 /// The single next step the paint toolbar offers on its right side.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NextAction {
-    /// The draft holds commits that still have to be created.
-    CreateCommits(u32),
-    /// Commits are waiting on the remote and can be pushed now.
+    /// Draft exists with no matching preview yet: jump to Step 4 & preview.
+    PreviewDraft(u32),
+    /// Matching preview is ready and every safety guard passes: execute in place.
+    ExecuteReady(u32),
+    /// Draft exists, but a safety or setup guard blocks execution.
+    ExecuteBlocked {
+        blocker: ExecuteBlocker,
+        has_preview: bool,
+    },
+    /// Commits are waiting locally and can be pushed from Step 5.
     GoToPush(u32),
+    /// Already viewing Step 5 with pending commits: keep `Giữ để Push` as the sole CTA.
+    WaitingOnPushStep(u32),
     /// Nothing to act on yet: show how to paint.
     Hint,
 }
 
-/// A draft comes first, then pending pushes, then the hint.
-pub fn next_action(planned_commit_total: u32, ahead_count: u32, can_push: bool) -> NextAction {
-    if planned_commit_total > 0 {
-        NextAction::CreateCommits(planned_commit_total)
-    } else if ahead_count > 0 && can_push {
-        NextAction::GoToPush(ahead_count)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NextActionInput {
+    pub planned_commit_total: u32,
+    pub has_matching_preview: bool,
+    pub preview_total: u32,
+    pub exceeds_safe_threshold: bool,
+    pub safe_threshold: usize,
+    pub confirmed_large_batch: bool,
+    pub repo_ready: bool,
+    pub status_unconfirmed: bool,
+    pub lock_unverified: bool,
+    pub ahead_count: u32,
+    pub can_push: bool,
+    pub selected_step_id: StepId,
+}
+
+/// Resolves the right-side toolbar state from draft, preview, safety guards, and step.
+pub fn resolve_next_action(input: NextActionInput) -> NextAction {
+    if input.planned_commit_total > 0 {
+        if input.lock_unverified {
+            NextAction::ExecuteBlocked {
+                blocker: ExecuteBlocker::NeedSyncFetch,
+                has_preview: input.has_matching_preview,
+            }
+        } else if input.has_matching_preview && input.preview_total > 0 {
+            if input.status_unconfirmed {
+                NextAction::ExecuteBlocked {
+                    blocker: ExecuteBlocker::NeedReloadStatus,
+                    has_preview: true,
+                }
+            } else if !input.repo_ready {
+                NextAction::ExecuteBlocked {
+                    blocker: ExecuteBlocker::NeedRepoSetup,
+                    has_preview: true,
+                }
+            } else if input.exceeds_safe_threshold && !input.confirmed_large_batch {
+                NextAction::ExecuteBlocked {
+                    blocker: ExecuteBlocker::NeedLargeBatchConfirm {
+                        total: input.preview_total,
+                        threshold: input.safe_threshold,
+                    },
+                    has_preview: true,
+                }
+            } else {
+                NextAction::ExecuteReady(input.preview_total)
+            }
+        } else {
+            NextAction::PreviewDraft(input.planned_commit_total)
+        }
+    } else if input.ahead_count > 0 && input.can_push {
+        if input.selected_step_id == StepId::Push {
+            NextAction::WaitingOnPushStep(input.ahead_count)
+        } else {
+            NextAction::GoToPush(input.ahead_count)
+        }
     } else {
         NextAction::Hint
     }
@@ -63,8 +132,18 @@ pub fn next_action(planned_commit_total: u32, ahead_count: u32, can_push: bool) 
 
 pub fn next_action_label(action: &NextAction) -> String {
     match action {
-        NextAction::CreateCommits(count) => format!("Tiếp tục: Tạo {count} commit →"),
+        NextAction::PreviewDraft(count) => format!("Xem trước {count} commit →"),
+        NextAction::ExecuteReady(count) => format!("Tạo {count} commit (Local)"),
+        NextAction::ExecuteBlocked { blocker, .. } => match blocker {
+            ExecuteBlocker::NeedLargeBatchConfirm { threshold, .. } => {
+                format!("Xác nhận >{threshold} ở dưới ↓")
+            }
+            ExecuteBlocker::NeedReloadStatus => "Cần tải lại trạng thái ↓".to_string(),
+            ExecuteBlocker::NeedRepoSetup => "Kiểm tra Repo (Bước 2)".to_string(),
+            ExecuteBlocker::NeedSyncFetch => "Fetch biểu đồ (Bước 1)".to_string(),
+        },
         NextAction::GoToPush(count) => format!("Tiếp tục: Push {count} commit →"),
+        NextAction::WaitingOnPushStep(count) => format!("Đang ở Bước 5 · {count} commit chờ push"),
         NextAction::Hint => "Kéo trên biểu đồ để tô · chuột phải để xóa".to_string(),
     }
 }
@@ -102,7 +181,10 @@ pub struct PaintToolbarProps<'a, Message> {
     pub on_clear_draft_hold_cancel: Message,
     pub on_open_autofill: Message,
     pub on_proceed_to_commits: Message,
+    pub on_back_to_edit_draft: Message,
+    pub on_execute_commits: Message,
     pub on_go_to_push: Message,
+    pub on_select_step: fn(StepId) -> Message,
 }
 
 const SWATCH_SIZE: f32 = 26.0;
@@ -110,6 +192,7 @@ const SWATCH_RADIUS: f32 = 6.0;
 const RING_WIDTH: f32 = 2.0;
 const RING_GAP: f32 = 1.5;
 const SLIDER_WIDTH: f32 = 104.0;
+const PRIMARY_CTA_WIDTH: f32 = 196.0;
 
 /// One preset swatch (0 = erase, 1..=4 = shades); the selected one gets an inner ring.
 fn swatch<'a, Message: 'a>(index: usize, selected: bool) -> Element<'a, Message> {
@@ -158,15 +241,109 @@ fn swatch<'a, Message: 'a>(index: usize, selected: bool) -> Element<'a, Message>
         .into()
 }
 
-/// Green call-to-action button; inert while the repo is busy.
+/// Green call-to-action button with fixed width for 0px cursor travel across states.
 fn next_cta<'a, Message: Clone + 'a>(
     label: String,
+    with_check: bool,
     on_press: Message,
     busy: bool,
 ) -> Element<'a, Message> {
-    let mut btn = button(text(label).size(12))
+    let inner: Element<'a, Message> = if with_check {
+        row![
+            svg(icons::check_handle())
+                .width(14)
+                .height(14)
+                .style(|_, _| svg::Style {
+                    color: Some(Color::WHITE),
+                }),
+            text(label).size(12),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        text(label).size(12).into()
+    };
+
+    let mut btn = button(container(inner).center_x(Length::Fill))
         .padding([6, 12])
+        .width(Length::Fixed(PRIMARY_CTA_WIDTH))
         .style(theme::primary_button_style);
+    if !busy {
+        btn = btn.on_press(on_press);
+    }
+    btn.into()
+}
+
+fn guard_button_style(_theme: &iced::Theme, status: button::Status) -> button::Style {
+    let base = button::Style {
+        background: Some(Background::Color(colors::BG_ELEVATED)),
+        text_color: colors::WARNING,
+        border: Border {
+            color: colors::WARNING.scale_alpha(0.55),
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..button::Style::default()
+    };
+    match status {
+        button::Status::Active => base,
+        button::Status::Hovered => button::Style {
+            background: Some(Background::Color(colors::WARNING.scale_alpha(0.14))),
+            border: Border {
+                color: colors::WARNING,
+                ..base.border
+            },
+            ..base
+        },
+        button::Status::Pressed => button::Style {
+            background: Some(Background::Color(colors::WARNING.scale_alpha(0.22))),
+            ..base
+        },
+        button::Status::Disabled => button::Style {
+            background: Some(Background::Color(colors::BG_ELEVATED)),
+            text_color: colors::WARNING.scale_alpha(0.75),
+            border: Border {
+                color: colors::WARNING.scale_alpha(0.40),
+                ..base.border
+            },
+            ..base
+        },
+    }
+}
+
+fn action_divider<'a, Message: 'a>() -> Element<'a, Message> {
+    container(space::Space::new().width(1).height(20))
+        .width(Length::Fixed(1.0))
+        .height(Length::Fixed(20.0))
+        .style(|_| container::Style {
+            background: Some(Background::Color(colors::BORDER)),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn clear_draft_button<'a, Message: Clone + 'a>(
+    hold: &'a HoldConfirmState,
+    on_start: Message,
+    on_cancel: Message,
+    busy: bool,
+) -> Element<'a, Message> {
+    hold_confirm_button(
+        HoldConfirmButton::new(hold, "Xóa draft", "Đang xóa…", on_start, on_cancel)
+            .tone(HoldTone::Danger)
+            .disabled(busy),
+        Length::Fixed(94.0),
+    )
+}
+
+fn back_to_edit_button<'a, Message: Clone + 'a>(
+    on_press: Message,
+    busy: bool,
+) -> Element<'a, Message> {
+    let mut btn = button(text("← Sửa nháp").size(12))
+        .padding([6, 11])
+        .style(theme::secondary_button_style);
     if !busy {
         btn = btn.on_press(on_press);
     }
@@ -276,28 +453,89 @@ pub fn paint_toolbar<'a, Message: Clone + 'a>(
         autofill_btn = autofill_btn.on_press(props.on_open_autofill);
     }
 
-    // The right side always shows the single next action.
+    // The right side always shows the single next action, separated by a hairline divider.
     let label = next_action_label(&props.next_action);
-    let next_actions: Element<'a, Message> = match props.next_action {
-        NextAction::CreateCommits(_) => {
-            let clear_btn = hold_confirm_button(
-                HoldConfirmButton::new(
+    let next_actions: Element<'a, Message> = match &props.next_action {
+        NextAction::PreviewDraft(_) => row![
+            action_divider(),
+            clear_draft_button(
+                props.clear_draft_hold,
+                props.on_clear_draft_hold_start,
+                props.on_clear_draft_hold_cancel,
+                props.busy,
+            ),
+            next_cta(label, false, props.on_proceed_to_commits, props.busy),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into(),
+        NextAction::ExecuteReady(_) => row![
+            action_divider(),
+            back_to_edit_button(props.on_back_to_edit_draft, props.busy),
+            next_cta(label, true, props.on_execute_commits, props.busy),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into(),
+        NextAction::ExecuteBlocked {
+            blocker,
+            has_preview,
+        } => {
+            let left_slot = if *has_preview {
+                back_to_edit_button(props.on_back_to_edit_draft, props.busy)
+            } else {
+                clear_draft_button(
                     props.clear_draft_hold,
-                    "Xóa draft",
-                    "Đang xóa…",
                     props.on_clear_draft_hold_start,
                     props.on_clear_draft_hold_cancel,
+                    props.busy,
                 )
-                .tone(HoldTone::Danger)
-                .disabled(props.busy),
-                Length::Fixed(94.0),
-            );
-            row![clear_btn, next_cta(label, props.on_proceed_to_commits, props.busy)]
+            };
+            let target_step = match blocker {
+                ExecuteBlocker::NeedRepoSetup => Some(StepId::Repo),
+                ExecuteBlocker::NeedSyncFetch => Some(StepId::Sync),
+                ExecuteBlocker::NeedLargeBatchConfirm { .. }
+                | ExecuteBlocker::NeedReloadStatus => None,
+            };
+            let mut guard_btn = button(container(text(label).size(12)).center_x(Length::Fill))
+                .padding([6, 12])
+                .width(Length::Fixed(PRIMARY_CTA_WIDTH))
+                .style(guard_button_style);
+            if !props.busy {
+                if let Some(step) = target_step {
+                    guard_btn = guard_btn.on_press((props.on_select_step)(step));
+                }
+            }
+            row![action_divider(), left_slot, guard_btn]
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .into()
         }
-        NextAction::GoToPush(_) => next_cta(label, props.on_go_to_push, props.busy),
+        NextAction::GoToPush(_) => row![
+            action_divider(),
+            next_cta(label, false, props.on_go_to_push, props.busy),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into(),
+        NextAction::WaitingOnPushStep(_) => row![
+            action_divider(),
+            container(container(text(label).size(12).color(colors::ACCENT_BLUE)).center_x(Length::Fill))
+                .padding([6, 12])
+                .width(Length::Fixed(PRIMARY_CTA_WIDTH))
+                .style(|_| container::Style {
+                    background: Some(Background::Color(colors::BG_ELEVATED)),
+                    border: Border {
+                        color: colors::ACCENT_BLUE.scale_alpha(0.45),
+                        width: 1.0,
+                        radius: 6.0.into(),
+                    },
+                    ..container::Style::default()
+                }),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into(),
         NextAction::Hint => text(label).size(12).color(colors::TEXT_MUTED).into(),
     };
 
@@ -345,7 +583,10 @@ mod tests {
         HoldCancel,
         OpenAutofill,
         Proceed,
+        BackToEdit,
+        Execute,
         GoToPush,
+        SelectStep(StepId),
     }
 
     const SIZE: Size = Size::new(1400.0, 80.0);
@@ -368,7 +609,10 @@ mod tests {
             on_clear_draft_hold_cancel: TestMsg::HoldCancel,
             on_open_autofill: TestMsg::OpenAutofill,
             on_proceed_to_commits: TestMsg::Proceed,
+            on_back_to_edit_draft: TestMsg::BackToEdit,
+            on_execute_commits: TestMsg::Execute,
             on_go_to_push: TestMsg::GoToPush,
+            on_select_step: TestMsg::SelectStep,
         })
     }
 
@@ -376,46 +620,217 @@ mod tests {
         overlay_harness::grid(700..1400, 0..80)
     }
 
+    fn base_input() -> NextActionInput {
+        NextActionInput {
+            planned_commit_total: 0,
+            has_matching_preview: false,
+            preview_total: 0,
+            exceeds_safe_threshold: false,
+            safe_threshold: 500,
+            confirmed_large_batch: false,
+            repo_ready: true,
+            status_unconfirmed: false,
+            lock_unverified: false,
+            ahead_count: 0,
+            can_push: false,
+            selected_step_id: StepId::Paint,
+        }
+    }
+
     #[test]
-    fn next_action_prefers_draft_then_push_then_hint() {
-        assert_eq!(next_action(4, 2, true), NextAction::CreateCommits(4));
-        assert_eq!(next_action(0, 2, true), NextAction::GoToPush(2));
-        assert_eq!(next_action(0, 2, false), NextAction::Hint);
-        assert_eq!(next_action(0, 0, true), NextAction::Hint);
+    fn resolve_next_action_covers_all_states_and_guards() {
+        assert_eq!(resolve_next_action(base_input()), NextAction::Hint);
         assert_eq!(
-            next_action_label(&NextAction::CreateCommits(4)),
-            "Tiếp tục: Tạo 4 commit →"
+            next_action_label(&NextAction::Hint),
+            "Kéo trên biểu đồ để tô · chuột phải để xóa"
+        );
+
+        let editing = NextActionInput {
+            planned_commit_total: 4,
+            ..base_input()
+        };
+        assert_eq!(resolve_next_action(editing), NextAction::PreviewDraft(4));
+        assert_eq!(
+            next_action_label(&NextAction::PreviewDraft(4)),
+            "Xem trước 4 commit →"
+        );
+
+        let preview_ready = NextActionInput {
+            planned_commit_total: 4,
+            has_matching_preview: true,
+            preview_total: 4,
+            ..base_input()
+        };
+        assert_eq!(
+            resolve_next_action(preview_ready),
+            NextAction::ExecuteReady(4)
+        );
+        assert_eq!(
+            next_action_label(&NextAction::ExecuteReady(4)),
+            "Tạo 4 commit (Local)"
+        );
+
+        let need_sync = NextActionInput {
+            planned_commit_total: 4,
+            lock_unverified: true,
+            ..base_input()
+        };
+        assert_eq!(
+            resolve_next_action(need_sync),
+            NextAction::ExecuteBlocked {
+                blocker: ExecuteBlocker::NeedSyncFetch,
+                has_preview: false,
+            }
+        );
+        assert_eq!(
+            next_action_label(&NextAction::ExecuteBlocked {
+                blocker: ExecuteBlocker::NeedSyncFetch,
+                has_preview: false,
+            }),
+            "Fetch biểu đồ (Bước 1)"
+        );
+
+        let need_reload = NextActionInput {
+            status_unconfirmed: true,
+            ..preview_ready
+        };
+        assert_eq!(
+            resolve_next_action(need_reload),
+            NextAction::ExecuteBlocked {
+                blocker: ExecuteBlocker::NeedReloadStatus,
+                has_preview: true,
+            }
+        );
+
+        let need_repo = NextActionInput {
+            repo_ready: false,
+            ..preview_ready
+        };
+        assert_eq!(
+            resolve_next_action(need_repo),
+            NextAction::ExecuteBlocked {
+                blocker: ExecuteBlocker::NeedRepoSetup,
+                has_preview: true,
+            }
+        );
+
+        let large_unconfirmed = NextActionInput {
+            planned_commit_total: 540,
+            has_matching_preview: true,
+            preview_total: 540,
+            exceeds_safe_threshold: true,
+            confirmed_large_batch: false,
+            ..base_input()
+        };
+        assert_eq!(
+            resolve_next_action(large_unconfirmed),
+            NextAction::ExecuteBlocked {
+                blocker: ExecuteBlocker::NeedLargeBatchConfirm {
+                    total: 540,
+                    threshold: 500,
+                },
+                has_preview: true,
+            }
+        );
+        assert_eq!(
+            next_action_label(&NextAction::ExecuteBlocked {
+                blocker: ExecuteBlocker::NeedLargeBatchConfirm {
+                    total: 540,
+                    threshold: 500,
+                },
+                has_preview: true,
+            }),
+            "Xác nhận >500 ở dưới ↓"
+        );
+
+        let large_confirmed = NextActionInput {
+            confirmed_large_batch: true,
+            ..large_unconfirmed
+        };
+        assert_eq!(
+            resolve_next_action(large_confirmed),
+            NextAction::ExecuteReady(540)
+        );
+
+        let push_from_step4 = NextActionInput {
+            ahead_count: 2,
+            can_push: true,
+            selected_step_id: StepId::Commits,
+            ..base_input()
+        };
+        assert_eq!(
+            resolve_next_action(push_from_step4),
+            NextAction::GoToPush(2)
         );
         assert_eq!(
             next_action_label(&NextAction::GoToPush(2)),
             "Tiếp tục: Push 2 commit →"
         );
+
+        let already_on_push = NextActionInput {
+            selected_step_id: StepId::Push,
+            ..push_from_step4
+        };
         assert_eq!(
-            next_action_label(&NextAction::Hint),
-            "Kéo trên biểu đồ để tô · chuột phải để xóa"
+            resolve_next_action(already_on_push),
+            NextAction::WaitingOnPushStep(2)
+        );
+        assert_eq!(
+            next_action_label(&NextAction::WaitingOnPushStep(2)),
+            "Đang ở Bước 5 · 2 commit chờ push"
         );
     }
 
     #[test]
-    fn toolbar_emits_proceed_only_for_create_action() {
+    fn toolbar_emits_proceed_only_for_preview_draft() {
         let hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
         let with_draft = overlay_harness::click_each(
-            toolbar(&hold, NextAction::CreateCommits(4)),
+            toolbar(&hold, NextAction::PreviewDraft(4)),
             SIZE,
             right_half(),
         );
         assert!(with_draft.contains(&TestMsg::Proceed), "got {with_draft:?}");
 
-        let hint = overlay_harness::click_each(
-            toolbar(&hold, NextAction::Hint),
-            SIZE,
-            right_half(),
-        );
+        let hint = overlay_harness::click_each(toolbar(&hold, NextAction::Hint), SIZE, right_half());
         assert!(!hint.contains(&TestMsg::Proceed), "got {hint:?}");
     }
 
     #[test]
-    fn toolbar_emits_go_to_push_for_push_action() {
+    fn toolbar_emits_back_and_execute_in_preview_ready_state() {
+        let hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
+        let hits = overlay_harness::click_each(
+            toolbar(&hold, NextAction::ExecuteReady(1)),
+            SIZE,
+            right_half(),
+        );
+        assert!(hits.contains(&TestMsg::BackToEdit), "got {hits:?}");
+        assert!(hits.contains(&TestMsg::Execute), "got {hits:?}");
+        assert!(!hits.contains(&TestMsg::HoldStart), "Xóa draft must be hidden: {hits:?}");
+    }
+
+    #[test]
+    fn toolbar_blocks_large_batch_until_confirmed() {
+        let hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
+        let hits = overlay_harness::click_each(
+            toolbar(
+                &hold,
+                NextAction::ExecuteBlocked {
+                    blocker: ExecuteBlocker::NeedLargeBatchConfirm {
+                        total: 540,
+                        threshold: 500,
+                    },
+                    has_preview: true,
+                },
+            ),
+            SIZE,
+            right_half(),
+        );
+        assert!(hits.contains(&TestMsg::BackToEdit), "got {hits:?}");
+        assert!(!hits.contains(&TestMsg::Execute), "got {hits:?}");
+    }
+
+    #[test]
+    fn toolbar_emits_go_to_push_only_when_not_on_push_step() {
         let hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
         let pushes = overlay_harness::click_each(
             toolbar(&hold, NextAction::GoToPush(3)),
@@ -424,6 +839,13 @@ mod tests {
         );
         assert!(pushes.contains(&TestMsg::GoToPush), "got {pushes:?}");
         assert!(!pushes.contains(&TestMsg::Proceed), "got {pushes:?}");
+
+        let waiting = overlay_harness::click_each(
+            toolbar(&hold, NextAction::WaitingOnPushStep(3)),
+            SIZE,
+            right_half(),
+        );
+        assert!(!waiting.contains(&TestMsg::GoToPush), "got {waiting:?}");
     }
 
     #[test]
