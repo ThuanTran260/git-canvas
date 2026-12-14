@@ -187,7 +187,6 @@ pub enum Message {
     /// Non-destructive return from Step 4 preview back to Step 3 editing.
     BackToEditDraft,
     PreviewCompleted(Result<PreviewResponse, String>),
-    ClearPreview,
     ToggleLargeBatchConfirm(bool),
     ExecuteCommits,
     ExecuteCommitsCompleted(Result<ExecuteResponse, String>),
@@ -2068,12 +2067,6 @@ impl App {
                     self.toasts.push(ToastKind::Error, err, Instant::now());
                 }
             },
-            Message::ClearPreview => {
-                self.heatmap_focus_active = false;
-                if !self.session.is_repo_busy() {
-                    self.invalidate_preview();
-                }
-            }
             Message::ToggleLargeBatchConfirm(checked) => {
                 self.heatmap_focus_active = false;
                 if checked {
@@ -2690,9 +2683,7 @@ impl App {
                     on_select_step: Message::SelectStep,
                     on_reload_status: Message::ReloadRepoStatus,
                     on_generate_preview: Message::GeneratePreview,
-                    on_clear_preview: Message::ClearPreview,
                     on_toggle_large_batch_confirm: Message::ToggleLargeBatchConfirm,
-                    on_execute_commits: Message::ExecuteCommits,
                     on_undo_hold_start: Message::UndoHoldStart,
                     on_undo_hold_cancel: Message::CancelAllHolds,
                     on_toggle_schedule: Message::ToggleScheduleSettings,

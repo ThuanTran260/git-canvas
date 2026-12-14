@@ -130,43 +130,6 @@ pub fn secondary_button_style(_theme: &Theme, status: button::Status) -> button:
     }
 }
 
-pub fn danger_button_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let base = button::Style {
-        background: Some(Background::Color(colors::BG_ELEVATED)),
-        text_color: colors::DANGER,
-        border: Border {
-            color: colors::DANGER,
-            width: 1.0,
-            radius: 6.0.into(),
-        },
-        ..button::Style::default()
-    };
-
-    match status {
-        button::Status::Active => base,
-        button::Status::Hovered => button::Style {
-            background: Some(Background::Color(colors::DANGER)),
-            text_color: Color::WHITE,
-            ..base
-        },
-        button::Status::Pressed => button::Style {
-            background: Some(Background::Color(color!(0xda3633))),
-            text_color: Color::WHITE,
-            ..base
-        },
-        button::Status::Disabled => button::Style {
-            background: Some(Background::Color(colors::BG_SURFACE)),
-            text_color: colors::TEXT_MUTED,
-            border: Border {
-                color: colors::BORDER,
-                width: 1.0,
-                radius: 6.0.into(),
-            },
-            ..base
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
