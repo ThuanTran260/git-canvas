@@ -356,6 +356,68 @@ pub fn preview_skeleton<'a, Message: 'a>() -> Element<'a, Message> {
         .into()
 }
 
+struct TopShimmerProgram {
+    phase: f32,
+    reduced_motion: bool,
+    accent: Color,
+}
+
+impl<Message> canvas::Program<Message> for TopShimmerProgram {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let track = canvas::Path::rectangle(Point::ORIGIN, bounds.size());
+        frame.fill(&track, colors::BG_ELEVATED);
+
+        if self.reduced_motion {
+            let static_bar = canvas::Path::rectangle(Point::ORIGIN, bounds.size());
+            frame.fill(&static_bar, self.accent.scale_alpha(0.55));
+        } else if bounds.width > 0.0 && bounds.height > 0.0 {
+            let t = self.phase.rem_euclid(1.0);
+            let eased = if t < 0.5 {
+                2.0 * t * t
+            } else {
+                1.0 - (-2.0 * t + 2.0).powi(2) / 2.0
+            };
+            let pill_w = (bounds.width * 0.42).max(24.0).min(bounds.width);
+            let travel = bounds.width + pill_w;
+            let x = -pill_w + travel * eased;
+            let pill = canvas::Path::rounded_rectangle(
+                Point::new(x, 0.0),
+                iced::Size::new(pill_w, bounds.height),
+                1.5.into(),
+            );
+            frame.fill(&pill, self.accent);
+        }
+
+        vec![frame.into_geometry()]
+    }
+}
+
+/// 3px indeterminate progress bar pinned to the top edge of the active stage card.
+pub fn top_shimmer_bar<'a, Message: 'a>(
+    phase: f32,
+    reduced_motion: bool,
+    accent: Color,
+) -> Element<'a, Message> {
+    canvas(TopShimmerProgram {
+        phase,
+        reduced_motion,
+        accent,
+    })
+    .width(Length::Fill)
+    .height(Length::Fixed(3.0))
+    .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,5 +499,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn top_shimmer_bar_builds_for_normal_and_reduced_motion() {
+        let normal: Element<'_, TestMsg> = top_shimmer_bar(0.35, false, colors::ACCENT_BLUE);
+        let reduced: Element<'_, TestMsg> = top_shimmer_bar(0.35, true, colors::ACCENT_GREEN);
+        let size = Size::new(600.0, 20.0);
+        assert!(overlay_harness::press(normal, size, Point::new(100.0, 1.5), iced::mouse::Button::Left).is_empty());
+        assert!(overlay_harness::press(reduced, size, Point::new(100.0, 1.5), iced::mouse::Button::Left).is_empty());
     }
 }

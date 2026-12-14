@@ -51,7 +51,7 @@ use crate::views::autofill_modal::{
 use crate::views::guide_zone::{drawer_overlay, DrawerOverlayProps, DrawerTab};
 use crate::views::loading::{
     activity_status_strip, boot_phases, boot_splash_overlay, heatmap_loading_overlay,
-    preview_skeleton,
+    preview_skeleton, top_shimmer_bar,
 };
 use crate::views::paint_toolbar::{
     paint_toolbar, resolve_next_action, step_brush_count, NextActionInput, PaintToolbarProps,
@@ -2711,7 +2711,8 @@ impl App {
             }),
         };
 
-        let inner: Element<'_, Message> = match self.stage_activity() {
+        let active_stage = self.stage_activity();
+        let inner: Element<'_, Message> = match active_stage {
             Some(kind) => {
                 let mut with_strip = column![activity_status_strip(
                     activity_label(kind),
@@ -2737,22 +2738,51 @@ impl App {
         .height(Length::Fill)
         .clip(true);
 
-        container(stage_viewport)
+        let stage_body = container(stage_viewport)
             .padding([14, 18])
             .width(Length::Fill)
+            .height(Length::Fill);
+
+        let mut card_stack = Stack::new()
+            .width(Length::Fill)
             .height(Length::Fill)
+            .push(stage_body);
+        if let Some(kind) = active_stage {
+            let accent = if kind == ActivityKind::Push {
+                colors::ACCENT_GREEN
+            } else {
+                colors::ACCENT_BLUE
+            };
+            card_stack = card_stack.push(top_shimmer_bar(
+                self.anim.spinner_phase,
+                self.anim.reduced_motion,
+                accent,
+            ));
+        }
+
+        container(card_stack)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .clip(true)
             .style(theme::card_style)
             .into()
     }
 
     fn view_left_column(&self, matched_sync_username: Option<&str>) -> Element<'_, Message> {
         let computed_wf = self.compute_workflow();
+        let warning_step = self
+            .preview
+            .as_ref()
+            .filter(|_| self.preview_matches_inputs())
+            .is_some_and(|p| p.exceeds_safe_threshold && !self.is_large_batch_confirmed_now())
+            .then_some(StepId::Commits);
 
         let contributor_zone = self.view_contributor_zone(matched_sync_username);
         let timeline_card = container(progress_timeline(
             &computed_wf.steps,
             &self.session,
             &self.anim,
+            warning_step,
             Message::SelectStep,
         ))
         .padding([14, 18])

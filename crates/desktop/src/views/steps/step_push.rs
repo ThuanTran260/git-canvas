@@ -250,6 +250,26 @@ fn check_row<'a, Message: 'a>(item: &PushCheckItem) -> Element<'a, Message> {
     .into()
 }
 
+pub fn checklist_grid_rows(items: &[PushCheckItem]) -> Vec<&[PushCheckItem]> {
+    items.chunks(2).collect()
+}
+
+fn check_card<'a, Message: 'a>(item: &PushCheckItem) -> Element<'a, Message> {
+    container(check_row(item))
+        .padding([10, 12])
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(colors::BG_SURFACE)),
+            border: Border {
+                color: colors::BORDER,
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
 pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> Element<'a, Message> {
     let checklist = build_push_checklist(props.repo_status, props.just_pushed);
     let can_push = can_push_now(props.repo_status, props.status_unconfirmed);
@@ -302,8 +322,12 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
         .size(13)
         .color(colors::TEXT_PRIMARY)]
     .spacing(8);
-    for item in &checklist {
-        checklist_col = checklist_col.push(check_row(item));
+    for pair in checklist_grid_rows(&checklist) {
+        let mut grid_row = row![].spacing(8).width(Length::Fill);
+        for item in pair {
+            grid_row = grid_row.push(check_card(item));
+        }
+        checklist_col = checklist_col.push(grid_row);
     }
     blocks.push(sub_card(checklist_col));
 
@@ -528,5 +552,17 @@ mod tests {
             idle_items[3].detail,
             "Chưa có commit mới chờ push (tạo ở Bước 4)"
         );
+    }
+
+    #[test]
+    fn checklist_grid_rows_splits_four_items_into_two_by_two() {
+        let status = status_with(true, true, Some("https://github.com/octo/repo.git"), 2, true);
+        let items = build_push_checklist(Some(&status), false);
+        let rows = checklist_grid_rows(&items);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].len(), 2);
+        assert_eq!(rows[1].len(), 2);
+        assert_eq!(rows[0][0].title, items[0].title);
+        assert_eq!(rows[1][1].title, items[3].title);
     }
 }

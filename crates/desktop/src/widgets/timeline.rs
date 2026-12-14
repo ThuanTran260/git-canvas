@@ -32,6 +32,7 @@ struct TimelineRail {
     connectors: Vec<ConnectorVisual>,
     running_indices: Vec<usize>,
     ring_pos: f32,
+    ring_color: Color,
     spinner_phase: f32,
     reduced_motion: bool,
     step_count: usize,
@@ -143,14 +144,14 @@ impl<Message> canvas::Program<Message> for TimelineRail {
         frame.stroke(
             &outer_halo,
             canvas::Stroke::default()
-                .with_color(colors::ACCENT_BLUE.scale_alpha(0.20))
+                .with_color(self.ring_color.scale_alpha(0.20))
                 .with_width(3.0),
         );
         let active_ring = canvas::Path::circle(ring_center, NODE_DIAMETER * 0.5 + 3.0);
         frame.stroke(
             &active_ring,
             canvas::Stroke::default()
-                .with_color(colors::ACCENT_BLUE.scale_alpha(0.85))
+                .with_color(self.ring_color.scale_alpha(0.85))
                 .with_width(1.8),
         );
 
@@ -180,73 +181,118 @@ impl<Message> canvas::Program<Message> for TimelineRail {
     }
 }
 
+pub fn step_badge_display(
+    step: &WorkflowStep,
+    visual: NodeVisual,
+    is_warning: bool,
+) -> Option<(String, Color, Color, Color)> {
+    if is_warning && !matches!(visual, NodeVisual::Running | NodeVisual::Failed) {
+        return Some((
+            "Cảnh báo".to_string(),
+            Color::from_rgb8(0x2d, 0x22, 0x11),
+            colors::WARNING.scale_alpha(0.55),
+            colors::WARNING,
+        ));
+    }
+    let badge = step.badge.as_ref()?;
+    let (bg, border, text) = match visual {
+        NodeVisual::Failed => (
+            Color::from_rgb8(0x2d, 0x16, 0x19),
+            colors::DANGER,
+            colors::DANGER,
+        ),
+        NodeVisual::Done => (
+            Color::from_rgb8(0x13, 0x2b, 0x1d),
+            colors::ACCENT_GREEN_DIM,
+            colors::ACCENT_GREEN,
+        ),
+        _ => (colors::BG_ELEVATED, colors::BORDER, colors::TEXT_MUTED),
+    };
+    Some((badge.clone(), bg, border, text))
+}
+
 fn node_circle_view<'a, Message: 'a>(
     step: &WorkflowStep,
     visual: NodeVisual,
     selected: bool,
+    is_warning: bool,
 ) -> Element<'a, Message> {
-    let (bg, border_color, inner): (Color, Color, Element<'a, Message>) = match visual {
-        NodeVisual::Done => (
-            colors::ACCENT_GREEN_DIM,
-            if selected {
-                colors::ACCENT_BLUE
-            } else {
-                colors::ACCENT_GREEN
-            },
-            svg(icons::check_handle())
-                .width(16)
-                .height(16)
-                .style(|_, _| svg::Style {
-                    color: Some(Color::WHITE),
-                })
-                .into(),
-        ),
-        NodeVisual::Running => (
-            colors::BG_ELEVATED,
-            colors::ACCENT_BLUE,
+    let (bg, border_color, inner): (Color, Color, Element<'a, Message>) = if is_warning
+        && !matches!(visual, NodeVisual::Running | NodeVisual::Failed)
+    {
+        (
+            Color::from_rgb8(0x2d, 0x22, 0x11),
+            colors::WARNING,
             text(step.id.as_u8().to_string())
                 .font(MONO_FONT)
                 .size(13)
-                .color(colors::ACCENT_BLUE)
+                .color(colors::WARNING)
                 .into(),
-        ),
-        NodeVisual::Failed => (
-            Color::from_rgb8(0x2d, 0x16, 0x19),
-            colors::DANGER,
-            svg(icons::alert_handle())
-                .width(16)
-                .height(16)
-                .style(|_, _| svg::Style {
-                    color: Some(colors::DANGER),
-                })
-                .into(),
-        ),
-        NodeVisual::Current => (
-            Color::from_rgb8(0x13, 0x26, 0x3f),
-            colors::ACCENT_BLUE,
-            text(step.id.as_u8().to_string())
-                .font(MONO_FONT)
-                .size(13)
-                .color(Color::WHITE)
-                .into(),
-        ),
-        NodeVisual::Upcoming => (
-            colors::BG_SURFACE,
-            if selected {
-                colors::ACCENT_BLUE
-            } else {
-                colors::BORDER
-            },
-            text(step.id.as_u8().to_string())
-                .font(MONO_FONT)
-                .size(13)
-                .color(if selected {
-                    colors::TEXT_PRIMARY
+        )
+    } else {
+        match visual {
+            NodeVisual::Done => (
+                colors::ACCENT_GREEN_DIM,
+                if selected {
+                    colors::ACCENT_BLUE
                 } else {
-                    colors::TEXT_MUTED
-                })
-                .into(),
-        ),
+                    colors::ACCENT_GREEN
+                },
+                svg(icons::check_handle())
+                    .width(16)
+                    .height(16)
+                    .style(|_, _| svg::Style {
+                        color: Some(Color::WHITE),
+                    })
+                    .into(),
+            ),
+            NodeVisual::Running => (
+                colors::BG_ELEVATED,
+                colors::ACCENT_BLUE,
+                text(step.id.as_u8().to_string())
+                    .font(MONO_FONT)
+                    .size(13)
+                    .color(colors::ACCENT_BLUE)
+                    .into(),
+            ),
+            NodeVisual::Failed => (
+                Color::from_rgb8(0x2d, 0x16, 0x19),
+                colors::DANGER,
+                svg(icons::alert_handle())
+                    .width(16)
+                    .height(16)
+                    .style(|_, _| svg::Style {
+                        color: Some(colors::DANGER),
+                    })
+                    .into(),
+            ),
+            NodeVisual::Current => (
+                Color::from_rgb8(0x13, 0x26, 0x3f),
+                colors::ACCENT_BLUE,
+                text(step.id.as_u8().to_string())
+                    .font(MONO_FONT)
+                    .size(13)
+                    .color(Color::WHITE)
+                    .into(),
+            ),
+            NodeVisual::Upcoming => (
+                colors::BG_SURFACE,
+                if selected {
+                    colors::ACCENT_BLUE
+                } else {
+                    colors::BORDER
+                },
+                text(step.id.as_u8().to_string())
+                    .font(MONO_FONT)
+                    .size(13)
+                    .color(if selected {
+                        colors::TEXT_PRIMARY
+                    } else {
+                        colors::TEXT_MUTED
+                    })
+                    .into(),
+            ),
+        }
     };
 
     container(inner)
@@ -288,6 +334,7 @@ pub fn progress_timeline<'a, Message: Clone + 'a>(
     steps: &[WorkflowStep],
     session: &WorkflowSession,
     anim: &AnimState,
+    warning_step: Option<StepId>,
     on_select: impl Fn(StepId) -> Message + 'a,
 ) -> Element<'a, Message> {
     let running: Option<ActivityKind> = session.running_activity();
@@ -307,9 +354,12 @@ pub fn progress_timeline<'a, Message: Clone + 'a>(
             running_indices.push(idx);
         }
         let selected = session.selected_step_id == step.id;
+        let is_warning = warning_step == Some(step.id)
+            && !matches!(visual, NodeVisual::Running | NodeVisual::Failed);
 
-        let title_color = if selected || matches!(visual, NodeVisual::Current | NodeVisual::Running)
-        {
+        let title_color = if is_warning {
+            colors::WARNING
+        } else if selected || matches!(visual, NodeVisual::Current | NodeVisual::Running) {
             colors::TEXT_PRIMARY
         } else if visual == NodeVisual::Failed {
             colors::DANGER
@@ -320,7 +370,7 @@ pub fn progress_timeline<'a, Message: Clone + 'a>(
         };
 
         let mut col = column![
-            node_circle_view(step, visual, selected),
+            node_circle_view(step, visual, selected, is_warning),
             text(step.title)
                 .font(UI_FONT)
                 .size(12)
@@ -331,22 +381,11 @@ pub fn progress_timeline<'a, Message: Clone + 'a>(
         .align_x(Alignment::Center)
         .width(Length::Fill);
 
-        if let Some(badge) = &step.badge {
-            let (badge_bg, badge_border, badge_text) = match visual {
-                NodeVisual::Failed => (
-                    Color::from_rgb8(0x2d, 0x16, 0x19),
-                    colors::DANGER,
-                    colors::DANGER,
-                ),
-                NodeVisual::Done => (
-                    Color::from_rgb8(0x13, 0x2b, 0x1d),
-                    colors::ACCENT_GREEN_DIM,
-                    colors::ACCENT_GREEN,
-                ),
-                _ => (colors::BG_ELEVATED, colors::BORDER, colors::TEXT_MUTED),
-            };
+        if let Some((badge, badge_bg, badge_border, badge_text)) =
+            step_badge_display(step, visual, is_warning)
+        {
             col = col.push(
-                container(text(badge.clone()).font(MONO_FONT).size(10.5).color(badge_text))
+                container(text(badge).font(MONO_FONT).size(10.5).color(badge_text))
                     .padding([2, 7])
                     .style(move |_| container::Style {
                         background: Some(Background::Color(badge_bg)),
@@ -369,10 +408,21 @@ pub fn progress_timeline<'a, Message: Clone + 'a>(
         step_columns = step_columns.push(step_btn);
     }
 
+    let selected_idx = session.selected_step_id.index();
+    let ring_color = if warning_step == Some(session.selected_step_id)
+        && !running_indices.contains(&selected_idx)
+        && session.failed_step_id != Some(session.selected_step_id)
+    {
+        colors::WARNING
+    } else {
+        colors::ACCENT_BLUE
+    };
+
     let rail_canvas: Element<'a, Message> = canvas(TimelineRail {
         connectors,
         running_indices,
         ring_pos: anim.ring_pos,
+        ring_color,
         spinner_phase: anim.spinner_phase,
         reduced_motion: anim.reduced_motion,
         step_count,
@@ -433,5 +483,31 @@ mod tests {
         assert!((x1 - 123.0).abs() < 0.01);
         assert!((x2 - 277.0).abs() < 0.01);
         assert!(connector_span(80.0, 5, 0).is_none());
+    }
+
+    #[test]
+    fn warning_step_overrides_badge_to_canh_bao() {
+        let step = WorkflowStep {
+            id: StepId::Commits,
+            title: "Tạo Commits",
+            subtitle: "Preview 540 commits".to_string(),
+            state: git_canvas_core::workflow::StepState::Current,
+            badge: Some("Preview".to_string()),
+        };
+
+        let (label, _bg, _border, text_color) =
+            step_badge_display(&step, NodeVisual::Current, true).expect("warning badge");
+        assert_eq!(label, "Cảnh báo");
+        assert_eq!(text_color, colors::WARNING);
+
+        let (normal_label, _, _, _) =
+            step_badge_display(&step, NodeVisual::Current, false).expect("normal badge");
+        assert_eq!(normal_label, "Preview");
+
+        // Running/Failed still supersede the warning badge.
+        let (failed_label, _, _, failed_color) =
+            step_badge_display(&step, NodeVisual::Failed, true).expect("failed badge");
+        assert_eq!(failed_label, "Preview");
+        assert_eq!(failed_color, colors::DANGER);
     }
 }
