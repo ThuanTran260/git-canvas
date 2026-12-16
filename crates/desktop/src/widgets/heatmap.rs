@@ -8,14 +8,14 @@ use iced::widget::canvas;
 use iced::{keyboard, Color, Element, Length, Point, Rectangle, Size, Theme, Vector};
 
 use crate::cell_fx::{CellFx, CellKey, CellModifier, FxGeometry, FxShape, PaintOrigin};
-use crate::theme::{colors, UI_FONT};
+use crate::theme::{colors, inset_rect_for_stroke, MONO_FONT, UI_FONT};
 use crate::widgets::wheel::wheel_notch;
 
 pub const LEFT_LABEL_WIDTH: f32 = 34.0;
 pub const TOP_LABEL_HEIGHT: f32 = 20.0;
 pub const CELL_GAP: f32 = 3.0;
 
-const CELL_RADIUS: f32 = 2.5;
+const CELL_RADIUS: f32 = crate::theme::radii::CELL;
 const MARKER_INSET: f32 = 2.8;
 const GLINT_WIDTH_RATIO: f32 = 0.45;
 
@@ -48,11 +48,11 @@ pub fn compute_heatmap_layout(bounds_size: Size, week_count: usize) -> HeatmapLa
     let gap = CELL_GAP;
     let max_cell_w = ((avail_w - (cols - 1.0) * gap) / cols).max(2.0);
     let max_cell_h = ((avail_h - 6.0 * gap) / 7.0).max(2.0);
-    let cell_size = max_cell_w.min(max_cell_h).clamp(4.0, 18.0);
+    let cell_size = max_cell_w.min(max_cell_h).floor().clamp(4.0, 18.0);
 
     HeatmapLayout {
-        origin_x: LEFT_LABEL_WIDTH,
-        origin_y: TOP_LABEL_HEIGHT,
+        origin_x: LEFT_LABEL_WIDTH.round(),
+        origin_y: TOP_LABEL_HEIGHT.round(),
         cell_size,
         gap,
     }
@@ -640,7 +640,7 @@ fn draw_grid_layer(
             position: Point::new(x, 3.0),
             color: colors::TEXT_MUTED,
             size: 11.0.into(),
-            font: UI_FONT,
+            font: MONO_FONT,
             ..Default::default()
         });
     }
@@ -651,8 +651,8 @@ fn draw_grid_layer(
             content: label.to_string(),
             position: Point::new(2.0, y),
             color: colors::TEXT_MUTED,
-            size: 10.5.into(),
-            font: UI_FONT,
+            size: 11.0.into(),
+            font: MONO_FONT,
             align_y: iced::alignment::Vertical::Center,
             ..Default::default()
         });
@@ -664,11 +664,19 @@ fn draw_grid_layer(
             let top_left = layout.cell_top_left(week_idx, day_idx);
 
             if !cell.in_range {
-                let rect_path =
+                let cell_rect = Rectangle::new(top_left, cell_size);
+                let fill_path =
                     canvas::Path::rounded_rectangle(top_left, cell_size, CELL_RADIUS.into());
-                frame.fill(&rect_path, colors::BG_CANVAS.scale_alpha(0.4));
+                frame.fill(&fill_path, colors::BG_CANVAS.scale_alpha(0.4));
+                let (stroke_pos, stroke_size, stroke_radius) =
+                    inset_rect_for_stroke(cell_rect, CELL_RADIUS, 1.0);
+                let stroke_path = canvas::Path::rounded_rectangle(
+                    stroke_pos,
+                    stroke_size,
+                    stroke_radius.into(),
+                );
                 frame.stroke(
-                    &rect_path,
+                    &stroke_path,
                     canvas::Stroke::default()
                         .with_color(colors::BORDER.scale_alpha(0.22))
                         .with_width(1.0),
@@ -683,21 +691,24 @@ fn draw_grid_layer(
             let base = colors::HEATMAP_LEVELS[cell.display_level.min(4) as usize];
             let (fill_color, rect) = apply_modifier(base, Rectangle::new(top_left, cell_size), m);
             let side = rect.width;
-            let rect_path = canvas::Path::rounded_rectangle(
-                rect.position(),
-                rect.size(),
-                (CELL_RADIUS * m.scale.min(1.0)).into(),
-            );
+            let cell_radius = CELL_RADIUS * m.scale.min(1.0);
+            let rect_path =
+                canvas::Path::rounded_rectangle(rect.position(), rect.size(), cell_radius.into());
             frame.fill(&rect_path, fill_color);
+
+            let (stroke_pos, stroke_size, stroke_radius) =
+                inset_rect_for_stroke(rect, cell_radius, 1.0);
+            let stroke_path =
+                canvas::Path::rounded_rectangle(stroke_pos, stroke_size, stroke_radius.into());
 
             let marker_at = Point::new(rect.x + side - MARKER_INSET, rect.y + MARKER_INSET);
             match cell_marker(cell, pending_dates.contains(&cell.date)) {
                 CellMarker::Draft => {
                     frame.stroke(
-                        &rect_path,
+                        &stroke_path,
                         canvas::Stroke::default()
                             .with_color(colors::ACCENT_BLUE.scale_alpha(0.8 * m.alpha))
-                            .with_width(1.2),
+                            .with_width(1.0),
                     );
                     let dot = canvas::Path::circle(marker_at, 1.6);
                     frame.fill(&dot, colors::ACCENT_BLUE.scale_alpha(m.alpha));
@@ -706,32 +717,17 @@ fn draw_grid_layer(
                     let stroke = canvas::Stroke::default()
                         .with_color(colors::ACCENT_GREEN.scale_alpha(m.alpha))
                         .with_width(1.0);
-                    frame.stroke(&rect_path, stroke);
+                    frame.stroke(&stroke_path, stroke);
                     frame.stroke(&canvas::Path::circle(marker_at, 1.8), stroke);
                 }
                 CellMarker::None => {
-                    let border_alpha = if cell.locked { 0.5 } else { 0.45 };
                     frame.stroke(
-                        &rect_path,
+                        &stroke_path,
                         canvas::Stroke::default()
-                            .with_color(colors::BORDER.scale_alpha(border_alpha * m.alpha))
+                            .with_color(colors::BORDER.scale_alpha(0.45 * m.alpha))
                             .with_width(1.0),
                     );
                 }
-            }
-
-            if cell.locked {
-                let inset = 2.5_f32.min(side * 0.25);
-                let hatch = canvas::Path::line(
-                    Point::new(rect.x + inset, rect.y + side - inset),
-                    Point::new(rect.x + side - inset, rect.y + inset),
-                );
-                frame.stroke(
-                    &hatch,
-                    canvas::Stroke::default()
-                        .with_color(colors::TEXT_MUTED.scale_alpha(0.28 * m.alpha))
-                        .with_width(1.0),
-                );
             }
         }
     }
@@ -934,19 +930,24 @@ fn draw_overlay_layer<Message>(
         above_y
     };
 
-    let tooltip_pos = Point::new(tooltip_x, tooltip_y);
-    let tooltip_size = Size::new(tooltip_w, tooltip_h);
+    let tooltip_pos = Point::new(tooltip_x.round(), tooltip_y.round());
+    let tooltip_size = Size::new(tooltip_w.round(), tooltip_h);
+    let tooltip_rect = Rectangle::new(tooltip_pos, tooltip_size);
     let tooltip_path = canvas::Path::rounded_rectangle(tooltip_pos, tooltip_size, 5.0.into());
     frame.fill(&tooltip_path, colors::BG_CANVAS.scale_alpha(0.96));
+    let (tt_stroke_pos, tt_stroke_size, tt_stroke_radius) =
+        inset_rect_for_stroke(tooltip_rect, 5.0, 1.0);
+    let tooltip_stroke_path =
+        canvas::Path::rounded_rectangle(tt_stroke_pos, tt_stroke_size, tt_stroke_radius.into());
     frame.stroke(
-        &tooltip_path,
+        &tooltip_stroke_path,
         canvas::Stroke::default()
             .with_color(colors::BORDER)
             .with_width(1.0),
     );
     frame.fill_text(canvas::Text {
         content: tooltip,
-        position: Point::new(tooltip_x + 10.0, tooltip_y + tooltip_h * 0.5),
+        position: Point::new(tooltip_pos.x + 10.0, tooltip_pos.y + tooltip_h * 0.5),
         color: colors::TEXT_PRIMARY,
         size: 11.5.into(),
         font: UI_FONT,
@@ -1761,5 +1762,19 @@ mod tests {
             })
             .sum();
         twice.abs() / 2.0
+    }
+
+    #[test]
+    fn compute_heatmap_layout_snaps_cell_size_and_origin_to_integer_pixels() {
+        for size in [
+            Size::new(860.0, 168.0),
+            Size::new(911.3, 185.7),
+            Size::new(1243.8, 211.2),
+        ] {
+            let layout = compute_heatmap_layout(size, 53);
+            assert_eq!(layout.cell_size, layout.cell_size.floor());
+            assert_eq!(layout.origin_x, layout.origin_x.round());
+            assert_eq!(layout.origin_y, layout.origin_y.round());
+        }
     }
 }

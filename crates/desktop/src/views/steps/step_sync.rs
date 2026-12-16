@@ -3,10 +3,12 @@ use git_canvas_core::models::{
     AuthMode, ContributionsResponse, ContributionsSource, GitHubAccountStatus,
 };
 use git_canvas_core::workflow::StepId;
-use iced::widget::{button, column, pick_list, row, space, text, text_input};
+use iced::widget::{button, column, pick_list, row, text, text_input};
 use iced::{Alignment, Element, Length};
 
 use crate::theme::{self, colors};
+use crate::views::loading::{boot_sync_checklist_card, boot_sync_steps};
+use crate::views::split_wrap_row;
 use crate::views::steps::{
     banner, input_style, pick_list_menu_style, pick_list_style, segmented_button_style,
     status_pill, sub_card, Stagger,
@@ -35,6 +37,10 @@ pub struct StepSyncProps<'a, Message> {
     pub current_year: i32,
     pub sync_loading: bool,
     pub account_loading: bool,
+    pub config_loading: bool,
+    pub spinner_phase: f32,
+    pub reduced_motion: bool,
+    pub repo_label: &'a str,
     pub account: Option<&'a GitHubAccountStatus>,
     pub matched_sync: Option<&'a ContributionsResponse>,
     pub sync_error: Option<&'a str>,
@@ -100,9 +106,16 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
         None => status_pill("Đang kiểm tra gh", colors::TEXT_MUTED),
     };
 
-    let source_bar = row![mode_row, space::horizontal(), gh_pill, refresh_btn]
-        .spacing(8)
-        .align_y(Alignment::Center);
+    let source_bar = split_wrap_row(
+        mode_row.wrap().vertical_spacing(6),
+        row![gh_pill, refresh_btn]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .wrap()
+            .vertical_spacing(6),
+        8.0,
+        8.0,
+    );
 
     let can_submit = !props.sync_loading
         && !props.username_input.trim().is_empty()
@@ -118,6 +131,7 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
         .on_input_maybe((!props.username_locked).then_some(props.on_username_input))
         .padding([8, 10])
         .size(13)
+        .font(theme::MONO_FONT)
         .width(Length::FillPortion(3))
         .style(input_style);
     if can_submit {
@@ -133,6 +147,7 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
     )
     .padding([8, 10])
     .text_size(13)
+    .font(theme::MONO_FONT_MEDIUM)
     .width(Length::Fixed(130.0))
     .style(pick_list_style)
     .menu_style(pick_list_menu_style);
@@ -142,9 +157,13 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
     } else {
         "Fetch GitHub"
     };
-    let mut fetch_btn = button(text(fetch_label).size(13))
-        .padding([8, 14])
-        .style(theme::primary_button_style);
+    let mut fetch_btn = button(
+        text(fetch_label)
+            .font(theme::UI_FONT_SEMIBOLD)
+            .size(12),
+    )
+    .padding([8, 14])
+    .style(theme::primary_button_style);
     if can_submit {
         fetch_btn = fetch_btn.on_press(props.on_submit_fetch.clone());
     }
@@ -156,12 +175,41 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
     let stagger = props.stagger;
     let mut blocks: Vec<Element<'a, Message>> = vec![
         text("Bước 1 — Đồng bộ GitHub")
-            .size(16)
+            .font(theme::UI_FONT_SEMIBOLD)
+            .size(15)
             .color(colors::TEXT_PRIMARY.scale_alpha(stagger.alpha(0)))
             .into(),
-        source_bar.into(),
+        source_bar,
         query_row.into(),
     ];
+
+    if props.sync_loading {
+        let login = props
+            .account
+            .filter(|a| a.authenticated)
+            .and_then(|a| a.login.as_deref())
+            .or_else(|| {
+                let trimmed = props.username_input.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            });
+        let year_label = props.year_option.label();
+        let (steps, pct) = boot_sync_steps(
+            props.config_loading,
+            props.account_loading,
+            props.sync_loading,
+            login,
+            &year_label,
+            props.repo_label,
+        );
+        blocks.push(boot_sync_checklist_card(
+            pct,
+            steps,
+            props.spinner_phase,
+            props.reduced_motion,
+            false,
+            props.on_submit_fetch.clone(),
+        ));
+    }
 
     if props.auth_mode == AuthMode::Pat {
         let mut pat_field = text_input("ghp_...", props.pat_input)
@@ -217,7 +265,8 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
                             sync.username, sync.total_contributions
                         ))
                         .size(13)
-                        .color(colors::TEXT_PRIMARY),
+                        .color(colors::TEXT_PRIMARY)
+                        .wrapping(text::Wrapping::WordOrGlyph),
                         status_pill(source_label(sync.source), colors::ACCENT_BLUE),
                         status_pill(
                             estimate_label,
@@ -229,13 +278,16 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
                         ),
                     ]
                     .spacing(8)
-                    .align_y(Alignment::Center),
+                    .align_y(Alignment::Center)
+                    .wrap()
+                    .vertical_spacing(6),
                     text(format!("Khoảng: {} · {private_label}", sync.year))
                         .size(11)
-                        .color(colors::TEXT_MUTED),
+                        .color(colors::TEXT_MUTED)
+                        .wrapping(text::Wrapping::WordOrGlyph),
                 ]
-                .spacing(4),
-                space::horizontal(),
+                .spacing(4)
+                .width(Length::Fill),
                 button(text("Tiếp sang Bước 2 →").size(12))
                     .padding([7, 12])
                     .style(theme::primary_button_style)

@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, NaiveDate};
-use git_canvas_core::autofill::{generate_auto_fill_draft, AutoFillParams};
 use git_canvas_core::calendar::{
     build_calendar_grid, get_range_for_year, get_year_options, CalendarGrid, LevelScale,
     YearOption,
@@ -15,6 +14,7 @@ use git_canvas_core::draft::{
     visible_plan_from, ContributionLock,
 };
 use git_canvas_core::gh_cli::evaluate_email_match;
+use git_canvas_core::git::SAFE_BATCH_WARNING_THRESHOLD;
 use git_canvas_core::models::{
     AuthMode, BatchRecord, ConfigAndStatusResponse, ContributionsResponse, DayContribution,
     EmailMatchStatus, ExecuteResponse, GitHubAccountStatus, GitHubRepoSummary, PickFolderResponse,
@@ -30,40 +30,44 @@ use git_canvas_core::services::{
 use git_canvas_core::storage::DEFAULT_TEMPLATES;
 use git_canvas_core::workflow::{
     activity_label, compute_workflow_state, is_repo_ready, resolve_target_repo_meta, ActivityKind,
-    ComputedWorkflow, Direction, RepoFocusTarget, StepId, StepState, WorkflowInput,
-    WorkflowSession,
+    ComputedWorkflow, Direction, RepoFocusTarget, StepId, StepState, TargetRepoMeta,
+    WorkflowInput, WorkflowSession,
 };
 use iced::widget::{
-    button, column, container, image, operation, row, scrollable, space, text, text_editor,
-    Stack,
+    button, column, container, image, opaque, operation, row, scrollable, space, text,
+    text_editor, Stack,
 };
-use iced::{Alignment, Border, Element, Length, Subscription, Task};
+use iced::{Alignment, Background, Border, Element, Length, Padding, Subscription, Task};
 
 use crate::anim::AnimState;
 use crate::cell_fx::{CellFx, CellKey, FxKind, PaintOrigin};
 use crate::pending::PendingPush;
-use crate::theme::{self, colors};
+use crate::theme::{self, colors, radii, tokens};
 use crate::views::autofill_modal::{
-    autofill_modal_overlay, default_modal_state, parse_autofill_form, AutoFillModalProps,
-    AutoFillModalState,
+    autofill_modal_overlay, compute_autofill_preview_and_draft, default_modal_state,
+    AutoFillModalProps, AutoFillModalState, AutoFillMode, AutoFillPlan,
 };
-use crate::views::guide_zone::{drawer_overlay, DrawerOverlayProps, DrawerTab};
+use crate::views::guide_zone::{drawer_overlay_below_header, DrawerOverlayProps, DrawerTab};
 use crate::views::loading::{
-    activity_status_strip, boot_phases, boot_splash_overlay, heatmap_loading_overlay,
-    preview_skeleton,
+    activity_status_strip, boot_heatmap_overlay, boot_sync_checklist_card, boot_sync_steps,
+    boot_toolbar_skeleton, boot_year_skeletons, heatmap_loading_overlay, preview_skeleton,
+    top_shimmer_bar,
 };
 use crate::views::paint_toolbar::{
-    next_action, paint_toolbar, step_brush_count, PaintToolbarProps, MAX_BRUSH_COUNT,
-    MIN_BRUSH_COUNT,
+    paint_toolbar, resolve_next_action, step_brush_count, NextActionInput, PaintToolbarProps,
+    MAX_BRUSH_COUNT, MIN_BRUSH_COUNT,
 };
-use crate::views::slim_header::{slim_header, RepoChipTone, SlimHeaderProps};
+use crate::views::slim_header::{
+    repo_chip_label, slim_header, RepoChipTone, SlimHeaderProps,
+};
+use crate::views::split_wrap_row;
 use crate::views::steps::step_commits::{step_commits, StepCommitsProps};
 use crate::views::steps::step_paint::{step_paint, StepPaintProps};
 use crate::views::steps::step_push::{can_push_now, passed_check_count, step_push, StepPushProps};
 use crate::views::steps::step_repo::{
     focus_target_id, step_repo, RepoPickOption, StepRepoProps,
 };
-use crate::views::steps::{segmented_button_style, Stagger};
+use crate::views::steps::Stagger;
 use crate::views::steps::step_sync::{step_sync, StepSyncProps, YearChoice};
 use crate::widgets::heatmap::{
     find_cell_coords, heatmap_canvas, FxView, HeatmapCaches, HeatmapCanvas,
@@ -82,6 +86,43 @@ struct YearEntry {
     enabled: bool,
 }
 
+fn year_button_style(active: bool) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        if active {
+            button::Style {
+                background: Some(Background::Color(colors::BG_ELEVATED)),
+                text_color: colors::ACCENT_BLUE,
+                border: Border {
+                    color: colors::ACCENT_BLUE,
+                    width: 1.0,
+                    radius: radii::CONTROL.into(),
+                },
+                ..button::Style::default()
+            }
+        } else {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(if hovered {
+                    colors::BG_ELEVATED
+                } else {
+                    colors::BG_CANVAS
+                })),
+                text_color: if hovered {
+                    colors::TEXT_PRIMARY
+                } else {
+                    colors::TEXT_MUTED
+                },
+                border: Border {
+                    color: colors::BORDER,
+                    width: 1.0,
+                    radius: radii::CONTROL.into(),
+                },
+                ..button::Style::default()
+            }
+        }
+    }
+}
+
 /// The heatmap with the year list in a column to its right.
 fn heatmap_with_year_list<'a>(
     heatmap: Element<'a, Message>,
@@ -89,12 +130,27 @@ fn heatmap_with_year_list<'a>(
 ) -> Element<'a, Message> {
     // Fixed width: `Column::push` widens a `Shrink` column to `Fill` for `Fill` buttons,
     // which would split the row 50/50 with the heatmap.
-    let mut year_list = column![].spacing(4).width(Length::Fixed(YEAR_COLUMN_WIDTH));
+    // Top padding aligns the 26px year pills with the heatmap cells below the month labels.
+    let mut year_list = column![]
+        .spacing(5)
+        .padding(Padding {
+            top: 18.0,
+            ..Padding::ZERO
+        })
+        .width(Length::Fixed(YEAR_COLUMN_WIDTH));
     for entry in years {
-        let mut btn = button(text(entry.option.label()).size(12))
-            .padding([5, 10])
-            .width(Length::Fill)
-            .style(segmented_button_style(entry.active));
+        let mut btn = button(
+            container(
+                text(entry.option.label())
+                    .font(theme::MONO_FONT_MEDIUM)
+                    .size(11),
+            )
+            .center(Length::Fill),
+        )
+        .padding([0, 8])
+        .width(Length::Fill)
+        .height(Length::Fixed(26.0))
+        .style(year_button_style(entry.active));
         if entry.enabled {
             btn = btn.on_press(Message::SelectYear(YearChoice {
                 option: entry.option,
@@ -137,11 +193,16 @@ pub enum Message {
     OpenAutoFillModal,
     CloseAutoFillModal,
     AutoFillModalAbsorbClick,
+    AutoFillSelectMode(AutoFillMode),
+    AutoFillPixelTextInput(String),
     AutoFillFromDateInput(String),
     AutoFillToDateInput(String),
     AutoFillMinCommitsInput(String),
     AutoFillMaxCommitsInput(String),
+    #[cfg_attr(not(test), allow(dead_code))]
     AutoFillDensityInput(String),
+    AutoFillDensitySlider(u8),
+    AutoFillToggleOnlyEmptyCells(bool),
     AutoFillToggleReduceWeekends(bool),
     ApplyAutoFill,
     SetAuthMode(AuthMode),
@@ -183,8 +244,9 @@ pub enum Message {
     GeneratePreview,
     /// The paint toolbar's next-step CTA: go to Step 4 and preview the draft.
     ProceedToCommitsFromDraft,
+    /// Non-destructive return from Step 4 preview back to Step 3 editing.
+    BackToEditDraft,
     PreviewCompleted(Result<PreviewResponse, String>),
-    ClearPreview,
     ToggleLargeBatchConfirm(bool),
     ExecuteCommits,
     ExecuteCommitsCompleted(Result<ExecuteResponse, String>),
@@ -284,6 +346,9 @@ pub struct App {
     pub heatmap_focus_active: bool,
     pub focused_date: Option<String>,
     pub autofill_modal: AutoFillModalState,
+    pub autofill_preview_cache: Option<AutoFillPlan>,
+    pub year_label_cache: String,
+    pub repo_label_cache: String,
     pub clear_draft_hold: HoldConfirmState,
     pub undo_hold: HoldConfirmState,
     pub action_hold: HoldConfirmState,
@@ -442,6 +507,9 @@ impl App {
             heatmap_focus_active: false,
             focused_date,
             autofill_modal: AutoFillModalState::default(),
+            autofill_preview_cache: None,
+            year_label_cache: year_option.label(),
+            repo_label_cache: "Chưa có repo".to_string(),
             clear_draft_hold: HoldConfirmState::new(CLEAR_DRAFT_HOLD_DURATION),
             undo_hold: HoldConfirmState::new(UNDO_HOLD_DURATION),
             action_hold: HoldConfirmState::new(ACTION_HOLD_DURATION),
@@ -1008,6 +1076,7 @@ impl App {
         let templates_joined = resp.config.message_templates.join("\n");
         self.saved_config = Some(resp.config);
         self.repo_status = Some(resp.status);
+        self.sync_repo_label();
 
         if was_unconfigured || prev_repo_path != next_repo_path || schedule_changed {
             self.invalidate_preview();
@@ -1106,6 +1175,32 @@ impl App {
         self.fetched_days = merged;
         self.pending_dates = self.pending_push.pending_dates();
         self.grid_revision = self.grid_revision.saturating_add(1);
+        self.year_label_cache = self.year_option.label();
+        self.refresh_autofill_preview();
+    }
+
+    fn sync_repo_label(&mut self) {
+        let target_meta = resolve_target_repo_meta(self.repo_status.as_ref(), &self.repos);
+        let is_git_repo = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
+        self.repo_label_cache = repo_chip_label(&target_meta, is_git_repo);
+    }
+
+    fn refresh_autofill_preview(&mut self) {
+        self.autofill_preview_cache = if self.autofill_modal.open {
+            compute_autofill_preview_and_draft(
+                &self.autofill_modal,
+                &self.fetched_days,
+                &self.draft_counts,
+                &self.effective_locked_dates(),
+                Some(&self.heatmap_grid.range_start),
+                Some(&self.heatmap_grid.range_end),
+                self.today,
+                self.autofill_modal.preview_seed,
+            )
+            .ok()
+        } else {
+            None
+        };
     }
 
     /// The grid position of `date` and the level it is drawn at, if it is on screen.
@@ -1340,49 +1435,89 @@ impl App {
                         );
                     } else {
                         self.autofill_modal = default_modal_state(self.year_option, self.today);
+                        self.autofill_modal.only_empty_cells = self.only_empty_cells;
+                        self.refresh_autofill_preview();
                     }
                 }
             }
             Message::CloseAutoFillModal => {
                 self.heatmap_focus_active = false;
                 self.autofill_modal.open = false;
+                self.refresh_autofill_preview();
             }
             Message::AutoFillModalAbsorbClick => {
                 self.heatmap_focus_active = false;
+            }
+            Message::AutoFillSelectMode(mode) => {
+                self.heatmap_focus_active = false;
+                self.autofill_modal.mode = mode;
+                self.autofill_modal.validation_error = None;
+                self.refresh_autofill_preview();
+            }
+            Message::AutoFillPixelTextInput(val) => {
+                self.heatmap_focus_active = false;
+                self.autofill_modal.pixel_text = val;
+                self.autofill_modal.validation_error = None;
+                self.refresh_autofill_preview();
             }
             Message::AutoFillFromDateInput(val) => {
                 self.heatmap_focus_active = false;
                 self.autofill_modal.from_date = val;
                 self.autofill_modal.validation_error = None;
+                self.refresh_autofill_preview();
             }
             Message::AutoFillToDateInput(val) => {
                 self.heatmap_focus_active = false;
                 self.autofill_modal.to_date = val;
                 self.autofill_modal.validation_error = None;
+                self.refresh_autofill_preview();
             }
             Message::AutoFillMinCommitsInput(val) => {
                 self.heatmap_focus_active = false;
                 self.autofill_modal.min_commits = val;
                 self.autofill_modal.validation_error = None;
+                self.refresh_autofill_preview();
             }
             Message::AutoFillMaxCommitsInput(val) => {
                 self.heatmap_focus_active = false;
                 self.autofill_modal.max_commits = val;
                 self.autofill_modal.validation_error = None;
+                self.refresh_autofill_preview();
             }
             Message::AutoFillDensityInput(val) => {
                 self.heatmap_focus_active = false;
                 self.autofill_modal.density_percent = val;
                 self.autofill_modal.validation_error = None;
+                self.refresh_autofill_preview();
+            }
+            Message::AutoFillDensitySlider(val) => {
+                self.heatmap_focus_active = false;
+                self.autofill_modal.density_percent = val.min(100).to_string();
+                self.autofill_modal.validation_error = None;
+                self.refresh_autofill_preview();
+            }
+            Message::AutoFillToggleOnlyEmptyCells(val) => {
+                self.heatmap_focus_active = false;
+                self.autofill_modal.only_empty_cells = val;
+                self.only_empty_cells = val;
+                self.autofill_modal.validation_error = None;
+                self.invalidate_preview();
+                self.rebuild_heatmap_grid();
             }
             Message::AutoFillToggleReduceWeekends(val) => {
                 self.heatmap_focus_active = false;
                 self.autofill_modal.reduce_weekends = val;
+                self.refresh_autofill_preview();
             }
             Message::ApplyAutoFill => {
                 self.heatmap_focus_active = false;
                 if self.session.is_repo_busy() {
                     return Task::none();
+                }
+                if self.only_empty_cells != self.autofill_modal.only_empty_cells {
+                    self.only_empty_cells = self.autofill_modal.only_empty_cells;
+                    self.invalidate_preview();
+                    self.rebuild_heatmap_grid();
                 }
                 let lock = self.current_lock();
                 if lock.lock_unverified {
@@ -1393,29 +1528,25 @@ impl App {
                     );
                     return Task::none();
                 }
-                match parse_autofill_form(&self.autofill_modal) {
+                let locked_dates = self.effective_locked_dates();
+                match compute_autofill_preview_and_draft(
+                    &self.autofill_modal,
+                    &self.fetched_days,
+                    &self.draft_counts,
+                    &locked_dates,
+                    Some(&self.heatmap_grid.range_start),
+                    Some(&self.heatmap_grid.range_end),
+                    self.today,
+                    self.autofill_modal.preview_seed,
+                ) {
                     Err(err) => {
                         self.autofill_modal.validation_error = Some(err);
                     }
-                    Ok(config) => {
-                        let mut rng = fastrand::Rng::new();
-                        let next_draft = generate_auto_fill_draft(
-                            AutoFillParams {
-                                config: &config,
-                                fetched_days: &self.fetched_days,
-                                current_draft: &self.draft_counts,
-                                only_empty_cells: self.only_empty_cells,
-                                range_start: Some(&self.heatmap_grid.range_start),
-                                range_end: Some(&self.heatmap_grid.range_end),
-                                today: self.today,
-                            },
-                            &mut || rng.f64(),
-                        );
-
+                    Ok(plan) => {
                         if auto_fill_changed_nothing(
                             &self.draft_counts,
-                            &next_draft,
-                            &self.effective_locked_dates(),
+                            &plan.next_draft,
+                            &locked_dates,
                             self.year_option,
                             self.today,
                         ) {
@@ -1425,7 +1556,7 @@ impl App {
                                 Instant::now(),
                             );
                         } else {
-                            self.draft_counts = next_draft;
+                            self.draft_counts = plan.next_draft;
                             self.invalidate_preview();
                             self.rebuild_heatmap_grid();
                             self.autofill_modal.open = false;
@@ -1885,6 +2016,7 @@ impl App {
                     self.anim
                         .set_repo_counters(status.total_commit_count, status.ahead_count);
                     self.repo_status = Some(status);
+                    self.sync_repo_label();
                     self.author_name_draft = None;
                     self.author_email_draft = None;
                     self.remote_url_draft = None;
@@ -1920,6 +2052,7 @@ impl App {
                     Ok(repos) => {
                         self.repos = repos;
                         self.repos_error = None;
+                        self.sync_repo_label();
                     }
                     Err(err) => {
                         self.repos_error = Some(err);
@@ -2034,6 +2167,16 @@ impl App {
                     return self.start_preview_task();
                 }
             }
+            Message::BackToEditDraft => {
+                self.heatmap_focus_active = true;
+                self.invalidate_preview();
+                let prev_step = self.session.selected_step_id;
+                self.session.select_step(StepId::Paint);
+                if prev_step != StepId::Paint {
+                    self.anim
+                        .start_stage_transition(StepId::Paint.index(), Direction::Backward);
+                }
+            }
             Message::PreviewCompleted(result) => match result {
                 Ok(preview) => {
                     self.session.activity_end(ActivityKind::Preview, true);
@@ -2055,12 +2198,6 @@ impl App {
                     self.toasts.push(ToastKind::Error, err, Instant::now());
                 }
             },
-            Message::ClearPreview => {
-                self.heatmap_focus_active = false;
-                if !self.session.is_repo_busy() {
-                    self.invalidate_preview();
-                }
-            }
             Message::ToggleLargeBatchConfirm(checked) => {
                 self.heatmap_focus_active = false;
                 if checked {
@@ -2120,6 +2257,7 @@ impl App {
                     self.anim
                         .set_repo_counters(resp.status.total_commit_count, resp.status.ahead_count);
                     self.repo_status = Some(resp.status);
+                    self.sync_repo_label();
                     self.rebuild_heatmap_grid();
                     let prev_step = self.session.selected_step_id;
                     self.session.advance_after_execute();
@@ -2171,6 +2309,7 @@ impl App {
                     self.anim
                         .set_repo_counters(resp.status.total_commit_count, resp.status.ahead_count);
                     self.repo_status = Some(resp.status);
+                    self.sync_repo_label();
                     self.toasts.push(
                         ToastKind::Success,
                         format!("Đã hoàn tác đợt {count} commit gần nhất."),
@@ -2217,6 +2356,7 @@ impl App {
                         self.anim
                             .set_repo_counters(status.total_commit_count, status.ahead_count);
                         self.repo_status = Some(status);
+                        self.sync_repo_label();
                     }
                     Err(err) => {
                         self.toasts.push(ToastKind::Error, err, Instant::now());
@@ -2231,6 +2371,7 @@ impl App {
                         .set_repo_counters(resp.status.total_commit_count, resp.status.ahead_count);
                     self.anim.trigger_push_glow();
                     self.repo_status = Some(resp.status.clone());
+                    self.sync_repo_label();
                     let pushed: Vec<(CellKey, u8)> = self
                         .on_push_success_pending()
                         .iter()
@@ -2293,6 +2434,7 @@ impl App {
                 self.cancel_all_holds();
                 self.close_drawer();
                 self.autofill_modal.open = false;
+                self.refresh_autofill_preview();
             }
             Message::DismissToast(id) => {
                 self.heatmap_focus_active = false;
@@ -2396,8 +2538,9 @@ impl App {
                         border: Border {
                             color: colors::BORDER,
                             width: 1.0,
-                            radius: 2.0.into(),
+                            radius: radii::CELL.into(),
                         },
+                        snap: true,
                         ..container::Style::default()
                     }
                 }),
@@ -2410,34 +2553,43 @@ impl App {
             None => format!("Chưa đồng bộ · {}", self.year_option.label()),
         };
 
-        let mut header_row = row![
-            text("Contribution Heatmap")
-                .size(15)
-                .color(colors::TEXT_PRIMARY),
-            space::horizontal(),
-            text(sync_badge)
-                .font(theme::MONO_FONT)
-                .size(11)
-                .color(colors::TEXT_MUTED),
-        ]
+        let mut header_right = row![text(sync_badge)
+            .font(theme::MONO_FONT_MEDIUM)
+            .size(11)
+            .color(colors::TEXT_MUTED)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)]
         .spacing(10)
         .align_y(Alignment::Center);
+        let has_matching_preview = self.preview.is_some() && self.preview_matches_inputs();
         if self.heatmap_grid.total_planned > 0 {
-            header_row = header_row.push(
+            let draft_exceeds_safe = self.heatmap_grid.total_planned
+                > SAFE_BATCH_WARNING_THRESHOLD as u32
+                || self
+                    .preview
+                    .as_ref()
+                    .filter(|_| has_matching_preview)
+                    .is_some_and(|p| p.exceeds_safe_threshold);
+            let draft_accent = if draft_exceeds_safe {
+                colors::WARNING
+            } else {
+                colors::ACCENT_BLUE
+            };
+            header_right = header_right.push(
                 container(
                     text(format!("Nháp: {} commit", self.heatmap_grid.total_planned))
-                        .font(theme::MONO_FONT)
+                        .font(theme::MONO_FONT_MEDIUM)
                         .size(11)
-                        .color(colors::ACCENT_BLUE),
+                        .color(draft_accent),
                 )
-                .padding([3, 8])
-                .style(|_| container::Style {
-                    background: Some(iced::Background::Color(colors::BG_ELEVATED)),
+                .padding([2, 8])
+                .style(move |_| container::Style {
+                    background: Some(iced::Background::Color(draft_accent.scale_alpha(0.15))),
                     border: Border {
-                        color: colors::BORDER,
+                        color: draft_accent.scale_alpha(tokens::PILL_BORDER_ALPHA),
                         width: 1.0,
-                        radius: 999.0.into(),
+                        radius: radii::PILL.into(),
                     },
+                    snap: true,
                     ..container::Style::default()
                 }),
             );
@@ -2446,27 +2598,38 @@ impl App {
             .pending_push
             .pending_total_between(&self.heatmap_grid.range_start, &self.heatmap_grid.range_end);
         if pending_total > 0 {
-            header_row = header_row.push(
+            header_right = header_right.push(
                 container(
-                    text(format!("Chờ push {pending_total}"))
-                        .font(theme::MONO_FONT)
+                    text(format!("Local: {pending_total} commit chờ push"))
+                        .font(theme::MONO_FONT_MEDIUM)
                         .size(11)
                         .color(colors::ACCENT_GREEN),
                 )
-                .padding([3, 8])
+                .padding([2, 8])
                 .style(|_| container::Style {
                     background: Some(iced::Background::Color(
                         colors::ACCENT_GREEN.scale_alpha(0.14),
                     )),
                     border: Border {
-                        radius: 6.0.into(),
-                        ..Border::default()
+                        color: colors::ACCENT_GREEN.scale_alpha(tokens::PILL_BORDER_ALPHA),
+                        width: 1.0,
+                        radius: radii::PILL.into(),
                     },
+                    snap: true,
                     ..container::Style::default()
                 }),
             );
         }
-        let header_row = header_row.push(legend);
+        let header_right = header_right.push(legend).wrap().vertical_spacing(6);
+        let header_row = split_wrap_row(
+            text("Contribution Heatmap")
+                .font(theme::UI_FONT_SEMIBOLD)
+                .size(16)
+                .color(colors::TEXT_PRIMARY),
+            header_right,
+            10.0,
+            6.0,
+        );
 
         let heatmap_view = heatmap_canvas(
             HeatmapCanvas {
@@ -2503,6 +2666,14 @@ impl App {
 
         let (level_counts, brush_level, exceeds_max) = self.toolbar_levels();
         let ahead = self.repo_status.as_ref().map_or(0, |s| s.ahead_count);
+        let (preview_total, exceeds_safe_threshold, safe_threshold) = match self.preview.as_ref() {
+            Some(p) if has_matching_preview => (
+                u32::try_from(p.total_commits).unwrap_or(u32::MAX),
+                p.exceeds_safe_threshold,
+                p.threshold,
+            ),
+            _ => (0, false, SAFE_BATCH_WARNING_THRESHOLD),
+        };
         let toolbar = paint_toolbar(PaintToolbarProps {
             brush_count: self.brush_count,
             level_counts,
@@ -2510,11 +2681,20 @@ impl App {
             exceeds_max,
             only_empty_cells: self.only_empty_cells,
             busy: self.session.is_repo_busy(),
-            next_action: next_action(
-                self.heatmap_grid.total_planned,
-                ahead,
-                can_push_now(self.repo_status.as_ref(), self.status_unconfirmed),
-            ),
+            next_action: resolve_next_action(NextActionInput {
+                planned_commit_total: self.heatmap_grid.total_planned,
+                has_matching_preview,
+                preview_total,
+                exceeds_safe_threshold,
+                safe_threshold,
+                confirmed_large_batch: self.is_large_batch_confirmed_now(),
+                repo_ready: self.repo_ready(),
+                status_unconfirmed: self.status_unconfirmed,
+                lock_unverified: self.current_lock().lock_unverified,
+                ahead_count: ahead,
+                can_push: can_push_now(self.repo_status.as_ref(), self.status_unconfirmed),
+                selected_step_id: self.session.selected_step_id,
+            }),
             clear_draft_hold: &self.clear_draft_hold,
             on_select_brush: Box::new(Message::SetBrushCount),
             on_step_brush: Box::new(Message::StepBrushCount),
@@ -2524,19 +2704,23 @@ impl App {
             on_clear_draft_hold_cancel: Message::CancelAllHolds,
             on_open_autofill: Message::OpenAutoFillModal,
             on_proceed_to_commits: Message::ProceedToCommitsFromDraft,
+            on_back_to_edit_draft: Message::BackToEditDraft,
+            on_execute_commits: Message::ExecuteCommits,
             on_go_to_push: Message::SelectStep(StepId::Push),
+            on_select_step: Message::SelectStep,
         });
 
         container(
             column![
                 container(header_row).padding([12, 16]),
                 heatmap_with_year_list(heatmap_view.into(), &self.year_entries()),
-                container(toolbar).padding([8, 16]),
+                toolbar,
             ]
             .spacing(6)
             .width(Length::Fill),
         )
         .width(Length::Fill)
+        .clip(true)
         .style(theme::card_style)
         .into()
     }
@@ -2556,6 +2740,10 @@ impl App {
                 current_year: self.today.year(),
                 sync_loading: self.sync_loading,
                 account_loading: self.account_loading,
+                config_loading: self.config_loading,
+                spinner_phase: self.anim.spinner_phase,
+                reduced_motion: self.anim.reduced_motion,
+                repo_label: &self.repo_label_cache,
                 account: self.account_status.as_ref(),
                 matched_sync: lock.matched_sync,
                 sync_error: self.sync_error.as_deref(),
@@ -2656,9 +2844,7 @@ impl App {
                     on_select_step: Message::SelectStep,
                     on_reload_status: Message::ReloadRepoStatus,
                     on_generate_preview: Message::GeneratePreview,
-                    on_clear_preview: Message::ClearPreview,
                     on_toggle_large_batch_confirm: Message::ToggleLargeBatchConfirm,
-                    on_execute_commits: Message::ExecuteCommits,
                     on_undo_hold_start: Message::UndoHoldStart,
                     on_undo_hold_cancel: Message::CancelAllHolds,
                     on_toggle_schedule: Message::ToggleScheduleSettings,
@@ -2686,7 +2872,8 @@ impl App {
             }),
         };
 
-        let inner: Element<'_, Message> = match self.stage_activity() {
+        let active_stage = self.stage_activity();
+        let inner: Element<'_, Message> = match active_stage {
             Some(kind) => {
                 let mut with_strip = column![activity_status_strip(
                     activity_label(kind),
@@ -2704,30 +2891,76 @@ impl App {
         };
 
         let stage_viewport = container(
-            container(scrollable(inner).width(Length::Fill))
-                .width(Length::Fill)
-                .height(Length::Fill),
+            container(
+                scrollable(
+                    container(inner)
+                        .padding(Padding {
+                            top: 0.0,
+                            right: 12.0,
+                            bottom: 0.0,
+                            left: 0.0,
+                        })
+                        .width(Length::Fill),
+                )
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill),
         )
         .width(Length::Fill)
         .height(Length::Fill)
         .clip(true);
 
-        container(stage_viewport)
-            .padding([14, 18])
+        let stage_body = container(stage_viewport)
+            .padding(Padding {
+                top: 14.0,
+                right: 6.0,
+                bottom: 14.0,
+                left: 18.0,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        let mut card_stack = Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
+            .push(stage_body);
+        if let Some(kind) = active_stage {
+            let accent = if kind == ActivityKind::Push {
+                colors::ACCENT_GREEN
+            } else {
+                colors::ACCENT_BLUE
+            };
+            card_stack = card_stack.push(top_shimmer_bar(
+                self.anim.shimmer_phase,
+                self.anim.reduced_motion,
+                accent,
+            ));
+        }
+
+        container(card_stack)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .clip(true)
             .style(theme::card_style)
             .into()
     }
 
     fn view_left_column(&self, matched_sync_username: Option<&str>) -> Element<'_, Message> {
         let computed_wf = self.compute_workflow();
+        let warning_step = self
+            .preview
+            .as_ref()
+            .filter(|_| self.preview_matches_inputs())
+            .is_some_and(|p| p.exceeds_safe_threshold && !self.is_large_batch_confirmed_now())
+            .then_some(StepId::Commits);
 
         let contributor_zone = self.view_contributor_zone(matched_sync_username);
         let timeline_card = container(progress_timeline(
             &computed_wf.steps,
             &self.session,
             &self.anim,
+            warning_step,
             Message::SelectStep,
         ))
         .padding([14, 18])
@@ -2740,6 +2973,208 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
+    }
+
+    fn view_boot_overlay(
+        &self,
+        target_meta: &TargetRepoMeta,
+        is_git_repo: bool,
+    ) -> Element<'_, Message> {
+        let alpha = self.anim.boot_splash_eased();
+        let boot_header = slim_header(SlimHeaderProps {
+            auth_mode: self.auth_mode,
+            account: self.account_status.as_ref(),
+            avatar_handle: self.avatar_handle.as_ref(),
+            target_meta: target_meta.clone(),
+            is_git_repo,
+            repo_chip_tone: RepoChipTone::Attention,
+            ahead_count: 0,
+            selected_step_id: StepId::Sync,
+            active_drawer: None,
+            is_syncing: true,
+            spinner_phase: self.anim.spinner_phase,
+            reduced_motion: self.anim.reduced_motion,
+            interactive_chips: false,
+            on_toggle_drawer: Message::ToggleDrawer,
+        });
+
+        let overlay_msg = if self.account_loading {
+            "Đang xác thực phiên GitHub…".to_string()
+        } else if self.sync_loading {
+            format!(
+                "Đang tải lịch sử đóng góp {} từ GitHub…",
+                self.year_option.label()
+            )
+        } else if let Some(sync) = &self.sync_result {
+            format!(
+                "Đã tải {} contributions cho @{}…",
+                sync.total_contributions, sync.username
+            )
+        } else {
+            "Đang chuẩn bị dữ liệu biểu đồ…".to_string()
+        };
+
+        let boot_heatmap_card = container(
+            column![
+                top_shimmer_bar(
+                    self.anim.shimmer_phase,
+                    self.anim.reduced_motion,
+                    colors::ACCENT_BLUE,
+                ),
+                container(
+                    row![
+                        text("Contribution Heatmap")
+                            .font(theme::UI_FONT_SEMIBOLD)
+                            .size(16)
+                            .color(colors::TEXT_PRIMARY)
+                            .width(Length::Fill),
+                        text("Đang đồng bộ lịch sử…")
+                            .font(theme::MONO_FONT_MEDIUM)
+                            .size(11)
+                            .color(colors::ACCENT_BLUE),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .padding([12, 16]),
+                row![
+                    container(boot_heatmap_overlay(
+                        self.anim.spinner_phase,
+                        self.anim.reduced_motion,
+                        overlay_msg,
+                    ))
+                    .width(Length::Fill),
+                    boot_year_skeletons(6),
+                ]
+                .spacing(12)
+                .padding([0, 16]),
+                boot_toolbar_skeleton(self.anim.spinner_phase, self.anim.reduced_motion),
+            ]
+            .spacing(6)
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .clip(true)
+        .style(theme::card_style);
+
+        let mut boot_session = WorkflowSession::new(StepId::Sync);
+        boot_session.activity_start(ActivityKind::Sync);
+        let mut boot_anim = self.anim.clone();
+        boot_anim.ring_pos = 0.0;
+        boot_anim.ring_target = 0.0;
+        let mut boot_wf = compute_workflow_state(&WorkflowInput {
+            matched_sync_username: None,
+            matched_sync_total_contributions: 0,
+            repo_status: None,
+            repo_ready: false,
+            is_repo_healthy: false,
+            account_authenticated: self
+                .account_status
+                .as_ref()
+                .is_some_and(|a| a.authenticated),
+            planned_commit_total: 0,
+            preview_total_commits: None,
+            last_created_batch_count: None,
+        });
+        for step in &mut boot_wf.steps {
+            step.badge = Some(if step.id == StepId::Sync {
+                "Đang tải…".to_string()
+            } else {
+                "Chờ".to_string()
+            });
+        }
+        let boot_timeline_card = container(progress_timeline(
+            &boot_wf.steps,
+            &boot_session,
+            &boot_anim,
+            None,
+            |_| Message::AutoFillModalAbsorbClick,
+        ))
+        .padding([14, 18])
+        .width(Length::Fill)
+        .style(theme::card_style);
+
+        let repo_label = repo_chip_label(target_meta, is_git_repo);
+        let login = authenticated_login(self.account_status.as_ref()).or_else(|| {
+            let trimmed = self.sync_username_input.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        });
+        let year_label = self.year_option.label();
+        let (steps, progress_pct) = boot_sync_steps(
+            self.config_loading,
+            self.account_loading,
+            self.sync_loading,
+            login,
+            &year_label,
+            &repo_label,
+        );
+        let loading = self.config_loading || self.account_loading || self.sync_loading;
+        let retry_msg = if !self.config_loaded {
+            Message::RetryLoadConfig
+        } else if self
+            .account_status
+            .as_ref()
+            .is_none_or(|a| !a.authenticated)
+        {
+            Message::RefreshGhAccount
+        } else {
+            Message::SubmitFetch
+        };
+        let boot_checklist_card = container(boot_sync_checklist_card(
+            progress_pct,
+            steps,
+            self.anim.spinner_phase,
+            self.anim.reduced_motion,
+            !loading,
+            retry_msg,
+        ))
+        .padding([14, 18])
+        .width(Length::Fill)
+        .height(Length::Shrink)
+        .style(theme::card_style);
+
+        let main_col = container(
+            scrollable(
+                container(
+                    column![boot_heatmap_card, boot_timeline_card, boot_checklist_card]
+                        .spacing(14)
+                        .width(Length::Fill),
+                )
+                .padding(Padding {
+                    top: 0.0,
+                    right: 12.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .padding(Padding {
+            top: MAIN_PADDING_Y,
+            right: (MAIN_PADDING_X - 12.0).max(0.0),
+            bottom: MAIN_PADDING_Y,
+            left: MAIN_PADDING_X,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let shell = container(
+            column![boot_header, main_col]
+                .spacing(0)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(colors::BG_CANVAS.scale_alpha(alpha))),
+            text_color: Some(colors::TEXT_PRIMARY.scale_alpha(alpha)),
+            ..container::Style::default()
+        });
+
+        opaque(shell)
     }
 
     pub fn view(&self) -> Element<'_, Message> {
@@ -2759,17 +3194,48 @@ impl App {
             ahead_count,
             selected_step_id: self.session.selected_step_id,
             active_drawer: self.active_drawer,
+            is_syncing: self.sync_loading || self.is_boot_pending(),
+            spinner_phase: self.anim.spinner_phase,
+            reduced_motion: self.anim.reduced_motion,
+            interactive_chips: !self.anim.is_boot_splash_visible(),
             on_toggle_drawer: Message::ToggleDrawer,
         });
         let left_column = self.view_left_column(matched_sync_username);
 
-        let main_layout = container(
-            column![header, left_column]
-                .spacing(14)
+        let main_layout = container(left_column)
+            .padding([MAIN_PADDING_Y, MAIN_PADDING_X])
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        let mut content_stack = Stack::new()
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .push(main_layout);
+        let drawer = drawer_overlay_below_header(DrawerOverlayProps {
+            // While sliding closed the drawer keeps showing the tab it was closed on.
+            active_tab: self.active_drawer.unwrap_or(self.last_drawer_tab),
+            selected_step_id: self.session.selected_step_id,
+            status: self.repo_status.as_ref(),
+            meta: target_meta.clone(),
+            account: self.account_status.as_ref(),
+            anim: &self.anim,
+            is_pushing: self.session.is_pushing(),
+            on_select_tab: Message::SelectDrawerTab,
+            on_close: Message::CloseDrawer,
+            on_toggle_reduced_motion: Message::ToggleReducedMotion,
+            on_focus_repo: Message::FocusRepoStep,
+            on_open_external_url: Message::OpenExternalUrl,
+        });
+        if let Some(drawer) = drawer {
+            content_stack = content_stack.push(drawer);
+        }
+
+        let workspace = container(
+            column![header, content_stack]
+                .spacing(0)
                 .width(Length::Fill)
                 .height(Length::Fill),
         )
-        .padding([MAIN_PADDING_Y, MAIN_PADDING_X])
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
@@ -2781,57 +3247,30 @@ impl App {
         let mut root = Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
-            .push(main_layout);
-        let drawer = drawer_overlay(DrawerOverlayProps {
-            // While sliding closed the drawer keeps showing the tab it was closed on.
-            active_tab: self.active_drawer.unwrap_or(self.last_drawer_tab),
-            selected_step_id: self.session.selected_step_id,
-            status: self.repo_status.as_ref(),
-            meta: target_meta,
-            account: self.account_status.as_ref(),
-            anim: &self.anim,
-            is_pushing: self.session.is_pushing(),
-            on_select_tab: Message::SelectDrawerTab,
-            on_close: Message::CloseDrawer,
-            on_toggle_reduced_motion: Message::ToggleReducedMotion,
-            on_focus_repo: Message::FocusRepoStep,
-            on_open_external_url: Message::OpenExternalUrl,
-        });
-        if let Some(drawer) = drawer {
-            // The drawer's own header gap starts at the header row, below the top padding.
-            root = root.push(container(drawer).padding(iced::Padding {
-                top: MAIN_PADDING_Y,
-                ..iced::Padding::ZERO
-            }));
-        }
+            .push(workspace);
         if self.autofill_modal.open {
             root = root.push(autofill_modal_overlay(AutoFillModalProps {
                 state: &self.autofill_modal,
                 busy: self.session.is_repo_busy(),
+                year_label: &self.year_label_cache,
+                preview_plan: self.autofill_preview_cache.as_ref(),
                 on_close: Message::CloseAutoFillModal,
                 on_absorb_click: Message::AutoFillModalAbsorbClick,
+                on_select_mode: Message::AutoFillSelectMode,
+                on_pixel_text_change: Message::AutoFillPixelTextInput,
                 on_from_date_change: Message::AutoFillFromDateInput,
                 on_to_date_change: Message::AutoFillToDateInput,
                 on_min_commits_change: Message::AutoFillMinCommitsInput,
                 on_max_commits_change: Message::AutoFillMaxCommitsInput,
-                on_density_change: Message::AutoFillDensityInput,
+                on_density_slider_change: Message::AutoFillDensitySlider,
+                on_toggle_only_empty_cells: Message::AutoFillToggleOnlyEmptyCells,
                 on_toggle_reduce_weekends: Message::AutoFillToggleReduceWeekends,
                 on_apply: Message::ApplyAutoFill,
             }));
         }
         // Pushed only while visible: its `opaque` backdrop swallows clicks even at alpha 0.
         if self.anim.is_boot_splash_visible() {
-            root = root.push(boot_splash_overlay(
-                self.anim.boot_splash_eased(),
-                self.anim.spinner_phase,
-                self.anim.reduced_motion,
-                boot_phases(
-                    self.config_loading,
-                    self.account_loading,
-                    self.sync_loading,
-                    &self.year_option.label(),
-                ),
-            ));
+            root = root.push(self.view_boot_overlay(&target_meta, is_git_repo));
         }
         if self.toasts.has_active() {
             root = root.push(toast_stack(&self.toasts, Message::DismissToast));
@@ -2841,7 +3280,23 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+#[allow(dead_code)]
+impl App {
+    pub fn apply_today_for_test(&mut self, today: NaiveDate) {
+        self.apply_today(today);
+    }
+
+    pub fn rebuild_heatmap_grid_for_test(&mut self) {
+        self.rebuild_heatmap_grid();
+    }
+
+    pub fn current_preview_input_key_for_test(&self) -> String {
+        self.current_preview_input_key()
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
     use super::*;
     use std::path::PathBuf;
 
@@ -2853,7 +3308,7 @@ mod tests {
     use git_canvas_core::models::{ContributionsSource, PlannedCommit};
     use git_canvas_core::storage::{StoragePaths, StorageService};
 
-    fn test_services() -> Arc<AppServices> {
+    pub fn test_services() -> Arc<AppServices> {
         let storage = StorageService::new(
             StoragePaths {
                 config_file: PathBuf::from(r"C:\ContribFillerTests\app-data\.tool-config.json"),
@@ -2872,7 +3327,7 @@ mod tests {
     }
 
     /// Ticks 16 ms frames from a fresh instant; returns the time of the last frame.
-    fn tick_frames(app: &mut App, frames: u64) -> Instant {
+    pub fn tick_frames(app: &mut App, frames: u64) -> Instant {
         let t0 = Instant::now();
         for i in 0..=frames {
             let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(i * 16)));
@@ -2882,14 +3337,14 @@ mod tests {
 
     /// Pins "today" to 15 June of the current year, so dates a few days back stay
     /// inside the viewed year even when the suite runs on 1-3 January.
-    fn pin_mid_year(app: &mut App) {
+    pub fn pin_mid_year(app: &mut App) {
         let mid_year = NaiveDate::from_ymd_opt(app.today.year(), 6, 15).expect("date");
         app.apply_today(mid_year);
     }
 
     /// A booted app whose startup has finished (config failed, no gh login) and whose
     /// splash has faded out, so nothing animates and the selected step is still Sync.
-    fn settled_boot_app() -> App {
+    pub fn settled_boot_app() -> App {
         let (mut app, _) = App::boot(test_services());
         pin_mid_year(&mut app);
         let _ = app.update(Message::RepoConfigLoaded(Err("io err".to_string())));
@@ -2949,7 +3404,7 @@ mod tests {
 
     /// Config and repo bound, "octocat" synced for the viewed year, so the lock is verified.
     /// Startup has settled (no gh login) and the splash has faded out.
-    fn synced_ready_app() -> App {
+    pub fn synced_ready_app() -> App {
         let (mut app, _) = App::boot(test_services());
         pin_mid_year(&mut app);
         let _ = app.update(Message::RepoConfigLoaded(Ok(sample_config_and_status(
@@ -2991,6 +3446,28 @@ mod tests {
         assert!(app.preview.is_some());
         let _ = app.update(Message::ProceedToCommitsFromDraft);
         assert_eq!(app.session.running_activity(), None);
+    }
+
+    #[test]
+    fn back_to_edit_draft_clears_preview_preserves_draft_and_slides_backward() {
+        let mut app = synced_ready_app();
+        let date = app.today.format("%Y-%m-%d").to_string();
+        let _ = app.update(Message::HeatmapPaint(date, PaintOrigin::Press));
+        let planned_before = app.heatmap_grid.total_planned;
+        assert!(planned_before > 0);
+
+        let _ = app.update(Message::ProceedToCommitsFromDraft);
+        let _ = app.update(Message::PreviewCompleted(Ok(sample_preview_with_commit())));
+        assert_eq!(app.session.selected_step_id, StepId::Commits);
+        assert!(app.preview.is_some());
+        tick_frames(&mut app, 50);
+
+        let _ = app.update(Message::BackToEditDraft);
+        assert!(app.preview.is_none());
+        assert_eq!(app.heatmap_grid.total_planned, planned_before);
+        assert_eq!(app.session.selected_step_id, StepId::Paint);
+        assert_eq!(app.session.direction, Direction::Backward);
+        assert!(app.heatmap_focus_active);
     }
 
     #[test]
@@ -3200,8 +3677,8 @@ mod tests {
         assert!(app.anim.is_drawer_visible());
 
         let size = iced::Size::new(1360.0, 900.0);
-        // The whole header row, chips included, from the top padding to its bottom edge.
-        let header = overlay_harness::grid(600..1360, 12..56);
+        // The whole header bar, chips included, flush at y = 0..40.
+        let header = overlay_harness::grid(600..1360, 0..40);
         let messages = overlay_harness::click_each(app.view(), size, header);
         assert!(
             messages
@@ -3220,7 +3697,7 @@ mod tests {
         use crate::views::guide_zone::overlay_harness;
 
         let size = iced::Size::new(1360.0, 900.0);
-        let header = || overlay_harness::grid(600..1360, 12..56);
+        let header = || overlay_harness::grid(600..1360, 0..40);
         let (mut app, _) = App::boot(test_services());
         let messages = overlay_harness::click_each(app.view(), size, header());
         assert!(messages.is_empty(), "clicks reached the workspace: {messages:?}");
@@ -3395,7 +3872,7 @@ mod tests {
         assert_eq!(app.heatmap_grid.total_planned, 0);
     }
 
-    fn sample_repo_status_for_app(ahead_count: u32) -> RepoStatus {
+    pub fn sample_repo_status_for_app(ahead_count: u32) -> RepoStatus {
         RepoStatus {
             repo_path: r"C:\ContribFillerTests\default-repo".to_string(),
             exists: true,
@@ -3418,7 +3895,7 @@ mod tests {
         }
     }
 
-    fn sample_preview_for_app() -> PreviewResponse {
+    pub fn sample_preview_for_app() -> PreviewResponse {
         PreviewResponse {
             total_commits: 2,
             exceeds_safe_threshold: false,
@@ -3427,14 +3904,14 @@ mod tests {
         }
     }
 
-    fn sample_repo_status_for_path(repo_path: &str, ahead_count: u32) -> RepoStatus {
+    pub fn sample_repo_status_for_path(repo_path: &str, ahead_count: u32) -> RepoStatus {
         RepoStatus {
             repo_path: repo_path.to_string(),
             ..sample_repo_status_for_app(ahead_count)
         }
     }
 
-    fn sample_config_and_status(repo_path: &str, ahead_count: u32) -> ConfigAndStatusResponse {
+    pub fn sample_config_and_status(repo_path: &str, ahead_count: u32) -> ConfigAndStatusResponse {
         ConfigAndStatusResponse {
             config: ToolConfig {
                 repo_path: repo_path.to_string(),
@@ -3688,7 +4165,7 @@ mod tests {
         assert!(app.preview.is_none());
     }
 
-    fn sample_preview_with_commit() -> PreviewResponse {
+    pub fn sample_preview_with_commit() -> PreviewResponse {
         PreviewResponse {
             total_commits: 1,
             commits: vec![PlannedCommit {
@@ -3719,7 +4196,7 @@ mod tests {
         }
     }
 
-    fn sample_sync(username: &str, days: &[(&str, u32)]) -> ContributionsResponse {
+    pub fn sample_sync(username: &str, days: &[(&str, u32)]) -> ContributionsResponse {
         ContributionsResponse {
             username: username.to_string(),
             year: chrono::Local::now().year().to_string(),
@@ -3963,7 +4440,7 @@ mod tests {
         assert_eq!(app.session.running_activity(), None);
     }
 
-    fn gh_account(login: Option<&str>) -> GitHubAccountStatus {
+    pub fn gh_account(login: Option<&str>) -> GitHubAccountStatus {
         GitHubAccountStatus {
             gh_installed: true,
             authenticated: login.is_some(),
@@ -4604,7 +5081,7 @@ mod tests {
     }
 
     /// A date `days_ago` days before today, as `YYYY-MM-DD`.
-    fn days_ago(app: &App, days: i64) -> String {
+    pub fn days_ago(app: &App, days: i64) -> String {
         (app.today - chrono::Duration::days(days))
             .format("%Y-%m-%d")
             .to_string()
@@ -4621,7 +5098,7 @@ mod tests {
 
     /// Drafts `count` commits on `date`, previews them and runs Execute to a successful
     /// reply whose batch is `batch_id`.
-    fn execute_through_preview(app: &mut App, batch_id: &str, date: &str, count: u32) {
+    pub fn execute_through_preview(app: &mut App, batch_id: &str, date: &str, count: u32) {
         app.draft_counts.insert(date.to_string(), count);
         app.rebuild_heatmap_grid();
         let _ = app.update(Message::GeneratePreview);
@@ -4647,7 +5124,7 @@ mod tests {
         let _ = app.update(Message::ExecuteCommitsCompleted(Ok(resp)));
     }
 
-    fn push_ok() -> Message {
+    pub fn push_ok() -> Message {
         Message::PushCompleted(Ok(PushRepoResponse {
             pushed_branch: "main".to_string(),
             pushed_commit_count: 3,
@@ -5047,5 +5524,354 @@ mod tests {
         let _ = app.update(choose_year(app.today.year() - 1));
 
         assert_eq!(app.cell_fx.live_kinds(), vec![FxKind::Cascade]);
+    }
+
+    #[test]
+    fn autofill_text_pixel_and_streak_match_preview_plan_on_apply() {
+        let mut app = synced_ready_app();
+        app.only_empty_cells = false;
+        app.rebuild_heatmap_grid();
+
+        let _ = app.update(Message::OpenAutoFillModal);
+        assert!(!app.autofill_modal.only_empty_cells);
+
+        // TextPixel mode
+        let _ = app.update(Message::AutoFillSelectMode(AutoFillMode::TextPixel));
+        let _ = app.update(Message::AutoFillPixelTextInput("hi!".to_string()));
+        let _ = app.update(Message::AutoFillDensitySlider(100));
+        let expected_pixel = compute_autofill_preview_and_draft(
+            &app.autofill_modal,
+            &app.fetched_days,
+            &app.draft_counts,
+            &app.effective_locked_dates(),
+            Some(&app.heatmap_grid.range_start),
+            Some(&app.heatmap_grid.range_end),
+            app.today,
+            app.autofill_modal.preview_seed,
+        )
+        .expect("pixel preview");
+        assert!(expected_pixel.projected_added_commits > 0);
+
+        let _ = app.update(Message::ApplyAutoFill);
+        assert!(!app.autofill_modal.open);
+        assert_eq!(app.draft_counts, expected_pixel.next_draft);
+        assert_eq!(
+            app.heatmap_grid.total_planned,
+            expected_pixel.projected_added_commits
+        );
+
+        // Streak mode on top of existing draft
+        app.draft_counts.clear();
+        app.rebuild_heatmap_grid();
+        let _ = app.update(Message::OpenAutoFillModal);
+        let _ = app.update(Message::AutoFillSelectMode(AutoFillMode::Streak));
+        let _ = app.update(Message::AutoFillDensitySlider(40));
+        let _ = app.update(Message::AutoFillToggleReduceWeekends(true));
+        let expected_streak = compute_autofill_preview_and_draft(
+            &app.autofill_modal,
+            &app.fetched_days,
+            &app.draft_counts,
+            &app.effective_locked_dates(),
+            Some(&app.heatmap_grid.range_start),
+            Some(&app.heatmap_grid.range_end),
+            app.today,
+            app.autofill_modal.preview_seed,
+        )
+        .expect("streak preview");
+        assert!(expected_streak.projected_added_commits > 0);
+
+        let _ = app.update(Message::ApplyAutoFill);
+        assert!(!app.autofill_modal.open);
+        assert_eq!(app.draft_counts, expected_streak.next_draft);
+        assert_eq!(
+            app.heatmap_grid.total_planned,
+            expected_streak.projected_added_commits
+        );
+    }
+
+    #[test]
+    fn autofill_toggle_only_empty_cells_syncs_and_enforces_lock_guard() {
+        let mut app = settled_boot_app();
+        app.only_empty_cells = false;
+        app.sync_username_input = "octocat".to_string();
+        app.sync_result = None;
+        app.rebuild_heatmap_grid();
+
+        let _ = app.update(Message::OpenAutoFillModal);
+        assert!(app.autofill_modal.open);
+        assert!(!app.autofill_modal.only_empty_cells);
+
+        // Turning "Chỉ tô ô trống" back ON inside the modal syncs `app.only_empty_cells`
+        // and causes `ApplyAutoFill` to stop at the `lock_unverified` guard.
+        let _ = app.update(Message::AutoFillToggleOnlyEmptyCells(true));
+        assert!(app.only_empty_cells);
+        assert!(app.autofill_modal.only_empty_cells);
+
+        let _ = app.update(Message::ApplyAutoFill);
+        assert!(app.autofill_modal.open);
+        assert!(app.draft_counts.is_empty());
+        assert!(app.toasts.has_active());
+
+        // When synced, locked dates stay untouched by Auto-fill.
+        let locked_day = days_ago(&app, 1);
+        app.sync_result = Some(sample_sync("octocat", &[(&locked_day, 5)]));
+        app.rebuild_heatmap_grid();
+        let _ = app.update(Message::AutoFillSelectMode(AutoFillMode::Streak));
+        let _ = app.update(Message::AutoFillDensitySlider(100));
+        let _ = app.update(Message::ApplyAutoFill);
+        assert!(!app.autofill_modal.open);
+        assert!(!app.draft_counts.contains_key(&locked_day));
+        assert!(!app.draft_counts.is_empty());
+    }
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn adler32(data: &[u8]) -> u32 {
+        const MOD_ADLER: u32 = 65_521;
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        for &b in data {
+            s1 = (s1 + u32::from(b)) % MOD_ADLER;
+            s2 = (s2 + s1) % MOD_ADLER;
+        }
+        (s2 << 16) | s1
+    }
+
+    fn push_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
+        let len = u32::try_from(data.len()).expect("png chunk len");
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&chunk_type);
+        out.extend_from_slice(data);
+        let mut crc_input = Vec::with_capacity(4 + data.len());
+        crc_input.extend_from_slice(&chunk_type);
+        crc_input.extend_from_slice(data);
+        out.extend_from_slice(&crc32_ieee(&crc_input).to_be_bytes());
+    }
+
+    pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+        let row_bytes = (width as usize) * 4;
+        assert_eq!(rgba.len(), row_bytes * (height as usize));
+
+        let mut raw_scanlines = Vec::with_capacity((row_bytes + 1) * (height as usize));
+        for row in rgba.chunks_exact(row_bytes) {
+            raw_scanlines.push(0); // filter type 0 (None)
+            raw_scanlines.extend_from_slice(row);
+        }
+
+        let mut zlib = Vec::with_capacity(raw_scanlines.len() + 64);
+        zlib.extend_from_slice(&[0x78, 0x01]);
+        let chunks: Vec<&[u8]> = if raw_scanlines.is_empty() {
+            vec![&[][..]]
+        } else {
+            raw_scanlines.chunks(65_535).collect()
+        };
+        for (idx, block) in chunks.iter().enumerate() {
+            let is_last = idx + 1 == chunks.len();
+            zlib.push(u8::from(is_last));
+            let len = u16::try_from(block.len()).expect("deflate stored block <= 65535");
+            zlib.extend_from_slice(&len.to_le_bytes());
+            zlib.extend_from_slice(&(!len).to_le_bytes());
+            zlib.extend_from_slice(block);
+        }
+        zlib.extend_from_slice(&adler32(&raw_scanlines).to_be_bytes());
+
+        let mut png = Vec::with_capacity(zlib.len() + 64);
+        png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+        ihdr[8] = 8; // bit depth
+        ihdr[9] = 6; // RGBA
+        push_png_chunk(&mut png, *b"IHDR", &ihdr);
+        push_png_chunk(&mut png, *b"IDAT", &zlib);
+        push_png_chunk(&mut png, *b"IEND", &[]);
+        png
+    }
+
+    fn render_app_to_png(app: &App, path: &std::path::Path) {
+        use iced_runtime::core::renderer::Headless as _;
+        use iced_runtime::user_interface::{Cache, UserInterface};
+
+        theme::register_bundled_fonts_for_test();
+        let width: u32 = 1360;
+        let height: u32 = 900;
+        let size = iced::Size::new(width as f32, height as f32);
+        let mut renderer: iced::Renderer = iced_renderer::fallback::Renderer::Secondary(
+            iced_tiny_skia::Renderer::new(theme::UI_FONT, iced::Pixels(13.0)),
+        );
+        let app_theme = theme::dark_theme();
+        let mut ui = UserInterface::build(app.view(), size, Cache::new(), &mut renderer);
+        ui.draw(
+            &mut renderer,
+            &app_theme,
+            &iced_runtime::core::renderer::Style {
+                text_color: colors::TEXT_PRIMARY,
+            },
+            iced::mouse::Cursor::Unavailable,
+        );
+        let rgba = renderer.screenshot(
+            iced::Size::new(width, height),
+            1.0,
+            colors::BG_CANVAS,
+        );
+        drop(ui);
+        let png = encode_rgba_png(width, height, &rgba);
+        std::fs::write(path, png).expect("write snapshot png");
+    }
+
+    #[test]
+    fn png_encoder_writes_valid_rgba_png_and_renders_snapshots_when_enabled() {
+        let sample = encode_rgba_png(2, 1, &[13, 17, 23, 255, 57, 211, 83, 255]);
+        assert_eq!(&sample[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&sample[12..16], b"IHDR");
+        assert!(sample.windows(4).any(|w| w == b"IDAT"));
+        assert_eq!(&sample[sample.len() - 8..sample.len() - 4], b"IEND");
+
+        if std::env::var_os("GIT_CANVAS_RENDER_SNAPSHOTS").is_none() {
+            return;
+        }
+
+        let out_dir = std::env::var_os("GIT_CANVAS_RENDER_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("git-canvas-renders"));
+        std::fs::create_dir_all(&out_dir).expect("create renders dir");
+
+        let make_repo_status = |ahead: u32, total: u32| RepoStatus {
+            repo_path: r"E:\Work\Dump-repo".to_string(),
+            exists: true,
+            is_git_repo: true,
+            branch: Some("main".to_string()),
+            is_detached_head: false,
+            head_sha: Some("abc1234".to_string()),
+            author_name: "ThuanTran260".to_string(),
+            author_email: "thuantran260@users.noreply.github.com".to_string(),
+            remote_url: Some("https://github.com/ThuanTran260/Dump-repo.git".to_string()),
+            remote_repo_label: Some("ThuanTran260/Dump-repo".to_string()),
+            ahead_count: ahead,
+            behind_count: 0,
+            has_upstream: true,
+            is_working_tree_clean: true,
+            tracked_file_count: 0,
+            total_commit_count: total,
+            unsafe_config_key: None,
+            latest_batch: None,
+        };
+
+        // 1. Main UI with @ThuanTran260, 540 planned commits, Step 4 amber >500 warning + table
+        {
+            let mut app = settled_boot_app();
+            let mut cfg = sample_config_and_status(r"E:\Work\Dump-repo", 0);
+            cfg.config.github_username = "ThuanTran260".to_string();
+            cfg.status = make_repo_status(0, 12);
+            let _ = app.update(Message::RepoConfigLoaded(Ok(cfg)));
+            let mut acc = gh_account(Some("ThuanTran260"));
+            acc.name = Some("ThuanTran260".to_string());
+            let _ = app.update(Message::AccountStatusLoaded(acc));
+            let _ = app.update(Message::SetAuthMode(AuthMode::Gh));
+
+            let mut existing_days = Vec::new();
+            for offset in [40i64, 38, 35, 29, 21, 14, 7] {
+                existing_days.push((days_ago(&app, offset), 4));
+            }
+            let existing_refs: Vec<(String, u32)> = existing_days;
+            let borrowed: Vec<(&str, u32)> =
+                existing_refs.iter().map(|(d, c)| (d.as_str(), *c)).collect();
+            let mut sync = sample_sync("ThuanTran260", &borrowed);
+            sync.total_contributions = 1683;
+            let _ = app.update(Message::SyncCompleted(Ok(sync)));
+
+            for i in 0..90i64 {
+                let d = days_ago(&app, i + 50);
+                app.draft_counts.insert(d, 6);
+            }
+            app.rebuild_heatmap_grid();
+            assert_eq!(app.heatmap_grid.total_planned, 540);
+
+            let _ = app.update(Message::ProceedToCommitsFromDraft);
+            let mut planned_commits = Vec::with_capacity(540);
+            for idx in 0..540 {
+                let d = days_ago(&app, (idx % 90) as i64 + 50);
+                planned_commits.push(PlannedCommit {
+                    date: d.clone(),
+                    iso_timestamp: format!("{d}T10:{:02}:00+07:00", idx % 60),
+                    unix_seconds: 1_770_000_000 + (idx as i64) * 60,
+                    tz_offset_no_colon: "+0700".to_string(),
+                    message: format!("chore: update activity log ({d})"),
+                });
+            }
+            let _ = app.update(Message::PreviewCompleted(Ok(PreviewResponse {
+                total_commits: 540,
+                exceeds_safe_threshold: true,
+                threshold: SAFE_BATCH_WARNING_THRESHOLD,
+                commits: planned_commits,
+            })));
+            tick_frames(&mut app, 45);
+            render_app_to_png(&app, &out_dir.join("main_ui_540.png"));
+        }
+
+        // 2. Auto-fill Modal open (TextPixel / HELLO preview)
+        {
+            let mut app = settled_boot_app();
+            let mut cfg = sample_config_and_status(r"E:\Work\Dump-repo", 0);
+            cfg.config.github_username = "ThuanTran260".to_string();
+            cfg.status = make_repo_status(0, 12);
+            let _ = app.update(Message::RepoConfigLoaded(Ok(cfg)));
+            let _ = app.update(Message::AccountStatusLoaded(gh_account(Some("ThuanTran260"))));
+            let _ = app.update(Message::SyncCompleted(Ok(sample_sync("ThuanTran260", &[]))));
+            tick_frames(&mut app, 45);
+
+            let _ = app.update(Message::OpenAutoFillModal);
+            let _ = app.update(Message::AutoFillSelectMode(AutoFillMode::TextPixel));
+            let _ = app.update(Message::AutoFillPixelTextInput("HELLO".to_string()));
+            render_app_to_png(&app, &out_dir.join("autofill_modal.png"));
+        }
+
+        // 3. Boot & Initial Sync (Step 1)
+        {
+            let (mut app, _) = App::boot(test_services());
+            pin_mid_year(&mut app);
+            let mut cfg = sample_config_and_status(r"E:\Work\Dump-repo", 0);
+            cfg.config.github_username = "ThuanTran260".to_string();
+            cfg.status = make_repo_status(0, 12);
+            let _ = app.update(Message::RepoConfigLoaded(Ok(cfg)));
+            let _ = app.update(Message::AccountStatusLoaded(gh_account(Some("ThuanTran260"))));
+            app.anim.spinner_phase = 0.28;
+            app.anim.shimmer_phase = 0.42;
+            render_app_to_png(&app, &out_dir.join("boot_step1.png"));
+        }
+
+        // 4. Step 5 Push active with target_repo_card + timeline sliding shimmer
+        {
+            let mut app = settled_boot_app();
+            let mut cfg = sample_config_and_status(r"E:\Work\Dump-repo", 12);
+            cfg.config.github_username = "ThuanTran260".to_string();
+            cfg.status = make_repo_status(12, 24);
+            let _ = app.update(Message::RepoConfigLoaded(Ok(cfg)));
+            let _ = app.update(Message::AccountStatusLoaded(gh_account(Some("ThuanTran260"))));
+            let _ = app.update(Message::SyncCompleted(Ok(sample_sync("ThuanTran260", &[]))));
+            let _ = app.update(Message::SelectStep(StepId::Push));
+            tick_frames(&mut app, 45);
+
+            let _ = app.update(Message::ToggleReducedMotion);
+            let _ = app.update(Message::ToggleDrawer(DrawerTab::Repo));
+            let _ = app.update(Message::ToggleReducedMotion);
+            app.session.activity_start(ActivityKind::Push);
+            app.anim.ring_pos = 4.0;
+            app.anim.ring_target = 4.0;
+            app.anim.shimmer_phase = 0.45;
+            app.anim.spinner_phase = 0.35;
+            render_app_to_png(&app, &out_dir.join("step5_push_active.png"));
+        }
     }
 }

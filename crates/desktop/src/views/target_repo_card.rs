@@ -2,12 +2,12 @@ use git_canvas_core::gh_cli::evaluate_email_match;
 use git_canvas_core::models::{EmailMatchStatus, GitHubAccountStatus, RepoStatus};
 use git_canvas_core::services::is_allowed_external_url;
 use git_canvas_core::workflow::{RepoFocusTarget, RepoVisibility, TargetRepoMeta};
-use iced::widget::{button, column, container, row, space, svg, text};
-use iced::{Alignment, Background, Border, Color, Element, Length};
+use iced::widget::{button, canvas, column, container, row, space, svg, text};
+use iced::{Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Size, Theme};
 
-use crate::anim::AnimState;
+use crate::anim::{self, AnimState};
 use crate::icons;
-use crate::theme::{self, colors};
+use crate::theme::{self, colors, tokens};
 
 pub fn safe_github_open_url(meta: &TargetRepoMeta) -> Option<&str> {
     meta.github_web_url
@@ -56,9 +56,73 @@ fn pill<'a, Message: 'a>(
                 width: 1.0,
                 radius: 999.0.into(),
             },
+            snap: true,
             ..container::Style::default()
         })
         .into()
+}
+
+fn transfer_shimmer_pill(width: f32, shimmer_phase: f32) -> (f32, f32) {
+    let pill_w = (width * 0.36).clamp(18.0, 48.0).min(width.max(18.0));
+    let eased = anim::ease_in_out_sine(shimmer_phase.rem_euclid(1.0));
+    let x = -pill_w + (width + pill_w) * eased;
+    (x, pill_w)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TransferRailProgram {
+    is_pushing: bool,
+    shimmer_phase: f32,
+    glow: f32,
+    reduced_motion: bool,
+}
+
+impl<Message> canvas::Program<Message> for TransferRailProgram {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        if bounds.width <= 0.0 || bounds.height <= 0.0 {
+            return vec![frame.into_geometry()];
+        }
+
+        let track_h = 3.0_f32.min(bounds.height);
+        let track_y = (bounds.height - track_h) * 0.5;
+        let track_size = Size::new(bounds.width, track_h);
+        let radius = (track_h * 0.5).into();
+        let track_path = canvas::Path::rounded_rectangle(Point::new(0.0, track_y), track_size, radius);
+
+        if self.is_pushing {
+            if self.reduced_motion {
+                frame.fill(&track_path, colors::ACCENT_BLUE.scale_alpha(0.75));
+            } else {
+                frame.fill(&track_path, colors::ACCENT_BLUE.scale_alpha(0.24));
+                let (x, pill_w) = transfer_shimmer_pill(bounds.width, self.shimmer_phase);
+                let clip_rect = Rectangle::new(Point::new(0.0, track_y), track_size);
+                frame.with_clip(clip_rect, |clipped| {
+                    let pill = canvas::Path::rounded_rectangle(
+                        Point::new(x, track_y),
+                        Size::new(pill_w, track_h),
+                        radius,
+                    );
+                    clipped.fill(&pill, colors::ACCENT_BLUE);
+                });
+            }
+        } else if self.glow > 0.05 {
+            frame.fill(&track_path, colors::ACCENT_GREEN.scale_alpha(0.45 + 0.55 * self.glow));
+        } else {
+            frame.fill(&track_path, colors::BORDER);
+        }
+
+        vec![frame.into_geometry()]
+    }
 }
 
 fn transfer_indicator<'a, Message: 'a>(
@@ -72,28 +136,15 @@ fn transfer_indicator<'a, Message: 'a>(
         anim.push_glow.clamp(0.0, 1.0)
     };
 
-    let active_idx = if is_pushing && !anim.reduced_motion {
-        Some(((anim.spinner_phase * 3.0).floor() as usize) % 3)
-    } else {
-        None
-    };
-
-    let mut chevrons = row![].spacing(1).align_y(Alignment::Center);
-    for idx in 0..3 {
-        let color = if glow > 0.05 || active_idx == Some(idx) {
-            colors::ACCENT_GREEN
-        } else if is_pushing {
-            colors::ACCENT_BLUE
-        } else {
-            colors::TEXT_MUTED
-        };
-        chevrons = chevrons.push(
-            svg(icons::chevron_right_handle())
-                .width(12)
-                .height(12)
-                .style(move |_, _| svg::Style { color: Some(color) }),
-        );
-    }
+    let rail: Element<'a, Message> = canvas(TransferRailProgram {
+        is_pushing,
+        shimmer_phase: anim.shimmer_phase,
+        glow,
+        reduced_motion: anim.reduced_motion,
+    })
+    .width(Length::Fill)
+    .height(Length::Fixed(10.0))
+    .into();
 
     let has_remote = remote_label.is_some();
     let target_label = if has_remote {
@@ -122,12 +173,10 @@ fn transfer_indicator<'a, Message: 'a>(
     container(
         row![
             text("Local")
-                .font(theme::MONO_FONT)
+                .font(theme::MONO_FONT_MEDIUM)
                 .size(11)
                 .color(colors::TEXT_PRIMARY),
-            space::horizontal(),
-            chevrons,
-            space::horizontal(),
+            rail,
             svg(icons::github_handle())
                 .width(12)
                 .height(12)
@@ -141,7 +190,7 @@ fn transfer_indicator<'a, Message: 'a>(
                     }),
                 }),
             text(target_label)
-                .font(theme::MONO_FONT)
+                .font(theme::MONO_FONT_MEDIUM)
                 .size(11)
                 .color(if glow > 0.05 {
                     colors::ACCENT_GREEN
@@ -163,6 +212,7 @@ fn transfer_indicator<'a, Message: 'a>(
             width: 1.0,
             radius: 6.0.into(),
         },
+        snap: true,
         ..container::Style::default()
     })
     .into()
@@ -248,8 +298,9 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
             text(leaf_name)
                 .font(theme::MONO_FONT)
                 .size(13)
-                .color(colors::TEXT_PRIMARY),
-            space::horizontal(),
+                .color(colors::TEXT_PRIMARY)
+                .width(Length::Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
             pill(
                 branch_label,
                 colors::ACCENT_BLUE,
@@ -315,18 +366,18 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
                     .font(theme::MONO_FONT)
                     .size(12)
                     .color(colors::TEXT_PRIMARY)
-                    .wrapping(text::Wrapping::Glyph),
-                space::horizontal(),
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
                 pill(
                     vis_label,
                     vis_color,
                     colors::BG_ELEVATED,
-                    vis_color.scale_alpha(0.5),
+                    vis_color.scale_alpha(tokens::PILL_BORDER_ALPHA),
                 ),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
-            remote_actions,
+            remote_actions.wrap().vertical_spacing(6),
         ]
         .spacing(6)
         .into()
@@ -334,8 +385,8 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
         row![
             text("Chưa gắn Origin")
                 .size(12)
-                .color(colors::WARNING),
-            space::horizontal(),
+                .color(colors::WARNING)
+                .width(Length::Fill),
             button(text("Gắn Origin").size(11))
                 .padding([4, 9])
                 .style(theme::primary_button_style)
@@ -386,17 +437,19 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
             email_label,
             email_color,
             colors::BG_ELEVATED,
-            email_color.scale_alpha(0.45),
+            email_color.scale_alpha(tokens::PILL_BORDER_ALPHA),
         ),
         pill(
             clean_label,
             clean_color,
             colors::BG_ELEVATED,
-            clean_color.scale_alpha(0.45),
+            clean_color.scale_alpha(tokens::PILL_BORDER_ALPHA),
         ),
     ]
     .spacing(6)
-    .align_y(Alignment::Center);
+    .align_y(Alignment::Center)
+    .wrap()
+    .vertical_spacing(6);
 
     let mut content = column![
         header_row,
@@ -421,10 +474,11 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
         .style(|_| container::Style {
             background: Some(Background::Color(colors::WARNING.scale_alpha(0.10))),
             border: Border {
-                color: colors::WARNING.scale_alpha(0.45),
+                color: colors::WARNING.scale_alpha(tokens::BANNER_BORDER_ALPHA),
                 width: 1.0,
                 radius: 6.0.into(),
             },
+            snap: true,
             ..container::Style::default()
         });
         content = content.push(reminder);
@@ -527,5 +581,106 @@ mod tests {
         assert!(is_allowed_external_url("https://github.com/octocat/hello"));
         assert!(is_allowed_external_url("https://docs.github.com/en/get-started"));
         assert!(!is_allowed_external_url("https://user@github.com/octocat/hello"));
+    }
+
+    #[test]
+    fn transfer_shimmer_pill_sweeps_across_clipped_track_bounds() {
+        let width = 120.0;
+        let (x0, pill_w) = transfer_shimmer_pill(width, 0.0);
+        assert!((x0 + pill_w).abs() < 0.01, "starts off left edge: x0={x0}, w={pill_w}");
+
+        let (x_mid, _) = transfer_shimmer_pill(width, 0.5);
+        assert!(x_mid > 0.0 && x_mid + pill_w < width, "centered mid-sweep: x_mid={x_mid}");
+
+        let (x1, _) = transfer_shimmer_pill(width, 0.99);
+        assert!(
+            x1 + pill_w > width && x1 > width - pill_w * 0.1,
+            "near-exit past right edge at phase 0.99: x1={x1}, pill_w={pill_w}"
+        );
+
+        let (x_wrap, w_wrap) = transfer_shimmer_pill(width, 1.0);
+        assert!(
+            (x_wrap - x0).abs() < 0.01 && (w_wrap - pill_w).abs() < 0.01,
+            "phase 1.0 wraps back to phase 0.0: x_wrap={x_wrap}, x0={x0}"
+        );
+    }
+
+    #[test]
+    fn transfer_rail_and_card_draw_cleanly_for_idle_push_glow_and_reduced_motion() {
+        crate::theme::register_bundled_fonts_for_test();
+        let mut renderer: iced::Renderer = iced_renderer::fallback::Renderer::Secondary(
+            iced_tiny_skia::Renderer::new(theme::UI_FONT, iced::Pixels(13.0)),
+        );
+        let theme = crate::theme::dark_theme();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(140.0, 10.0));
+
+        let programs = [
+            TransferRailProgram {
+                is_pushing: false,
+                shimmer_phase: 0.0,
+                glow: 0.0,
+                reduced_motion: false,
+            },
+            TransferRailProgram {
+                is_pushing: true,
+                shimmer_phase: 0.4,
+                glow: 0.0,
+                reduced_motion: false,
+            },
+            TransferRailProgram {
+                is_pushing: true,
+                shimmer_phase: 0.4,
+                glow: 0.0,
+                reduced_motion: true,
+            },
+            TransferRailProgram {
+                is_pushing: false,
+                shimmer_phase: 0.0,
+                glow: 0.8,
+                reduced_motion: false,
+            },
+        ];
+
+        for prog in programs {
+            let geoms = <TransferRailProgram as canvas::Program<()>>::draw(
+                &prog,
+                &(),
+                &renderer,
+                &theme,
+                bounds,
+                iced::mouse::Cursor::Unavailable,
+            );
+            assert_eq!(geoms.len(), 1);
+        }
+
+        let status = sample_status(Some("https://github.com/octocat/hello-world.git"));
+        let meta = resolve_target_repo_meta(Some(&status), &[]);
+        let anim = AnimState {
+            shimmer_phase: 0.5,
+            ..AnimState::default()
+        };
+        let card: Element<'_, ()> = target_repo_card(TargetRepoCardProps {
+            status: Some(&status),
+            meta: &meta,
+            account: None,
+            anim: &anim,
+            is_pushing: true,
+            on_focus_repo: Box::new(|_| ()),
+            on_open_external_url: Box::new(|_| ()),
+        });
+        let mut ui = iced_runtime::UserInterface::build(
+            card,
+            Size::new(340.0, 320.0),
+            iced_runtime::user_interface::Cache::new(),
+            &mut renderer,
+        );
+        ui.draw(
+            &mut renderer,
+            &theme,
+            &iced_runtime::core::renderer::Style {
+                text_color: colors::TEXT_PRIMARY,
+            },
+            iced::mouse::Cursor::Unavailable,
+        );
     }
 }

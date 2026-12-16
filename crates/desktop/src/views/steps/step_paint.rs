@@ -1,8 +1,9 @@
 use git_canvas_core::workflow::StepId;
-use iced::widget::{button, column, container, row, space, text};
-use iced::{Alignment, Background, Border, Element, Length};
+use iced::widget::{button, column, container, row, text};
+use iced::{Background, Border, Element, Length};
 
 use crate::theme::{self, colors};
+use crate::views::split_wrap_row;
 use crate::views::steps::{banner, sub_card, Stagger};
 
 pub struct StepPaintProps<Message> {
@@ -62,12 +63,7 @@ pub fn step_paint<'a, Message: Clone + 'a>(props: StepPaintProps<Message>) -> El
         .style(theme::primary_button_style)
         .on_press((props.on_select_step)(StepId::Commits));
 
-    blocks.push(
-        row![autofill_btn, space::horizontal(), next_btn]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .into(),
-    );
+    blocks.push(split_wrap_row(autofill_btn, next_btn, 10.0, 8.0));
 
     column(
         blocks
@@ -100,6 +96,7 @@ fn stat_tile<'a, Message: 'a>(value: String, caption: &'a str) -> Element<'a, Me
             width: 1.0,
             radius: 8.0.into(),
         },
+        snap: true,
         ..container::Style::default()
     })
     .into()

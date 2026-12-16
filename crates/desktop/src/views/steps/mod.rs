@@ -9,7 +9,7 @@ use iced::{
 };
 
 use crate::anim::{AnimState, STAGE_MAX_BLOCKS};
-use crate::theme::colors;
+use crate::theme::{self, colors, radii, tokens};
 
 pub mod step_commits;
 pub mod step_paint;
@@ -49,15 +49,17 @@ impl Stagger {
     }
 
     /// Wraps `content` so it is drawn `offset` pixels right of (or left of, when negative) its
-    /// resting place, without changing its layout.
+    /// resting place, without changing its layout, while carrying its entrance opacity.
     pub fn block<'a, M: 'a>(
         &self,
         block: usize,
         content: impl Into<Element<'a, M>>,
     ) -> Element<'a, M> {
+        let slot = Self::slot(block);
         Element::new(SlideX {
             content: content.into(),
-            offset: self.offsets[Self::slot(block)],
+            offset: self.offsets[slot],
+            alpha: self.alphas[slot].clamp(0.0, 1.0),
         })
     }
 }
@@ -68,6 +70,7 @@ impl Stagger {
 struct SlideX<'a, Message> {
     content: Element<'a, Message>,
     offset: f32,
+    alpha: f32,
 }
 
 impl<Message> SlideX<'_, Message> {
@@ -132,12 +135,15 @@ impl<Message> Widget<Message, Theme, Renderer> for SlideX<'_, Message> {
         let Some(content_layout) = layout.children().next() else {
             return;
         };
+        let faded_style = renderer::Style {
+            text_color: style.text_color.scale_alpha(self.alpha),
+        };
         if self.offset == 0.0 {
             self.content.as_widget().draw(
                 &tree.children[0],
                 renderer,
                 theme,
-                style,
+                &faded_style,
                 content_layout,
                 cursor,
                 viewport,
@@ -151,7 +157,7 @@ impl<Message> Widget<Message, Theme, Renderer> for SlideX<'_, Message> {
                 &tree.children[0],
                 renderer,
                 theme,
-                style,
+                &faded_style,
                 content_layout,
                 cursor,
                 &viewport,
@@ -348,6 +354,7 @@ pub(crate) fn segmented_button_style(
                     width: 1.0,
                     radius: 6.0.into(),
                 },
+                snap: true,
                 ..button::Style::default()
             }
         } else {
@@ -360,37 +367,50 @@ pub(crate) fn banner<'a, Message: 'a>(
     message: impl Into<String>,
     accent: Color,
 ) -> Element<'a, Message> {
-    container(text(message.into()).size(12).color(accent))
-        .padding([8, 10])
-        .width(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(accent.scale_alpha(0.10))),
-            border: Border {
-                color: accent.scale_alpha(0.45),
-                width: 1.0,
-                radius: 6.0.into(),
-            },
-            ..container::Style::default()
-        })
-        .into()
+    container(
+        text(message.into())
+            .size(12)
+            .color(accent)
+            .wrapping(text::Wrapping::WordOrGlyph),
+    )
+    .padding([8, 10])
+    .width(Length::Fill)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(accent.scale_alpha(0.10))),
+        border: Border {
+            color: accent.scale_alpha(tokens::BANNER_BORDER_ALPHA),
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        snap: true,
+        ..container::Style::default()
+    })
+    .into()
 }
 
 pub(crate) fn status_pill<'a, Message: 'a>(
     label: impl Into<String>,
     accent: Color,
 ) -> Element<'a, Message> {
-    container(text(label.into()).size(11).color(accent))
-        .padding([2, 8])
-        .style(move |_| container::Style {
-            background: Some(Background::Color(colors::BG_ELEVATED)),
-            border: Border {
-                color: accent.scale_alpha(0.5),
-                width: 1.0,
-                radius: 999.0.into(),
-            },
-            ..container::Style::default()
-        })
-        .into()
+    container(
+        text(label.into())
+            .font(theme::MONO_FONT_MEDIUM)
+            .size(11)
+            .color(accent)
+            .wrapping(text::Wrapping::WordOrGlyph),
+    )
+    .padding([2, 8])
+    .style(move |_| container::Style {
+        background: Some(Background::Color(accent.scale_alpha(0.15))),
+        border: Border {
+            color: accent.scale_alpha(tokens::PILL_BORDER_ALPHA),
+            width: 1.0,
+            radius: radii::PILL.into(),
+        },
+        snap: true,
+        ..container::Style::default()
+    })
+    .into()
 }
 
 pub(crate) fn sub_card<'a, Message: 'a>(
@@ -404,8 +424,9 @@ pub(crate) fn sub_card<'a, Message: 'a>(
             border: Border {
                 color: colors::BORDER,
                 width: 1.0,
-                radius: 8.0.into(),
+                radius: radii::CONTROL.into(),
             },
+            snap: true,
             ..container::Style::default()
         })
         .into()
@@ -491,5 +512,28 @@ mod tests {
         assert_eq!(stagger.alpha(0), 0.0);
         assert_eq!(stagger.alpha(last + 3), stagger.alpha(last));
         assert_eq!(stagger.offsets[last], anim.stage_block_offset_px(last + 3));
+    }
+
+    #[test]
+    fn stagger_fade_advances_monotonically_with_ease_out_quint() {
+        use std::time::{Duration, Instant};
+
+        let mut anim = AnimState::default();
+        let t0 = Instant::now();
+        anim.start_stage_transition(2, Direction::Forward);
+        anim.tick(t0, false);
+
+        let mut prev_alpha = anim.stage_block_alpha(0);
+        for frame in 1..=16 {
+            anim.tick(t0 + Duration::from_millis(frame * 16), false);
+            let stagger = Stagger::from_anim(&anim);
+            let cur = stagger.alpha(0);
+            assert!(
+                cur >= prev_alpha,
+                "alpha regressed at frame {frame}: {cur} < {prev_alpha}"
+            );
+            prev_alpha = cur;
+        }
+        assert!(prev_alpha > 0.95);
     }
 }

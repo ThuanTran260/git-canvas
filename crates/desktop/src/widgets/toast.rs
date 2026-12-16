@@ -163,7 +163,8 @@ pub fn toast_stack<'a, Message: Clone + 'a>(
                     .font(UI_FONT)
                     .size(13)
                     .color(colors::TEXT_PRIMARY)
-                    .width(Length::Fill),
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
                 button(text("×").size(15))
                     .padding([2, 7])
                     .style(dismiss_button_style)
@@ -173,7 +174,8 @@ pub fn toast_stack<'a, Message: Clone + 'a>(
             .align_y(Alignment::Center),
         )
         .padding([10, 12])
-        .width(Length::Fixed(360.0))
+        .width(Length::Fill)
+        .max_width(360.0)
         .style(move |_| container::Style {
             background: Some(Background::Color(colors::BG_SURFACE)),
             text_color: Some(colors::TEXT_PRIMARY),
@@ -397,5 +399,28 @@ mod tests {
         // Expires 3500ms after the refreshed push (2000 + 3500 = 5500ms)
         assert!(stack.tick(t0 + Duration::from_millis(5500)));
         assert!(!stack.has_active());
+    }
+
+    #[test]
+    fn long_unbroken_toast_wraps_within_360px_card_at_narrow_viewport() {
+        crate::theme::register_bundled_fonts_for_test();
+        let mut stack = ToastStack::default();
+        stack.push(
+            ToastKind::Error,
+            "C:\\Users\\Developer\\Workspace\\very_long_unbroken_repository_name\\objects\\pack\\failed_to_push",
+            Instant::now(),
+        );
+        let viewport = Size::new(960.0, 680.0);
+        let root = overlay_harness::layout(toast_stack(&stack, TestMsg::Dismiss), viewport);
+        let card_bounds = root.children()[0].children()[0].children()[0].bounds();
+        assert!(
+            card_bounds.width <= 360.0 + 0.5,
+            "toast card width {} exceeded 360px",
+            card_bounds.width
+        );
+        assert!(
+            card_bounds.x >= 0.0 && card_bounds.x + card_bounds.width <= viewport.width + 0.5,
+            "toast card {card_bounds:?} overflowed viewport {viewport:?}"
+        );
     }
 }

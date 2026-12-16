@@ -13,7 +13,7 @@ use iced::{
 
 use crate::anim::AnimState;
 use crate::icons;
-use crate::theme::{self, colors};
+use crate::theme::{self, colors, tokens};
 use crate::views::slim_header::HEADER_HEIGHT_PX;
 use crate::views::target_repo_card::{target_repo_card, TargetRepoCardProps};
 
@@ -99,12 +99,11 @@ pub struct DrawerOverlayProps<'a, Message> {
     pub on_open_external_url: fn(String) -> Message,
 }
 
-/// The slide-over drawer layer, laid out over the whole window.
+/// The slide-over drawer layer, laid out below the slim header inside a header-excluded stack.
 ///
-/// A header-high gap at the top lets the header chips stay clickable; below it the dimmed
-/// backdrop and the drawer panel swallow every mouse and wheel event. Returns `None` while
+/// The dimmed backdrop and drawer panel swallow every mouse and wheel event. Returns `None` while
 /// the drawer is fully closed.
-pub fn drawer_overlay<'a, Message: Clone + 'a>(
+pub fn drawer_overlay_below_header<'a, Message: Clone + 'a>(
     props: DrawerOverlayProps<'a, Message>,
 ) -> Option<Element<'a, Message>> {
     if !props.anim.is_drawer_visible() {
@@ -183,12 +182,24 @@ pub fn drawer_overlay<'a, Message: Clone + 'a>(
             .height(Length::Fill),
     );
 
-    Some(
+    Some(blocking)
+}
+
+/// The slide-over drawer layer, laid out over the whole window.
+///
+/// A header-high gap at the top lets the header chips stay clickable; below it the dimmed
+/// backdrop and the drawer panel swallow every mouse and wheel event. Returns `None` while
+/// the drawer is fully closed.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn drawer_overlay<'a, Message: Clone + 'a>(
+    props: DrawerOverlayProps<'a, Message>,
+) -> Option<Element<'a, Message>> {
+    drawer_overlay_below_header(props).map(|blocking| {
         column![space().height(Length::Fixed(HEADER_HEIGHT_PX)), blocking]
             .width(Length::Fill)
             .height(Length::Fill)
-            .into(),
-    )
+            .into()
+    })
 }
 
 /// Segmented `Repo đích` / `Hướng dẫn` tabs and the close button.
@@ -273,15 +284,31 @@ fn repo_tab<'a, Message: Clone + 'a>(props: &DrawerOverlayProps<'a, Message>) ->
         on_focus_repo: Box::new(props.on_focus_repo),
         on_open_external_url: Box::new(props.on_open_external_url),
     });
-    scrollable(card).height(Length::Fill).into()
+    scrollable(
+        container(card)
+            .padding(Padding {
+                right: 8.0,
+                ..Padding::ZERO
+            })
+            .width(Length::Fill),
+    )
+    .height(Length::Fill)
+    .into()
 }
 
 /// Step guide and shortcuts scroll; the Reduced Motion switch stays pinned at the bottom.
 fn guide_tab<'a, Message: Clone + 'a>(props: &DrawerOverlayProps<'a, Message>) -> Element<'a, Message> {
     let body = scrollable(
-        column![step_stepper(props.selected_step_id), shortcuts_card()]
-            .spacing(14)
-            .width(Length::Fill),
+        container(
+            column![step_stepper(props.selected_step_id), shortcuts_card()]
+                .spacing(14)
+                .width(Length::Fill),
+        )
+        .padding(Padding {
+            right: 8.0,
+            ..Padding::ZERO
+        })
+        .width(Length::Fill),
     )
     .height(Length::Fill);
 
@@ -385,19 +412,25 @@ fn step_badge<'a, Message: 'a>(step: StepId, current: bool) -> Element<'a, Messa
 }
 
 fn next_tip_box<'a, Message: 'a>(tip: &'a str) -> Element<'a, Message> {
-    container(text(tip).size(11).color(colors::ACCENT_BLUE))
-        .padding([8, 10])
-        .width(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(colors::ACCENT_BLUE.scale_alpha(0.08))),
-            border: Border {
-                color: colors::ACCENT_BLUE.scale_alpha(0.35),
-                width: 1.0,
-                radius: 6.0.into(),
-            },
-            ..container::Style::default()
-        })
-        .into()
+    container(
+        text(tip)
+            .size(11)
+            .color(colors::ACCENT_BLUE)
+            .wrapping(text::Wrapping::WordOrGlyph),
+    )
+    .padding([8, 10])
+    .width(Length::Fill)
+    .style(|_| container::Style {
+        background: Some(Background::Color(colors::ACCENT_BLUE.scale_alpha(0.08))),
+        border: Border {
+            color: colors::ACCENT_BLUE.scale_alpha(tokens::BANNER_BORDER_ALPHA),
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        snap: true,
+        ..container::Style::default()
+    })
+    .into()
 }
 
 fn keycap<'a, Message: 'a>(label: &'a str) -> Element<'a, Message> {
@@ -429,7 +462,11 @@ fn shortcuts_card<'a, Message: 'a>() -> Element<'a, Message> {
         list = list.push(
             row![
                 container(keycap(keys)).width(Length::Fixed(KEYCAP_COLUMN_PX)),
-                text(action).size(12).color(colors::TEXT_MUTED),
+                text(action)
+                    .size(12)
+                    .color(colors::TEXT_MUTED)
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
             ]
             .spacing(10)
             .align_y(Alignment::Center),

@@ -5,7 +5,7 @@ use iced::widget::{button, column, container, row, space, svg, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 
 use crate::icons;
-use crate::theme::{self, colors};
+use crate::theme::{self, colors, radii, tokens};
 use crate::views::steps::step_commits::reload_status_button_state;
 use crate::views::steps::{status_pill, sub_card, Stagger};
 use crate::widgets::hold_button::{hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone};
@@ -158,8 +158,10 @@ pub fn push_hold_button<'a, Message: Clone + 'a>(
     hold_confirm_button(
         HoldConfirmButton::new(state, "Giữ để Push", "Đang xác nhận Push…", on_start, on_cancel)
             .tone(HoldTone::Primary)
+            .height(34.0)
+            .icon(Some(icons::cloud_upload_handle()))
             .disabled(disabled),
-        Length::Fixed(165.0),
+        Length::Shrink,
     )
 }
 
@@ -168,10 +170,11 @@ pub fn success_card_style(_: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(Color::from_rgba8(0x23, 0x86, 0x36, 0.14))),
         border: Border {
-            color: colors::ACCENT_GREEN.scale_alpha(0.5),
+            color: colors::ACCENT_GREEN.scale_alpha(tokens::BANNER_BORDER_ALPHA),
             width: 1.0,
             radius: 8.0.into(),
         },
+        snap: true,
         ..container::Style::default()
     }
 }
@@ -236,18 +239,45 @@ fn check_row<'a, Message: 'a>(item: &PushCheckItem) -> Element<'a, Message> {
     row![
         icon_el,
         column![
-            text(item.title).size(12).color(colors::TEXT_PRIMARY),
-            text(item.detail.clone())
+            text(item.title)
+                .font(theme::UI_FONT_MEDIUM)
                 .size(11)
-                .color(colors::TEXT_MUTED),
+                .color(colors::TEXT_PRIMARY)
+                .wrapping(text::Wrapping::WordOrGlyph),
+            text(item.detail.clone())
+                .font(theme::MONO_FONT_MEDIUM)
+                .size(11)
+                .color(colors::TEXT_MUTED)
+                .wrapping(text::Wrapping::WordOrGlyph),
         ]
-        .spacing(2),
-        space::horizontal(),
+        .spacing(2)
+        .width(Length::Fill),
         status_pill(badge, accent),
     ]
     .spacing(8)
     .align_y(Alignment::Center)
     .into()
+}
+
+pub fn checklist_grid_rows(items: &[PushCheckItem]) -> Vec<&[PushCheckItem]> {
+    items.chunks(2).collect()
+}
+
+fn check_card<'a, Message: 'a>(item: &PushCheckItem) -> Element<'a, Message> {
+    container(check_row(item))
+        .padding([10, 12])
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(colors::BG_SURFACE)),
+            border: Border {
+                color: colors::BORDER,
+                width: 1.0,
+                radius: radii::CONTROL.into(),
+            },
+            snap: true,
+            ..container::Style::default()
+        })
+        .into()
 }
 
 pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> Element<'a, Message> {
@@ -260,18 +290,27 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
         .is_some();
 
     let stagger = props.stagger;
-    let mut blocks: Vec<Element<'a, Message>> = vec![text("Bước 5 — Push lên GitHub")
-        .size(16)
-        .color(colors::TEXT_PRIMARY.scale_alpha(stagger.alpha(0)))
-        .into()];
+    let ahead_count = props.repo_status.map_or(0, |s| s.ahead_count);
+    let branch_name = props.repo_status.and_then(|s| s.branch.as_deref());
+    let mut header_row = row![text("Bước 5 — Push lên GitHub")
+        .font(theme::UI_FONT_SEMIBOLD)
+        .size(15)
+        .color(colors::TEXT_PRIMARY.scale_alpha(stagger.alpha(0)))]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    if ahead_count > 0 && !props.just_pushed {
+        let branch_label = branch_name.unwrap_or("main");
+        header_row = header_row.push(status_pill(
+            format!("origin/{branch_label} · {ahead_count} commit chờ đẩy"),
+            colors::ACCENT_BLUE,
+        ));
+    }
+
+    let mut blocks: Vec<Element<'a, Message>> = vec![header_row.wrap().vertical_spacing(6).into()];
 
     // The push action leads; the checklist below explains why it is enabled or not.
-    let ahead_count = props.repo_status.map_or(0, |s| s.ahead_count);
     let action_title = if ahead_count > 0 && !props.just_pushed {
-        push_ready_line(
-            ahead_count,
-            props.repo_status.and_then(|s| s.branch.as_deref()),
-        )
+        push_ready_line(ahead_count, branch_name)
     } else {
         "Đẩy commit lên remote origin".to_string()
     };
@@ -284,13 +323,18 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
     blocks.push(sub_card(
         row![
             column![
-                text(action_title).size(13).color(colors::TEXT_PRIMARY),
+                text(action_title)
+                    .font(theme::UI_FONT_SEMIBOLD)
+                    .size(12)
+                    .color(colors::TEXT_PRIMARY)
+                    .wrapping(text::Wrapping::WordOrGlyph),
                 text("Giữ nút 1.1 giây để xác nhận push an toàn (không dùng force).")
-                    .size(11)
-                    .color(colors::TEXT_MUTED),
+                    .size(12)
+                    .color(colors::TEXT_MUTED)
+                    .wrapping(text::Wrapping::WordOrGlyph),
             ]
-            .spacing(2),
-            space::horizontal(),
+            .spacing(2)
+            .width(Length::Fill),
             push_btn,
         ]
         .spacing(10)
@@ -298,12 +342,40 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
     ));
 
     let passed = passed_check_count(props.repo_status, props.just_pushed);
-    let mut checklist_col = column![text(checklist_title(passed))
-        .size(13)
-        .color(colors::TEXT_PRIMARY)]
-    .spacing(8);
-    for item in &checklist {
-        checklist_col = checklist_col.push(check_row(item));
+    let checklist_header = column![
+        row![
+            text(checklist_title(passed))
+                .font(theme::UI_FONT_SEMIBOLD)
+                .size(12)
+                .color(colors::TEXT_PRIMARY)
+                .width(Length::Fill),
+            text("Non-fast-forward blocked")
+                .font(theme::MONO_FONT_MEDIUM)
+                .size(11)
+                .color(if passed == 4 {
+                    colors::ACCENT_GREEN
+                } else {
+                    colors::TEXT_MUTED
+                }),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        container(space::Space::new().width(Length::Fill).height(1))
+            .width(Length::Fill)
+            .height(Length::Fixed(1.0))
+            .style(|_| container::Style {
+                background: Some(Background::Color(colors::BORDER)),
+                ..container::Style::default()
+            }),
+    ]
+    .spacing(6);
+    let mut checklist_col = column![checklist_header].spacing(8);
+    for pair in checklist_grid_rows(&checklist) {
+        let mut grid_row = row![].spacing(8).width(Length::Fill);
+        for item in pair {
+            grid_row = grid_row.push(check_card(item));
+        }
+        checklist_col = checklist_col.push(grid_row);
     }
     blocks.push(sub_card(checklist_col));
 
@@ -313,8 +385,9 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
                 row![
                     text("Chưa đủ điều kiện push: cần khởi tạo repo và gắn Origin ở Bước 2.")
                         .size(12)
-                        .color(colors::WARNING),
-                    space::horizontal(),
+                        .color(colors::WARNING)
+                        .width(Length::Fill)
+                        .wrapping(text::Wrapping::WordOrGlyph),
                     button(text("Tới Bước 2 →").size(11))
                         .padding([5, 10])
                         .style(theme::secondary_button_style)
@@ -328,10 +401,11 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
             .style(|_| container::Style {
                 background: Some(Background::Color(colors::WARNING.scale_alpha(0.10))),
                 border: Border {
-                    color: colors::WARNING.scale_alpha(0.45),
+                    color: colors::WARNING.scale_alpha(tokens::BANNER_BORDER_ALPHA),
                     width: 1.0,
                     radius: 6.0.into(),
                 },
+                snap: true,
                 ..container::Style::default()
             })
             .into(),
@@ -352,7 +426,8 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
                 text("Trạng thái repo chưa được xác nhận sau lỗi thao tác gần nhất — hãy tải lại trạng thái trước khi push.")
                     .size(12)
                     .color(colors::WARNING)
-                    .width(Length::Fill),
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
                 reload_btn,
             ]
             .spacing(8)
@@ -385,13 +460,17 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
                         text("Push hoàn tất")
                             .size(13)
                             .color(colors::ACCENT_GREEN),
-                        text(summary_text).size(12).color(colors::TEXT_PRIMARY),
+                        text(summary_text)
+                            .size(12)
+                            .color(colors::TEXT_PRIMARY)
+                            .wrapping(text::Wrapping::WordOrGlyph),
                         text("GitHub có thể mất vài phút để cập nhật biểu đồ contribution.")
                             .size(12)
-                            .color(colors::TEXT_MUTED),
+                            .color(colors::TEXT_MUTED)
+                            .wrapping(text::Wrapping::WordOrGlyph),
                     ]
-                    .spacing(2),
-                    space::horizontal(),
+                    .spacing(2)
+                    .width(Length::Fill),
                     button(text("Làm mới biểu đồ").size(12))
                         .padding([6, 12])
                         .style(theme::primary_button_style)
@@ -528,5 +607,17 @@ mod tests {
             idle_items[3].detail,
             "Chưa có commit mới chờ push (tạo ở Bước 4)"
         );
+    }
+
+    #[test]
+    fn checklist_grid_rows_splits_four_items_into_two_by_two() {
+        let status = status_with(true, true, Some("https://github.com/octo/repo.git"), 2, true);
+        let items = build_push_checklist(Some(&status), false);
+        let rows = checklist_grid_rows(&items);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].len(), 2);
+        assert_eq!(rows[1].len(), 2);
+        assert_eq!(rows[0][0].title, items[0].title);
+        assert_eq!(rows[1][1].title, items[3].title);
     }
 }
