@@ -1,10 +1,19 @@
+use std::f32::consts::{FRAC_PI_2, PI};
 use std::time::{Duration, Instant};
 
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::widget::{Operation, Tree, Widget};
+use iced::advanced::{mouse as adv_mouse, overlay, renderer, Clipboard, Shell};
+use iced::alignment::{Horizontal, Vertical};
 use iced::mouse;
-use iced::widget::canvas;
-use iced::{Color, Element, Length, Point, Rectangle, Size, Theme};
+use iced::widget::{canvas, container, row, svg, text};
+use iced::{
+    Alignment, Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, Vector,
+};
 
-use crate::theme::{colors, UI_FONT};
+use crate::theme::{
+    colors, inset_rect_for_stroke, radii, tokens, UI_FONT, UI_FONT_MEDIUM, UI_FONT_SEMIBOLD,
+};
 
 #[derive(Debug, Clone)]
 pub struct HoldConfirmState {
@@ -81,6 +90,10 @@ pub struct HoldConfirmButton<Message> {
     pub holding_label: String,
     pub disabled: bool,
     pub tone: HoldTone,
+    pub height: f32,
+    pub ghost: bool,
+    pub icon: Option<svg::Handle>,
+    pub draw_label: bool,
     pub on_start: Message,
     pub on_cancel: Message,
 }
@@ -100,6 +113,10 @@ impl<Message> HoldConfirmButton<Message> {
             holding_label: holding_label.into(),
             disabled: false,
             tone: HoldTone::Danger,
+            height: 36.0,
+            ghost: false,
+            icon: None,
+            draw_label: true,
             on_start,
             on_cancel,
         }
@@ -114,16 +131,546 @@ impl<Message> HoldConfirmButton<Message> {
         self.disabled = disabled;
         self
     }
+
+    pub fn height(mut self, height: f32) -> Self {
+        self.height = height;
+        self
+    }
+
+    pub fn ghost(mut self, ghost: bool) -> Self {
+        self.ghost = ghost;
+        self
+    }
+
+    pub fn icon(mut self, icon: Option<svg::Handle>) -> Self {
+        self.icon = icon;
+        self
+    }
+
+    fn label_style(&self) -> (f32, iced::Font, Color) {
+        let size = if self.height <= 28.0 {
+            11.0
+        } else if self.height <= 32.0 {
+            12.0
+        } else {
+            13.0
+        };
+        let font = if self.height <= 28.0 {
+            UI_FONT_MEDIUM
+        } else if self.height <= 32.0 {
+            UI_FONT_SEMIBOLD
+        } else {
+            UI_FONT
+        };
+        let color = if self.disabled {
+            if self.ghost {
+                match self.tone {
+                    HoldTone::Danger => colors::DANGER.scale_alpha(0.50),
+                    HoldTone::Secondary | HoldTone::Primary => colors::TEXT_MUTED,
+                }
+            } else {
+                colors::TEXT_MUTED
+            }
+        } else if self.ghost {
+            match self.tone {
+                HoldTone::Danger => colors::DANGER,
+                HoldTone::Secondary => colors::TEXT_PRIMARY,
+                HoldTone::Primary => colors::ACCENT_GREEN,
+            }
+        } else {
+            match self.tone {
+                HoldTone::Danger | HoldTone::Primary => Color::WHITE,
+                HoldTone::Secondary => colors::TEXT_PRIMARY,
+            }
+        };
+        (size, font, color)
+    }
+
+    fn palette(&self, hovered: bool) -> (Color, Color, Color, Color) {
+        let (_, _, text_color) = self.label_style();
+        if self.ghost {
+            if self.disabled {
+                let border = match self.tone {
+                    HoldTone::Danger => colors::DANGER.scale_alpha(tokens::DISABLED_BORDER_ALPHA),
+                    HoldTone::Primary => {
+                        colors::ACCENT_GREEN.scale_alpha(tokens::DISABLED_BORDER_ALPHA)
+                    }
+                    HoldTone::Secondary => colors::BORDER,
+                };
+                return (Color::TRANSPARENT, border, colors::BG_ELEVATED, text_color);
+            }
+            return match self.tone {
+                HoldTone::Danger => (
+                    if hovered {
+                        colors::DANGER.scale_alpha(0.10)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    if hovered || self.pressing {
+                        colors::DANGER.scale_alpha(tokens::HOVER_BORDER_ALPHA)
+                    } else {
+                        colors::DANGER.scale_alpha(tokens::PILL_BORDER_ALPHA)
+                    },
+                    colors::DANGER.scale_alpha(0.35),
+                    text_color,
+                ),
+                HoldTone::Secondary => (
+                    if hovered {
+                        colors::BG_ELEVATED.scale_alpha(0.50)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    if self.pressing {
+                        colors::ACCENT_BLUE
+                    } else {
+                        colors::BORDER
+                    },
+                    colors::ACCENT_BLUE.scale_alpha(0.30),
+                    text_color,
+                ),
+                HoldTone::Primary => (
+                    if hovered {
+                        colors::ACCENT_GREEN_DIM.scale_alpha(0.18)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    colors::ACCENT_GREEN.scale_alpha(if hovered || self.pressing {
+                        tokens::HOVER_BORDER_ALPHA
+                    } else {
+                        tokens::PILL_BORDER_ALPHA
+                    }),
+                    colors::ACCENT_GREEN_DIM.scale_alpha(0.45),
+                    text_color,
+                ),
+            };
+        }
+
+        if self.disabled {
+            (
+                colors::BG_SURFACE,
+                colors::BORDER,
+                colors::BG_ELEVATED,
+                text_color,
+            )
+        } else {
+            match self.tone {
+                HoldTone::Danger => (
+                    if hovered {
+                        Color::from_rgb8(0x2d, 0x16, 0x19)
+                    } else {
+                        colors::BG_ELEVATED
+                    },
+                    colors::DANGER,
+                    colors::DANGER.scale_alpha(0.45),
+                    text_color,
+                ),
+                HoldTone::Secondary => (
+                    if hovered {
+                        Color::from_rgb8(0x29, 0x2f, 0x38)
+                    } else {
+                        colors::BG_ELEVATED
+                    },
+                    if self.pressing {
+                        colors::ACCENT_BLUE
+                    } else {
+                        colors::BORDER
+                    },
+                    colors::ACCENT_BLUE.scale_alpha(0.35),
+                    text_color,
+                ),
+                HoldTone::Primary => (
+                    if hovered {
+                        Color::from_rgb8(0x1b, 0x35, 0x24)
+                    } else {
+                        colors::BG_ELEVATED
+                    },
+                    colors::ACCENT_GREEN,
+                    colors::ACCENT_GREEN_DIM.scale_alpha(0.65),
+                    text_color,
+                ),
+            }
+        }
+    }
+}
+
+fn make_overlay<'a, Message: 'a>(
+    icon: Option<svg::Handle>,
+    icon_size: f32,
+    caption: String,
+    font_size: f32,
+    font: iced::Font,
+    text_color: Color,
+    height: f32,
+) -> Element<'a, Message> {
+    let label: Element<'a, Message> = text(caption)
+        .size(font_size)
+        .font(font)
+        .color(text_color)
+        .wrapping(text::Wrapping::None)
+        .into();
+
+    let content: Element<'a, Message> = match icon {
+        Some(icon_handle) => row![
+            svg(icon_handle)
+                .width(Length::Fixed(icon_size))
+                .height(Length::Fixed(icon_size))
+                .style(move |_theme, _status| svg::Style {
+                    color: Some(text_color),
+                }),
+            label,
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into(),
+        None => label,
+    };
+
+    container(content)
+        .padding([0, 12])
+        .width(Length::Shrink)
+        .height(Length::Fixed(height))
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center)
+        .into()
+}
+
+struct HoldConfirmWidget<'a, Message> {
+    width: Length,
+    height: f32,
+    bg_canvas: Element<'a, Message>,
+    active_overlay: Element<'a, Message>,
+    inactive_overlay: Element<'a, Message>,
+}
+
+impl<Message> Widget<Message, Theme, Renderer> for HoldConfirmWidget<'_, Message> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.bg_canvas), Tree::new(&self.active_overlay)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&[
+            self.bg_canvas.as_widget(),
+            self.active_overlay.as_widget(),
+        ]);
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(self.width, Length::Fixed(self.height))
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let mut intrinsic_width = 0.0_f32;
+        if matches!(self.width, Length::Shrink) {
+            let measure_limits =
+                layout::Limits::new(Size::ZERO, Size::new(limits.max().width, self.height));
+            let active_measured = self.active_overlay.as_widget_mut().layout(
+                &mut tree.children[1],
+                renderer,
+                &measure_limits,
+            );
+            let mut inactive_tree = Tree::new(&self.inactive_overlay);
+            let inactive_measured = self.inactive_overlay.as_widget_mut().layout(
+                &mut inactive_tree,
+                renderer,
+                &measure_limits,
+            );
+            intrinsic_width = active_measured
+                .size()
+                .width
+                .max(inactive_measured.size().width)
+                .ceil();
+        }
+
+        let size = limits.resolve(
+            self.width,
+            Length::Fixed(self.height),
+            Size::new(intrinsic_width, self.height),
+        );
+        let exact_limits = layout::Limits::new(size, size);
+        let bg_node =
+            self.bg_canvas
+                .as_widget_mut()
+                .layout(&mut tree.children[0], renderer, &exact_limits);
+        let active_node = self.active_overlay.as_widget_mut().layout(
+            &mut tree.children[1],
+            renderer,
+            &exact_limits,
+        );
+        layout::Node::with_children(size, vec![bg_node, active_node])
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: adv_mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let mut children = layout.children();
+        if let Some(bg_layout) = children.next() {
+            self.bg_canvas.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                bg_layout,
+                cursor,
+                viewport,
+            );
+        }
+        if let Some(overlay_layout) = children.next() {
+            self.active_overlay.as_widget().draw(
+                &tree.children[1],
+                renderer,
+                theme,
+                style,
+                overlay_layout,
+                cursor,
+                viewport,
+            );
+        }
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        let mut children = layout.children();
+        if let Some(bg_layout) = children.next() {
+            self.bg_canvas.as_widget_mut().operate(
+                &mut tree.children[0],
+                bg_layout,
+                renderer,
+                operation,
+            );
+        }
+        if let Some(overlay_layout) = children.next() {
+            self.active_overlay.as_widget_mut().operate(
+                &mut tree.children[1],
+                overlay_layout,
+                renderer,
+                operation,
+            );
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: adv_mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if let Some(bg_layout) = layout.children().next() {
+            self.bg_canvas.as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                bg_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: adv_mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> adv_mouse::Interaction {
+        layout
+            .children()
+            .next()
+            .map_or(adv_mouse::Interaction::None, |bg_layout| {
+                self.bg_canvas.as_widget().mouse_interaction(
+                    &tree.children[0],
+                    bg_layout,
+                    cursor,
+                    viewport,
+                    renderer,
+                )
+            })
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        let bg_layout = layout.children().next()?;
+        self.bg_canvas.as_widget_mut().overlay(
+            &mut tree.children[0],
+            bg_layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
 }
 
 pub fn hold_confirm_button<'a, Message: Clone + 'a>(
-    button: HoldConfirmButton<Message>,
+    mut button: HoldConfirmButton<Message>,
     width: Length,
 ) -> Element<'a, Message> {
-    canvas(button)
-        .width(width)
-        .height(Length::Fixed(36.0))
-        .into()
+    let height = button.height;
+    let icon_handle = button.icon.take();
+    let pressing = button.pressing;
+    let (active_caption, inactive_caption) = if pressing {
+        (button.holding_label.clone(), button.label.clone())
+    } else {
+        (button.label.clone(), button.holding_label.clone())
+    };
+    let (font_size, font, text_color) = button.label_style();
+    let icon_size = if height <= 28.0 { 13.0 } else { 14.0 };
+
+    button.draw_label = false;
+    let bg_canvas: Element<'a, Message> = canvas(button)
+        .width(Length::Fill)
+        .height(Length::Fixed(height))
+        .into();
+
+    let active_overlay = make_overlay(
+        icon_handle.clone(),
+        icon_size,
+        active_caption,
+        font_size,
+        font,
+        text_color,
+        height,
+    );
+    let inactive_overlay = make_overlay(
+        icon_handle,
+        icon_size,
+        inactive_caption,
+        font_size,
+        font,
+        text_color,
+        height,
+    );
+
+    Element::new(HoldConfirmWidget {
+        width,
+        height,
+        bg_canvas,
+        active_overlay,
+        inactive_overlay,
+    })
+}
+
+fn append_arc(
+    b: &mut canvas::path::Builder,
+    center: Point,
+    radius: f32,
+    start_angle: f32,
+    end_angle: f32,
+) {
+    let delta = end_angle - start_angle;
+    if delta.abs() <= 1e-4 {
+        return;
+    }
+    let k = (4.0 / 3.0) * (delta * 0.25).tan();
+    let (s0, c0) = start_angle.sin_cos();
+    let (s1, c1) = end_angle.sin_cos();
+    let p0 = Point::new(center.x + radius * c0, center.y + radius * s0);
+    let p3 = Point::new(center.x + radius * c1, center.y + radius * s1);
+    let ctrl1 = Point::new(p0.x - k * radius * s0, p0.y + k * radius * c0);
+    let ctrl2 = Point::new(p3.x + k * radius * s1, p3.y - k * radius * c1);
+    b.bezier_curve_to(ctrl1, ctrl2, p3);
+}
+
+fn rounded_progress_path(inner_rect: Rectangle, fill_w: f32, radius: f32) -> canvas::Path {
+    let x0 = inner_rect.x;
+    let y0 = inner_rect.y;
+    let w = inner_rect.width;
+    let h = inner_rect.height;
+    let r = radius.max(0.0).min(w * 0.5).min(h * 0.5);
+
+    if fill_w >= w - 0.01 {
+        return canvas::Path::rounded_rectangle(
+            inner_rect.position(),
+            inner_rect.size(),
+            r.into(),
+        );
+    }
+    if r <= 0.01 {
+        return canvas::Path::rectangle(inner_rect.position(), Size::new(fill_w, h));
+    }
+
+    let x1 = x0 + fill_w;
+    let y1 = y0 + h;
+
+    canvas::Path::new(|b| {
+        if fill_w <= r {
+            let dx = (r - fill_w).clamp(0.0, r);
+            let dy = (r * r - dx * dx).max(0.0).sqrt();
+            let angle_offset = (dx / r).clamp(-1.0, 1.0).acos();
+
+            b.move_to(Point::new(x1, y1 - r + dy));
+            append_arc(b, Point::new(x0 + r, y1 - r), r, PI - angle_offset, PI);
+            b.line_to(Point::new(x0, y0 + r));
+            append_arc(b, Point::new(x0 + r, y0 + r), r, PI, PI + angle_offset);
+            b.close();
+        } else if fill_w <= w - r {
+            b.move_to(Point::new(x0 + r, y0));
+            b.line_to(Point::new(x1, y0));
+            b.line_to(Point::new(x1, y1));
+            b.line_to(Point::new(x0 + r, y1));
+            append_arc(b, Point::new(x0 + r, y1 - r), r, FRAC_PI_2, PI);
+            b.line_to(Point::new(x0, y0 + r));
+            append_arc(b, Point::new(x0 + r, y0 + r), r, PI, PI + FRAC_PI_2);
+            b.close();
+        } else {
+            let dx = (fill_w - (w - r)).clamp(0.0, r);
+            let dy = (r * r - dx * dx).max(0.0).sqrt();
+            let angle_offset = (dx / r).clamp(-1.0, 1.0).asin();
+
+            b.move_to(Point::new(x0 + r, y0));
+            b.line_to(Point::new(x0 + w - r, y0));
+            append_arc(
+                b,
+                Point::new(x0 + w - r, y0 + r),
+                r,
+                PI + FRAC_PI_2,
+                PI + FRAC_PI_2 + angle_offset,
+            );
+            b.line_to(Point::new(x1, y1 - r + dy));
+            append_arc(
+                b,
+                Point::new(x0 + w - r, y1 - r),
+                r,
+                FRAC_PI_2 - angle_offset,
+                FRAC_PI_2,
+            );
+            b.line_to(Point::new(x0 + r, y1));
+            append_arc(b, Point::new(x0 + r, y1 - r), r, FRAC_PI_2, PI);
+            b.line_to(Point::new(x0, y0 + r));
+            append_arc(b, Point::new(x0 + r, y0 + r), r, PI, PI + FRAC_PI_2);
+            b.close();
+        }
+    })
 }
 
 impl<Message: Clone> canvas::Program<Message> for HoldConfirmButton<Message> {
@@ -182,91 +729,62 @@ impl<Message: Clone> canvas::Program<Message> for HoldConfirmButton<Message> {
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let hovered = !self.disabled && cursor.is_over(bounds);
+        let (bg_color, border_color, fill_color, text_color) = self.palette(hovered);
 
-        let (bg_color, border_color, fill_color, text_color) = if self.disabled {
-            (
-                colors::BG_SURFACE,
-                colors::BORDER,
-                colors::BG_ELEVATED,
-                colors::TEXT_MUTED,
-            )
-        } else {
-            match self.tone {
-                HoldTone::Danger => (
-                    if hovered {
-                        Color::from_rgb8(0x2d, 0x16, 0x19)
-                    } else {
-                        colors::BG_ELEVATED
-                    },
-                    colors::DANGER,
-                    colors::DANGER.scale_alpha(0.45),
-                    Color::WHITE,
-                ),
-                HoldTone::Secondary => (
-                    if hovered {
-                        Color::from_rgb8(0x29, 0x2f, 0x38)
-                    } else {
-                        colors::BG_ELEVATED
-                    },
-                    if self.pressing {
-                        colors::ACCENT_BLUE
-                    } else {
-                        colors::BORDER
-                    },
-                    colors::ACCENT_BLUE.scale_alpha(0.35),
-                    colors::TEXT_PRIMARY,
-                ),
-                HoldTone::Primary => (
-                    if hovered {
-                        Color::from_rgb8(0x1b, 0x35, 0x24)
-                    } else {
-                        colors::BG_ELEVATED
-                    },
-                    colors::ACCENT_GREEN,
-                    colors::ACCENT_GREEN_DIM.scale_alpha(0.65),
-                    Color::WHITE,
-                ),
-            }
-        };
-
-        let radius = 6.0.into();
-        let outer = canvas::Path::rounded_rectangle(Point::ORIGIN, bounds.size(), radius);
-        frame.fill(&outer, bg_color);
+        let radius = radii::CONTROL;
+        let full_rect = Rectangle::new(Point::ORIGIN, bounds.size());
+        let outer = canvas::Path::rounded_rectangle(Point::ORIGIN, bounds.size(), radius.into());
+        if bg_color.a > 0.0 {
+            frame.fill(&outer, bg_color);
+        }
 
         let clamped = self.progress.clamp(0.0, 1.0);
         if self.pressing && clamped > 0.0 {
-            let fill_w = (bounds.width * clamped).max(2.0);
-            let fill_rect = canvas::Path::rounded_rectangle(
+            let inner_rect = Rectangle::new(
                 Point::new(1.0, 1.0),
-                Size::new((fill_w - 2.0).max(1.0), (bounds.height - 2.0).max(1.0)),
-                5.0.into(),
+                Size::new(
+                    (bounds.width - 2.0).max(0.0),
+                    (bounds.height - 2.0).max(0.0),
+                ),
             );
-            frame.fill(&fill_rect, fill_color);
+            if inner_rect.width > 0.0 && inner_rect.height > 0.0 {
+                let fill_w = (inner_rect.width * clamped).max(1.0).min(inner_rect.width);
+                let inner_radius = (radius - 1.0).max(0.0);
+                let fill_path = rounded_progress_path(inner_rect, fill_w, inner_radius);
+                frame.fill(&fill_path, fill_color);
+            }
         }
 
+        let (border_pos, border_size, border_radius) =
+            inset_rect_for_stroke(full_rect, radius, 1.0);
+        let border_path =
+            canvas::Path::rounded_rectangle(border_pos, border_size, border_radius.into());
         frame.stroke(
-            &outer,
+            &border_path,
             canvas::Stroke::default()
                 .with_color(border_color)
                 .with_width(1.0),
         );
 
-        let caption = if self.pressing {
-            self.holding_label.clone()
-        } else {
-            self.label.clone()
-        };
+        if self.draw_label {
+            let caption = if self.pressing {
+                self.holding_label.clone()
+            } else {
+                self.label.clone()
+            };
+            let (font_size, font, _) = self.label_style();
 
-        frame.fill_text(canvas::Text {
-            content: caption,
-            position: frame.center(),
-            color: text_color,
-            size: 13.0.into(),
-            font: UI_FONT,
-            align_x: iced::widget::text::Alignment::Center,
-            align_y: iced::alignment::Vertical::Center,
-            ..Default::default()
-        });
+            frame.fill_text(canvas::Text {
+                content: caption,
+                position: frame.center(),
+                color: text_color,
+                size: font_size.into(),
+                font,
+                align_x: iced::widget::text::Alignment::Center,
+                align_y: iced::alignment::Vertical::Center,
+                ..Default::default()
+            });
+        }
 
         vec![frame.into_geometry()]
     }
@@ -318,7 +836,7 @@ mod tests {
         state: &mut bool,
         events: &[(mouse::Event, mouse::Cursor)],
     ) -> Vec<TestMsg> {
-        let bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, 36.0));
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, button.height));
         events
             .iter()
             .filter_map(|(event, cursor)| {
@@ -436,5 +954,261 @@ mod tests {
         assert!(!hold.advance(t0 + Duration::from_millis(2000)));
         assert!(!hold.is_holding());
         assert_eq!(hold.progress, 0.0);
+    }
+
+    #[test]
+    fn compact_ghost_danger_palette_and_builders_match_spec() {
+        let btn = idle_button()
+            .height(28.0)
+            .ghost(true)
+            .icon(Some(crate::icons::undo_handle()));
+        assert_eq!(btn.height, 28.0);
+        assert!(btn.ghost);
+        assert!(btn.icon.is_some());
+
+        let (bg, border, _fill, text) = btn.palette(false);
+        assert_eq!(bg, Color::TRANSPARENT);
+        assert_eq!(border, colors::DANGER.scale_alpha(0.40));
+        assert_eq!(text, colors::DANGER);
+
+        let disabled_btn = idle_button().height(28.0).ghost(true).disabled(true);
+        let (dbg, dborder, _dfill, dtext) = disabled_btn.palette(false);
+        assert_eq!(dbg, Color::TRANSPARENT);
+        assert_eq!(dborder, colors::DANGER.scale_alpha(0.25));
+        assert_eq!(dtext, colors::DANGER.scale_alpha(0.50));
+    }
+
+    #[test]
+    fn icon_overlay_renders_and_preserves_canvas_press_events() {
+        crate::theme::register_bundled_fonts_for_test();
+        let viewport = Size::new(200.0, 60.0);
+        let mut renderer: iced::Renderer = iced_renderer::fallback::Renderer::Secondary(
+            iced_tiny_skia::Renderer::new(UI_FONT, iced::Pixels(13.0)),
+        );
+        let mut cache = iced_runtime::user_interface::Cache::new();
+        let theme = crate::theme::dark_theme();
+        let button = idle_button()
+            .height(28.0)
+            .ghost(true)
+            .icon(Some(crate::icons::undo_handle()));
+        let element = hold_confirm_button(button, Length::Fixed(140.0));
+        let mut ui = iced_runtime::UserInterface::build(element, viewport, cache, &mut renderer);
+
+        let mut messages = Vec::new();
+        let (_state, _) = ui.update(
+            &[
+                iced::Event::Mouse(PRESS),
+                iced::Event::Mouse(RELEASE),
+            ],
+            inside(),
+            &mut renderer,
+            &mut iced_runtime::core::clipboard::Null,
+            &mut messages,
+        );
+        assert_eq!(messages, vec![TestMsg::Start, TestMsg::Cancel]);
+
+        ui.draw(
+            &mut renderer,
+            &theme,
+            &iced_runtime::core::renderer::Style {
+                text_color: colors::TEXT_PRIMARY,
+            },
+            mouse::Cursor::Unavailable,
+        );
+        cache = ui.into_cache();
+        drop(cache);
+    }
+
+    #[test]
+    fn shrink_width_uses_max_label_and_holding_label_with_and_without_icon() {
+        crate::theme::register_bundled_fonts_for_test();
+        let viewport = Size::new(600.0, 80.0);
+        let mut renderer: iced::Renderer = iced_renderer::fallback::Renderer::Secondary(
+            iced_tiny_skia::Renderer::new(UI_FONT, iced::Pixels(13.0)),
+        );
+
+        for with_icon in [false, true] {
+            let mut widths = Vec::new();
+            for pressing in [false, true] {
+                let mut state = HoldConfirmState::new(Duration::from_millis(1000));
+                if pressing {
+                    state.start(Instant::now());
+                    state.progress = 0.4;
+                }
+                let mut btn = HoldConfirmButton::new(
+                    &state,
+                    "Xóa draft",
+                    "Đang xác nhận xóa toàn bộ draft…",
+                    TestMsg::Start,
+                    TestMsg::Cancel,
+                )
+                .height(28.0);
+                if with_icon {
+                    btn = btn.icon(Some(crate::icons::undo_handle()));
+                }
+                let element = hold_confirm_button(btn, Length::Shrink);
+                let bounds = crate::views::guide_zone::overlay_harness::layout(element, viewport)
+                    .bounds();
+                widths.push(bounds.width);
+
+                let mut state_btn = HoldConfirmButton::new(
+                    &state,
+                    "Xóa draft",
+                    "Đang xác nhận xóa toàn bộ draft…",
+                    TestMsg::Start,
+                    TestMsg::Cancel,
+                )
+                .height(28.0);
+                if with_icon {
+                    state_btn = state_btn.icon(Some(crate::icons::undo_handle()));
+                }
+                let cache = iced_runtime::user_interface::Cache::new();
+                let mut ui = iced_runtime::UserInterface::build(
+                    hold_confirm_button(state_btn, Length::Shrink),
+                    viewport,
+                    cache,
+                    &mut renderer,
+                );
+                let mut messages = Vec::new();
+                let _ = ui.update(
+                    &[iced::Event::Mouse(PRESS), iced::Event::Mouse(RELEASE)],
+                    mouse::Cursor::Available(Point::new(40.0, 14.0)),
+                    &mut renderer,
+                    &mut iced_runtime::core::clipboard::Null,
+                    &mut messages,
+                );
+                assert_eq!(messages, vec![TestMsg::Start, TestMsg::Cancel]);
+            }
+            assert!(
+                widths[0] > 120.0 && widths[0] < 500.0,
+                "Shrink width must reflect holding_label (with_icon={with_icon}): {widths:?}"
+            );
+            assert_eq!(
+                widths[0], widths[1],
+                "Shrink width must remain stable between idle and holding (with_icon={with_icon})"
+            );
+        }
+    }
+
+    #[test]
+    fn ghost_primary_palette_aligns_with_ghost_danger_alphas() {
+        let idle = idle_button().tone(HoldTone::Primary).ghost(true);
+        assert_eq!(idle.palette(false).1, colors::ACCENT_GREEN.scale_alpha(0.40));
+        assert_eq!(idle.palette(true).1, colors::ACCENT_GREEN.scale_alpha(0.60));
+
+        let mut pressing_state = HoldConfirmState::new(Duration::from_millis(1000));
+        pressing_state.start(Instant::now());
+        let pressing = HoldConfirmButton::new(
+            &pressing_state,
+            "Push",
+            "Holding",
+            TestMsg::Start,
+            TestMsg::Cancel,
+        )
+        .tone(HoldTone::Primary)
+        .ghost(true);
+        assert_eq!(
+            pressing.palette(false).1,
+            colors::ACCENT_GREEN.scale_alpha(0.60)
+        );
+
+        let disabled = idle_button()
+            .tone(HoldTone::Primary)
+            .ghost(true)
+            .disabled(true);
+        assert_eq!(
+            disabled.palette(false).1,
+            colors::ACCENT_GREEN.scale_alpha(0.25)
+        );
+    }
+
+    #[test]
+    fn analytic_progress_fill_respects_progress_fraction_and_border_in_tiny_skia() {
+        use iced_runtime::core::renderer::Headless as _;
+
+        crate::theme::register_bundled_fonts_for_test();
+        let width: u32 = 220;
+        let height: u32 = 56;
+        let viewport = Size::new(width as f32, height as f32);
+        let theme = crate::theme::dark_theme();
+        let bg_elevated = [33u8, 38, 45];
+        let bg_canvas = [13u8, 17, 23];
+
+        let pixel_rgb = |rgba: &[u8], x: u32, y: u32| -> [u8; 3] {
+            let idx = ((y * width + x) * 4) as usize;
+            [rgba[idx], rgba[idx + 1], rgba[idx + 2]]
+        };
+        let near_rgb = |a: [u8; 3], b: [u8; 3]| -> bool {
+            a[0].abs_diff(b[0]) <= 2 && a[1].abs_diff(b[1]) <= 2 && a[2].abs_diff(b[2]) <= 2
+        };
+
+        for (progress, filled_x, unfilled_x) in [
+            (0.015_f32, 12_u32, 18_u32),
+            (0.08_f32, 14_u32, 35_u32),
+            (0.55_f32, 114_u32, 126_u32),
+            (0.95_f32, 194_u32, 205_u32),
+            (0.99_f32, 204_u32, 208_u32),
+        ] {
+            let mut state = HoldConfirmState::new(Duration::from_millis(1000));
+            state.start(Instant::now());
+            state.progress = progress;
+
+            let btn = HoldConfirmButton::new(&state, "", "", TestMsg::Start, TestMsg::Cancel)
+                .tone(HoldTone::Primary)
+                .height(36.0);
+            let element = container(hold_confirm_button(btn, Length::Fixed(200.0))).padding(10);
+
+            let mut renderer: iced::Renderer = iced_renderer::fallback::Renderer::Secondary(
+                iced_tiny_skia::Renderer::new(UI_FONT, iced::Pixels(13.0)),
+            );
+            let mut ui = iced_runtime::UserInterface::build(
+                element,
+                viewport,
+                iced_runtime::user_interface::Cache::new(),
+                &mut renderer,
+            );
+            ui.draw(
+                &mut renderer,
+                &theme,
+                &iced_runtime::core::renderer::Style {
+                    text_color: colors::TEXT_PRIMARY,
+                },
+                mouse::Cursor::Unavailable,
+            );
+            let rgba = renderer.screenshot(
+                iced::Size::new(width, height),
+                1.0,
+                colors::BG_CANVAS,
+            );
+
+            let left_px = pixel_rgb(&rgba, filled_x, 28);
+            let right_px = pixel_rgb(&rgba, unfilled_x, 28);
+            assert!(
+                left_px[1] > 85 && !near_rgb(left_px, bg_elevated),
+                "progress={progress}: expected green progress fill at x={filled_x}, got {left_px:?}"
+            );
+            assert!(
+                near_rgb(right_px, bg_elevated),
+                "progress={progress}: expected unfilled BG_ELEVATED at x={unfilled_x}, got {right_px:?}"
+            );
+
+            // Verify zero pixel bleed outside the 200x36 button placed at (10..210, 10..46).
+            for (ox, oy) in [(5, 28), (215, 28), (110, 5), (110, 50)] {
+                let out_px = pixel_rgb(&rgba, ox, oy);
+                assert!(
+                    near_rgb(out_px, bg_canvas),
+                    "progress={progress}: pixel bleed at ({ox}, {oy}) = {out_px:?}"
+                );
+            }
+
+            // Verify all 4 border edges (top/bottom/left/right) render uniformly.
+            for (bx, by) in [(110, 10), (110, 45), (10, 28), (209, 28)] {
+                let border_px = pixel_rgb(&rgba, bx, by);
+                assert!(
+                    border_px[1] > 140,
+                    "progress={progress}: expected border pixel at ({bx}, {by}), got {border_px:?}"
+                );
+            }
+        }
     }
 }

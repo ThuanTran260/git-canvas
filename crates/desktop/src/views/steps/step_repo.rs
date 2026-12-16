@@ -11,6 +11,7 @@ use iced::widget::{button, column, pick_list, row, space, text, text_input};
 use iced::{Alignment, Element, Length};
 
 use crate::theme::{self, colors};
+use crate::views::split_wrap_row;
 use crate::views::steps::{
     banner, input_style, pick_list_menu_style, pick_list_style, status_pill, sub_card, Stagger,
 };
@@ -155,8 +156,11 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
 
         blocks.push(sub_card(
             row![
-                text(error_msg).size(12).color(colors::DANGER),
-                space::horizontal(),
+                text(error_msg)
+                    .size(12)
+                    .color(colors::DANGER)
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
                 retry_btn,
             ]
             .spacing(10)
@@ -202,10 +206,11 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
         row![
             text("Thư mục Repository riêng")
                 .size(13)
-                .color(colors::TEXT_PRIMARY),
-            space::horizontal(),
+                .color(colors::TEXT_PRIMARY)
+                .width(Length::Fill),
             path_badge,
         ]
+        .spacing(8)
         .align_y(Alignment::Center),
         text_input("Đường dẫn thư mục git repo riêng…", current_repo_path)
             .id(REPO_PATH_INPUT_ID)
@@ -216,7 +221,9 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
             .style(input_style),
         row![pick_btn, bind_btn, init_btn]
             .spacing(8)
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Center)
+            .wrap()
+            .vertical_spacing(6),
     ]
     .spacing(8);
 
@@ -272,10 +279,11 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
         row![
             text("Author & Email cục bộ")
                 .size(13)
-                .color(colors::TEXT_PRIMARY),
-            space::horizontal(),
+                .color(colors::TEXT_PRIMARY)
+                .width(Length::Fill),
             status_pill(badge_label, badge_color),
         ]
+        .spacing(8)
         .align_y(Alignment::Center),
         row![
             text_input("git user.name", current_author_name)
@@ -294,7 +302,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
         ]
         .spacing(8),
         banner(eval.hint, badge_color),
-        author_actions,
+        author_actions.wrap().vertical_spacing(6),
     ]
     .spacing(8);
 
@@ -310,25 +318,25 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
         .filter(|s| !s.trim().is_empty());
     let show_origin_editor = should_show_origin_editor(existing_remote, props.editing_origin);
 
-    let mut origin_header = row![
-        text("GitHub Remote (origin)")
-            .size(13)
-            .color(colors::TEXT_PRIMARY),
-        space::horizontal(),
-    ]
-    .align_y(Alignment::Center);
-
-    if let Some(remote) = existing_remote {
-        origin_header = origin_header.push(status_pill(
+    let origin_badge = if let Some(remote) = existing_remote {
+        status_pill(
             props
                 .repo_status
                 .and_then(|s| s.remote_repo_label.as_deref())
                 .unwrap_or(remote),
             colors::ACCENT_BLUE,
-        ));
+        )
     } else {
-        origin_header = origin_header.push(status_pill("Chưa gắn origin", colors::WARNING));
-    }
+        status_pill("Chưa gắn origin", colors::WARNING)
+    };
+    let origin_header = split_wrap_row(
+        text("GitHub Remote (origin)")
+            .size(13)
+            .color(colors::TEXT_PRIMARY),
+        origin_badge,
+        8.0,
+        6.0,
+    );
 
     let mut origin_block = column![origin_header].spacing(8);
 
@@ -400,7 +408,8 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
                     "Chưa có repo nào từ gh"
                 })
                 .size(12)
-                .color(colors::TEXT_MUTED),
+                .color(colors::TEXT_MUTED)
+                .width(Length::Fill),
             );
         } else {
             quick_pick_row = quick_pick_row.push(
@@ -439,8 +448,8 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
                     .font(theme::MONO_FONT)
                     .size(12)
                     .color(colors::TEXT_PRIMARY)
-                    .wrapping(text::Wrapping::Glyph),
-                space::horizontal(),
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
                 button(text("Đổi Origin").size(12))
                     .padding([6, 11])
                     .style(theme::secondary_button_style)

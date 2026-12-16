@@ -7,14 +7,14 @@ use git_canvas_core::workflow::{
 use iced::widget::{button, canvas, column, container, row, svg, text, Stack};
 use iced::{Alignment, Background, Border, Color, Element, Length, Point, Radians, Rectangle, Theme};
 
-use crate::anim::AnimState;
+use crate::anim::{self, AnimState};
 use crate::icons;
-use crate::theme::{colors, MONO_FONT, UI_FONT};
+use crate::theme::{colors, radii, tokens, MONO_FONT_MEDIUM, UI_FONT, UI_FONT_SEMIBOLD};
 
 const NODE_DIAMETER: f32 = 36.0;
-const NODE_TOP_PAD: f32 = 4.0;
+const NODE_TOP_PAD: f32 = 8.0;
 const RAIL_CENTER_Y: f32 = NODE_TOP_PAD + NODE_DIAMETER * 0.5;
-const RAIL_HEIGHT: f32 = NODE_TOP_PAD + NODE_DIAMETER + 8.0;
+const RAIL_HEIGHT: f32 = NODE_TOP_PAD + NODE_DIAMETER + 10.0;
 
 fn column_center_x(total_width: f32, step_count: usize, col_pos: f32) -> f32 {
     let count = step_count.max(1) as f32;
@@ -28,12 +28,21 @@ fn connector_span(total_width: f32, step_count: usize, from_idx: usize) -> Optio
     (x2 > x1).then_some((x1, x2))
 }
 
+fn flowing_shimmer_segment(x1: f32, x2: f32, shimmer_phase: f32) -> (f32, f32) {
+    let span = (x2 - x1).max(0.0);
+    let seg_len = (span * 0.38).clamp(14.0, 40.0).min(span);
+    let eased = anim::ease_in_out_sine(shimmer_phase.rem_euclid(1.0));
+    let sx1 = (x1 - seg_len) + (span + seg_len) * eased;
+    (sx1, sx1 + seg_len)
+}
+
 struct TimelineRail {
     connectors: Vec<ConnectorVisual>,
     running_indices: Vec<usize>,
     ring_pos: f32,
     ring_color: Color,
     spinner_phase: f32,
+    shimmer_phase: f32,
     reduced_motion: bool,
     step_count: usize,
 }
@@ -63,15 +72,10 @@ impl<Message> canvas::Program<Message> for TimelineRail {
                     let line = canvas::Path::line(Point::new(x1, cy), Point::new(x2, cy));
                     frame.stroke(
                         &line,
-                        canvas::Stroke {
-                            style: canvas::Style::Solid(colors::BORDER),
-                            width: 1.8,
-                            line_dash: canvas::LineDash {
-                                segments: &[4.0, 4.0],
-                                offset: 0,
-                            },
-                            ..canvas::Stroke::default()
-                        },
+                        canvas::Stroke::default()
+                            .with_color(colors::BORDER)
+                            .with_width(2.0)
+                            .with_line_cap(canvas::LineCap::Round),
                     );
                 }
                 ConnectorVisual::Filled => {
@@ -79,8 +83,8 @@ impl<Message> canvas::Program<Message> for TimelineRail {
                     frame.stroke(
                         &line,
                         canvas::Stroke::default()
-                            .with_color(colors::ACCENT_GREEN_DIM)
-                            .with_width(2.5)
+                            .with_color(colors::ACCENT_GREEN)
+                            .with_width(2.0)
                             .with_line_cap(canvas::LineCap::Round),
                     );
                 }
@@ -100,42 +104,34 @@ impl<Message> canvas::Program<Message> for TimelineRail {
                             &base,
                             canvas::Stroke::default()
                                 .with_color(colors::ACCENT_BLUE.scale_alpha(0.28))
-                                .with_width(2.0),
-                        );
-
-                        let span = x2 - x1;
-                        let seg_len = (span * 0.36).clamp(10.0, 32.0).min(span);
-                        let travel = (span - seg_len).max(0.0);
-                        let sx1 = x1 + travel * self.spinner_phase.clamp(0.0, 1.0);
-                        let sx2 = (sx1 + seg_len).min(x2);
-
-                        let shimmer = canvas::Path::line(Point::new(sx1, cy), Point::new(sx2, cy));
-                        frame.stroke(
-                            &shimmer,
-                            canvas::Stroke::default()
-                                .with_color(colors::ACCENT_BLUE)
-                                .with_width(3.0)
+                                .with_width(2.0)
                                 .with_line_cap(canvas::LineCap::Round),
                         );
 
-                        let chevron = canvas::Path::new(|p| {
-                            p.move_to(Point::new(sx2 - 4.0, cy - 3.0));
-                            p.line_to(Point::new(sx2, cy));
-                            p.line_to(Point::new(sx2 - 4.0, cy + 3.0));
-                        });
-                        frame.stroke(
-                            &chevron,
-                            canvas::Stroke::default()
-                                .with_color(colors::TEXT_PRIMARY)
-                                .with_width(1.6)
-                                .with_line_cap(canvas::LineCap::Round),
-                        );
+                        let span = (x2 - x1).max(0.0);
+                        if span > 0.0 {
+                            let (raw_sx1, raw_sx2) =
+                                flowing_shimmer_segment(x1, x2, self.shimmer_phase);
+                            let sx1 = raw_sx1.max(x1);
+                            let sx2 = raw_sx2.min(x2);
+                            if sx2 > sx1 {
+                                let shimmer =
+                                    canvas::Path::line(Point::new(sx1, cy), Point::new(sx2, cy));
+                                frame.stroke(
+                                    &shimmer,
+                                    canvas::Stroke::default()
+                                        .with_color(colors::ACCENT_BLUE)
+                                        .with_width(3.0)
+                                        .with_line_cap(canvas::LineCap::Round),
+                                );
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // Animated active ring accent tracked by anim.ring_pos
+        // Animated active ring accent tracked by anim.ring_pos with soft double-halo
         let clamped_ring = self
             .ring_pos
             .clamp(0.0, self.step_count.saturating_sub(1) as f32);
@@ -144,15 +140,15 @@ impl<Message> canvas::Program<Message> for TimelineRail {
         frame.stroke(
             &outer_halo,
             canvas::Stroke::default()
-                .with_color(self.ring_color.scale_alpha(0.20))
-                .with_width(3.0),
+                .with_color(self.ring_color.scale_alpha(0.22))
+                .with_width(3.5),
         );
         let active_ring = canvas::Path::circle(ring_center, NODE_DIAMETER * 0.5 + 3.0);
         frame.stroke(
             &active_ring,
             canvas::Stroke::default()
-                .with_color(self.ring_color.scale_alpha(0.85))
-                .with_width(1.8),
+                .with_color(self.ring_color.scale_alpha(0.88))
+                .with_width(2.0),
         );
 
         // Spinner arcs for Running step nodes
@@ -189,24 +185,29 @@ pub fn step_badge_display(
     if is_warning && !matches!(visual, NodeVisual::Running | NodeVisual::Failed) {
         return Some((
             "Cảnh báo".to_string(),
-            Color::from_rgb8(0x2d, 0x22, 0x11),
-            colors::WARNING.scale_alpha(0.55),
+            colors::WARNING.scale_alpha(0.15),
+            colors::WARNING.scale_alpha(tokens::PILL_BORDER_ALPHA),
             colors::WARNING,
         ));
     }
     let badge = step.badge.as_ref()?;
     let (bg, border, text) = match visual {
         NodeVisual::Failed => (
-            Color::from_rgb8(0x2d, 0x16, 0x19),
-            colors::DANGER,
+            colors::DANGER.scale_alpha(0.15),
+            colors::DANGER.scale_alpha(tokens::PILL_BORDER_ALPHA),
             colors::DANGER,
         ),
         NodeVisual::Done => (
-            Color::from_rgb8(0x13, 0x2b, 0x1d),
-            colors::ACCENT_GREEN_DIM,
+            colors::ACCENT_GREEN_DIM.scale_alpha(0.15),
+            colors::ACCENT_GREEN.scale_alpha(tokens::PILL_BORDER_ALPHA),
             colors::ACCENT_GREEN,
         ),
-        _ => (colors::BG_ELEVATED, colors::BORDER, colors::TEXT_MUTED),
+        NodeVisual::Current | NodeVisual::Running => (
+            colors::ACCENT_BLUE.scale_alpha(0.15),
+            colors::ACCENT_BLUE.scale_alpha(tokens::PILL_BORDER_ALPHA),
+            colors::ACCENT_BLUE,
+        ),
+        NodeVisual::Upcoming => (colors::BG_CANVAS, colors::BORDER, colors::TEXT_MUTED),
     };
     Some((badge.clone(), bg, border, text))
 }
@@ -217,83 +218,88 @@ fn node_circle_view<'a, Message: 'a>(
     selected: bool,
     is_warning: bool,
 ) -> Element<'a, Message> {
-    let (bg, border_color, inner): (Color, Color, Element<'a, Message>) = if is_warning
-        && !matches!(visual, NodeVisual::Running | NodeVisual::Failed)
-    {
-        (
-            Color::from_rgb8(0x2d, 0x22, 0x11),
-            colors::WARNING,
-            text(step.id.as_u8().to_string())
-                .font(MONO_FONT)
-                .size(13)
-                .color(colors::WARNING)
-                .into(),
-        )
-    } else {
-        match visual {
-            NodeVisual::Done => (
-                colors::ACCENT_GREEN_DIM,
-                if selected {
-                    colors::ACCENT_BLUE
-                } else {
-                    colors::ACCENT_GREEN
-                },
-                svg(icons::check_handle())
-                    .width(16)
-                    .height(16)
-                    .style(|_, _| svg::Style {
-                        color: Some(Color::WHITE),
-                    })
-                    .into(),
-            ),
-            NodeVisual::Running => (
+    let (bg, border_color, border_width, inner): (Color, Color, f32, Element<'a, Message>) =
+        if is_warning && !matches!(visual, NodeVisual::Running | NodeVisual::Failed) {
+            (
                 colors::BG_ELEVATED,
-                colors::ACCENT_BLUE,
+                colors::WARNING,
+                2.0,
                 text(step.id.as_u8().to_string())
-                    .font(MONO_FONT)
-                    .size(13)
-                    .color(colors::ACCENT_BLUE)
+                    .font(MONO_FONT_MEDIUM)
+                    .size(11)
+                    .color(colors::WARNING)
                     .into(),
-            ),
-            NodeVisual::Failed => (
-                Color::from_rgb8(0x2d, 0x16, 0x19),
-                colors::DANGER,
-                svg(icons::alert_handle())
-                    .width(16)
-                    .height(16)
-                    .style(|_, _| svg::Style {
-                        color: Some(colors::DANGER),
-                    })
-                    .into(),
-            ),
-            NodeVisual::Current => (
-                Color::from_rgb8(0x13, 0x26, 0x3f),
-                colors::ACCENT_BLUE,
-                text(step.id.as_u8().to_string())
-                    .font(MONO_FONT)
-                    .size(13)
-                    .color(Color::WHITE)
-                    .into(),
-            ),
-            NodeVisual::Upcoming => (
-                colors::BG_SURFACE,
-                if selected {
-                    colors::ACCENT_BLUE
-                } else {
-                    colors::BORDER
-                },
-                text(step.id.as_u8().to_string())
-                    .font(MONO_FONT)
-                    .size(13)
-                    .color(if selected {
-                        colors::TEXT_PRIMARY
+            )
+        } else {
+            match visual {
+                NodeVisual::Done => (
+                    colors::ACCENT_GREEN_DIM,
+                    if selected {
+                        colors::ACCENT_BLUE
                     } else {
-                        colors::TEXT_MUTED
-                    })
-                    .into(),
-            ),
-        }
-    };
+                        colors::ACCENT_GREEN
+                    },
+                    if selected { 2.0 } else { 1.0 },
+                    svg(icons::check_handle())
+                        .width(16)
+                        .height(16)
+                        .style(|_, _| svg::Style {
+                            color: Some(Color::WHITE),
+                        })
+                        .into(),
+                ),
+                NodeVisual::Running => (
+                    colors::BG_ELEVATED,
+                    colors::ACCENT_BLUE,
+                    2.0,
+                    text(step.id.as_u8().to_string())
+                        .font(MONO_FONT_MEDIUM)
+                        .size(11)
+                        .color(colors::ACCENT_BLUE)
+                        .into(),
+                ),
+                NodeVisual::Failed => (
+                    Color::from_rgb8(0x2d, 0x16, 0x19),
+                    colors::DANGER,
+                    2.0,
+                    svg(icons::alert_handle())
+                        .width(16)
+                        .height(16)
+                        .style(|_, _| svg::Style {
+                            color: Some(colors::DANGER),
+                        })
+                        .into(),
+                ),
+                NodeVisual::Current => (
+                    colors::BG_ELEVATED,
+                    colors::ACCENT_BLUE,
+                    2.0,
+                    text(step.id.as_u8().to_string())
+                        .font(MONO_FONT_MEDIUM)
+                        .size(11)
+                        .color(colors::ACCENT_BLUE)
+                        .into(),
+                ),
+                NodeVisual::Upcoming => (
+                    colors::BG_CANVAS,
+                    if selected {
+                        colors::ACCENT_BLUE
+                    } else {
+                        colors::BORDER
+                    },
+                    if selected { 2.0 } else { 1.0 },
+                    text(step.id.as_u8().to_string())
+                        .font(MONO_FONT_MEDIUM)
+                        .size(11)
+                        .color(if selected {
+                            colors::TEXT_PRIMARY
+                        } else {
+                            colors::TEXT_MUTED
+                        })
+                        .into(),
+                ),
+            }
+        };
 
     container(inner)
         .width(Length::Fixed(NODE_DIAMETER))
@@ -304,9 +310,10 @@ fn node_circle_view<'a, Message: 'a>(
             background: Some(Background::Color(bg)),
             border: Border {
                 color: border_color,
-                width: if selected { 2.0 } else { 1.5 },
-                radius: (NODE_DIAMETER * 0.5).into(),
+                width: border_width,
+                radius: radii::PILL.into(),
             },
+            snap: true,
             ..container::Style::default()
         })
         .into()
@@ -359,11 +366,11 @@ pub fn progress_timeline<'a, Message: Clone + 'a>(
 
         let title_color = if is_warning {
             colors::WARNING
-        } else if selected || matches!(visual, NodeVisual::Current | NodeVisual::Running) {
-            colors::TEXT_PRIMARY
+        } else if matches!(visual, NodeVisual::Current | NodeVisual::Running) {
+            colors::ACCENT_BLUE
         } else if visual == NodeVisual::Failed {
             colors::DANGER
-        } else if visual == NodeVisual::Done {
+        } else if visual == NodeVisual::Done || selected {
             colors::TEXT_PRIMARY
         } else {
             colors::TEXT_MUTED
@@ -372,12 +379,12 @@ pub fn progress_timeline<'a, Message: Clone + 'a>(
         let mut col = column![
             node_circle_view(step, visual, selected, is_warning),
             text(step.title)
-                .font(UI_FONT)
+                .font(UI_FONT_SEMIBOLD)
                 .size(12)
                 .color(title_color)
                 .align_x(iced::alignment::Horizontal::Center),
         ]
-        .spacing(6)
+        .spacing(4)
         .align_x(Alignment::Center)
         .width(Length::Fill);
 
@@ -385,17 +392,25 @@ pub fn progress_timeline<'a, Message: Clone + 'a>(
             step_badge_display(step, visual, is_warning)
         {
             col = col.push(
-                container(text(badge).font(MONO_FONT).size(10.5).color(badge_text))
-                    .padding([2, 7])
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(badge_bg)),
-                        border: Border {
-                            color: badge_border,
-                            width: 1.0,
-                            radius: 999.0.into(),
-                        },
-                        ..container::Style::default()
-                    }),
+                container(
+                    text(badge)
+                        .font(MONO_FONT_MEDIUM)
+                        .size(11)
+                        .color(badge_text)
+                        .wrapping(text::Wrapping::WordOrGlyph)
+                        .align_x(iced::alignment::Horizontal::Center),
+                )
+                .padding([2, 10])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(badge_bg)),
+                    border: Border {
+                        color: badge_border,
+                        width: 1.0,
+                        radius: 10.0.into(),
+                    },
+                    snap: true,
+                    ..container::Style::default()
+                }),
             );
         }
 
@@ -424,6 +439,7 @@ pub fn progress_timeline<'a, Message: Clone + 'a>(
         ring_pos: anim.ring_pos,
         ring_color,
         spinner_phase: anim.spinner_phase,
+        shimmer_phase: anim.shimmer_phase,
         reduced_motion: anim.reduced_motion,
         step_count,
     })
@@ -509,5 +525,139 @@ mod tests {
             step_badge_display(&step, NodeVisual::Failed, true).expect("failed badge");
         assert_eq!(failed_label, "Preview");
         assert_eq!(failed_color, colors::DANGER);
+    }
+
+    #[test]
+    fn flowing_shimmer_travels_smoothly_from_left_entry_to_right_exit() {
+        let (x1, x2) = (123.0, 277.0);
+        let (start_x1, start_x2) = flowing_shimmer_segment(x1, x2, 0.0);
+        assert!(start_x1 < x1, "shimmer starts off left edge before clip");
+        assert!((start_x2 - x1).abs() < 0.01, "leading edge meets x1 at phase 0");
+
+        let (mid_x1, mid_x2) = flowing_shimmer_segment(x1, x2, 0.5);
+        assert!(mid_x1 > x1 && mid_x2 < x2, "centered mid-span: ({mid_x1}, {mid_x2})");
+
+        let (end_x1, end_x2) = flowing_shimmer_segment(x1, x2, 0.99);
+        assert!(
+            end_x1 > x2 - 2.0 && end_x2 > x2,
+            "near-exit past x2 at phase 0.99: ({end_x1}, {end_x2})"
+        );
+
+        let (wrap_x1, wrap_x2) = flowing_shimmer_segment(x1, x2, 1.0);
+        assert!(
+            (wrap_x1 - start_x1).abs() < 0.01 && (wrap_x2 - start_x2).abs() < 0.01,
+            "phase 1.0 wraps back to phase 0.0: ({wrap_x1}, {wrap_x2}) vs ({start_x1}, {start_x2})"
+        );
+    }
+
+    #[test]
+    fn timeline_rail_draws_flowing_shimmer_and_reduced_motion_without_chevrons() {
+        crate::theme::register_bundled_fonts_for_test();
+        let mut renderer: iced::Renderer = iced_renderer::fallback::Renderer::Secondary(
+            iced_tiny_skia::Renderer::new(UI_FONT, iced::Pixels(13.0)),
+        );
+        let theme = crate::theme::dark_theme();
+        let bounds = Rectangle::new(Point::ORIGIN, iced::Size::new(900.0, RAIL_HEIGHT));
+
+        for reduced_motion in [false, true] {
+            let rail = TimelineRail {
+                connectors: vec![
+                    ConnectorVisual::Filled,
+                    ConnectorVisual::Flowing,
+                    ConnectorVisual::Empty,
+                    ConnectorVisual::Empty,
+                ],
+                running_indices: vec![1],
+                ring_pos: 1.0,
+                ring_color: colors::ACCENT_BLUE,
+                spinner_phase: 0.4,
+                shimmer_phase: 0.5,
+                reduced_motion,
+                step_count: 5,
+            };
+            let geoms = <TimelineRail as canvas::Program<()>>::draw(
+                &rail,
+                &(),
+                &renderer,
+                &theme,
+                bounds,
+                iced::mouse::Cursor::Unavailable,
+            );
+            assert_eq!(geoms.len(), 1);
+        }
+
+        // Also build & draw full progress_timeline
+        let session = WorkflowSession::new(StepId::Sync);
+        let steps = vec![
+            WorkflowStep {
+                id: StepId::Sync,
+                title: "1. Đồng bộ GitHub",
+                subtitle: String::new(),
+                state: git_canvas_core::workflow::StepState::Current,
+                badge: Some("Đang tải".to_string()),
+            },
+            WorkflowStep {
+                id: StepId::Repo,
+                title: "2. Repo đích",
+                subtitle: String::new(),
+                state: git_canvas_core::workflow::StepState::Upcoming,
+                badge: Some("Chờ".to_string()),
+            },
+            WorkflowStep {
+                id: StepId::Paint,
+                title: "3. Tô / Auto-fill",
+                subtitle: String::new(),
+                state: git_canvas_core::workflow::StepState::Upcoming,
+                badge: Some("Chờ".to_string()),
+            },
+            WorkflowStep {
+                id: StepId::Commits,
+                title: "4. Tạo Commits",
+                subtitle: String::new(),
+                state: git_canvas_core::workflow::StepState::Upcoming,
+                badge: Some("Chờ".to_string()),
+            },
+            WorkflowStep {
+                id: StepId::Push,
+                title: "5. Push GitHub",
+                subtitle: String::new(),
+                state: git_canvas_core::workflow::StepState::Upcoming,
+                badge: Some("Chờ".to_string()),
+            },
+        ];
+        let anim = AnimState {
+            shimmer_phase: 0.35,
+            ..AnimState::default()
+        };
+        let view: Element<'_, StepId> = progress_timeline(&steps, &session, &anim, None, |s| s);
+        let mut ui = iced_runtime::UserInterface::build(
+            view,
+            iced::Size::new(1000.0, 140.0),
+            iced_runtime::user_interface::Cache::new(),
+            &mut renderer,
+        );
+        ui.draw(
+            &mut renderer,
+            &theme,
+            &iced_runtime::core::renderer::Style {
+                text_color: colors::TEXT_PRIMARY,
+            },
+            iced::mouse::Cursor::Unavailable,
+        );
+    }
+
+    #[test]
+    fn outer_halo_fits_inside_rail_bounds_without_clipping() {
+        let outer_halo_extent = NODE_DIAMETER * 0.5 + 5.5 + 3.5 * 0.5;
+        assert!(
+            RAIL_CENTER_Y - outer_halo_extent > 0.0,
+            "outer_halo top ({}) must stay inside rail y >= 0",
+            RAIL_CENTER_Y - outer_halo_extent
+        );
+        assert!(
+            RAIL_CENTER_Y + outer_halo_extent < RAIL_HEIGHT,
+            "outer_halo bottom ({}) must stay inside rail height ({RAIL_HEIGHT})",
+            RAIL_CENTER_Y + outer_halo_extent
+        );
     }
 }

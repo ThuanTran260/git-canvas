@@ -18,6 +18,8 @@ mod cell_fx;
 mod icons;
 mod pending;
 mod theme;
+#[cfg(test)]
+mod ui_audit_tests;
 pub mod views;
 pub mod widgets;
 
@@ -136,24 +138,29 @@ fn run(
 
     let services = build_app_services().map_err(std::io::Error::other)?;
 
-    iced::application(
-        move || app::App::boot(Arc::clone(&services)),
-        app::App::update,
-        app::App::view,
-    )
-    .title("GitHub Contribution Filler")
-    .theme(|_: &app::App| theme::dark_theme())
-    .default_font(theme::UI_FONT)
-    .subscription(app::App::subscription)
-    .window(iced::window::Settings {
-        size: iced::Size::new(1360.0, 900.0),
-        min_size: Some(iced::Size::new(960.0, 680.0)),
-        icon: load_window_icon(),
-        // The app decides when to close, so a running repository operation can finish.
-        exit_on_close_request: false,
-        ..Default::default()
-    })
-    .run()?;
+    let builder = theme::BUNDLED_FONTS.into_iter().fold(
+        iced::application(
+            move || app::App::boot(Arc::clone(&services)),
+            app::App::update,
+            app::App::view,
+        )
+        .title("GitHub Contribution Filler")
+        .theme(|_: &app::App| theme::dark_theme())
+        .default_font(theme::UI_FONT),
+        |app, bytes| app.font(bytes),
+    );
+
+    builder
+        .subscription(app::App::subscription)
+        .window(iced::window::Settings {
+            size: iced::Size::new(1360.0, 900.0),
+            min_size: Some(iced::Size::new(960.0, 680.0)),
+            icon: load_window_icon(),
+            // The app decides when to close, so a running repository operation can finish.
+            exit_on_close_request: false,
+            ..Default::default()
+        })
+        .run()?;
 
     Ok(())
 }

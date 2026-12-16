@@ -3,22 +3,23 @@ use std::time::Instant;
 use git_canvas_core::workflow::Direction;
 
 const SETTLE_EPSILON: f32 = 0.002;
-const SPRING_OMEGA: f32 = 28.0;
+const SPRING_OMEGA: f32 = 24.0;
 const COUNTER_LERP_RATE: f32 = 26.0;
 const PUSH_GLOW_DURATION_SECS: f32 = 1.0;
 const SPINNER_PERIOD_NORMAL_SECS: f32 = 1.0;
 const SPINNER_PERIOD_REDUCED_SECS: f32 = 6.0;
+pub const SHIMMER_PERIOD_SECS: f32 = 1.4;
 const BOOT_SPLASH_FADE_SECS: f32 = 0.28;
 const DRAWER_SLIDE_SECS: f32 = 0.24;
 const DRAWER_TAB_SLIDE_SECS: f32 = 0.18;
 const DRAWER_TAB_SLIDE_MAX_PX: f32 = 16.0;
 
 /// Horizontal distance each step block travels while entering.
-pub const STAGE_BLOCK_SLIDE_PX: f32 = 18.0;
+pub const STAGE_BLOCK_SLIDE_PX: f32 = 16.0;
 /// Duration of one block's entrance.
-pub const STAGE_BLOCK_SECS: f32 = 0.26;
+pub const STAGE_BLOCK_SECS: f32 = 0.24;
 /// Delay added per block index.
-pub const STAGE_BLOCK_STAGGER_SECS: f32 = 0.045;
+pub const STAGE_BLOCK_STAGGER_SECS: f32 = 0.036;
 /// Number of distinct stagger slots; blocks past the last slot share its delay.
 pub const STAGE_MAX_BLOCKS: usize = 8;
 
@@ -37,6 +38,7 @@ pub struct AnimState {
     pub ahead_target: f32,
     pub push_glow: f32,
     pub spinner_phase: f32,
+    pub shimmer_phase: f32,
     pub boot_splash_alpha: f32,
     pub boot_splash_target: f32,
     pub drawer_progress: f32,
@@ -44,6 +46,18 @@ pub struct AnimState {
     pub drawer_content_slide: f32,
     pub reduced_motion: bool,
     pub last_tick: Option<Instant>,
+}
+
+/// Sinusoidal ease-in-out (`0.0..=1.0`), used for smooth continuous shimmer sweeps.
+pub fn ease_in_out_sine(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    0.5 * (1.0 - (std::f32::consts::PI * x).cos())
+}
+
+/// Quintic ease-out (`0.0..=1.0`), fast launch with a soft tail for stage block entrances.
+pub fn ease_out_quint(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - x).powi(5)
 }
 
 /// Cubic ease-out in the direction of travel: rising values use `1 - (1 - x)^3`,
@@ -162,6 +176,15 @@ impl AnimState {
             self.spinner_phase = 0.0;
         }
 
+        if has_running_activity && !self.reduced_motion {
+            if dt > 0.0 {
+                self.shimmer_phase =
+                    (self.shimmer_phase + dt / SHIMMER_PERIOD_SECS).rem_euclid(1.0);
+            }
+        } else {
+            self.shimmer_phase = 0.0;
+        }
+
         if self.is_active() || has_running_activity {
             self.last_tick = Some(now);
         } else {
@@ -218,10 +241,10 @@ impl AnimState {
         };
         let slot = block.min(STAGE_MAX_BLOCKS - 1) as f32;
         let p = ((elapsed - STAGE_BLOCK_STAGGER_SECS * slot) / STAGE_BLOCK_SECS).clamp(0.0, 1.0);
-        ease_out_cubic_toward(p, 1.0)
+        ease_out_quint(p)
     }
 
-    /// Returns the horizontal offset of step block `block` in logical pixels (`±18px -> 0`).
+    /// Returns the horizontal offset of step block `block` in logical pixels (`±16px -> 0`).
     pub fn stage_block_offset_px(&self, block: usize) -> f32 {
         if self.stage_elapsed.is_none() {
             return 0.0;
@@ -319,6 +342,7 @@ impl AnimState {
         self.commits_anim = self.commits_target;
         self.ahead_anim = self.ahead_target;
         self.push_glow = 0.0;
+        self.shimmer_phase = 0.0;
         self.boot_splash_alpha = self.boot_splash_target;
         self.drawer_progress = self.drawer_target;
         self.drawer_content_slide = 0.0;
@@ -702,5 +726,73 @@ mod tests {
             assert!(cur > prev, "frame {i}: {cur} not above {prev}");
             prev = cur;
         }
+    }
+
+    #[test]
+    fn easing_curves_hit_endpoints_and_monotonicity() {
+        assert_eq!(ease_in_out_sine(-0.5), 0.0);
+        assert_eq!(ease_in_out_sine(0.0), 0.0);
+        assert!((ease_in_out_sine(0.5) - 0.5).abs() < 1e-6);
+        assert_eq!(ease_in_out_sine(1.0), 1.0);
+        assert_eq!(ease_in_out_sine(1.5), 1.0);
+        assert!(ease_in_out_sine(0.25) < 0.25);
+        assert!(ease_in_out_sine(0.75) > 0.75);
+
+        assert_eq!(ease_out_quint(-0.5), 0.0);
+        assert_eq!(ease_out_quint(0.0), 0.0);
+        assert_eq!(ease_out_quint(1.0), 1.0);
+        assert_eq!(ease_out_quint(1.5), 1.0);
+        assert!(ease_out_quint(0.5) > 0.95);
+    }
+
+    #[test]
+    fn shimmer_phase_advances_during_activity_and_pauses_at_zero_when_idle_or_reduced() {
+        let mut anim = AnimState::default();
+        let t0 = Instant::now();
+
+        anim.tick(t0, true);
+        assert_eq!(anim.shimmer_phase, 0.0);
+
+        anim.tick(t0 + Duration::from_millis(700), true);
+        assert!(
+            (anim.shimmer_phase - 0.5).abs() < 1e-3,
+            "expected ~0.5 shimmer_phase at half of 1.4s period, got {}",
+            anim.shimmer_phase
+        );
+
+        anim.tick(t0 + Duration::from_millis(1400), true);
+        assert!(
+            anim.shimmer_phase < 1e-3 || (anim.shimmer_phase - 1.0).abs() < 1e-3,
+            "expected wrap around 1.4s, got {}",
+            anim.shimmer_phase
+        );
+
+        // Pausing activity resets shimmer_phase to 0.0
+        anim.tick(t0 + Duration::from_millis(1600), false);
+        assert_eq!(anim.shimmer_phase, 0.0);
+
+        // Reduced motion keeps shimmer_phase paused at 0.0 even with activity running
+        anim.set_reduced_motion(true);
+        anim.tick(t0 + Duration::from_millis(2000), true);
+        anim.tick(t0 + Duration::from_millis(2700), true);
+        assert_eq!(anim.shimmer_phase, 0.0);
+    }
+
+    #[test]
+    fn spring_settles_across_full_four_step_jump_within_38_frames() {
+        let mut anim = AnimState::default();
+        let t0 = Instant::now();
+        anim.start_stage_transition(4, Direction::Forward);
+
+        for i in 0..=38 {
+            anim.tick(t0 + Duration::from_millis(i * 16), false);
+        }
+
+        assert!(
+            (anim.ring_pos - 4.0).abs() <= SETTLE_EPSILON,
+            "ring_pos={}",
+            anim.ring_pos
+        );
+        assert!(!anim.is_active());
     }
 }

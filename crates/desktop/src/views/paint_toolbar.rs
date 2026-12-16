@@ -1,13 +1,14 @@
 use iced::widget::{
     button, checkbox, column, container, mouse_area, opaque, row, slider, space, stack, svg, text,
 };
-use iced::{Alignment, Background, Border, Color, Element, Length};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
 use git_canvas_core::draft::MAX_PLANNED_COUNT;
 use git_canvas_core::workflow::StepId;
 
 use crate::icons;
-use crate::theme::{self, colors};
+use crate::theme::{self, colors, radii, tokens};
+use crate::views::split_wrap_row_with_divider;
 use crate::widgets::hold_button::{
     hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone,
 };
@@ -188,17 +189,22 @@ pub struct PaintToolbarProps<'a, Message> {
 }
 
 const SWATCH_SIZE: f32 = 26.0;
-const SWATCH_RADIUS: f32 = 6.0;
+const SWATCH_RADIUS: f32 = 4.0;
 const RING_WIDTH: f32 = 2.0;
 const RING_GAP: f32 = 1.5;
 const SLIDER_WIDTH: f32 = 104.0;
-const PRIMARY_CTA_WIDTH: f32 = 196.0;
+#[cfg_attr(not(test), allow(dead_code))]
+const TOOLBAR_HEIGHT: f32 = 52.0;
 
 /// One preset swatch (0 = erase, 1..=4 = shades); the selected one gets an inner ring.
 fn swatch<'a, Message: 'a>(index: usize, selected: bool) -> Element<'a, Message> {
     let fill = colors::HEATMAP_LEVELS[index];
     let mark: Element<'a, Message> = if index == 0 {
-        text("×").size(12).color(colors::TEXT_MUTED).into()
+        text("×")
+            .font(theme::MONO_FONT_MEDIUM)
+            .size(11)
+            .color(colors::TEXT_MUTED)
+            .into()
     } else {
         space::Space::new().into()
     };
@@ -209,7 +215,7 @@ fn swatch<'a, Message: 'a>(index: usize, selected: bool) -> Element<'a, Message>
         colors::TEXT_PRIMARY
     });
     let (inset, face_radius) = match ring {
-        Some(_) => (RING_WIDTH + RING_GAP, SWATCH_RADIUS - RING_WIDTH - RING_GAP),
+        Some(_) => (RING_WIDTH + RING_GAP, (SWATCH_RADIUS - 1.5).max(1.5)),
         None => (0.0, SWATCH_RADIUS),
     };
     let face = container(mark)
@@ -217,8 +223,13 @@ fn swatch<'a, Message: 'a>(index: usize, selected: bool) -> Element<'a, Message>
         .style(move |_| container::Style {
             background: Some(Background::Color(fill)),
             border: Border {
+                color: if index == 0 && !selected {
+                    colors::BORDER
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if index == 0 && !selected { 1.0 } else { 0.0 },
                 radius: face_radius.into(),
-                ..Border::default()
             },
             ..container::Style::default()
         });
@@ -241,13 +252,17 @@ fn swatch<'a, Message: 'a>(index: usize, selected: bool) -> Element<'a, Message>
         .into()
 }
 
-/// Green call-to-action button with fixed width for 0px cursor travel across states.
+/// Green call-to-action button sized flexibly to its label so text never clips.
 fn next_cta<'a, Message: Clone + 'a>(
     label: String,
     with_check: bool,
     on_press: Message,
     busy: bool,
 ) -> Element<'a, Message> {
+    let label_text = text(label)
+        .font(theme::UI_FONT_SEMIBOLD)
+        .size(12)
+        .wrapping(text::Wrapping::None);
     let inner: Element<'a, Message> = if with_check {
         row![
             svg(icons::check_handle())
@@ -256,18 +271,19 @@ fn next_cta<'a, Message: Clone + 'a>(
                 .style(|_, _| svg::Style {
                     color: Some(Color::WHITE),
                 }),
-            text(label).size(12),
+            label_text,
         ]
         .spacing(6)
         .align_y(Alignment::Center)
         .into()
     } else {
-        text(label).size(12).into()
+        label_text.into()
     };
 
-    let mut btn = button(container(inner).center_x(Length::Fill))
-        .padding([6, 12])
-        .width(Length::Fixed(PRIMARY_CTA_WIDTH))
+    let mut btn = button(container(inner).center_y(Length::Fill))
+        .padding([0, 12])
+        .width(Length::Shrink)
+        .height(Length::Fixed(32.0))
         .style(theme::primary_button_style);
     if !busy {
         btn = btn.on_press(on_press);
@@ -280,10 +296,11 @@ fn guard_button_style(_theme: &iced::Theme, status: button::Status) -> button::S
         background: Some(Background::Color(colors::BG_ELEVATED)),
         text_color: colors::WARNING,
         border: Border {
-            color: colors::WARNING.scale_alpha(0.55),
+            color: colors::WARNING.scale_alpha(tokens::PILL_BORDER_ALPHA),
             width: 1.0,
-            radius: 6.0.into(),
+            radius: radii::CONTROL.into(),
         },
+        snap: true,
         ..button::Style::default()
     };
     match status {
@@ -302,9 +319,9 @@ fn guard_button_style(_theme: &iced::Theme, status: button::Status) -> button::S
         },
         button::Status::Disabled => button::Style {
             background: Some(Background::Color(colors::BG_ELEVATED)),
-            text_color: colors::WARNING.scale_alpha(0.75),
+            text_color: colors::WARNING.scale_alpha(0.80),
             border: Border {
-                color: colors::WARNING.scale_alpha(0.40),
+                color: colors::WARNING.scale_alpha(tokens::PILL_BORDER_ALPHA),
                 ..base.border
             },
             ..base
@@ -332,8 +349,10 @@ fn clear_draft_button<'a, Message: Clone + 'a>(
     hold_confirm_button(
         HoldConfirmButton::new(hold, "Xóa draft", "Đang xóa…", on_start, on_cancel)
             .tone(HoldTone::Danger)
+            .height(32.0)
+            .ghost(true)
             .disabled(busy),
-        Length::Fixed(94.0),
+        Length::Shrink,
     )
 }
 
@@ -341,9 +360,18 @@ fn back_to_edit_button<'a, Message: Clone + 'a>(
     on_press: Message,
     busy: bool,
 ) -> Element<'a, Message> {
-    let mut btn = button(text("← Sửa nháp").size(12))
-        .padding([6, 11])
-        .style(theme::secondary_button_style);
+    let mut btn = button(
+        container(
+            text("← Sửa nháp")
+                .font(theme::UI_FONT_SEMIBOLD)
+                .size(12)
+                .wrapping(text::Wrapping::None),
+        )
+        .center_y(Length::Fill),
+    )
+    .padding([0, 12])
+    .height(Length::Fixed(32.0))
+    .style(theme::secondary_button_style);
     if !busy {
         btn = btn.on_press(on_press);
     }
@@ -377,8 +405,9 @@ pub fn paint_toolbar<'a, Message: Clone + 'a>(
         border: Border {
             color: colors::BORDER,
             width: 1.0,
-            radius: 9.0.into(),
+            radius: radii::CONTROL.into(),
         },
+        snap: true,
         ..container::Style::default()
     });
 
@@ -390,6 +419,7 @@ pub fn paint_toolbar<'a, Message: Clone + 'a>(
         on_set_brush,
     )
     .width(Length::Fixed(SLIDER_WIDTH))
+    .style(theme::github_slider_style)
     .into();
     let slider_control: Element<'a, Message> = if props.busy {
         // iced's slider has no disabled state: block input with an opaque overlay.
@@ -405,28 +435,45 @@ pub fn paint_toolbar<'a, Message: Clone + 'a>(
             .into()
     };
 
-    let count_box = container(
-        text(format!("{}", props.brush_count))
-            .font(theme::MONO_FONT)
-            .size(12)
-            .color(colors::TEXT_PRIMARY),
-    )
-    .padding([2, 8])
+    let count_text = text(format!("{}", props.brush_count))
+        .font(theme::MONO_FONT_MEDIUM)
+        .size(11)
+        .color(colors::TEXT_PRIMARY)
+        .wrapping(text::Wrapping::None);
+    let count_box = if props.brush_count < 100 {
+        container(count_text)
+            .width(Length::Fixed(26.0))
+            .height(Length::Fixed(24.0))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+    } else {
+        container(count_text)
+            .padding([0, 6])
+            .height(Length::Fixed(24.0))
+            .align_y(Alignment::Center)
+    }
     .style(|_| container::Style {
         background: Some(Background::Color(colors::BG_CANVAS)),
         border: Border {
             color: colors::BORDER,
             width: 1.0,
-            radius: 6.0.into(),
+            radius: radii::CONTROL.into(),
         },
+        snap: true,
         ..container::Style::default()
     });
     let caption = text(brush_caption(props.brush_count, props.level_counts))
+        .font(theme::UI_FONT)
         .size(12)
-        .color(colors::TEXT_MUTED);
+        .color(colors::TEXT_MUTED)
+        .wrapping(text::Wrapping::None);
 
     let brush_controls = row![
-        text("Cọ:").size(12).color(colors::TEXT_MUTED),
+        text("Cọ:")
+            .font(theme::UI_FONT)
+            .size(12)
+            .color(colors::TEXT_MUTED)
+            .wrapping(text::Wrapping::None),
         swatch_tray,
         slider_control,
         count_box,
@@ -440,24 +487,36 @@ pub fn paint_toolbar<'a, Message: Clone + 'a>(
         .label("Chỉ tô ô trống")
         .size(15)
         .text_size(12)
+        .font(theme::UI_FONT)
+        .style(theme::github_checkbox_style)
         .on_toggle_maybe(if props.busy {
             None
         } else {
             Some(move |_| toggle_msg.clone())
         });
 
-    let mut autofill_btn = button(text("Auto-fill…").size(12))
-        .padding([6, 11])
-        .style(theme::secondary_button_style);
+    let mut autofill_btn = button(
+        container(
+            text("Auto-fill…")
+                .font(theme::UI_FONT_SEMIBOLD)
+                .size(12)
+                .wrapping(text::Wrapping::None),
+        )
+        .center_y(Length::Fill),
+    )
+    .padding([0, 12])
+    .height(Length::Fixed(30.0))
+    .style(theme::secondary_button_style);
     if !props.busy {
         autofill_btn = autofill_btn.on_press(props.on_open_autofill);
     }
 
-    // The right side always shows the single next action, separated by a hairline divider.
+    // The right side always shows the single next action; the hairline divider sits between
+    // `left_group` and `next_actions` on single-row layouts and hides automatically when wrapped.
     let label = next_action_label(&props.next_action);
+    let show_divider = !matches!(props.next_action, NextAction::Hint);
     let next_actions: Element<'a, Message> = match &props.next_action {
         NextAction::PreviewDraft(_) => row![
-            action_divider(),
             clear_draft_button(
                 props.clear_draft_hold,
                 props.on_clear_draft_hold_start,
@@ -470,7 +529,6 @@ pub fn paint_toolbar<'a, Message: Clone + 'a>(
         .align_y(Alignment::Center)
         .into(),
         NextAction::ExecuteReady(_) => row![
-            action_divider(),
             back_to_edit_button(props.on_back_to_edit_draft, props.busy),
             next_cta(label, true, props.on_execute_commits, props.busy),
         ]
@@ -497,46 +555,59 @@ pub fn paint_toolbar<'a, Message: Clone + 'a>(
                 ExecuteBlocker::NeedLargeBatchConfirm { .. }
                 | ExecuteBlocker::NeedReloadStatus => None,
             };
-            let mut guard_btn = button(container(text(label).size(12)).center_x(Length::Fill))
-                .padding([6, 12])
-                .width(Length::Fixed(PRIMARY_CTA_WIDTH))
-                .style(guard_button_style);
+            let mut guard_btn = button(
+                container(
+                    text(label)
+                        .font(theme::UI_FONT_SEMIBOLD)
+                        .size(12)
+                        .wrapping(text::Wrapping::None),
+                )
+                .center_y(Length::Fill),
+            )
+            .padding([0, 12])
+            .width(Length::Shrink)
+            .height(Length::Fixed(32.0))
+            .style(guard_button_style);
             if !props.busy {
                 if let Some(step) = target_step {
                     guard_btn = guard_btn.on_press((props.on_select_step)(step));
                 }
             }
-            row![action_divider(), left_slot, guard_btn]
+            row![left_slot, guard_btn]
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .into()
         }
-        NextAction::GoToPush(_) => row![
-            action_divider(),
-            next_cta(label, false, props.on_go_to_push, props.busy),
-        ]
-        .spacing(8)
+        NextAction::GoToPush(_) => next_cta(label, false, props.on_go_to_push, props.busy),
+        NextAction::WaitingOnPushStep(_) => container(
+            text(label)
+                .font(theme::UI_FONT_SEMIBOLD)
+                .size(12)
+                .color(colors::ACCENT_BLUE)
+                .wrapping(text::Wrapping::None),
+        )
+        .padding([0, 12])
+        .width(Length::Shrink)
+        .height(Length::Fixed(32.0))
+        .align_x(Alignment::Center)
         .align_y(Alignment::Center)
+        .style(|_| container::Style {
+            background: Some(Background::Color(colors::BG_ELEVATED)),
+            border: Border {
+                color: colors::ACCENT_BLUE.scale_alpha(tokens::PILL_BORDER_ALPHA),
+                width: 1.0,
+                radius: radii::CONTROL.into(),
+            },
+            snap: true,
+            ..container::Style::default()
+        })
         .into(),
-        NextAction::WaitingOnPushStep(_) => row![
-            action_divider(),
-            container(container(text(label).size(12).color(colors::ACCENT_BLUE)).center_x(Length::Fill))
-                .padding([6, 12])
-                .width(Length::Fixed(PRIMARY_CTA_WIDTH))
-                .style(|_| container::Style {
-                    background: Some(Background::Color(colors::BG_ELEVATED)),
-                    border: Border {
-                        color: colors::ACCENT_BLUE.scale_alpha(0.45),
-                        width: 1.0,
-                        radius: 6.0.into(),
-                    },
-                    ..container::Style::default()
-                }),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .into(),
-        NextAction::Hint => text(label).size(12).color(colors::TEXT_MUTED).into(),
+        NextAction::Hint => text(label)
+            .font(theme::UI_FONT)
+            .size(12)
+            .color(colors::TEXT_MUTED)
+            .wrapping(text::Wrapping::Word)
+            .into(),
     };
 
     let hairline = container(space::Space::new().width(Length::Fill).height(1))
@@ -547,22 +618,48 @@ pub fn paint_toolbar<'a, Message: Clone + 'a>(
             ..container::Style::default()
         });
 
-    let toolbar_row = row![
-        brush_controls,
-        only_empty_toggle,
-        autofill_btn,
-        space::horizontal(),
-        next_actions,
-    ]
-    .spacing(12)
-    .align_y(Alignment::Center);
+    let left_group = row![brush_controls, only_empty_toggle, autofill_btn]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .wrap()
+        .vertical_spacing(6);
 
-    let mut content = column![hairline, container(toolbar_row).padding([10, 0])]
-        .spacing(0)
-        .width(Length::Fill);
+    let toolbar_row = split_wrap_row_with_divider(
+        left_group,
+        show_divider.then(action_divider),
+        next_actions,
+        10.0,
+        8.0,
+    );
+
+    let mut content = column![
+        hairline,
+        container(toolbar_row)
+            .padding(Padding {
+                top: 9.5,
+                right: 16.0,
+                bottom: 9.5,
+                left: 16.0,
+            })
+            .width(Length::Fill)
+            .align_y(Alignment::Center),
+    ]
+    .spacing(0)
+    .width(Length::Fill);
     if let Some(warning) = warning_line(props.exceeds_max) {
         content = content.push(
-            container(text(warning).size(12).color(colors::TEXT_MUTED)),
+            container(
+                text(warning)
+                    .font(theme::UI_FONT)
+                    .size(12)
+                    .color(colors::TEXT_MUTED),
+            )
+            .padding(Padding {
+                top: 0.0,
+                right: 16.0,
+                bottom: 8.0,
+                left: 16.0,
+            }),
         );
     }
     content.into()
@@ -884,6 +981,117 @@ mod tests {
         assert_eq!(
             warning_line(Some(12)),
             Some("Vượt mức cao nhất (12) — các ô khác sẽ nhạt hơn".to_string())
+        );
+    }
+
+    #[test]
+    fn toolbar_renders_at_52px_single_row_across_states() {
+        crate::theme::register_bundled_fonts_for_test();
+        let hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
+        let layout_node = overlay_harness::layout(toolbar(&hold, NextAction::ExecuteReady(1)), SIZE);
+        assert!(
+            (layout_node.bounds().height - TOOLBAR_HEIGHT).abs() < 0.01,
+            "expected {TOOLBAR_HEIGHT}px toolbar height, got {}",
+            layout_node.bounds().height
+        );
+
+        let mut renderer: iced::Renderer = iced_renderer::fallback::Renderer::Secondary(
+            iced_tiny_skia::Renderer::new(theme::UI_FONT, iced::Pixels(13.0)),
+        );
+        let dark = crate::theme::dark_theme();
+        for action in [
+            NextAction::Hint,
+            NextAction::PreviewDraft(4),
+            NextAction::ExecuteReady(4),
+            NextAction::ExecuteBlocked {
+                blocker: ExecuteBlocker::NeedLargeBatchConfirm {
+                    total: 540,
+                    threshold: 500,
+                },
+                has_preview: true,
+            },
+            NextAction::GoToPush(4),
+            NextAction::WaitingOnPushStep(4),
+        ] {
+            let mut ui = iced_runtime::UserInterface::build(
+                toolbar(&hold, action),
+                SIZE,
+                iced_runtime::user_interface::Cache::new(),
+                &mut renderer,
+            );
+            ui.draw(
+                &mut renderer,
+                &dark,
+                &iced_runtime::core::renderer::Style {
+                    text_color: colors::TEXT_PRIMARY,
+                },
+                iced::mouse::Cursor::Unavailable,
+            );
+        }
+    }
+
+    #[test]
+    fn toolbar_wraps_cleanly_at_narrow_width_and_expands_long_ctas_past_192px() {
+        crate::theme::register_bundled_fonts_for_test();
+        let hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
+        let narrow_size = Size::new(924.0, 200.0);
+
+        for action in [
+            NextAction::PreviewDraft(540),
+            NextAction::ExecuteReady(540),
+            NextAction::WaitingOnPushStep(1),
+            NextAction::GoToPush(12),
+            NextAction::ExecuteBlocked {
+                blocker: ExecuteBlocker::NeedLargeBatchConfirm {
+                    total: 540,
+                    threshold: 500,
+                },
+                has_preview: true,
+            },
+        ] {
+            let root = overlay_harness::layout(toolbar(&hold, action.clone()), narrow_size);
+            let b = root.bounds();
+            assert!(
+                b.width <= narrow_size.width + 0.5,
+                "{action:?} overflowed narrow width: {}",
+                b.width
+            );
+            assert!(
+                b.height >= TOOLBAR_HEIGHT - 0.01,
+                "{action:?} unexpected height: {}",
+                b.height
+            );
+            if matches!(
+                action,
+                NextAction::PreviewDraft(_)
+                    | NextAction::ExecuteReady(_)
+                    | NextAction::ExecuteBlocked { .. }
+            ) {
+                assert!(
+                    b.height > TOOLBAR_HEIGHT + 10.0,
+                    "{action:?} should wrap onto 2 rows at 924px, got height {}",
+                    b.height
+                );
+            }
+        }
+
+        // Verify WaitingOnPushStep(1) wraps cleanly when narrower (820px) and expands past 192px.
+        let very_narrow = overlay_harness::layout(
+            toolbar(&hold, NextAction::WaitingOnPushStep(1)),
+            Size::new(820.0, 200.0),
+        );
+        assert!(very_narrow.bounds().width <= 820.5);
+        assert!(very_narrow.bounds().height > TOOLBAR_HEIGHT + 10.0);
+
+        let wide_waiting =
+            overlay_harness::layout(toolbar(&hold, NextAction::WaitingOnPushStep(1)), SIZE);
+        let toolbar_container = &wide_waiting.children()[1];
+        let split_row = &toolbar_container.children()[0];
+        let pill_node = &split_row.children()[1];
+        assert!(
+            pill_node.bounds().width > 192.0,
+            "expected WaitingOnPushStep(1) pill > 192px, got {}",
+            pill_node.bounds().width
         );
     }
 }
