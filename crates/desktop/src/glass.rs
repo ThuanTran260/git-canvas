@@ -1,8 +1,11 @@
 use iced::gradient::Linear;
 use iced::overlay::menu;
 use iced::widget::canvas;
-use iced::widget::{button, container, pick_list, text_editor, text_input};
-use iced::{Background, Border, Color, Gradient, Point, Radians, Rectangle, Shadow, Size, Theme};
+use iced::widget::{button, column, container, pick_list, space, text_editor, text_input, Stack};
+use iced::{
+    Background, Border, Color, Element, Gradient, Length, Padding, Point, Radians, Rectangle,
+    Shadow, Size, Theme,
+};
 
 use crate::theme::{inset_rect_for_stroke, radii, role, tokens};
 
@@ -179,8 +182,6 @@ fn min_contrast_over_background(text_color: Color, bg: Background, backdrop: Col
 }
 
 /// Column panel: true-alpha glass over the window backdrop, depth from fill and edge.
-// Consumed by the three-column shell.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn column_panel_style(_theme: &Theme) -> container::Style {
     surface(
         vertical_gradient_bg(&[
@@ -189,6 +190,48 @@ pub fn column_panel_style(_theme: &Theme) -> container::Style {
         ]),
         edge(role::GLASS_EDGE, radii::PANEL),
     )
+}
+
+/// A column panel: [`column_panel_style`] plus a 1 px inner top highlight and a 1 px darker
+/// bottom edge, which a container border cannot draw per side. Both lines stop short of the
+/// rounded corners.
+pub fn glass_panel<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    fn line<'a, M: 'a>(color: Color) -> Element<'a, M> {
+        container(space::Space::new().width(Length::Fill).height(1))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(color)),
+                snap: true,
+                ..container::Style::default()
+            })
+            .into()
+    }
+
+    let body = container(content)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true)
+        .style(column_panel_style);
+    let rim = column![
+        line(role::GLASS_HIGHLIGHT),
+        space::Space::new().height(Length::Fill),
+        line(role::GLASS_SHADE),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .padding(Padding {
+        // Just inside the 1 px border.
+        top: 1.0,
+        right: radii::PANEL,
+        bottom: 0.0,
+        left: radii::PANEL,
+    });
+
+    Stack::new()
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .push(body)
+        .push(rim)
+        .into()
 }
 
 /// Inset list of rows inside a panel.
@@ -698,6 +741,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn glass_panel_draws_a_top_highlight_and_bottom_shade_inside_the_corners() {
+        use iced_runtime::core::layout::Limits;
+        use iced_runtime::core::renderer::Headless as _;
+        use iced_runtime::core::widget::Tree;
+        use iced_runtime::user_interface::{Cache, UserInterface};
+
+        const W: u32 = 100;
+        const H: u32 = 60;
+        let size = Size::new(W as f32, H as f32);
+        let panel = || glass_panel::<()>(space::Space::new());
+        let mut renderer: iced::Renderer =
+            iced_tiny_skia::Renderer::new(crate::theme::UI_FONT, iced::Pixels(13.0));
+
+        let mut element = panel();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &Limits::new(Size::ZERO, size),
+        );
+        // [body, rim] and, in the rim, [top line, gap, bottom line].
+        let rim = node.children()[1].children();
+        let line = |y| {
+            Rectangle::new(
+                Point::new(radii::PANEL, y),
+                Size::new(size.width - 2.0 * radii::PANEL, 1.0),
+            )
+        };
+        assert_eq!(rim[0].bounds(), line(1.0));
+        assert_eq!(rim[2].bounds(), line(size.height - 1.0));
+
+        let mut ui = UserInterface::build(panel(), size, Cache::new(), &mut renderer);
+        ui.draw(
+            &mut renderer,
+            &crate::theme::dark_theme(),
+            &iced_runtime::core::renderer::Style {
+                text_color: role::LABEL,
+            },
+            iced::mouse::Cursor::Unavailable,
+        );
+        let rgba = renderer.screenshot(iced::Size::new(W, H), 1.0, role::BACKDROP_BASE);
+        let brightness = |x: u32, y: u32| {
+            let i = ((y * W + x) * 4) as usize;
+            rgba[i..i + 3].iter().map(|&c| u32::from(c)).sum::<u32>()
+        };
+        let middle = W / 2;
+        assert!(
+            brightness(middle, 1) > brightness(middle, 3) + 60,
+            "no highlight under the top edge"
+        );
+        // The side border is the bare `GLASS_EDGE`; the bottom row is that, shaded.
+        assert!(
+            brightness(middle, H - 1) + 20 < brightness(0, H / 2),
+            "bottom edge is not darker than the side edge"
+        );
     }
 
     #[test]

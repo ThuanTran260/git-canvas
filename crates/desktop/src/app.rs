@@ -41,7 +41,8 @@ use iced::{Alignment, Background, Border, Element, Length, Padding, Size, Subscr
 
 use crate::anim::AnimState;
 use crate::cell_fx::{CellFx, CellKey, FxKind, PaintOrigin};
-use crate::glass;
+use crate::glass::{self, glass_panel};
+use crate::icons::{self, IconKind};
 use crate::pending::PendingPush;
 use crate::theme::{self, colors, radii};
 use crate::views::autofill_modal::{
@@ -59,8 +60,9 @@ use crate::views::paint_toolbar::{
     paint_toolbar, resolve_next_action, step_brush_count, NextActionInput, PaintToolbarProps,
     MAX_BRUSH_COUNT, MIN_BRUSH_COUNT,
 };
+use crate::views::shell::three_column;
 use crate::views::slim_header::{
-    repo_chip_label, slim_header, RepoChipTone, SlimHeaderProps,
+    repo_chip_label, slim_header, status_dot_color, RepoChipTone, SlimHeaderProps,
 };
 use crate::views::split_wrap_row;
 use crate::views::steps::step_commits::{step_commits, StepCommitsProps};
@@ -159,10 +161,12 @@ fn heatmap_with_year_list<'a>(
 const CLEAR_DRAFT_HOLD_DURATION: Duration = Duration::from_millis(900);
 const UNDO_HOLD_DURATION: Duration = Duration::from_millis(900);
 const ACTION_HOLD_DURATION: Duration = Duration::from_millis(1100);
-/// Top padding of the main layout; the drawer layer starts this far down so its header gap
-/// lines up with the header row.
+/// Padding of the boot overlay's column.
 const MAIN_PADDING_Y: f32 = 12.0;
 const MAIN_PADDING_X: f32 = 18.0;
+
+/// Room kept right of scrolling content for the scrollbar.
+const SCROLL_GUTTER: f32 = 12.0;
 
 const AVATAR_MAX_DIM: u32 = 36;
 const MAX_AVATAR_DECODE_DIM: u32 = 4096;
@@ -2989,10 +2993,8 @@ impl App {
                 scrollable(
                     container(inner)
                         .padding(Padding {
-                            top: 0.0,
-                            right: 12.0,
-                            bottom: 0.0,
-                            left: 0.0,
+                            right: SCROLL_GUTTER,
+                            ..Padding::ZERO
                         })
                         .width(Length::Fill),
                 )
@@ -3005,12 +3007,13 @@ impl App {
         .height(Length::Fill)
         .clip(true);
 
+        // The scrollbar gutter above is part of the right panel padding.
         let stage_body = container(stage_viewport)
             .padding(Padding {
-                top: 14.0,
-                right: 6.0,
-                bottom: 14.0,
-                left: 18.0,
+                top: theme::space::PANEL_PAD,
+                right: theme::space::PANEL_PAD - SCROLL_GUTTER,
+                bottom: theme::space::PANEL_PAD,
+                left: theme::space::PANEL_PAD,
             })
             .width(Length::Fill)
             .height(Length::Fill);
@@ -3025,23 +3028,63 @@ impl App {
             } else {
                 colors::ACCENT_BLUE
             };
-            card_stack = card_stack.push(top_shimmer_bar(
-                self.anim.shimmer_phase,
-                self.anim.reduced_motion,
-                accent,
-            ));
+            // Inset so the bar stays inside the panel's rounded corners.
+            card_stack = card_stack.push(
+                container(top_shimmer_bar(
+                    self.anim.shimmer_phase,
+                    self.anim.reduced_motion,
+                    accent,
+                ))
+                .padding([0.0, radii::PANEL]),
+            );
         }
 
-        container(card_stack)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .clip(true)
-            .style(glass::card_style)
-            .into()
+        card_stack.into()
     }
 
-    fn view_left_column(&self, matched_sync_username: Option<&str>) -> Element<'_, Message> {
-        let computed_wf = self.compute_workflow();
+    /// Placeholder rail until the sidebar view lands: keeps both drawers reachable.
+    fn view_rail(&self, repo_chip_tone: RepoChipTone) -> Element<'_, Message> {
+        let drawer_button = |tab: DrawerTab, content: Element<'static, Message>| {
+            button(container(content).center(Length::Fill))
+                .width(Length::Fixed(40.0))
+                .height(Length::Fixed(30.0))
+                .padding(0)
+                .style(glass::chip_button_style(self.active_drawer == Some(tab)))
+                .on_press(Message::ToggleDrawer(tab))
+        };
+        let repo_dot = container(space::Space::new().width(8).height(8)).style(move |_| {
+            container::Style {
+                background: Some(Background::Color(status_dot_color(repo_chip_tone))),
+                border: Border {
+                    radius: radii::PILL.into(),
+                    ..Border::default()
+                },
+                ..container::Style::default()
+            }
+        });
+
+        container(
+            column![
+                icons::brand_icon(22.0),
+                drawer_button(DrawerTab::Repo, repo_dot.into()),
+                drawer_button(
+                    DrawerTab::Guide,
+                    icons::icon(IconKind::Help, 14.0, colors::TEXT_MUTED),
+                ),
+            ]
+            .spacing(12)
+            .align_x(Alignment::Center),
+        )
+        .padding([theme::space::PANEL_PAD, 0.0])
+        .center_x(Length::Fill)
+        .into()
+    }
+
+    fn view_center_column(
+        &self,
+        matched_sync_username: Option<&str>,
+        computed_wf: &ComputedWorkflow,
+    ) -> Element<'_, Message> {
         let warning_step = self
             .preview
             .as_ref()
@@ -3060,13 +3103,32 @@ impl App {
         .padding([14, 18])
         .width(Length::Fill)
         .style(glass::card_style);
-        let stage_card = self.view_stage_card(&computed_wf);
 
-        column![contributor_zone, timeline_card, stage_card]
-            .spacing(14)
+        container(
+            scrollable(
+                container(
+                    column![contributor_zone, timeline_card]
+                        .spacing(theme::space::COLUMN_GAP)
+                        .width(Length::Fill),
+                )
+                .padding(Padding {
+                    right: SCROLL_GUTTER,
+                    ..Padding::ZERO
+                })
+                .width(Length::Fill),
+            )
             .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            .height(Length::Fill),
+        )
+        .padding(Padding {
+            top: theme::space::PANEL_PAD,
+            right: theme::space::PANEL_PAD - SCROLL_GUTTER,
+            bottom: theme::space::PANEL_PAD,
+            left: theme::space::PANEL_PAD,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     }
 
     fn view_boot_overlay(
@@ -3089,6 +3151,7 @@ impl App {
             spinner_phase: self.anim.spinner_phase,
             reduced_motion: self.anim.reduced_motion,
             interactive_chips: false,
+            narrow: false,
             on_toggle_drawer: Message::ToggleDrawer,
         });
 
@@ -3292,19 +3355,26 @@ impl App {
             spinner_phase: self.anim.spinner_phase,
             reduced_motion: self.anim.reduced_motion,
             interactive_chips: !self.anim.is_boot_splash_visible(),
+            narrow: true,
             on_toggle_drawer: Message::ToggleDrawer,
         });
-        let left_column = self.view_left_column(matched_sync_username);
-
-        let main_layout = container(left_column)
-            .padding([MAIN_PADDING_Y, MAIN_PADDING_X])
-            .width(Length::Fill)
-            .height(Length::Fill);
+        let computed_wf = self.compute_workflow();
+        // Placeholder sidebar until the sidebar view lands. The top inset keeps the header's
+        // own fill clear of the rounded corners.
+        let sidebar = container(header)
+            .padding([radii::PANEL, 4.0])
+            .width(Length::Fill);
+        let shell = three_column(
+            glass_panel(sidebar),
+            glass_panel(self.view_rail(repo_chip_tone)),
+            glass_panel(self.view_center_column(matched_sync_username, &computed_wf)),
+            glass_panel(self.view_stage_card(&computed_wf)),
+        );
 
         let mut content_stack = Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
-            .push(main_layout);
+            .push(shell);
         let drawer = drawer_overlay_below_header(DrawerOverlayProps {
             // While sliding closed the drawer keeps showing the tab it was closed on.
             active_tab: self.active_drawer.unwrap_or(self.last_drawer_tab),
@@ -3324,12 +3394,7 @@ impl App {
             content_stack = content_stack.push(drawer);
         }
 
-        let workspace = container(
-            column![header, content_stack]
-                .spacing(0)
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
+        let workspace = container(content_stack)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
@@ -3855,7 +3920,7 @@ pub mod tests {
     }
 
     #[test]
-    fn open_drawer_leaves_header_chips_clickable() {
+    fn open_drawer_covers_the_sidebar_and_its_tabs_still_switch() {
         use crate::views::guide_zone::overlay_harness;
 
         let mut app = settled_boot_app();
@@ -3865,19 +3930,41 @@ pub mod tests {
         assert!(app.anim.is_drawer_visible());
 
         let size = iced::Size::new(1360.0, 900.0);
-        // The whole header bar, chips included, flush at y = 0..40.
-        let header = overlay_harness::grid(600..1360, 0..40);
-        let messages = overlay_harness::click_each(app.view(), size, header);
+        // The drawer layer now spans the window: a sidebar click lands on its scrim.
+        let sidebar = overlay_harness::grid(12..244, 12..300);
+        let messages = overlay_harness::click_each(app.view(), size, sidebar);
+        assert!(!messages.is_empty());
+        assert!(
+            messages.iter().all(|m| matches!(m, Message::CloseDrawer)),
+            "got {messages:?}"
+        );
+
+        let tabs = overlay_harness::grid(900..1360, 0..60);
+        let messages = overlay_harness::click_each(app.view(), size, tabs);
         assert!(
             messages
                 .iter()
-                .any(|m| matches!(m, Message::ToggleDrawer(DrawerTab::Guide))),
+                .any(|m| matches!(m, Message::SelectDrawerTab(DrawerTab::Guide))),
             "got {messages:?}"
         );
-        assert!(
-            !messages.iter().any(|m| matches!(m, Message::CloseDrawer)),
-            "header clicks hit the backdrop: {messages:?}"
-        );
+    }
+
+    #[test]
+    fn rail_keeps_both_drawers_reachable_below_1280() {
+        use crate::views::guide_zone::overlay_harness;
+
+        let app = settled_boot_app();
+        let rail = overlay_harness::grid(12..76, 12..300);
+        let messages =
+            overlay_harness::click_each(app.view(), iced::Size::new(1120.0, 720.0), rail);
+        for tab in [DrawerTab::Repo, DrawerTab::Guide] {
+            assert!(
+                messages
+                    .iter()
+                    .any(|m| matches!(m, Message::ToggleDrawer(t) if *t == tab)),
+                "{tab:?} unreachable: {messages:?}"
+            );
+        }
     }
 
     #[test]
@@ -3885,15 +3972,15 @@ pub mod tests {
         use crate::views::guide_zone::overlay_harness;
 
         let size = iced::Size::new(1360.0, 900.0);
-        let header = || overlay_harness::grid(600..1360, 0..40);
+        let sidebar = || overlay_harness::grid(12..244, 12..300);
         let (mut app, _) = App::boot(test_services());
-        let messages = overlay_harness::click_each(app.view(), size, header());
+        let messages = overlay_harness::click_each(app.view(), size, sidebar());
         assert!(messages.is_empty(), "clicks reached the workspace: {messages:?}");
 
         let _ = app.update(Message::RepoConfigLoaded(Err("io err".to_string())));
         let _ = app.update(Message::AccountStatusLoaded(gh_account(None)));
         tick_frames(&mut app, 25);
-        let messages = overlay_harness::click_each(app.view(), size, header());
+        let messages = overlay_harness::click_each(app.view(), size, sidebar());
         assert!(
             messages
                 .iter()

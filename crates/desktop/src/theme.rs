@@ -62,6 +62,8 @@ pub mod role {
     pub const GLASS_FILL_BOTTOM: Color = color!(0xffffff, 0.075);
     pub const GLASS_EDGE: Color = color!(0xffffff, 0.16);
     pub const GLASS_HIGHLIGHT: Color = color!(0xffffff, 0.22);
+    /// Darker bottom edge of a column panel.
+    pub const GLASS_SHADE: Color = color!(0x000000, 0.25);
     pub const INSET_FILL: Color = color!(0x000000, 0.22);
 
     pub const BACKDROP_BASE: Color = color!(0x0f1d3a);

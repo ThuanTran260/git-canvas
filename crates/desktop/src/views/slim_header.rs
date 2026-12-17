@@ -64,6 +64,8 @@ pub struct SlimHeaderProps<'a, Message> {
     pub spinner_phase: f32,
     pub reduced_motion: bool,
     pub interactive_chips: bool,
+    /// Set in a narrow column, where a short repo name has to wrap too.
+    pub narrow: bool,
     pub on_toggle_drawer: fn(DrawerTab) -> Message,
 }
 
@@ -101,7 +103,7 @@ fn static_chip_container<'a, Message: 'a>(
     }
 }
 
-fn status_dot_color(tone: RepoChipTone) -> Color {
+pub(crate) fn status_dot_color(tone: RepoChipTone) -> Color {
     match tone {
         RepoChipTone::Ready => colors::ACCENT_GREEN,
         RepoChipTone::Attention => colors::WARNING,
@@ -322,7 +324,7 @@ pub fn slim_header<'a, Message: Clone + 'a>(
         .into();
 
     let repo_label = repo_chip_label(&props.target_meta, props.is_git_repo);
-    let long_repo_label = repo_label.chars().count() > 48;
+    let long_repo_label = repo_label.chars().count() > if props.narrow { 14 } else { 48 };
 
     let leading_icons: Element<'a, Message> = row![
         repo_dot,
@@ -883,6 +885,7 @@ mod tests {
                 spinner_phase: 0.25,
                 reduced_motion: false,
                 interactive_chips,
+                narrow: false,
                 on_toggle_drawer: |tab| tab,
             })
         };
@@ -936,6 +939,7 @@ mod tests {
             spinner_phase: 0.0,
             reduced_motion: true,
             interactive_chips: true,
+            narrow: false,
             on_toggle_drawer: |tab| tab,
         });
 

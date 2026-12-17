@@ -38,6 +38,7 @@ use crate::widgets::heatmap::{
 use crate::widgets::hold_button::{
     hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone,
 };
+use crate::views::shell;
 use crate::widgets::timeline::progress_timeline;
 use crate::widgets::toast::ToastKind;
 
@@ -792,11 +793,12 @@ fn assert_stage_controls_clear_scrollbar_gutter(
     state_name: &str,
     size: Size,
 ) {
+    // The stage scrolls inside the inspector, the rightmost column.
     let stage_sb = op
         .scrollables
         .iter()
         .map(|(sb, _)| *sb)
-        .max_by(|a, b| a.height.total_cmp(&b.height))
+        .max_by(|a, b| a.x.total_cmp(&b.x))
         .unwrap_or_else(|| panic!("[{state_name} @ {}x{}] missing stage scrollable", size.width, size.height));
     let gutter_limit = stage_sb.x + stage_sb.width - 11.5;
 
@@ -854,22 +856,16 @@ fn layout_bounds_pass_across_all_states_and_viewports() {
             }
 
             if *name == "drawer_repo_long_names" && size == MIN_VIEWPORT {
-                // `root` (Stack: backdrop, workspace) -> `column![header, content_stack]`
-                let workspace_col = &_node.children()[1].children()[0];
-                let header_bounds = workspace_col.children()[0].bounds();
-                let content_stack = &workspace_col.children()[1];
-                let content_stack_bounds = content_stack.bounds();
-                let drawer_local = content_stack.children()[1].bounds();
-                let drawer_y = content_stack_bounds.y + drawer_local.y;
-                let header_bottom = header_bounds.y + header_bounds.height;
-                assert!(
-                    header_bounds.height > 40.0,
-                    "expected slim_header to wrap above 40 px with long repo at 960x680, got {}",
-                    header_bounds.height
-                );
-                assert!(
-                    header_bottom <= content_stack_bounds.y + 0.01 && header_bottom <= drawer_y + 0.01,
-                    "slim_header (bottom={header_bottom:.1}) overlaps drawer_overlay_below_header (y={drawer_y:.1})"
+                // `root` (Stack: backdrop, workspace) -> `Stack[shell, drawer]`
+                let content_stack = &_node.children()[1].children()[0];
+                let columns = &content_stack.children()[0];
+                let rail = columns.children()[0].bounds();
+                assert_eq!(rail.width, shell::RAIL_W, "long names must not widen the rail");
+                let drawer = content_stack.children()[1].bounds();
+                assert_eq!(
+                    (drawer.y, drawer.height),
+                    (0.0, size.height),
+                    "the drawer has no header to sit below"
                 );
             }
 

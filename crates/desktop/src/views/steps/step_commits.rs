@@ -204,6 +204,10 @@ pub struct StepCommitsProps<'a, Message> {
     pub stagger: Stagger,
 }
 
+/// Preview table columns, sized to their mono text so the message keeps room in the inspector.
+const DATE_COLUMN_W: f32 = 76.0;
+const TIME_COLUMN_W: f32 = 66.0;
+
 pub fn step_commits<'a, Message: Clone + 'a>(
     props: StepCommitsProps<'a, Message>,
 ) -> Element<'a, Message> {
@@ -487,7 +491,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
         );
         blocks.push(
             container(
-                row![
+                column![
                     column![
                         text(title)
                             .size(13)
@@ -500,11 +504,10 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                     ]
                     .spacing(2)
                     .width(Length::Fill),
-                    details_btn,
                     push_btn,
+                    details_btn,
                 ]
-                .spacing(10)
-                .align_y(Alignment::Center),
+                .spacing(8),
             )
             .padding(12)
             .width(Length::Fill)
@@ -540,7 +543,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
 
             blocks.push(
                 container(
-                    row![
+                    column![
                         row![
                             icons::icon(IconKind::WarningTriangle, 20.0, colors::WARNING),
                             column![
@@ -553,7 +556,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                                 .color(colors::WARNING)
                                 .wrapping(text::Wrapping::WordOrGlyph),
                                 text(format!(
-                                    "Tick ô bên phải để mở khóa nút Tạo {} commits (Local) trên thanh công cụ.",
+                                    "Tick ô bên dưới để mở khóa nút Tạo {} commits (Local) trên thanh công cụ.",
                                     preview.total_commits
                                 ))
                                 .size(12)
@@ -568,8 +571,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                         .align_y(Alignment::Center),
                         confirm_box,
                     ]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
+                    .spacing(8),
                 )
                 .padding([8, 12])
                 .width(Length::Fill)
@@ -584,12 +586,12 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                     .font(theme::UI_FONT_MEDIUM)
                     .size(11)
                     .color(colors::TEXT_MUTED)
-                    .width(Length::Fixed(148.0)),
+                    .width(Length::Fixed(DATE_COLUMN_W)),
                 text("THỜI GIAN")
                     .font(theme::UI_FONT_MEDIUM)
                     .size(11)
                     .color(colors::TEXT_MUTED)
-                    .width(Length::Fixed(132.0)),
+                    .width(Length::Fixed(TIME_COLUMN_W)),
                 text("COMMIT MESSAGE")
                     .font(theme::UI_FONT_MEDIUM)
                     .size(11)
@@ -621,12 +623,12 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                             .font(theme::MONO_FONT)
                             .size(12)
                             .color(colors::TEXT_PRIMARY)
-                            .width(Length::Fixed(148.0)),
+                            .width(Length::Fixed(DATE_COLUMN_W)),
                         text(format_commit_time(&item.iso_timestamp))
                             .font(theme::MONO_FONT)
                             .size(12)
                             .color(colors::TEXT_MUTED)
-                            .width(Length::Fixed(132.0)),
+                            .width(Length::Fixed(TIME_COLUMN_W)),
                         text(&item.message)
                             .font(theme::MONO_FONT)
                             .size(12)
@@ -1121,10 +1123,11 @@ mod tests {
             stagger: Stagger::settled(),
         });
 
+        // Inspector width: the confirmation sits under the warning, at the callout's left edge.
         let hits = overlay_harness::click_each(
             view,
-            Size::new(1280.0, 700.0),
-            overlay_harness::grid(800..1260, 200..360),
+            Size::new(280.0, 900.0),
+            overlay_harness::grid(0..280, 0..900),
         );
         assert!(hits.contains(&TestMsg::ToggleLargeBatch(true)), "got {hits:?}");
     }
