@@ -1,7 +1,7 @@
 # Design Doc: Apple-style Glass Redesign (low-RAM)
 
 **Date:** 2026-12-17
-**Status:** Builder check done (2026-12-17); owner decisions 1a and 2a recorded; awaiting owner approval
+**Status:** Builder check done (2026-12-17); owner decisions 1a, 2a and b (overlay blur) recorded; awaiting owner approval
 **Repo / base:** `E:\luyentaphe\portfolio\Tool`, branch `main` at `d6dcfc9` (Rust workspace; desktop app `crates/desktop`, iced 0.14, renderer `tiny-skia` only)
 **Preview:** `%TEMP%\gcf-design-shots\preview.html` (clickable HTML mock of the target look, no real blur). Reference screenshot of today's UI: `%TEMP%\gcf-design-shots\current-main.png`.
 
@@ -30,7 +30,7 @@ Problems with today's UI that the redesign also fixes (from the screenshot at 11
 
 **Non-goals**
 - Light mode. Tokens are named by role so it can be added later, but only the dark palette ships now.
-- Real backdrop blur, refraction, or any per-frame image effect.
+- Real backdrop blur on the column panels, refraction, or any per-frame image effect (the drawer and modal get a one-shot blur, section 5.3b).
 - Changing workflow logic, step order, safety guards, or `crates/core`.
 - A custom (frameless) title bar or fake macOS traffic lights; the native Windows title bar stays.
 - New features (update check, stats dashboards).
@@ -46,6 +46,7 @@ Problems with today's UI that the redesign also fixes (from the screenshot at 11
 
 1. **Simulated glass (chosen by owner).** Static backdrop of a few radial/linear gradients drawn once per frame by the renderer as plain fills; panels are translucent gradients with a highlight line and shadow. No blur. RAM ≈ today (~15–20 MB). Looks ~80% of the reference; panels do not blur what is behind them.
 2. **One-time real blur.** Pre-blur a backdrop image at window size, recompute on resize, panels sample that image. Closer to Apple, +10–15 MB and a hitch on resize. Kept as a possible later upgrade for the window backdrop only.
+2b. **One-shot blur for floating overlays only (added, owner decision "b").** Approach 1 everywhere, plus a real blurred backdrop for the drawer and modal made once per opening (section 5.3b). Temporary +~6 MB while an overlay is open.
 3. **Real Liquid Glass via GPU (`wgpu` shader).** Closest look, but RAM returns to ~110 MB. Rejected: violates the owner's RAM condition.
 
 ## 4. Tokens (approved by owner)
@@ -160,6 +161,18 @@ The row is at most two buttons: secondary on the left, primary on the right (fix
 
 The Guide drawer, Auto-fill modal, toasts and boot splash keep their behaviour and `opaque(...)` isolation. They get the stronger glass elevation. The drawer slides over the inspector side (right) instead of from the header area; its open/close motion and Reduced Motion behaviour stay.
 
+### 5.3b Frosted overlays: one-shot real blur (owner decision "b", 2026-12-17)
+
+The owner wants iOS-like Liquid Glass where it shows most: layers that float over content. The Guide drawer and the Auto-fill modal get a **real blurred backdrop**, made once per opening, not per frame.
+
+- **Capture:** when the drawer or modal starts opening, request `iced::window::screenshot(id)` (iced_runtime 0.14 `window.rs:481`; `iced_tiny_skia` 0.14.1 implements it). The result is RGBA in physical pixels plus `scale_factor`.
+- **Blur:** downscale the capture by 4 (e.g. 1360×860 → 340×215, ~0.3 MB), blur it on a background task with the `image` 0.25 crate already in `crates/desktop/Cargo.toml` (`imageops::fast_blur` or a 3-pass box blur, radius chosen so the result reads like iOS "regular" material), then tint it with the glass fill colours.
+- **Show:** the overlay's panel draws the blurred image (`image::Handle::from_rgba`, scaled up with linear filtering) cropped to its own bounds, under the existing glass fill, rim highlight and edge. Until the blur is ready (or if capture fails) the overlay uses today's simulated glass; the open animation does not wait for it.
+- **Lifetime:** the capture and the blurred image are dropped when the overlay finishes closing. RAM rises by at most ~6 MB while an overlay is open and returns to the section 6 budget after it closes. While open, the backdrop is a frozen snapshot (content behind the overlay does not update; the modal and drawer already block it via `opaque(...)`).
+- **Reduced Motion:** blur still applies (it is not motion).
+- **Still out of scope:** edge refraction / lensing, motion-driven specular light, live blur under moving content. These need a GPU renderer (~110 MB measured) and are rejected by the RAM condition.
+- **Fallback rule:** if the first plan task (a spike) shows the screenshot path does not work with this app's tiny-skia setup, or the open becomes visibly slower than 50 ms, drop this section and keep simulated glass everywhere (decision "a").
+
 ### 5.4 Glass fills
 
 My call, after builder check: the three column panels use **true alpha fills** (translucent gradient over the backdrop), because a backdrop that changes colour across the window cannot be pre-composited into one opaque colour. Nested surfaces inside a panel (grouped lists, inputs, segmented track, buttons) keep the existing opaque 2-stop fast path, pre-composited over the panel's own mid colour. The `glass.rs` tests that require opaque fills are narrowed to those nested surfaces; contrast tests check text against the composited colour at the darkest and lightest backdrop points.
@@ -167,7 +180,7 @@ My call, after builder check: the three column panels use **true alpha fills** (
 ## 6. Constraints
 
 - **Renderer:** `tiny-skia` only (as in `crates/desktop/Cargo.toml` at `d6dcfc9`). No `wgpu`, no shaders.
-- **No offscreen buffers or images for effects.** Glass = gradient fills, borders, shadows that iced draws natively (`glass.rs` style). No blur.
+- **No offscreen buffers or images for effects**, except the one-shot overlay blur of section 5.3b, which lives only while the drawer or modal is open. Glass elsewhere = gradient fills, borders, highlights that iced draws natively (`glass.rs` style).
 - **RAM budget:** private working set ≤ **25 MB** after boot settles (measured like the 2026-12-06 benchmark: launch the release Portable exe, wait 12 s, read `\Process(<name>)\Working Set - Private`). Today's baseline must be re-measured at `d6dcfc9` before work starts and reported next to the result.
 - **CPU:** no idle frames; transitions/effects only on user action (existing rules). Large gradients redraw only when the window redraws.
 - **No new crates.** Fonts: bundled Inter + JetBrains Mono only.
