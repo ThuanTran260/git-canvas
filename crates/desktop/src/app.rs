@@ -806,6 +806,22 @@ impl App {
             .unwrap_or_else(|| self.schedule_templates_editor.text())
     }
 
+    /// Selects `step`, sliding the stage when it changes.
+    fn show_step(&mut self, step: StepId) {
+        let prev_step = self.session.selected_step_id;
+        self.session.select_step(step);
+        if step != prev_step {
+            self.anim.start_stage_transition(self.session.direction);
+        }
+    }
+
+    /// A heatmap stroke brings up the Paint step, so the brush is on screen.
+    fn show_paint_step(&mut self) {
+        if self.session.selected_step_id != StepId::Paint {
+            self.show_step(StepId::Paint);
+        }
+    }
+
     fn invalidate_preview(&mut self) {
         self.preview = None;
         self.confirmed_large_batch = None;
@@ -1401,12 +1417,7 @@ impl App {
         match message {
             Message::SelectStep(step) => {
                 self.heatmap_focus_active = false;
-                let prev_step = self.session.selected_step_id;
-                self.session.select_step(step);
-                if step != prev_step {
-                    self.anim
-                        .start_stage_transition(self.session.direction);
-                }
+                self.show_step(step);
             }
             Message::FocusRepoStep(target) => {
                 self.heatmap_focus_active = false;
@@ -1466,6 +1477,7 @@ impl App {
                 }
             }
             Message::HeatmapPaint(date, origin) => {
+                self.show_paint_step();
                 self.heatmap_focus_active = true;
                 self.focused_date = Some(date.clone());
                 let brush = self.brush_count.clamp(MIN_BRUSH_COUNT, MAX_BRUSH_COUNT);
@@ -1486,6 +1498,7 @@ impl App {
                 }
             }
             Message::HeatmapErase(date) => {
+                self.show_paint_step();
                 self.heatmap_focus_active = true;
                 self.focused_date = Some(date.clone());
                 let before = self.visible_cell(&date);
@@ -1508,6 +1521,7 @@ impl App {
             }
             Message::HeatmapAdjustCell(date, delta) => {
                 // Wheel adjust leaves keyboard focus alone: the cursor, not focus, picks the cell.
+                self.show_paint_step();
                 let before = self.visible_cell(&date);
                 if !self.session.is_repo_busy() && adjust_cell(&mut self.draft_counts, &date, delta)
                 {
@@ -5991,8 +6005,67 @@ pub mod tests {
     }
 
     #[test]
+    fn painting_on_push_step_switches_to_paint_and_applies() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::SelectStep(StepId::Push));
+        tick_frames(&mut app, 50);
+        let date = days_ago(&app, 1);
+        let _ = app.update(Message::HeatmapPaint(date.clone(), PaintOrigin::Press));
+
+        assert_eq!(app.session.selected_step_id, StepId::Paint);
+        assert_eq!(app.session.direction, Direction::Backward);
+        assert!(app.anim.is_stage_staggering(), "same slide as a step click");
+        assert!(app.draft_counts.contains_key(&date));
+        assert!(app.heatmap_focus_active);
+        assert_eq!(app.session.running_activity(), None, "no push path");
+    }
+
+    #[test]
+    fn erasing_on_sync_step_switches_to_paint() {
+        let mut app = settled_boot_app();
+        let date = days_ago(&app, 1);
+        app.draft_counts.insert(date.clone(), 2);
+        assert_eq!(app.session.selected_step_id, StepId::Sync);
+        let _ = app.update(Message::HeatmapErase(date.clone()));
+
+        assert_eq!(app.session.selected_step_id, StepId::Paint);
+        assert!(!app.draft_counts.contains_key(&date));
+    }
+
+    #[test]
+    fn keyboard_adjust_on_commits_step_switches_to_paint() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::SelectStep(StepId::Commits));
+        let date = days_ago(&app, 1);
+        let _ = app.update(Message::HeatmapAdjustCell(date.clone(), 1));
+
+        assert_eq!(app.session.selected_step_id, StepId::Paint);
+        assert!(app.draft_counts.contains_key(&date));
+        assert!(!app.heatmap_focus_active, "a wheel adjust leaves focus alone");
+    }
+
+    #[test]
+    fn stroke_from_other_step_still_invalidates_frozen_preview() {
+        let mut app = synced_ready_app();
+        let date = app.today.format("%Y-%m-%d").to_string();
+        let _ = app.update(Message::HeatmapPaint(date, PaintOrigin::Press));
+        let _ = app.update(Message::ProceedToCommitsFromDraft);
+        let _ = app.update(Message::PreviewCompleted(Ok(sample_preview_with_commit())));
+        assert!(app.preview.is_some());
+        let _ = app.update(Message::SelectStep(StepId::Push));
+
+        let _ = app.update(Message::HeatmapPaint(days_ago(&app, 1), PaintOrigin::Drag));
+
+        assert_eq!(app.session.selected_step_id, StepId::Paint);
+        assert!(app.preview.is_none());
+    }
+
+    #[test]
     fn paint_spawns_effect_then_frames_stop() {
         let mut app = settled_boot_app();
+        // Already on the Paint step, so the cell effect is the only thing that animates.
+        let _ = app.update(Message::SelectStep(StepId::Paint));
+        tick_frames(&mut app, 50);
         let now = Instant::now();
         let _ = app.update(Message::HeatmapPaint(days_ago(&app, 1), PaintOrigin::Press));
 
