@@ -138,9 +138,9 @@ pub fn next_action_label(action: &NextAction) -> String {
         NextAction::ExecuteReady(count) => format!("Tạo {count} commit (Local)"),
         NextAction::ExecuteBlocked { blocker, .. } => match blocker {
             ExecuteBlocker::NeedLargeBatchConfirm { threshold, .. } => {
-                format!("Xác nhận >{threshold} ở dưới ↓")
+                format!("Xác nhận >{threshold} commit trước")
             }
-            ExecuteBlocker::NeedReloadStatus => "Cần tải lại trạng thái ↓".to_string(),
+            ExecuteBlocker::NeedReloadStatus => "Cần tải lại trạng thái".to_string(),
             ExecuteBlocker::NeedRepoSetup => "Kiểm tra Repo (Bước 2)".to_string(),
             ExecuteBlocker::NeedSyncFetch => "Fetch biểu đồ (Bước 1)".to_string(),
         },
@@ -508,7 +508,8 @@ pub fn draft_action_slots<'a, Message: Clone + 'a>(
 mod tests {
     use super::*;
     use crate::views::guide_zone::overlay_harness;
-    use crate::views::inspector::{action_row, PRIMARY_W};
+    use crate::views::inspector::{action_row, inspector, PRIMARY_W};
+    use crate::views::shell::INSPECTOR_MIN_W;
     use iced::Size;
 
     #[derive(Debug, Clone, PartialEq)]
@@ -526,7 +527,7 @@ mod tests {
         OpenAutofill,
     }
 
-    /// The action row's content width in the 320 px inspector.
+    /// Close to the action row's content width in the inspector.
     const SIZE: Size = Size::new(300.0, ACTION_H);
 
     fn row_for(hold: &HoldConfirmState, next_action: NextAction) -> Element<'_, TestMsg> {
@@ -691,7 +692,14 @@ mod tests {
                 },
                 has_preview: true,
             }),
-            "Xác nhận >500 ở dưới ↓"
+            "Xác nhận >500 commit trước"
+        );
+        assert_eq!(
+            next_action_label(&NextAction::ExecuteBlocked {
+                blocker: ExecuteBlocker::NeedReloadStatus,
+                has_preview: true,
+            }),
+            "Cần tải lại trạng thái"
         );
 
         let large_confirmed = NextActionInput {
@@ -838,7 +846,7 @@ mod tests {
         crate::theme::register_bundled_fonts_for_test();
         let hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
         // The row's content width in the 320 px and 300 px inspectors.
-        for width in [300.0, 280.0] {
+        for width in [312.0, 292.0] {
             for action in every_state() {
                 let node = overlay_harness::layout(
                     row_for(&hold, action.clone()),
@@ -850,6 +858,43 @@ mod tests {
                 assert_eq!(primary.x + primary.width, width, "{action:?} at {width}");
             }
         }
+    }
+
+    #[test]
+    fn holding_clear_draft_fits_the_secondary_slot_in_the_narrow_inspector() {
+        crate::theme::register_bundled_fonts_for_test();
+        let mut hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
+        hold.start(std::time::Instant::now());
+
+        // What the button needs to show either of its labels in full.
+        let shrunk = hold_confirm_button(
+            HoldConfirmButton::new(
+                &hold,
+                "Xóa draft",
+                "Đang xóa…",
+                TestMsg::HoldStart,
+                TestMsg::HoldCancel,
+            )
+            .height(ACTION_H),
+            Length::Shrink,
+        );
+        let needed = overlay_harness::layout(shrunk, Size::new(300.0, ACTION_H))
+            .bounds()
+            .width;
+
+        let view = inspector(
+            "Title",
+            "Help",
+            space::Space::new().into(),
+            row_for(&hold, NextAction::PreviewDraft(540)),
+        );
+        let node = overlay_harness::layout(view, Size::new(INSPECTOR_MIN_W, 600.0));
+        // Inspector column -> actions container -> row -> the two slots.
+        let row = &node.children()[3].children()[0];
+        let secondary = row.children()[0].bounds();
+        let primary = row.children()[1].bounds();
+        assert!(secondary.width >= needed, "{} < {needed}", secondary.width);
+        assert_eq!(primary.width, PRIMARY_W);
     }
 
     #[test]

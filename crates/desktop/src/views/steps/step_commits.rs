@@ -13,7 +13,6 @@ use crate::theme::{self, colors, radii, tokens};
 use crate::views::steps::{
     banner, input_style, status_pill, sub_card, text_editor_style, Stagger,
 };
-use crate::views::steps::step_push::{push_hold_button, success_card_style};
 use crate::widgets::hold_button::{hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone};
 
 pub const PREVIEW_DISPLAY_LIMIT: usize = 250;
@@ -139,27 +138,6 @@ pub fn reload_status_button_state(busy: bool, reloading_status: bool) -> (&'stat
     (label, enabled)
 }
 
-/// Title and detail of the Step 4 "commits waiting" banner, or `None` when there is
-/// nothing to push or a preview is showing (the preview is the current task then).
-pub fn commits_waiting_banner(
-    ahead_count: u32,
-    created_this_session: Option<u32>,
-    passed_checks: usize,
-    preview_showing: bool,
-) -> Option<(String, String)> {
-    if ahead_count == 0 || preview_showing {
-        return None;
-    }
-    let title = match created_this_session {
-        Some(created) => format!("Đã tạo +{created} commit cục bộ"),
-        None => format!("{ahead_count} commit cục bộ chưa push"),
-    };
-    let detail = format!(
-        "{ahead_count} commit đang chờ push · {passed_checks}/4 lớp an toàn đạt · không dùng force"
-    );
-    Some((title, detail))
-}
-
 pub struct StepCommitsProps<'a, Message> {
     pub config_loaded: bool,
     pub busy: bool,
@@ -175,11 +153,18 @@ pub struct StepCommitsProps<'a, Message> {
     pub confirmed_large_batch: bool,
     pub undo_hold: &'a HoldConfirmState,
     pub ahead_count: u32,
+    // Unread since the banner left Step 4; remove together with their values in app.rs.
+    #[allow(dead_code)]
     pub created_this_session: Option<u32>,
+    #[allow(dead_code)]
     pub passed_checks: usize,
+    #[allow(dead_code)]
     pub can_push: bool,
+    #[allow(dead_code)]
     pub action_hold: &'a HoldConfirmState,
+    #[allow(dead_code)]
     pub on_action_hold_start: Message,
+    #[allow(dead_code)]
     pub on_action_hold_cancel: Message,
     pub schedule_expanded: bool,
     pub saved_start_hour: u8,
@@ -567,49 +552,6 @@ pub fn step_commits<'a, Message: Clone + 'a>(
         );
     }
 
-    if let Some((title, detail)) = commits_waiting_banner(
-        props.ahead_count,
-        props.created_this_session,
-        props.passed_checks,
-        props.preview.is_some(),
-    ) {
-        let details_btn = button(text("Xem chi tiết").size(11).color(colors::TEXT_MUTED))
-            .padding([4, 6])
-            .style(button::text)
-            .on_press((props.on_select_step)(StepId::Push));
-        let push_btn = push_hold_button(
-            props.action_hold,
-            props.on_action_hold_start,
-            props.on_action_hold_cancel,
-            props.busy || !props.can_push,
-        );
-        blocks.push(
-            container(
-                column![
-                    column![
-                        text(title)
-                            .size(13)
-                            .color(colors::ACCENT_GREEN)
-                            .wrapping(text::Wrapping::WordOrGlyph),
-                        text(detail)
-                            .size(12)
-                            .color(colors::TEXT_PRIMARY)
-                            .wrapping(text::Wrapping::WordOrGlyph),
-                    ]
-                    .spacing(2)
-                    .width(Length::Fill),
-                    push_btn,
-                    details_btn,
-                ]
-                .spacing(8),
-            )
-            .padding(12)
-            .width(Length::Fill)
-            .style(success_card_style)
-            .into(),
-        );
-    }
-
     if let Some(preview) = props.preview {
         if preview.exceeds_safe_threshold {
             let confirm_box = container(
@@ -923,25 +865,6 @@ mod tests {
     }
 
     #[test]
-    fn commits_waiting_banner_states() {
-        assert_eq!(commits_waiting_banner(0, Some(3), 4, false), None);
-        assert_eq!(
-            commits_waiting_banner(5, Some(3), 4, false),
-            Some((
-                "Đã tạo +3 commit cục bộ".to_string(),
-                "5 commit đang chờ push · 4/4 lớp an toàn đạt · không dùng force".to_string(),
-            ))
-        );
-        let (title, detail) = commits_waiting_banner(5, None, 3, false).unwrap();
-        assert_eq!(title, "5 commit cục bộ chưa push");
-        assert_eq!(
-            detail,
-            "5 commit đang chờ push · 3/4 lớp an toàn đạt · không dùng force"
-        );
-        assert_eq!(commits_waiting_banner(5, Some(3), 4, true), None);
-    }
-
-    #[test]
     fn reload_status_button_disables_while_reloading_or_busy() {
         assert_eq!(reload_status_button_state(false, false), ("Tải lại trạng thái", true));
         assert_eq!(reload_status_button_state(false, true), ("Đang tải lại…", false));
@@ -1017,6 +940,74 @@ mod tests {
         // The only block possible here is the "no draft cells" hint.
         assert_eq!(empty_draft_detail_blocks(0), 1);
         assert_eq!(empty_draft_detail_blocks(3), 0);
+    }
+
+    #[test]
+    fn step_commits_has_no_push_hold_while_commits_await_push() {
+        use crate::views::guide_zone::overlay_harness;
+        use iced::Size;
+
+        #[derive(Debug, Clone, PartialEq)]
+        enum Hit {
+            PushHold,
+            Other,
+        }
+
+        let undo_hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
+        let action_hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
+        let editor = text_editor::Content::new();
+        let status = sample_repo_status(true, false);
+
+        let view = step_commits(StepCommitsProps {
+            config_loaded: true,
+            busy: false,
+            status_unconfirmed: false,
+            reloading_status: false,
+            repo_ready: true,
+            email_mismatch: false,
+            lock_unverified: false,
+            planned_entries_empty: true,
+            planned_commit_total: 0,
+            repo_status: Some(&status),
+            preview: None,
+            confirmed_large_batch: false,
+            undo_hold: &undo_hold,
+            ahead_count: 3,
+            created_this_session: Some(3),
+            passed_checks: 4,
+            can_push: true,
+            action_hold: &action_hold,
+            on_action_hold_start: Hit::PushHold,
+            on_action_hold_cancel: Hit::Other,
+            schedule_expanded: false,
+            saved_start_hour: 9,
+            saved_end_hour: 22,
+            saved_template_count: 1,
+            schedule_start_text: "9".to_string(),
+            schedule_end_text: "22".to_string(),
+            schedule_templates_text: String::new(),
+            schedule_templates_editor: &editor,
+            on_select_step: |_| Hit::Other,
+            on_reload_status: Hit::Other,
+            on_generate_preview: Hit::Other,
+            on_toggle_large_batch_confirm: |_| Hit::Other,
+            on_undo_hold_start: Hit::Other,
+            on_undo_hold_cancel: Hit::Other,
+            on_toggle_schedule: Hit::Other,
+            on_schedule_start_input: |_| Hit::Other,
+            on_schedule_end_input: |_| Hit::Other,
+            on_schedule_templates_action: |_| Hit::Other,
+            on_save_schedule: Hit::Other,
+            stagger: Stagger::settled(),
+        });
+
+        let hits = overlay_harness::click_each(
+            view,
+            Size::new(280.0, 900.0),
+            overlay_harness::grid(0..280, 0..900),
+        );
+        assert!(!hits.is_empty(), "the body still has its tools");
+        assert!(!hits.contains(&Hit::PushHold), "Step 4 offers no push");
     }
 
     #[test]

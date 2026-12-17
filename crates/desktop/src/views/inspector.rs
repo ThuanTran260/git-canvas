@@ -12,12 +12,13 @@ use crate::theme::{role, space as layout, type_scale};
 pub const PRIMARY_W: f32 = 196.0;
 /// Height of both action row slots.
 pub const ACTION_H: f32 = 32.0;
-/// Narrower than the body's padding, so the secondary slot keeps room for its label
-/// beside the fixed primary.
-const ACTION_PAD: f32 = 10.0;
-const ACTION_SPACING: f32 = 6.0;
+/// Side padding and slot gap stay this tight so that, beside the fixed primary, the
+/// secondary slot of a 300 px inspector still fits "Đang xóa…".
+const ACTION_PAD_X: f32 = 4.0;
+const ACTION_SPACING: f32 = 4.0;
+const ACTION_PAD_Y: f32 = 10.0;
 /// Height of the pinned area: the row and its padding.
-pub const ACTION_AREA_H: f32 = ACTION_H + 2.0 * ACTION_PAD;
+pub const ACTION_AREA_H: f32 = ACTION_H + 2.0 * ACTION_PAD_Y;
 /// Room a panel's scrollbar takes from the panel's right padding.
 const SCROLL_GUTTER: f32 = 12.0;
 
@@ -101,7 +102,7 @@ pub fn inspector<'a, M: 'a>(
             .width(Length::Fill)
             .style(glass::hairline_style),
         container(actions)
-            .padding(ACTION_PAD)
+            .padding([ACTION_PAD_Y, ACTION_PAD_X])
             .width(Length::Fill),
     ]
     .width(Length::Fill)
@@ -127,8 +128,8 @@ mod tests {
 
     #[test]
     fn action_row_primary_is_196_wide() {
-        // The inspector's content width at its 320 px and 300 px sizes.
-        for width in [300.0, 280.0] {
+        // The row's content width in the 320 px and 300 px inspectors.
+        for width in [312.0, 292.0] {
             for secondary in [None, Some(slot(1))] {
                 let with_secondary = secondary.is_some();
                 let node = overlay_harness::layout(
