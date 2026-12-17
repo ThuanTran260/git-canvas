@@ -2170,3 +2170,50 @@ fn acceptance_only_inspector_and_detail_scroll_at_default_and_min_size() {
 
     assert_eq!(steps_seen.into_iter().collect::<Vec<_>>(), ["step1", "step2", "step3", "step4", "step5"]);
 }
+
+/// Green marks data and success only (spec §2), so no control is painted with it.
+#[test]
+fn no_button_or_checkbox_style_uses_green() {
+    const STYLE_MARKERS: &[&str] = &[
+        "button::Status",
+        "button::Style",
+        "checkbox::Status",
+        "checkbox::Style",
+        // The hold button paints itself on a canvas.
+        "HoldTone::Primary =>",
+    ];
+    const GREENS: &[&str] = &["role::SUCCESS", "role::HEAT", ".success"];
+
+    let mut styled = 0usize;
+    let mut offenders: Vec<String> = Vec::new();
+    for (name, source) in crate_sources() {
+        if name == "theme.rs" || name == "glass.rs" || name.starts_with("views/") || name.starts_with("widgets/") {
+            let code = without_tests(&source);
+            // One block per function, from its declaration to the next one.
+            let mut blocks = vec![String::new()];
+            for line in code.lines().map(str::trim_start) {
+                if line.starts_with("//") {
+                    continue;
+                }
+                if ["fn ", "pub fn ", "pub(crate) fn "].iter().any(|p| line.starts_with(p)) {
+                    blocks.push(String::new());
+                }
+                let block = blocks.last_mut().expect("at least one block");
+                block.push_str(line);
+                block.push('\n');
+            }
+            for block in blocks {
+                if !STYLE_MARKERS.iter().any(|marker| block.contains(marker)) {
+                    continue;
+                }
+                styled += 1;
+                if GREENS.iter().any(|green| block.contains(green)) {
+                    let declaration = block.lines().next().unwrap_or_default();
+                    offenders.push(format!("{name}: {declaration}"));
+                }
+            }
+        }
+    }
+    assert!(styled > 10, "the scan found only {styled} control styles");
+    assert!(offenders.is_empty(), "green on a control:\n{}", offenders.join("\n"));
+}

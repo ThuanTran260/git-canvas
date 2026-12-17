@@ -89,7 +89,8 @@ pub mod role {
     /// Hover washes of the filled hold buttons.
     pub const HOLD_DANGER_HOVER: Color = color!(0x2d1619);
     pub const HOLD_SECONDARY_HOVER: Color = color!(0x292f38);
-    pub const HOLD_PRIMARY_HOVER: Color = color!(0x1b3524);
+    /// Face of the filled primary hold while it is held, under the progress fill.
+    pub const HOLD_PRIMARY_TRACK: Color = color!(0x0c56a6);
 
     /// Highlight of each contribution level in the cell effects.
     pub const FX_LIGHT: [Color; 5] = [
@@ -299,9 +300,9 @@ pub fn warning_confirm_checkbox_style(_theme: &Theme, status: checkbox::Status) 
         ),
         checkbox::Status::Active { is_checked: true }
         | checkbox::Status::Hovered { is_checked: true } => (
-            role::HEAT[2],
-            role::SUCCESS,
-            Color::WHITE,
+            role::WARNING,
+            role::WARNING,
+            role::BACKDROP_BASE,
             role::LABEL,
         ),
         checkbox::Status::Disabled { is_checked: false } => (
@@ -311,8 +312,8 @@ pub fn warning_confirm_checkbox_style(_theme: &Theme, status: checkbox::Status) 
             role::SECONDARY_LABEL,
         ),
         checkbox::Status::Disabled { is_checked: true } => (
-            role::HEAT[2].scale_alpha(0.45),
-            role::SUCCESS.scale_alpha(0.45),
+            role::WARNING.scale_alpha(0.45),
+            role::WARNING.scale_alpha(0.45),
             Color::WHITE,
             role::SECONDARY_LABEL,
         ),
@@ -607,11 +608,10 @@ mod tests {
         assert_eq!(warn_unchecked.border.color, role::WARNING);
         let warn_checked =
             warning_confirm_checkbox_style(&theme, checkbox::Status::Active { is_checked: true });
-        assert_eq!(
-            warn_checked.background,
-            Background::Color(role::HEAT[2])
-        );
-        assert_eq!(warn_checked.border.color, role::SUCCESS);
+        assert_eq!(warn_checked.background, Background::Color(role::WARNING));
+        assert_eq!(warn_checked.border.color, role::WARNING);
+        // A white check is unreadable on amber.
+        assert!(glass::contrast_ratio(warn_checked.icon_color, role::WARNING) >= 4.5);
     }
 
     #[test]

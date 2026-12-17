@@ -176,7 +176,7 @@ impl<Message> HoldConfirmButton<Message> {
             match self.tone {
                 HoldTone::Danger => role::DANGER,
                 HoldTone::Secondary => role::LABEL,
-                HoldTone::Primary => role::SUCCESS,
+                HoldTone::Primary => glass::accent_text(),
             }
         } else {
             match self.tone {
@@ -194,7 +194,7 @@ impl<Message> HoldConfirmButton<Message> {
                 let border = match self.tone {
                     HoldTone::Danger => role::DANGER.scale_alpha(tokens::DISABLED_BORDER_ALPHA),
                     HoldTone::Primary => {
-                        role::SUCCESS.scale_alpha(tokens::DISABLED_BORDER_ALPHA)
+                        role::PRIMARY.scale_alpha(tokens::DISABLED_BORDER_ALPHA)
                     }
                     HoldTone::Secondary => role::BORDER_SOLID,
                 };
@@ -231,16 +231,16 @@ impl<Message> HoldConfirmButton<Message> {
                 ),
                 HoldTone::Primary => (
                     if hovered {
-                        role::HEAT[2].scale_alpha(0.18)
+                        role::PRIMARY.scale_alpha(0.18)
                     } else {
                         Color::TRANSPARENT
                     },
-                    role::SUCCESS.scale_alpha(if hovered || self.pressing {
+                    role::PRIMARY.scale_alpha(if hovered || self.pressing {
                         tokens::HOVER_BORDER_ALPHA
                     } else {
                         tokens::PILL_BORDER_ALPHA
                     }),
-                    role::HEAT[2].scale_alpha(0.45),
+                    role::PRIMARY.scale_alpha(0.45),
                     text_color,
                 ),
             };
@@ -279,14 +279,22 @@ impl<Message> HoldConfirmButton<Message> {
                     role::PRIMARY.scale_alpha(0.35),
                     text_color,
                 ),
+                // Solid accent at rest; while held the face drops to the dark track
+                // so that the fill sweeping back over it can be seen.
                 HoldTone::Primary => (
-                    if hovered {
-                        role::HOLD_PRIMARY_HOVER
+                    if self.pressing {
+                        role::HOLD_PRIMARY_TRACK
+                    } else if hovered {
+                        role::PRIMARY_HOVER
                     } else {
-                        role::CONTROL_SOLID
+                        role::PRIMARY
                     },
-                    role::SUCCESS,
-                    role::HEAT[2].scale_alpha(0.65),
+                    if hovered || self.pressing {
+                        role::PRIMARY_HOVER
+                    } else {
+                        role::PRIMARY
+                    },
+                    role::PRIMARY_HOVER,
                     text_color,
                 ),
             }
@@ -1148,33 +1156,44 @@ mod tests {
     #[test]
     fn ghost_primary_palette_aligns_with_ghost_danger_alphas() {
         let idle = idle_button().tone(HoldTone::Primary).ghost(true);
-        assert_eq!(idle.palette(false).1, role::SUCCESS.scale_alpha(0.40));
-        assert_eq!(idle.palette(true).1, role::SUCCESS.scale_alpha(0.60));
+        assert_eq!(idle.palette(false).1, role::PRIMARY.scale_alpha(0.40));
+        assert_eq!(idle.palette(true).1, role::PRIMARY.scale_alpha(0.60));
 
-        let mut pressing_state = HoldConfirmState::new(Duration::from_millis(1000));
-        pressing_state.start(Instant::now());
-        let pressing = HoldConfirmButton::new(
-            &pressing_state,
-            "Push",
-            "Holding",
-            TestMsg::Start,
-            TestMsg::Cancel,
-        )
-        .tone(HoldTone::Primary)
-        .ghost(true);
-        assert_eq!(
-            pressing.palette(false).1,
-            role::SUCCESS.scale_alpha(0.60)
-        );
+        let pressing = pressing_button().tone(HoldTone::Primary).ghost(true);
+        assert_eq!(pressing.palette(false).1, role::PRIMARY.scale_alpha(0.60));
 
         let disabled = idle_button()
             .tone(HoldTone::Primary)
             .ghost(true)
             .disabled(true);
-        assert_eq!(
-            disabled.palette(false).1,
-            role::SUCCESS.scale_alpha(0.25)
-        );
+        assert_eq!(disabled.palette(false).1, role::PRIMARY.scale_alpha(0.25));
+    }
+
+    #[test]
+    fn filled_primary_hold_is_accent_blue_with_a_visible_progress_fill() {
+        let idle = idle_button().tone(HoldTone::Primary);
+        let (bg, border, _, text) = idle.palette(false);
+        assert_eq!((bg, border, text), (role::PRIMARY, role::PRIMARY, Color::WHITE));
+        let (bg, border, _, _) = idle.palette(true);
+        assert_eq!((bg, border), (role::PRIMARY_HOVER, role::PRIMARY_HOVER));
+
+        // The pointer rests on the button while it is held, so the track under the
+        // fill must differ from it in both pointer states.
+        let pressing = pressing_button().tone(HoldTone::Primary);
+        for hovered in [false, true] {
+            let (bg, border, fill, text) = pressing.palette(hovered);
+            assert_eq!(bg, role::HOLD_PRIMARY_TRACK);
+            assert_eq!(fill, role::PRIMARY_HOVER);
+            assert_eq!(border, role::PRIMARY_HOVER);
+            assert_eq!(text, Color::WHITE);
+            assert!(glass::contrast_ratio(fill, bg) >= 2.0, "progress fill is faint");
+        }
+    }
+
+    fn pressing_button() -> HoldConfirmButton<TestMsg> {
+        let mut state = HoldConfirmState::new(Duration::from_millis(1000));
+        state.start(Instant::now());
+        HoldConfirmButton::new(&state, "Push", "Holding", TestMsg::Start, TestMsg::Cancel)
     }
 
     #[test]
@@ -1190,7 +1209,8 @@ mod tests {
             let [r, g, b, _] = c.into_rgba8();
             [r, g, b]
         };
-        let bg_elevated = rgb(role::CONTROL_SOLID);
+        let track = rgb(role::HOLD_PRIMARY_TRACK);
+        let progress_rgb = rgb(role::PRIMARY_HOVER);
         let bg_canvas = rgb(role::BACKDROP_BASE);
 
         let pixel_rgb = |rgba: &[u8], x: u32, y: u32| -> [u8; 3] {
@@ -1242,12 +1262,12 @@ mod tests {
             let left_px = pixel_rgb(&rgba, filled_x, 28);
             let right_px = pixel_rgb(&rgba, unfilled_x, 28);
             assert!(
-                left_px[1] > 85 && !near_rgb(left_px, bg_elevated),
-                "progress={progress}: expected green progress fill at x={filled_x}, got {left_px:?}"
+                near_rgb(left_px, progress_rgb),
+                "progress={progress}: expected the progress fill at x={filled_x}, got {left_px:?}"
             );
             assert!(
-                near_rgb(right_px, bg_elevated),
-                "progress={progress}: expected unfilled BG_ELEVATED at x={unfilled_x}, got {right_px:?}"
+                near_rgb(right_px, track),
+                "progress={progress}: expected the bare track at x={unfilled_x}, got {right_px:?}"
             );
 
             // Verify zero pixel bleed outside the 200x36 button placed at (10..210, 10..46).
@@ -1263,7 +1283,7 @@ mod tests {
             for (bx, by) in [(110, 10), (110, 45), (10, 28), (209, 28)] {
                 let border_px = pixel_rgb(&rgba, bx, by);
                 assert!(
-                    border_px[1] > 140,
+                    near_rgb(border_px, progress_rgb),
                     "progress={progress}: expected border pixel at ({bx}, {by}), got {border_px:?}"
                 );
             }
