@@ -910,12 +910,20 @@ fn with_alpha(c: Color, alpha: f32) -> Color {
     }
 }
 
+/// Interpolates with premultiplied alpha, so a translucent end only weighs as much as it
+/// covers. Straight per-channel interpolation flashes pale when fading to or from the
+/// translucent level 0.
 fn mix(a: Color, b: Color, p: f32) -> Color {
+    let alpha = lerp(a.a, b.a, p);
+    if alpha <= 0.0 {
+        return Color::TRANSPARENT;
+    }
+    let channel = |from: f32, to: f32| lerp(from * a.a, to * b.a, p) / alpha;
     Color {
-        r: lerp(a.r, b.r, p),
-        g: lerp(a.g, b.g, p),
-        b: lerp(a.b, b.b, p),
-        a: lerp(a.a, b.a, p),
+        r: channel(a.r, b.r),
+        g: channel(a.g, b.g),
+        b: channel(a.b, b.b),
+        a: alpha,
     }
 }
 
@@ -951,7 +959,9 @@ fn ease_out_back(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::glass::composite_over;
     use crate::theme::colors::HEATMAP_LEVELS;
+    use crate::theme::role;
     use std::time::Duration;
 
     const GEO: FxGeometry = FxGeometry {
@@ -976,6 +986,28 @@ mod tests {
             .iter()
             .filter(|s| matches!(s, FxShape::Particle { .. }))
             .count()
+    }
+
+    #[test]
+    fn fill_fade_with_translucent_level_zero_stays_between_its_ends() {
+        let shown = |c: Color| {
+            let c = composite_over(c, role::BACKDROP_BASE);
+            [c.r, c.g, c.b]
+        };
+        for level in 1..role::HEAT.len() {
+            for (from, to) in [(0, level), (level, 0)] {
+                for p in [0.25, 0.5, 0.75] {
+                    let got = shown(mix(role::HEAT[from], role::HEAT[to], p));
+                    let ends = shown(role::HEAT[from]).into_iter().zip(shown(role::HEAT[to]));
+                    for (channel, (a, b)) in got.into_iter().zip(ends) {
+                        assert!(
+                            (a.min(b) - 1e-4..=a.max(b) + 1e-4).contains(&channel),
+                            "level {from}->{to} at {p}: {got:?} leaves the range of its ends"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
