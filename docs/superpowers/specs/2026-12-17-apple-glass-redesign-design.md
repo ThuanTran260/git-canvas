@@ -163,6 +163,8 @@ The Guide drawer, Auto-fill modal, toasts and boot splash keep their behaviour a
 
 ### 5.3b Frosted overlays: one-shot real blur (owner decision "b", 2026-12-17)
 
+> **Dropped 2026-12-17 by the fallback rule below.** The Task 1 spike (`docs/superpowers/notes/2026-12-17-frost-spike.md`) measured `window::screenshot` at 40–65 ms per capture (median 55.9 ms at 1360×860), rendered synchronously on the UI thread, so every capture is a visible stall above the 50 ms limit. The overlays use simulated glass (decision "a"). The text below is kept as the record of what was tried.
+
 The owner wants iOS-like Liquid Glass where it shows most: layers that float over content. The Guide drawer and the Auto-fill modal get a **real blurred backdrop**, made once per opening, not per frame.
 
 - **Capture:** when the drawer or modal starts opening, request `iced::window::screenshot(id)` (iced_runtime 0.14 `window.rs:481`; `iced_tiny_skia` 0.14.1 implements it). The result is RGBA in physical pixels plus `scale_factor`.

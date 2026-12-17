@@ -307,11 +307,11 @@ fn stroke_from_other_step_still_invalidates_frozen_preview() { /* reuse existing
 
 **Interfaces:**
 - Rename `drawer_overlay_below_header` → `drawer_overlay` (it now covers the full window height, sliding over the inspector side from the right; motion and Reduced Motion unchanged).
-- Both overlays gain a `backdrop: Option<iced::widget::image::Handle>` prop (set to `None` in this task); when `Some`, the scrim is `image(handle).content_fit(ContentFit::Fill).filter_method(FilterMethod::Linear).opacity(progress)` inside the existing `mouse_area`, otherwise today's black scrim. Panels use `glass::floating_panel_style`.
-- Autofill modal: wrap `modal_card` in `iced::widget::sensor(...).on_show(on_panel_measured)` with a new prop `on_panel_measured: fn(Size) -> Message` (used in Task 12).
+- ~~(dropped: frost no-go)~~ Both overlays gain a `backdrop: Option<iced::widget::image::Handle>` prop (set to `None` in this task); when `Some`, the scrim is `image(handle).content_fit(ContentFit::Fill).filter_method(FilterMethod::Linear).opacity(progress)` inside the existing `mouse_area`, otherwise today's black scrim. Panels use `glass::floating_panel_style`.
+- ~~(dropped: frost no-go)~~ Autofill modal: wrap `modal_card` in `iced::widget::sensor(...).on_show(on_panel_measured)` with a new prop `on_panel_measured: fn(Size) -> Message` (used in Task 12).
 - Step 4 table header becomes sentence case: `Ngày / Thời gian / Commit message`.
 
-- [ ] **Step 1: Failing tests** — `drawer_panel_hugs_right_edge_full_height`, `overlay_scrim_uses_backdrop_image_when_given` (headless: with `Some(handle)` the scrim child is an image), `overlays_still_opaque_to_clicks_and_wheel` (existing tests must stay green), `table_header_sentence_case`.
+- [ ] **Step 1: Failing tests** — `drawer_panel_hugs_right_edge_full_height`, `overlays_still_opaque_to_clicks_and_wheel` (existing tests must stay green), `table_header_sentence_case`.
 - [ ] **Step 2–4:** fail → implement → PASS.
 - [ ] **Step 5: Commit** — `"feat(desktop): floating glass overlays, drawer from the right"`
 
@@ -319,7 +319,7 @@ fn stroke_from_other_step_still_invalidates_frozen_preview() { /* reuse existing
 
 ### Task 11: `frost.rs` — downscale, blur, tint, edge refraction (pure)
 
-Skip if Task 1 said no-go.
+**SKIPPED: Task 1 said no-go (ac85e6e).**
 
 **Files:**
 - Create: `crates/desktop/src/frost.rs`; add `mod frost;` in `main.rs`
@@ -368,7 +368,7 @@ Skip if Task 1 said no-go.
 
 ### Task 12: Frost wiring — capture, background job, lifetime
 
-Skip if Task 1 said no-go.
+**SKIPPED: Task 1 said no-go (ac85e6e).**
 
 **Files:**
 - Modify: `crates/desktop/src/app.rs`
