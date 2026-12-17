@@ -231,7 +231,7 @@ fn avatar<'a, M: 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
     let (letter, color) = avatar_letter(p.auth_mode, login);
     circle(
         AVATAR_SIZE,
-        styled(letter, type_scale::CALLOUT, color).into(),
+        styled(letter, type_scale::CALLOUT, glass::readable_accent_text(color)).into(),
         Some(color.scale_alpha(0.18)),
         color.scale_alpha(0.60),
     )

@@ -11,7 +11,7 @@ use iced::widget::{button, column, container, pick_list, row, text, text_input};
 use iced::{Element, Font, Length};
 
 use crate::glass;
-use crate::theme::{self, colors};
+use crate::theme::{self, role};
 use crate::views::inspector::ACTION_H;
 use crate::views::split_wrap_row;
 use crate::views::steps::{
@@ -120,7 +120,7 @@ pub fn repo_detail<'a, Message: 'a>(status: Option<&'a RepoStatus>) -> Vec<Eleme
         return vec![sub_card(
             text("Chưa có git repository hợp lệ để hiển thị chi tiết.")
                 .size(12)
-                .color(colors::TEXT_MUTED),
+                .color(role::SECONDARY_LABEL),
         )];
     };
 
@@ -128,12 +128,12 @@ pub fn repo_detail<'a, Message: 'a>(status: Option<&'a RepoStatus>) -> Vec<Eleme
         row![
             text(label)
                 .size(12)
-                .color(colors::TEXT_MUTED)
+                .color(role::SECONDARY_LABEL)
                 .width(Length::Fixed(FACT_LABEL_W)),
             text(value)
                 .font(font)
                 .size(12)
-                .color(colors::TEXT_PRIMARY)
+                .color(role::LABEL)
                 .width(Length::Fill)
                 .wrapping(text::Wrapping::WordOrGlyph),
         ]
@@ -330,7 +330,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
             column![
                 text(error_msg)
                     .size(12)
-                    .color(colors::DANGER)
+                    .color(role::DANGER)
                     .wrapping(text::Wrapping::WordOrGlyph),
                 wide_button(
                     retry_label,
@@ -344,18 +344,18 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
     // Block 1: Repo Path
     let refusal = unsafe_config_refusal(props.repo_status);
     let path_badge = match props.repo_status {
-        Some(_) if refusal.is_some() => status_pill("Repo bị từ chối", colors::DANGER),
-        Some(s) if s.is_git_repo => status_pill("Git repo hợp lệ", colors::ACCENT_GREEN),
-        Some(s) if s.exists => status_pill("Thư mục chưa init git", colors::WARNING),
-        Some(_) => status_pill("Chưa tồn tại (sẽ tạo khi init)", colors::TEXT_MUTED),
-        None => status_pill("Chưa kiểm tra", colors::TEXT_MUTED),
+        Some(_) if refusal.is_some() => status_pill("Repo bị từ chối", role::DANGER),
+        Some(s) if s.is_git_repo => status_pill("Git repo hợp lệ", role::SUCCESS),
+        Some(s) if s.exists => status_pill("Thư mục chưa init git", role::WARNING),
+        Some(_) => status_pill("Chưa tồn tại (sẽ tạo khi init)", role::SECONDARY_LABEL),
+        None => status_pill("Chưa kiểm tra", role::SECONDARY_LABEL),
     };
 
     let mut repo_block = column![
         split_wrap_row(
             text("Thư mục Repository riêng")
                 .size(13)
-                .color(colors::TEXT_PRIMARY),
+                .color(role::LABEL),
             path_badge,
             8.0,
             6.0,
@@ -385,10 +385,10 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
     }
 
     if let Some(message) = refusal {
-        repo_block = repo_block.push(banner(message, colors::DANGER));
+        repo_block = repo_block.push(banner(message, role::DANGER));
     }
     if form.repo_unbound {
-        repo_block = repo_block.push(banner(UNBOUND_REPO_HINT, colors::WARNING));
+        repo_block = repo_block.push(banner(UNBOUND_REPO_HINT, role::WARNING));
     }
     blocks.push(sub_card(repo_block));
 
@@ -397,17 +397,17 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
     let acc_ref = props.account.unwrap_or(&fallback_acc);
     let eval = evaluate_email_match(form.author_email, acc_ref);
     let (badge_label, badge_color) = match eval.status {
-        EmailMatchStatus::Matched => ("Matched", colors::ACCENT_GREEN),
-        EmailMatchStatus::NoreplyMatched => ("NoreplyMatched", colors::ACCENT_GREEN),
-        EmailMatchStatus::Mismatch => ("Mismatch", colors::WARNING),
-        EmailMatchStatus::Unknown => ("Unknown", colors::TEXT_MUTED),
+        EmailMatchStatus::Matched => ("Matched", role::SUCCESS),
+        EmailMatchStatus::NoreplyMatched => ("NoreplyMatched", role::SUCCESS),
+        EmailMatchStatus::Mismatch => ("Mismatch", role::WARNING),
+        EmailMatchStatus::Unknown => ("Unknown", role::SECONDARY_LABEL),
     };
 
     let mut author_block = column![
         split_wrap_row(
             text("Author & Email cục bộ")
                 .size(13)
-                .color(colors::TEXT_PRIMARY),
+                .color(role::LABEL),
             status_pill(badge_label, badge_color),
             8.0,
             6.0,
@@ -422,7 +422,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
             .on_input(props.on_author_email_input)
             .padding([8, 10])
             .size(12)
-            .font(theme::MONO_FONT)
+            .font(theme::UI_FONT)
             .width(Length::Fill)
             .style(input_style),
         banner(eval.hint, badge_color),
@@ -444,7 +444,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
     }
 
     if form.repo_unbound {
-        author_block = author_block.push(banner(UNBOUND_REPO_HINT, colors::WARNING));
+        author_block = author_block.push(banner(UNBOUND_REPO_HINT, role::WARNING));
     }
     blocks.push(sub_card(author_block));
 
@@ -455,15 +455,15 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
                 .repo_status
                 .and_then(|s| s.remote_repo_label.as_deref())
                 .unwrap_or(remote),
-            colors::ACCENT_BLUE,
+            role::PRIMARY,
         )
     } else {
-        status_pill("Chưa gắn origin", colors::WARNING)
+        status_pill("Chưa gắn origin", role::WARNING)
     };
     let origin_header = split_wrap_row(
         text("GitHub Remote (origin)")
             .size(13)
-            .color(colors::TEXT_PRIMARY),
+            .color(role::LABEL),
         origin_badge,
         8.0,
         6.0,
@@ -496,7 +496,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
                     .font(theme::MONO_FONT)
                     .style(input_style),
             )
-            .push(text("Chọn nhanh từ gh:").size(12).color(colors::TEXT_MUTED));
+            .push(text("Chọn nhanh từ gh:").size(12).color(role::SECONDARY_LABEL));
 
         if repo_options.is_empty() {
             origin_block = origin_block.push(
@@ -506,7 +506,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
                     "Chưa có repo nào từ gh"
                 })
                 .size(12)
-                .color(colors::TEXT_MUTED),
+                .color(role::SECONDARY_LABEL),
             );
         } else {
             origin_block = origin_block.push(
@@ -530,7 +530,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
         ));
 
         if let Some(repos_err) = props.repos_error {
-            origin_block = origin_block.push(banner(repos_err, colors::DANGER));
+            origin_block = origin_block.push(banner(repos_err, role::DANGER));
         }
 
         if form.action != RepoAction::SaveOrigin {
@@ -548,7 +548,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
                 text(remote.to_string())
                     .font(theme::MONO_FONT)
                     .size(12)
-                    .color(colors::TEXT_PRIMARY)
+                    .color(role::LABEL)
                     .width(Length::Fill)
                     .wrapping(text::Wrapping::WordOrGlyph),
             )
@@ -556,7 +556,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
     }
 
     if form.repo_unbound {
-        origin_block = origin_block.push(banner(UNBOUND_REPO_HINT, colors::WARNING));
+        origin_block = origin_block.push(banner(UNBOUND_REPO_HINT, role::WARNING));
     }
     blocks.push(sub_card(origin_block));
 

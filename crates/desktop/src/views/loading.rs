@@ -15,7 +15,7 @@ use iced::{
 use crate::anim;
 use crate::glass;
 use crate::icons::{self, IconKind};
-use crate::theme::{self, colors, radii};
+use crate::theme::{self, radii, role, type_scale};
 use crate::views::split_wrap_row;
 
 const SKELETON_WIDTHS: [u16; 4] = [92, 78, 85, 64];
@@ -305,9 +305,9 @@ fn phase_row<'a, Message: 'a>(
             icons::icon(
                 IconKind::Check,
                 PHASE_ICON_PX,
-                colors::ACCENT_GREEN.scale_alpha(alpha),
+                role::SUCCESS.scale_alpha(alpha),
             ),
-            colors::TEXT_MUTED,
+            role::SECONDARY_LABEL,
         ),
         PhaseState::Active => (
             spinner_canvas(
@@ -315,9 +315,9 @@ fn phase_row<'a, Message: 'a>(
                 reduced_motion,
                 PHASE_ICON_PX,
                 1.8,
-                fade(colors::ACCENT_BLUE),
+                fade(role::PRIMARY),
             ),
-            colors::TEXT_PRIMARY,
+            role::LABEL,
         ),
         PhaseState::Pending => (
             container(space::Space::new())
@@ -325,14 +325,14 @@ fn phase_row<'a, Message: 'a>(
                 .height(PHASE_ICON_PX)
                 .style(move |_| container::Style {
                     border: Border {
-                        color: colors::BORDER.scale_alpha(alpha),
+                        color: role::BORDER_SOLID.scale_alpha(alpha),
                         width: 1.5,
                         radius: (PHASE_ICON_PX / 2.0).into(),
                     },
                     ..container::Style::default()
                 })
                 .into(),
-            colors::TEXT_MUTED,
+            role::SECONDARY_LABEL,
         ),
     };
     row![indicator, text(phase.label).size(12).color(fade(label_color))]
@@ -358,7 +358,7 @@ pub fn boot_splash_overlay<'a, Message: Clone + 'a>(
             reduced_motion,
             BOOT_SPINNER_PX,
             2.6,
-            fade(colors::ACCENT_BLUE),
+            fade(role::PRIMARY),
         ))
         .push(center(icons::brand_icon(BOOT_BRAND_PX)));
 
@@ -371,17 +371,17 @@ pub fn boot_splash_overlay<'a, Message: Clone + 'a>(
         column![
             text("Contribution Filler")
                 .size(18)
-                .color(fade(colors::TEXT_PRIMARY)),
+                .color(fade(role::LABEL)),
             text("Đang chuẩn bị không gian làm việc…")
                 .size(12)
-                .color(fade(colors::TEXT_MUTED)),
+                .color(fade(role::SECONDARY_LABEL)),
         ]
         .spacing(4)
         .align_x(Alignment::Center),
         rows,
         text(format!("v{}", env!("CARGO_PKG_VERSION")))
             .size(11)
-            .color(fade(colors::TEXT_MUTED)),
+            .color(fade(role::SECONDARY_LABEL)),
     ]
     .spacing(18)
     .align_x(Alignment::Center);
@@ -390,7 +390,7 @@ pub fn boot_splash_overlay<'a, Message: Clone + 'a>(
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style {
-            background: Some(Background::Color(colors::BG_CANVAS.scale_alpha(alpha))),
+            background: Some(Background::Color(role::BACKDROP_BASE.scale_alpha(alpha))),
             ..container::Style::default()
         });
 
@@ -429,9 +429,9 @@ impl<Message> canvas::Program<Message> for BootHeatmapSkeletonProgram {
             frame.fill_text(canvas::Text {
                 content: month.to_string(),
                 position: Point::new(origin_x + col as f32 * step, 2.0),
-                color: colors::TEXT_MUTED.scale_alpha(0.75),
-                size: 11.0.into(),
-                font: theme::MONO_FONT,
+                color: role::SECONDARY_LABEL.scale_alpha(0.75),
+                size: type_scale::CAPTION2.size.into(),
+                font: type_scale::CAPTION2.font,
                 ..Default::default()
             });
         }
@@ -440,9 +440,9 @@ impl<Message> canvas::Program<Message> for BootHeatmapSkeletonProgram {
             frame.fill_text(canvas::Text {
                 content: label.to_string(),
                 position: Point::new(0.0, origin_y + row_idx as f32 * step + cell_px * 0.5),
-                color: colors::TEXT_MUTED.scale_alpha(0.75),
-                size: 10.0.into(),
-                font: theme::MONO_FONT,
+                color: role::SECONDARY_LABEL.scale_alpha(0.75),
+                size: type_scale::CAPTION2.size.into(),
+                font: type_scale::CAPTION2.font,
                 align_y: iced::alignment::Vertical::Center,
                 ..Default::default()
             });
@@ -459,7 +459,7 @@ impl<Message> canvas::Program<Message> for BootHeatmapSkeletonProgram {
                     rect.size(),
                     radii::CELL.into(),
                 );
-                frame.fill(&fill_path, colors::BG_CANVAS.scale_alpha(0.75));
+                frame.fill(&fill_path, role::BACKDROP_BASE.scale_alpha(0.75));
                 let (stroke_pos, stroke_size, stroke_radius) =
                     theme::inset_rect_for_stroke(rect, radii::CELL, 1.0);
                 let stroke_path = canvas::Path::rounded_rectangle(
@@ -470,7 +470,7 @@ impl<Message> canvas::Program<Message> for BootHeatmapSkeletonProgram {
                 frame.stroke(
                     &stroke_path,
                     canvas::Stroke::default()
-                        .with_color(colors::BORDER.scale_alpha(0.35))
+                        .with_color(role::BORDER_SOLID.scale_alpha(0.35))
                         .with_width(1.0),
                 );
             }
@@ -493,11 +493,11 @@ pub fn boot_heatmap_overlay<'a, Message: Clone + 'a>(
 
     let pill = container(
         row![
-            spinner_canvas(spinner_phase, reduced_motion, 14.0, 2.0, colors::ACCENT_BLUE),
+            spinner_canvas(spinner_phase, reduced_motion, 14.0, 2.0, role::PRIMARY),
             text(message)
                 .font(theme::UI_FONT_MEDIUM)
                 .size(12)
-                .color(colors::TEXT_PRIMARY),
+                .color(role::LABEL),
         ]
         .spacing(8)
         .align_y(Alignment::Center),
@@ -547,11 +547,11 @@ pub fn boot_toolbar_skeleton<'a, Message: 'a>(
 
     let sync_btn = container(
         row![
-            spinner_canvas(spinner_phase, reduced_motion, 13.0, 1.8, colors::ACCENT_BLUE),
+            spinner_canvas(spinner_phase, reduced_motion, 13.0, 1.8, role::PRIMARY),
             text("Đang đồng bộ…")
                 .font(theme::UI_FONT_SEMIBOLD)
                 .size(12)
-                .color(colors::TEXT_MUTED)
+                .color(role::SECONDARY_LABEL)
                 .wrapping(text::Wrapping::None),
         ]
         .spacing(8)
@@ -565,11 +565,11 @@ pub fn boot_toolbar_skeleton<'a, Message: 'a>(
     .style(glass::elevated_panel_style);
 
     let left_group = row![
-        text("Cọ:").size(12).color(colors::TEXT_MUTED),
+        text("Cọ:").size(12).color(role::SECONDARY_LABEL),
         swatch_skeleton,
         text("Đang chờ dữ liệu biểu đồ…")
             .size(12)
-            .color(colors::TEXT_MUTED),
+            .color(role::SECONDARY_LABEL),
     ]
     .spacing(10)
     .align_y(Alignment::Center)
@@ -618,16 +618,16 @@ pub fn boot_sync_checklist_card<'a, Message: Clone + 'a>(
     let clamped_pct = progress_pct.min(100);
     let progress_pill = container(
         text(format!("Tiến độ: {clamped_pct}%"))
-            .font(theme::MONO_FONT_MEDIUM)
+            .font(theme::UI_FONT_MEDIUM)
             .size(11)
             .color(glass::accent_text()),
     )
     .padding([2, 8])
-    .style(glass::pill_style(colors::ACCENT_BLUE));
+    .style(glass::pill_style(role::PRIMARY));
 
     let mut retry_btn = button(
         row![
-            icons::icon(IconKind::Refresh, 13.0, colors::TEXT_MUTED),
+            icons::icon(IconKind::Refresh, 13.0, role::SECONDARY_LABEL),
             text("Thử lại kết nối")
                 .font(theme::UI_FONT_MEDIUM)
                 .size(11),
@@ -648,7 +648,7 @@ pub fn boot_sync_checklist_card<'a, Message: Clone + 'a>(
             text("Bước 1 — Đồng bộ dữ liệu khởi động")
                 .font(theme::UI_FONT_SEMIBOLD)
                 .size(15)
-                .color(colors::TEXT_PRIMARY),
+                .color(role::LABEL),
             progress_pill,
         ]
         .spacing(10)
@@ -670,7 +670,7 @@ pub fn boot_sync_checklist_card<'a, Message: Clone + 'a>(
                     .width(Length::FillPortion(filled))
                     .height(Length::Fill)
                     .style(|_| container::Style {
-                        background: Some(Background::Color(colors::ACCENT_BLUE)),
+                        background: Some(Background::Color(role::PRIMARY)),
                         border: Border {
                             radius: radii::PILL.into(),
                             ..Border::default()
@@ -686,7 +686,7 @@ pub fn boot_sync_checklist_card<'a, Message: Clone + 'a>(
             .width(Length::Fill)
             .height(Length::Fixed(3.0))
             .style(|_| container::Style {
-                background: Some(Background::Color(colors::BG_ELEVATED)),
+                background: Some(Background::Color(role::CONTROL_SOLID)),
                 border: Border {
                     radius: radii::PILL.into(),
                     ..Border::default()
@@ -705,10 +705,10 @@ pub fn boot_sync_checklist_card<'a, Message: Clone + 'a>(
             Color,
         ) = match step.state {
             BootStepState::Done => (
-                icons::icon(IconKind::Check, 14.0, colors::ACCENT_GREEN),
-                colors::TEXT_PRIMARY,
+                icons::icon(IconKind::Check, 14.0, role::SUCCESS),
+                role::LABEL,
                 theme::UI_FONT,
-                colors::ACCENT_GREEN,
+                role::SUCCESS,
             ),
             BootStepState::Active => (
                 spinner_canvas(
@@ -716,17 +716,17 @@ pub fn boot_sync_checklist_card<'a, Message: Clone + 'a>(
                     reduced_motion,
                     14.0,
                     1.8,
-                    colors::ACCENT_BLUE,
+                    role::PRIMARY,
                 ),
-                colors::TEXT_PRIMARY,
+                role::LABEL,
                 theme::UI_FONT_MEDIUM,
-                colors::ACCENT_BLUE,
+                glass::accent_text(),
             ),
             BootStepState::Pending => (
-                icons::icon(IconKind::Schedule, 14.0, colors::TEXT_MUTED),
-                colors::TEXT_MUTED,
+                icons::icon(IconKind::Schedule, 14.0, role::SECONDARY_LABEL),
+                role::SECONDARY_LABEL,
                 theme::UI_FONT,
-                colors::TEXT_MUTED,
+                role::SECONDARY_LABEL,
             ),
         };
 
@@ -740,7 +740,7 @@ pub fn boot_sync_checklist_card<'a, Message: Clone + 'a>(
                     .width(Length::Fill)
                     .wrapping(text::Wrapping::WordOrGlyph),
                 text(step.status_text)
-                    .font(theme::MONO_FONT_MEDIUM)
+                    .font(theme::UI_FONT_MEDIUM)
                     .size(11)
                     .color(status_color),
             ]
@@ -773,10 +773,10 @@ pub fn heatmap_loading_overlay<'a, Message: Clone + 'a>(
 ) -> Element<'a, Message> {
     let pill = container(
         row![
-            spinner_canvas(spinner_phase, reduced_motion, 16.0, 2.0, colors::ACCENT_BLUE),
+            spinner_canvas(spinner_phase, reduced_motion, 16.0, 2.0, role::PRIMARY),
             text(format!("Đang tải biểu đồ {year_label}…"))
                 .size(12)
-                .color(colors::TEXT_PRIMARY),
+                .color(role::LABEL),
         ]
         .spacing(8)
         .align_y(Alignment::Center),
@@ -788,7 +788,7 @@ pub fn heatmap_loading_overlay<'a, Message: Clone + 'a>(
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
-            background: Some(Background::Color(colors::BG_CANVAS.scale_alpha(0.68))),
+            background: Some(Background::Color(role::BACKDROP_BASE.scale_alpha(0.68))),
             ..container::Style::default()
         });
 
@@ -804,10 +804,10 @@ pub fn activity_status_strip<'a, Message: Clone + 'a>(
 ) -> Element<'a, Message> {
     container(
         row![
-            spinner_canvas(spinner_phase, reduced_motion, 14.0, 1.8, colors::ACCENT_BLUE),
+            spinner_canvas(spinner_phase, reduced_motion, 14.0, 1.8, role::PRIMARY),
             text(label)
                 .size(12)
-                .color(colors::TEXT_PRIMARY)
+                .color(role::LABEL)
                 .width(Length::Fill)
                 .wrapping(text::Wrapping::WordOrGlyph),
         ]
@@ -817,7 +817,7 @@ pub fn activity_status_strip<'a, Message: Clone + 'a>(
     .padding([6, 12])
     .width(Length::Fill)
     .style(|theme| {
-        let s = glass::banner_style(colors::ACCENT_BLUE)(theme);
+        let s = glass::banner_style(role::PRIMARY)(theme);
         container::Style {
             border: Border {
                 radius: 8.0.into(),
@@ -837,7 +837,7 @@ pub fn preview_skeleton<'a, Message: 'a>() -> Element<'a, Message> {
                 .width(Length::FillPortion(percent))
                 .height(Length::Fixed(10.0))
                 .style(|_| container::Style {
-                    background: Some(Background::Color(colors::BG_ELEVATED)),
+                    background: Some(Background::Color(role::CONTROL_SOLID)),
                     border: Border {
                         radius: 4.0.into(),
                         ..Border::default()
@@ -874,7 +874,7 @@ impl<Message> canvas::Program<Message> for TopShimmerProgram {
     ) -> Vec<canvas::Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let track = canvas::Path::rectangle(Point::ORIGIN, bounds.size());
-        frame.fill(&track, colors::BG_ELEVATED);
+        frame.fill(&track, role::CONTROL_SOLID);
 
         if self.reduced_motion {
             let static_bar = canvas::Path::rectangle(Point::ORIGIN, bounds.size());
@@ -1084,8 +1084,8 @@ mod tests {
 
     #[test]
     fn top_shimmer_bar_builds_for_normal_and_reduced_motion() {
-        let normal: Element<'_, TestMsg> = top_shimmer_bar(0.35, false, colors::ACCENT_BLUE);
-        let reduced: Element<'_, TestMsg> = top_shimmer_bar(0.35, true, colors::ACCENT_GREEN);
+        let normal: Element<'_, TestMsg> = top_shimmer_bar(0.35, false, role::PRIMARY);
+        let reduced: Element<'_, TestMsg> = top_shimmer_bar(0.35, true, role::SUCCESS);
         let size = Size::new(600.0, 20.0);
         assert!(
             overlay_harness::press(normal, size, Point::new(100.0, 1.5), iced::mouse::Button::Left)

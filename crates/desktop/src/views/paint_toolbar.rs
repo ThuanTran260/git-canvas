@@ -8,7 +8,7 @@ use git_canvas_core::workflow::StepId;
 
 use crate::glass;
 use crate::icons::{self, IconKind};
-use crate::theme::{self, colors, type_scale};
+use crate::theme::{self, role, type_scale};
 use crate::views::inspector::ACTION_H;
 use crate::widgets::hold_button::{
     hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone,
@@ -66,8 +66,6 @@ pub enum NextAction {
     },
     /// Commits are waiting locally and can be pushed from Step 5.
     GoToPush(u32),
-    /// Already viewing Step 5 with pending commits: keep `Giữ để Push` as the sole CTA.
-    WaitingOnPushStep(u32),
     /// Nothing to act on yet: show how to paint.
     Hint,
 }
@@ -85,10 +83,9 @@ pub struct NextActionInput {
     pub lock_unverified: bool,
     pub ahead_count: u32,
     pub can_push: bool,
-    pub selected_step_id: StepId,
 }
 
-/// Resolves the action row state from draft, preview, safety guards, and step.
+/// Resolves the action row state of Steps 3 and 4 from draft, preview and safety guards.
 pub fn resolve_next_action(input: NextActionInput) -> NextAction {
     if input.planned_commit_total > 0 {
         if input.lock_unverified {
@@ -122,11 +119,7 @@ pub fn resolve_next_action(input: NextActionInput) -> NextAction {
             NextAction::PreviewDraft(input.planned_commit_total)
         }
     } else if input.ahead_count > 0 && input.can_push {
-        if input.selected_step_id == StepId::Push {
-            NextAction::WaitingOnPushStep(input.ahead_count)
-        } else {
-            NextAction::GoToPush(input.ahead_count)
-        }
+        NextAction::GoToPush(input.ahead_count)
     } else {
         NextAction::Hint
     }
@@ -145,7 +138,6 @@ pub fn next_action_label(action: &NextAction) -> String {
             ExecuteBlocker::NeedSyncFetch => "Fetch biểu đồ (Bước 1)".to_string(),
         },
         NextAction::GoToPush(count) => format!("Tiếp tục: Push {count} commit →"),
-        NextAction::WaitingOnPushStep(count) => format!("Đang ở Bước 5 · {count} commit chờ push"),
         NextAction::Hint => "Kéo trên biểu đồ để tô · chuột phải để xóa".to_string(),
     }
 }
@@ -203,21 +195,21 @@ pub struct DraftActionProps<'a, Message> {
 
 /// One preset swatch (0 = erase, 1..=4 = shades); the selected one gets an inner ring.
 fn swatch<'a, Message: 'a>(index: usize, selected: bool) -> Element<'a, Message> {
-    let fill = colors::HEATMAP_LEVELS[index];
+    let fill = role::HEAT[index];
     let mark: Element<'a, Message> = if index == 0 {
         text("×")
-            .font(theme::MONO_FONT_MEDIUM)
+            .font(theme::UI_FONT_MEDIUM)
             .size(11)
-            .color(colors::TEXT_MUTED)
+            .color(role::SECONDARY_LABEL)
             .into()
     } else {
         space::Space::new().into()
     };
     // A selected swatch shrinks its face to leave a canvas-coloured gap inside the ring.
     let ring = selected.then_some(if index == 0 {
-        colors::ACCENT_BLUE
+        role::PRIMARY
     } else {
-        colors::TEXT_PRIMARY
+        role::LABEL
     });
     let (inset, face_radius) = match ring {
         Some(_) => (RING_WIDTH + RING_GAP, (SWATCH_RADIUS - 1.5).max(1.5)),
@@ -229,7 +221,7 @@ fn swatch<'a, Message: 'a>(index: usize, selected: bool) -> Element<'a, Message>
             background: Some(Background::Color(fill)),
             border: Border {
                 color: if index == 0 && !selected {
-                    colors::BORDER
+                    role::BORDER_SOLID
                 } else {
                     Color::TRANSPARENT
                 },
@@ -244,7 +236,7 @@ fn swatch<'a, Message: 'a>(index: usize, selected: bool) -> Element<'a, Message>
         .padding(inset)
         .style(move |_| match ring {
             Some(color) => container::Style {
-                background: Some(Background::Color(colors::BG_CANVAS)),
+                background: Some(Background::Color(role::BACKDROP_BASE)),
                 border: Border {
                     color,
                     width: RING_WIDTH,
@@ -381,9 +373,9 @@ pub fn brush_controls<'a, Message: Clone + 'a>(props: BrushProps<Message>) -> El
 
     let count_box = container(
         text(format!("{}", props.brush_count))
-            .font(theme::MONO_FONT_MEDIUM)
+            .font(theme::UI_FONT_MEDIUM)
             .size(11)
-            .color(colors::TEXT_PRIMARY)
+            .color(role::LABEL)
             .wrapping(text::Wrapping::None),
     )
     .padding([0, 8])
@@ -413,7 +405,7 @@ pub fn brush_controls<'a, Message: Clone + 'a>(props: BrushProps<Message>) -> El
         text(content)
             .font(type_scale::CAPTION.font)
             .size(type_scale::CAPTION.size)
-            .color(colors::TEXT_MUTED)
+            .color(role::SECONDARY_LABEL)
             .wrapping(text::Wrapping::WordOrGlyph)
     };
     let mut controls = column![
@@ -482,18 +474,13 @@ pub fn draft_action_slots<'a, Message: Clone + 'a>(
             None,
             next_cta(label, false, props.on_go_to_push, props.busy),
         ),
-        // Step 5's row is the push hold itself, so there is nothing to announce.
-        NextAction::WaitingOnPushStep(_) => (
-            None,
-            space::Space::new().height(Length::Fixed(ACTION_H)).into(),
-        ),
         NextAction::Hint => (
             None,
             container(
                 text(label)
                     .font(type_scale::CAPTION.font)
                     .size(type_scale::CAPTION.size)
-                    .color(colors::TEXT_MUTED)
+                    .color(role::SECONDARY_LABEL)
                     .align_x(Alignment::Center)
                     .wrapping(text::Wrapping::Word),
             )
@@ -585,7 +572,6 @@ mod tests {
             lock_unverified: false,
             ahead_count: 0,
             can_push: false,
-            selected_step_id: StepId::Paint,
         }
     }
 
@@ -714,7 +700,6 @@ mod tests {
         let push_from_step4 = NextActionInput {
             ahead_count: 2,
             can_push: true,
-            selected_step_id: StepId::Commits,
             ..base_input()
         };
         assert_eq!(
@@ -724,19 +709,6 @@ mod tests {
         assert_eq!(
             next_action_label(&NextAction::GoToPush(2)),
             "Tiếp tục: Push 2 commit →"
-        );
-
-        let already_on_push = NextActionInput {
-            selected_step_id: StepId::Push,
-            ..push_from_step4
-        };
-        assert_eq!(
-            resolve_next_action(already_on_push),
-            NextAction::WaitingOnPushStep(2)
-        );
-        assert_eq!(
-            next_action_label(&NextAction::WaitingOnPushStep(2)),
-            "Đang ở Bước 5 · 2 commit chờ push"
         );
     }
 
@@ -772,13 +744,10 @@ mod tests {
     }
 
     #[test]
-    fn row_emits_go_to_push_only_when_not_on_push_step() {
+    fn row_emits_go_to_push() {
         let pushes = clicks(NextAction::GoToPush(3));
         assert!(pushes.contains(&TestMsg::GoToPush), "got {pushes:?}");
         assert!(!pushes.contains(&TestMsg::Proceed), "got {pushes:?}");
-
-        let waiting = clicks(NextAction::WaitingOnPushStep(3));
-        assert!(waiting.is_empty(), "got {waiting:?}");
     }
 
     #[test]
@@ -820,7 +789,7 @@ mod tests {
         );
     }
 
-    fn every_state() -> [NextAction; 7] {
+    fn every_state() -> [NextAction; 6] {
         [
             NextAction::Hint,
             NextAction::PreviewDraft(540),
@@ -837,7 +806,6 @@ mod tests {
                 has_preview: false,
             },
             NextAction::GoToPush(540),
-            NextAction::WaitingOnPushStep(1),
         ]
     }
 

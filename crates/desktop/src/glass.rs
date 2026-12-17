@@ -277,7 +277,7 @@ pub fn floating_panel_style(_theme: &Theme) -> container::Style {
 
 /// Opaque glass card standing directly on the backdrop.
 pub fn card_style(_theme: &Theme) -> container::Style {
-    surface(over_backdrop(), edge(role::GLASS_EDGE, radii::CARD))
+    surface(over_backdrop(), edge(role::GLASS_EDGE, radii::PANEL))
 }
 
 /// Recessed sub-card for card-in-card hierarchy.
@@ -733,7 +733,7 @@ pub fn paint_hold_glass_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::colors;
+    use crate::theme::role;
 
     fn assert_zero_shadow(shadow: Shadow, name: &str) {
         assert_eq!(
@@ -880,8 +880,8 @@ mod tests {
             ("sub_card_style", sub_card_style(&theme)),
             ("elevated_panel_style", elevated_panel_style(&theme)),
             ("header_bar_style", header_bar_style(&theme)),
-            ("banner_style", banner_style(colors::ACCENT_BLUE)(&theme)),
-            ("pill_style", pill_style(colors::ACCENT_GREEN)(&theme)),
+            ("banner_style", banner_style(role::PRIMARY)(&theme)),
+            ("pill_style", pill_style(role::SUCCESS)(&theme)),
             ("success_card_style", success_card_style(&theme)),
         ] {
             assert_zero_shadow(style.shadow, name);
@@ -956,7 +956,7 @@ mod tests {
     #[test]
     fn accent_text_meets_aa_on_the_surfaces_that_carry_it() {
         let theme = Theme::Dark;
-        let canvas = colors::BG_CANVAS;
+        let canvas = role::BACKDROP_BASE;
         let card = card_style(&theme).background.expect("bg");
         // The next-tip banner sits on a card: measure it over the card's lighter stop.
         let Background::Gradient(Gradient::Linear(linear)) = card else {
@@ -966,7 +966,7 @@ mod tests {
         for (name, style, backdrop) in [
             ("guide stepper card", card_style(&theme), canvas),
             ("autofill sub card", sub_card_style(&theme), canvas),
-            ("next tip banner", banner_style(colors::ACCENT_BLUE)(&theme), card_top),
+            ("next tip banner", banner_style(role::PRIMARY)(&theme), card_top),
         ] {
             let bg = style.background.expect("bg");
             let cr = min_contrast_over_background(accent_text(), bg, backdrop);
@@ -987,7 +987,7 @@ mod tests {
     #[test]
     fn liquid_glass_surfaces_meet_wcag_aa_contrast() {
         let theme = Theme::Dark;
-        let canvas = colors::BG_CANVAS;
+        let canvas = role::BACKDROP_BASE;
         let card_top = match card_style(&theme).background {
             Some(Background::Gradient(Gradient::Linear(linear))) => linear
                 .stops
@@ -1011,8 +1011,8 @@ mod tests {
             ("boot_pill_style", boot_pill_style(&theme)),
         ] {
             let bg = style.background.expect("bg");
-            let primary_cr = min_contrast_over_background(colors::TEXT_PRIMARY, bg, canvas);
-            let muted_cr = min_contrast_over_background(colors::TEXT_MUTED, bg, canvas);
+            let primary_cr = min_contrast_over_background(role::LABEL, bg, canvas);
+            let muted_cr = min_contrast_over_background(role::SECONDARY_LABEL, bg, canvas);
             assert!(
                 primary_cr >= 4.5,
                 "{name}: TEXT_PRIMARY contrast {primary_cr:.2} < 4.5"
@@ -1063,11 +1063,11 @@ mod tests {
 
         // Tinted banners & pills over brightest card_top stop (>= 4.5:1 AA small text)
         for (label, accent) in [
-            ("blue", colors::ACCENT_BLUE),
-            ("green", colors::ACCENT_GREEN),
-            ("warning", colors::WARNING),
-            ("danger", colors::DANGER),
-            ("muted", colors::TEXT_MUTED),
+            ("blue", role::PRIMARY),
+            ("green", role::SUCCESS),
+            ("warning", role::WARNING),
+            ("danger", role::DANGER),
+            ("muted", role::SECONDARY_LABEL),
         ] {
             let fg = readable_accent_text(accent);
             let b = banner_style(accent)(&theme);
@@ -1127,13 +1127,13 @@ mod tests {
             ),
             (
                 "banner_style(ACCENT_BLUE)",
-                banner_style(colors::ACCENT_BLUE)(&theme)
+                banner_style(role::PRIMARY)(&theme)
                     .background
                     .expect("bg"),
             ),
             (
                 "pill_style(ACCENT_GREEN)",
-                pill_style(colors::ACCENT_GREEN)(&theme)
+                pill_style(role::SUCCESS)(&theme)
                     .background
                     .expect("bg"),
             ),

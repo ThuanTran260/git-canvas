@@ -4,7 +4,7 @@ use iced::widget::{button, column, container, opaque, row, space, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Theme};
 
 use crate::glass;
-use crate::theme::{colors, space as space_tokens, UI_FONT};
+use crate::theme::{role, space as space_tokens, UI_FONT};
 use crate::views::inspector::ACTION_AREA_H;
 
 pub const DEFAULT_TOAST_LIFETIME: Duration = Duration::from_millis(3500);
@@ -23,10 +23,10 @@ pub enum ToastKind {
 impl ToastKind {
     fn accent_color(self) -> Color {
         match self {
-            Self::Info => colors::ACCENT_BLUE,
-            Self::Success => colors::ACCENT_GREEN,
-            Self::Warning => colors::WARNING,
-            Self::Error => colors::DANGER,
+            Self::Info => role::PRIMARY,
+            Self::Success => role::SUCCESS,
+            Self::Warning => role::WARNING,
+            Self::Error => role::DANGER,
         }
     }
 }
@@ -118,12 +118,12 @@ impl ToastStack {
 
 fn dismiss_button_style(_theme: &Theme, status: button::Status) -> button::Style {
     let text_color = match status {
-        button::Status::Hovered | button::Status::Pressed => colors::TEXT_PRIMARY,
-        button::Status::Active | button::Status::Disabled => colors::TEXT_MUTED,
+        button::Status::Hovered | button::Status::Pressed => role::LABEL,
+        button::Status::Active | button::Status::Disabled => role::SECONDARY_LABEL,
     };
     let background = match status {
-        button::Status::Hovered => Some(Background::Color(colors::BG_ELEVATED)),
-        button::Status::Pressed => Some(Background::Color(colors::BORDER)),
+        button::Status::Hovered => Some(Background::Color(role::CONTROL_SOLID)),
+        button::Status::Pressed => Some(Background::Color(role::BORDER_SOLID)),
         button::Status::Active | button::Status::Disabled => None,
     };
     button::Style {
@@ -166,7 +166,7 @@ pub fn toast_stack<'a, Message: Clone + 'a>(
                 text(&item.message)
                     .font(UI_FONT)
                     .size(13)
-                    .color(colors::TEXT_PRIMARY)
+                    .color(role::LABEL)
                     .width(Length::Fill)
                     .wrapping(text::Wrapping::WordOrGlyph),
                 button(text("×").size(15))

@@ -1,6 +1,6 @@
 use iced::font::Weight;
-use iced::widget::{button, checkbox, container, slider};
-use iced::{color, Background, Border, Color, Font, Theme};
+use iced::widget::{checkbox, slider};
+use iced::{Background, Border, Color, Font, Theme};
 
 pub const BUNDLED_FONTS: [&[u8]; 5] = [
     include_bytes!("../assets/fonts/Inter-Regular.ttf"),
@@ -41,8 +41,6 @@ pub fn register_bundled_fonts_for_test() {
 }
 
 /// Colour roles of the dark palette; code refers to these names, never raw hex.
-// Some roles are consumed only by the glass styles and shell that build on them.
-#[allow(dead_code)]
 pub mod role {
     use iced::{color, Color};
 
@@ -79,6 +77,41 @@ pub mod role {
 
     /// Drop shadow of floating overlays; column panels cast none.
     pub const SHADOW: Color = color!(0x000000, 0.45);
+    /// Dim layer under the drawer and the modal; the alpha is set where it is drawn.
+    pub const SCRIM: Color = color!(0x000000);
+
+    // Opaque stand-ins for the glass roles composited over `BACKDROP_BASE`, for
+    // surfaces that must not let what is under them show through.
+    pub const SURFACE_SOLID: Color = color!(0x212e49);
+    pub const CONTROL_SOLID: Color = color!(0x2c3852);
+    pub const BORDER_SOLID: Color = color!(0x35415a);
+
+    /// Hover washes of the filled hold buttons.
+    pub const HOLD_DANGER_HOVER: Color = color!(0x2d1619);
+    pub const HOLD_SECONDARY_HOVER: Color = color!(0x292f38);
+    pub const HOLD_PRIMARY_HOVER: Color = color!(0x1b3524);
+
+    /// Highlight of each contribution level in the cell effects.
+    pub const FX_LIGHT: [Color; 5] = [
+        color!(0x8b949e),
+        color!(0x2ea043),
+        color!(0x3fb950),
+        color!(0x56d364),
+        color!(0x7ee787),
+    ];
+    pub const FX_PLUS: Color = color!(0x7ee787);
+    pub const FX_MINUS: Color = color!(0xff7b72);
+
+    /// The app mark drawn on the boot splash.
+    pub const LOGO_TILE: Color = color!(0x0d1117);
+    pub const LOGO_EDGE: Color = color!(0x30363d);
+    pub const LOGO_CELLS: [Color; 5] = [
+        color!(0x161b22),
+        color!(0x216e39),
+        color!(0x30a14e),
+        color!(0x40c463),
+        color!(0x56d364),
+    ];
 
     /// Contribution levels 0..=4; green stays reserved for data.
     pub const HEAT: [Color; 5] = [
@@ -90,40 +123,6 @@ pub mod role {
     ];
 }
 
-/// Legacy names kept as aliases of [`role`] until every view uses roles.
-pub mod colors {
-    use super::role;
-    use iced::{color, Color};
-
-    pub const BG_CANVAS: Color = role::BACKDROP_BASE;
-    // Opaque stand-ins for the glass roles composited over `BACKDROP_BASE`.
-    pub const BG_SURFACE: Color = color!(0x212e49);
-    pub const BG_ELEVATED: Color = color!(0x2c3852);
-    pub const BORDER: Color = color!(0x35415a);
-    pub const TEXT_PRIMARY: Color = role::LABEL;
-    pub const TEXT_MUTED: Color = role::SECONDARY_LABEL;
-    pub const ACCENT_GREEN: Color = role::SUCCESS;
-    pub const ACCENT_GREEN_DIM: Color = role::HEAT[2];
-    #[allow(dead_code)]
-    pub const PRIMARY_HOVER: Color = role::PRIMARY_HOVER;
-    pub const ACCENT_BLUE: Color = role::PRIMARY;
-    pub const WARNING: Color = role::WARNING;
-    pub const DANGER: Color = role::DANGER;
-
-    #[allow(dead_code)]
-    pub const HEATMAP_L0: Color = role::HEAT[0];
-    #[allow(dead_code)]
-    pub const HEATMAP_L1: Color = role::HEAT[1];
-    #[allow(dead_code)]
-    pub const HEATMAP_L2: Color = role::HEAT[2];
-    #[allow(dead_code)]
-    pub const HEATMAP_L3: Color = role::HEAT[3];
-    #[allow(dead_code)]
-    pub const HEATMAP_L4: Color = role::HEAT[4];
-
-    pub const HEATMAP_LEVELS: [Color; 5] = role::HEAT;
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextStyle {
     pub size: f32,
@@ -131,7 +130,6 @@ pub struct TextStyle {
 }
 
 /// Type scale; hierarchy comes from size and weight only.
-#[allow(dead_code)]
 pub mod type_scale {
     use super::{TextStyle, UI_FONT, UI_FONT_MEDIUM, UI_FONT_SEMIBOLD};
 
@@ -141,6 +139,7 @@ pub mod type_scale {
 
     // SemiBold is the heaviest bundled Inter face.
     pub const TITLE: TextStyle = style(28.0, UI_FONT_SEMIBOLD);
+    #[allow(dead_code)] // Spec token without a user yet.
     pub const TITLE2: TextStyle = style(20.0, UI_FONT_SEMIBOLD);
     pub const HEADLINE: TextStyle = style(15.0, UI_FONT_SEMIBOLD);
     pub const BODY: TextStyle = style(13.0, UI_FONT);
@@ -150,29 +149,26 @@ pub mod type_scale {
 }
 
 /// Layout sizes on an 8 px grid with 4 px subdivisions.
-#[allow(dead_code)]
 pub mod space {
     pub const WINDOW_PAD: f32 = 12.0;
     pub const COLUMN_GAP: f32 = 12.0;
     pub const PANEL_PAD: f32 = 16.0;
     pub const ROW_MIN_H: f32 = 36.0;
+    #[allow(dead_code)] // Spec token without a user yet.
     pub const CONTROL_H: f32 = 30.0;
     pub const SEGMENT_H: f32 = 28.0;
 }
 
-#[allow(dead_code)]
 pub mod radii {
     pub const CELL: f32 = 3.0;
     pub const CONTROL: f32 = 9.0;
     pub const GROUP: f32 = 11.0;
     pub const PANEL: f32 = 14.0;
-    pub const CARD: f32 = PANEL;
     pub const PILL: f32 = 999.0;
 }
 
 pub mod tokens {
     pub const PILL_BORDER_ALPHA: f32 = 0.40;
-    #[allow(dead_code)]
     pub const BANNER_BORDER_ALPHA: f32 = 0.45;
     pub const HOVER_BORDER_ALPHA: f32 = 0.60;
     pub const DISABLED_BORDER_ALPHA: f32 = 0.25;
@@ -212,142 +208,6 @@ pub fn dark_theme() -> Theme {
     )
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn card_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(colors::BG_SURFACE)),
-        text_color: Some(colors::TEXT_PRIMARY),
-        border: Border {
-            color: colors::BORDER,
-            width: 1.0,
-            radius: radii::CARD.into(),
-        },
-        snap: true,
-        ..container::Style::default()
-    }
-}
-
-#[allow(dead_code)]
-pub fn primary_button_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let base = button::Style {
-        background: Some(Background::Color(colors::ACCENT_GREEN_DIM)),
-        text_color: Color::WHITE,
-        border: Border {
-            color: colors::ACCENT_GREEN,
-            width: 1.0,
-            radius: radii::CONTROL.into(),
-        },
-        snap: true,
-        ..button::Style::default()
-    };
-
-    match status {
-        button::Status::Active => base,
-        button::Status::Hovered => button::Style {
-            background: Some(Background::Color(colors::PRIMARY_HOVER)),
-            ..base
-        },
-        button::Status::Pressed => button::Style {
-            background: Some(Background::Color(color!(0x1f6f30))),
-            ..base
-        },
-        button::Status::Disabled => button::Style {
-            background: Some(Background::Color(colors::BG_ELEVATED)),
-            text_color: colors::TEXT_MUTED,
-            border: Border {
-                color: colors::BORDER,
-                width: 1.0,
-                radius: radii::CONTROL.into(),
-            },
-            ..base
-        },
-    }
-}
-
-#[allow(dead_code)]
-pub fn secondary_button_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let base = button::Style {
-        background: Some(Background::Color(colors::BG_ELEVATED)),
-        text_color: colors::TEXT_PRIMARY,
-        border: Border {
-            color: colors::BORDER,
-            width: 1.0,
-            radius: radii::CONTROL.into(),
-        },
-        snap: true,
-        ..button::Style::default()
-    };
-
-    match status {
-        button::Status::Active => base,
-        button::Status::Hovered => button::Style {
-            background: Some(Background::Color(color!(0x30363d))),
-            border: Border {
-                color: colors::TEXT_MUTED,
-                ..base.border
-            },
-            ..base
-        },
-        button::Status::Pressed => button::Style {
-            background: Some(Background::Color(colors::BG_SURFACE)),
-            ..base
-        },
-        button::Status::Disabled => button::Style {
-            background: Some(Background::Color(colors::BG_SURFACE)),
-            text_color: colors::TEXT_MUTED,
-            ..base
-        },
-    }
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn ghost_danger_button_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let base_border = Border {
-        color: colors::DANGER.scale_alpha(tokens::PILL_BORDER_ALPHA),
-        width: 1.0,
-        radius: radii::CONTROL.into(),
-    };
-    match status {
-        button::Status::Active => button::Style {
-            background: Some(Background::Color(Color::TRANSPARENT)),
-            text_color: colors::DANGER,
-            border: base_border,
-            snap: true,
-            ..button::Style::default()
-        },
-        button::Status::Hovered => button::Style {
-            background: Some(Background::Color(colors::DANGER.scale_alpha(0.10))),
-            text_color: colors::DANGER,
-            border: Border {
-                color: colors::DANGER.scale_alpha(tokens::HOVER_BORDER_ALPHA),
-                ..base_border
-            },
-            snap: true,
-            ..button::Style::default()
-        },
-        button::Status::Pressed => button::Style {
-            background: Some(Background::Color(colors::DANGER.scale_alpha(0.18))),
-            text_color: colors::DANGER,
-            border: Border {
-                color: colors::DANGER.scale_alpha(0.75),
-                ..base_border
-            },
-            snap: true,
-            ..button::Style::default()
-        },
-        button::Status::Disabled => button::Style {
-            background: Some(Background::Color(Color::TRANSPARENT)),
-            text_color: colors::DANGER.scale_alpha(0.50),
-            border: Border {
-                color: colors::DANGER.scale_alpha(tokens::DISABLED_BORDER_ALPHA),
-                ..base_border
-            },
-            snap: true,
-            ..button::Style::default()
-        },
-    }
-}
-
 pub fn github_slider_style(_theme: &Theme, status: slider::Status) -> slider::Style {
     let radius = match status {
         slider::Status::Hovered | slider::Status::Dragged => 7.5,
@@ -357,8 +217,8 @@ pub fn github_slider_style(_theme: &Theme, status: slider::Status) -> slider::St
     slider::Style {
         rail: slider::Rail {
             backgrounds: (
-                Background::Color(colors::ACCENT_BLUE),
-                Background::Color(colors::BORDER),
+                Background::Color(role::PRIMARY),
+                Background::Color(role::BORDER_SOLID),
             ),
             width: 4.0,
             border: Border {
@@ -369,9 +229,9 @@ pub fn github_slider_style(_theme: &Theme, status: slider::Status) -> slider::St
         },
         handle: slider::Handle {
             shape: slider::HandleShape::Circle { radius },
-            background: Background::Color(colors::ACCENT_BLUE),
+            background: Background::Color(role::PRIMARY),
             border_width: 2.0,
-            border_color: colors::BG_CANVAS,
+            border_color: role::BACKDROP_BASE,
         },
     }
 }
@@ -379,35 +239,35 @@ pub fn github_slider_style(_theme: &Theme, status: slider::Status) -> slider::St
 pub fn github_checkbox_style(_theme: &Theme, status: checkbox::Status) -> checkbox::Style {
     let (bg, border_color, icon_color, text_color) = match status {
         checkbox::Status::Active { is_checked: false } => (
-            colors::BG_CANVAS,
-            colors::BORDER,
-            colors::BG_CANVAS,
-            colors::TEXT_PRIMARY,
+            role::BACKDROP_BASE,
+            role::BORDER_SOLID,
+            role::BACKDROP_BASE,
+            role::LABEL,
         ),
         checkbox::Status::Hovered { is_checked: false } => (
-            colors::BG_CANVAS,
-            colors::TEXT_MUTED,
-            colors::BG_CANVAS,
-            colors::TEXT_PRIMARY,
+            role::BACKDROP_BASE,
+            role::SECONDARY_LABEL,
+            role::BACKDROP_BASE,
+            role::LABEL,
         ),
         checkbox::Status::Active { is_checked: true }
         | checkbox::Status::Hovered { is_checked: true } => (
-            colors::ACCENT_BLUE,
-            colors::ACCENT_BLUE,
-            colors::BG_CANVAS,
-            colors::TEXT_PRIMARY,
+            role::PRIMARY,
+            role::PRIMARY,
+            role::BACKDROP_BASE,
+            role::LABEL,
         ),
         checkbox::Status::Disabled { is_checked: false } => (
-            colors::BG_SURFACE,
-            colors::BORDER,
-            colors::TEXT_MUTED,
-            colors::TEXT_MUTED,
+            role::SURFACE_SOLID,
+            role::BORDER_SOLID,
+            role::SECONDARY_LABEL,
+            role::SECONDARY_LABEL,
         ),
         checkbox::Status::Disabled { is_checked: true } => (
-            colors::ACCENT_BLUE.scale_alpha(0.45),
-            colors::ACCENT_BLUE.scale_alpha(0.45),
-            colors::BG_CANVAS,
-            colors::TEXT_MUTED,
+            role::PRIMARY.scale_alpha(0.45),
+            role::PRIMARY.scale_alpha(0.45),
+            role::BACKDROP_BASE,
+            role::SECONDARY_LABEL,
         ),
     };
 
@@ -426,35 +286,35 @@ pub fn github_checkbox_style(_theme: &Theme, status: checkbox::Status) -> checkb
 pub fn warning_confirm_checkbox_style(_theme: &Theme, status: checkbox::Status) -> checkbox::Style {
     let (bg, border_color, icon_color, text_color) = match status {
         checkbox::Status::Active { is_checked: false } => (
-            colors::BG_SURFACE,
-            colors::WARNING,
+            role::SURFACE_SOLID,
+            role::WARNING,
             Color::WHITE,
-            colors::TEXT_PRIMARY,
+            role::LABEL,
         ),
         checkbox::Status::Hovered { is_checked: false } => (
-            colors::BG_ELEVATED,
-            colors::WARNING,
+            role::CONTROL_SOLID,
+            role::WARNING,
             Color::WHITE,
-            colors::TEXT_PRIMARY,
+            role::LABEL,
         ),
         checkbox::Status::Active { is_checked: true }
         | checkbox::Status::Hovered { is_checked: true } => (
-            colors::ACCENT_GREEN_DIM,
-            colors::ACCENT_GREEN,
+            role::HEAT[2],
+            role::SUCCESS,
             Color::WHITE,
-            colors::TEXT_PRIMARY,
+            role::LABEL,
         ),
         checkbox::Status::Disabled { is_checked: false } => (
-            colors::BG_SURFACE,
-            colors::WARNING.scale_alpha(0.40),
-            colors::TEXT_MUTED,
-            colors::TEXT_MUTED,
+            role::SURFACE_SOLID,
+            role::WARNING.scale_alpha(0.40),
+            role::SECONDARY_LABEL,
+            role::SECONDARY_LABEL,
         ),
         checkbox::Status::Disabled { is_checked: true } => (
-            colors::ACCENT_GREEN_DIM.scale_alpha(0.45),
-            colors::ACCENT_GREEN.scale_alpha(0.45),
+            role::HEAT[2].scale_alpha(0.45),
+            role::SUCCESS.scale_alpha(0.45),
             Color::WHITE,
-            colors::TEXT_MUTED,
+            role::SECONDARY_LABEL,
         ),
     };
 
@@ -472,6 +332,8 @@ pub fn warning_confirm_checkbox_style(_theme: &Theme, status: checkbox::Status) 
 
 #[cfg(test)]
 mod tests {
+    use iced::color;
+
     use super::*;
     use crate::glass;
 
@@ -490,10 +352,50 @@ mod tests {
 
     #[test]
     fn role_tokens_match_spec_values() {
-        assert_eq!(role::PRIMARY, color!(0x0a84ff));
-        assert_eq!(role::DANGER, color!(0xff453a));
-        assert!((role::SECONDARY_LABEL.a - 0.62).abs() < 1e-3);
-        assert_eq!(role::HEAT[4], color!(0x3ee07a));
+        for (name, token, spec) in [
+            ("primary", role::PRIMARY, color!(0x0a84ff)),
+            ("primary_hover", role::PRIMARY_HOVER, color!(0x409cff)),
+            ("success", role::SUCCESS, color!(0x30d158)),
+            ("warning", role::WARNING, color!(0xffb340)),
+            ("danger", role::DANGER, color!(0xff453a)),
+            ("label", role::LABEL, color!(0xffffff, 0.95)),
+            ("secondary_label", role::SECONDARY_LABEL, color!(0xebebf5, 0.62)),
+            // 0.41, not the spec's 0.38: see the token.
+            ("tertiary_label", role::TERTIARY_LABEL, color!(0xebebf5, 0.41)),
+            ("separator", role::SEPARATOR, color!(0xffffff, 0.08)),
+            ("glass_fill_top", role::GLASS_FILL_TOP, color!(0xffffff, 0.12)),
+            ("glass_fill_bottom", role::GLASS_FILL_BOTTOM, color!(0xffffff, 0.075)),
+            ("glass_edge", role::GLASS_EDGE, color!(0xffffff, 0.16)),
+            ("glass_highlight", role::GLASS_HIGHLIGHT, color!(0xffffff, 0.22)),
+            ("inset_fill", role::INSET_FILL, color!(0x000000, 0.22)),
+            ("backdrop_base", role::BACKDROP_BASE, color!(0x0f1d3a)),
+            ("backdrop_glow_blue", role::BACKDROP_GLOW_BLUE, color!(0x1f4e8c)),
+            ("backdrop_glow_teal", role::BACKDROP_GLOW_TEAL, color!(0x2c8a8f)),
+            ("backdrop_glow_green", role::BACKDROP_GLOW_GREEN, color!(0x134a3a)),
+            ("heat_0", role::HEAT[0], color!(0xffffff, 0.07)),
+            ("heat_1", role::HEAT[1], color!(0x0f5a37)),
+            ("heat_2", role::HEAT[2], color!(0x178a4a)),
+            ("heat_3", role::HEAT[3], color!(0x25b35c)),
+            ("heat_4", role::HEAT[4], color!(0x3ee07a)),
+        ] {
+            assert_eq!(token, spec, "{name}");
+        }
+    }
+
+    #[test]
+    fn solid_surfaces_equal_glass_roles_over_backdrop() {
+        for (name, solid, glass_role) in [
+            ("SURFACE_SOLID", role::SURFACE_SOLID, role::GLASS_FILL_BOTTOM),
+            ("CONTROL_SOLID", role::CONTROL_SOLID, role::GLASS_FILL_TOP),
+            ("BORDER_SOLID", role::BORDER_SOLID, role::GLASS_EDGE),
+        ] {
+            let exact = glass::composite_over(glass_role, role::BACKDROP_BASE);
+            assert_eq!(
+                solid.into_rgba8(),
+                exact.into_rgba8(),
+                "{name} drifted from its role composite"
+            );
+        }
     }
 
     #[test]
@@ -548,38 +450,9 @@ mod tests {
                 radii::GROUP,
                 radii::PANEL,
                 radii::PILL,
-                radii::CARD,
             ],
-            [3.0, 9.0, 11.0, 14.0, 999.0, radii::PANEL]
+            [3.0, 9.0, 11.0, 14.0, 999.0]
         );
-    }
-
-    #[test]
-    fn legacy_color_names_alias_roles() {
-        assert_eq!(colors::BG_CANVAS, role::BACKDROP_BASE);
-        assert_eq!(colors::TEXT_PRIMARY, role::LABEL);
-        assert_eq!(colors::TEXT_MUTED, role::SECONDARY_LABEL);
-        assert_eq!(colors::ACCENT_BLUE, role::PRIMARY);
-        assert_eq!(colors::ACCENT_GREEN, role::SUCCESS);
-        assert_eq!(colors::WARNING, role::WARNING);
-        assert_eq!(colors::DANGER, role::DANGER);
-        assert_eq!(colors::HEATMAP_LEVELS, role::HEAT);
-    }
-
-    #[test]
-    fn opaque_surface_aliases_equal_glass_roles_over_backdrop() {
-        for (name, alias, glass_role) in [
-            ("BG_SURFACE", colors::BG_SURFACE, role::GLASS_FILL_BOTTOM),
-            ("BG_ELEVATED", colors::BG_ELEVATED, role::GLASS_FILL_TOP),
-            ("BORDER", colors::BORDER, role::GLASS_EDGE),
-        ] {
-            let exact = glass::composite_over(glass_role, role::BACKDROP_BASE);
-            assert_eq!(
-                alias.into_rgba8(),
-                exact.into_rgba8(),
-                "{name} drifted from its role composite"
-            );
-        }
     }
 
     #[test]
@@ -722,38 +595,23 @@ mod tests {
         );
 
         let cb_unchecked = github_checkbox_style(&theme, checkbox::Status::Active { is_checked: false });
-        assert_eq!(cb_unchecked.background, Background::Color(colors::BG_CANVAS));
-        assert_eq!(cb_unchecked.border.color, colors::BORDER);
+        assert_eq!(cb_unchecked.background, Background::Color(role::BACKDROP_BASE));
+        assert_eq!(cb_unchecked.border.color, role::BORDER_SOLID);
         let cb_checked = github_checkbox_style(&theme, checkbox::Status::Active { is_checked: true });
-        assert_eq!(cb_checked.background, Background::Color(colors::ACCENT_BLUE));
-        assert_eq!(cb_checked.icon_color, colors::BG_CANVAS);
+        assert_eq!(cb_checked.background, Background::Color(role::PRIMARY));
+        assert_eq!(cb_checked.icon_color, role::BACKDROP_BASE);
 
         let warn_unchecked =
             warning_confirm_checkbox_style(&theme, checkbox::Status::Active { is_checked: false });
-        assert_eq!(warn_unchecked.background, Background::Color(colors::BG_SURFACE));
-        assert_eq!(warn_unchecked.border.color, colors::WARNING);
+        assert_eq!(warn_unchecked.background, Background::Color(role::SURFACE_SOLID));
+        assert_eq!(warn_unchecked.border.color, role::WARNING);
         let warn_checked =
             warning_confirm_checkbox_style(&theme, checkbox::Status::Active { is_checked: true });
         assert_eq!(
             warn_checked.background,
-            Background::Color(colors::ACCENT_GREEN_DIM)
+            Background::Color(role::HEAT[2])
         );
-        assert_eq!(warn_checked.border.color, colors::ACCENT_GREEN);
-
-        let ghost_idle = ghost_danger_button_style(&theme, button::Status::Active);
-        assert_eq!(ghost_idle.background, Some(Background::Color(Color::TRANSPARENT)));
-        assert_eq!(ghost_idle.text_color, colors::DANGER);
-        assert_eq!(ghost_idle.border.color, colors::DANGER.scale_alpha(0.40));
-        let ghost_hover = ghost_danger_button_style(&theme, button::Status::Hovered);
-        assert_eq!(ghost_hover.background, Some(Background::Color(colors::DANGER.scale_alpha(0.10))));
-        assert_eq!(ghost_hover.border.color, colors::DANGER.scale_alpha(0.60));
-        let ghost_pressed = ghost_danger_button_style(&theme, button::Status::Pressed);
-        assert_eq!(ghost_pressed.background, Some(Background::Color(colors::DANGER.scale_alpha(0.18))));
-        assert_eq!(ghost_pressed.border.color, colors::DANGER.scale_alpha(0.75));
-        let ghost_disabled = ghost_danger_button_style(&theme, button::Status::Disabled);
-        assert_eq!(ghost_disabled.background, Some(Background::Color(Color::TRANSPARENT)));
-        assert_eq!(ghost_disabled.text_color, colors::DANGER.scale_alpha(0.50));
-        assert_eq!(ghost_disabled.border.color, colors::DANGER.scale_alpha(0.25));
+        assert_eq!(warn_checked.border.color, role::SUCCESS);
     }
 
     #[test]
@@ -770,7 +628,6 @@ mod tests {
         assert_eq!(t_size, iced::Size::ZERO);
         assert_eq!(t_rad, 0.0);
 
-        assert!(card_style(&dark_theme()).snap);
         assert_eq!(tokens::PILL_BORDER_ALPHA, 0.40);
         assert_eq!(tokens::BANNER_BORDER_ALPHA, 0.45);
     }

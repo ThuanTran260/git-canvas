@@ -2,7 +2,7 @@ use git_canvas_core::models::CommitEntryInput;
 use iced::widget::{column, row, text};
 use iced::{Element, Length};
 
-use crate::theme::{self, colors};
+use crate::theme::{self, role};
 use crate::views::paint_toolbar::{brush_controls, BrushProps};
 use crate::views::steps::{banner, grouped_list, sub_card, Stagger};
 
@@ -31,7 +31,7 @@ pub fn step_paint<'a, Message: Clone + 'a>(props: StepPaintProps<Message>) -> El
     if props.lock_unverified {
         blocks.push(banner(
             "Đang bật 'Chỉ tô ô trống' nhưng chưa có dữ liệu khớp cho tài khoản/năm đang chọn — hãy Fetch ở Bước 1 trước khi xem trước hoặc Auto-fill.",
-            colors::WARNING,
+            role::WARNING,
         ));
     }
 
@@ -52,7 +52,7 @@ pub fn draft_list<'a, Message: 'a>(entries: Vec<CommitEntryInput>) -> Vec<Elemen
         return vec![sub_card(
             text("Chưa có ô nháp nào — tô trên biểu đồ hoặc dùng Auto-fill.")
                 .size(12)
-                .color(colors::TEXT_MUTED),
+                .color(role::SECONDARY_LABEL),
         )];
     }
     let rows = entries.into_iter().map(|entry| {
@@ -60,12 +60,12 @@ pub fn draft_list<'a, Message: 'a>(entries: Vec<CommitEntryInput>) -> Vec<Elemen
             text(entry.date)
                 .font(theme::MONO_FONT)
                 .size(12)
-                .color(colors::TEXT_PRIMARY)
+                .color(role::LABEL)
                 .width(Length::Fill),
             text(format!("{} commit", entry.count))
                 .font(theme::MONO_FONT)
                 .size(12)
-                .color(colors::TEXT_MUTED),
+                .color(role::SECONDARY_LABEL),
         ]
         .spacing(8)
         .into()
@@ -78,12 +78,12 @@ fn stat_row<'a, Message: 'a>(value: String, caption: &'a str) -> Element<'a, Mes
     row![
         text(caption)
             .size(12)
-            .color(colors::TEXT_MUTED)
+            .color(role::SECONDARY_LABEL)
             .width(Length::Fill),
         text(value)
             .font(theme::MONO_FONT)
             .size(12)
-            .color(colors::TEXT_PRIMARY),
+            .color(role::LABEL),
     ]
     .spacing(8)
     .into()

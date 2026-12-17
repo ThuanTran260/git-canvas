@@ -97,7 +97,6 @@ mod tests {
 
     #[test]
     fn labels_readable_over_lightest_backdrop_point() {
-        const { assert!(role::GLOW_PEAK_ALPHA_TEAL <= 0.089) };
         // Each wash at its peak strength.
         for (name, glow, peak) in [
             ("blue", role::BACKDROP_GLOW_BLUE, role::GLOW_PEAK_ALPHA_BLUE),

@@ -44,7 +44,7 @@ use crate::anim::AnimState;
 use crate::cell_fx::{CellFx, CellKey, FxKind, PaintOrigin};
 use crate::glass::{self, glass_panel, glass_panel_fit};
 use crate::pending::PendingPush;
-use crate::theme::{self, colors, radii};
+use crate::theme::{self, role, radii};
 use crate::views::hero::{hero, HeroProps};
 use crate::views::autofill_modal::{
     autofill_modal_overlay, compute_autofill_preview_and_draft, default_modal_state,
@@ -70,7 +70,7 @@ use crate::views::sidebar::{
 use crate::views::steps::step_commits::{commits_detail, step_commits, StepCommitsProps};
 use crate::views::steps::step_paint::{draft_list, step_paint, StepPaintProps};
 use crate::views::steps::step_push::{
-    can_push_now, passed_check_count, push_detail, push_hold_button, step_push, StepPushProps,
+    can_push_now, push_detail, push_hold_button, step_push, StepPushProps,
 };
 use crate::views::steps::step_repo::{
     focus_target_id, repo_detail, repo_primary, step_repo, RepoPickOption, StepRepoProps,
@@ -911,11 +911,6 @@ impl App {
             .as_ref()
             .filter(|b| b.repo_path == self.bound_repo_path())
             .map(|b| b.commit_count)
-    }
-
-    /// The Step 4 "Đã tạo +n" figure; hidden once that batch has been pushed.
-    fn created_this_session(&self) -> Option<u32> {
-        self.created_batch_count().filter(|_| !self.just_pushed)
     }
 
     fn preview_matches_inputs(&self) -> bool {
@@ -2690,7 +2685,7 @@ impl App {
         let badge = |label: String, accent| -> Element<'a, Message> {
             container(
                 text(label)
-                    .font(theme::MONO_FONT_MEDIUM)
+                    .font(theme::UI_FONT_MEDIUM)
                     .size(11)
                     .color(crate::glass::readable_accent_text(accent)),
             )
@@ -2708,9 +2703,9 @@ impl App {
                     .filter(|_| self.preview_matches_inputs())
                     .is_some_and(|p| p.exceeds_safe_threshold);
             let accent = if draft_exceeds_safe {
-                colors::WARNING
+                role::WARNING
             } else {
-                colors::ACCENT_BLUE
+                role::PRIMARY
             };
             badges.push(badge(
                 format!("Nháp: {} commit", self.heatmap_grid.total_planned),
@@ -2723,7 +2718,7 @@ impl App {
         if pending_total > 0 {
             badges.push(badge(
                 format!("Local: {pending_total} commit chờ push"),
-                colors::ACCENT_GREEN,
+                role::SUCCESS,
             ));
         }
         badges
@@ -2831,12 +2826,6 @@ impl App {
             confirmed_large_batch: self.is_large_batch_confirmed_now(),
             undo_hold: &self.undo_hold,
             ahead_count: self.repo_status.as_ref().map_or(0, |s| s.ahead_count),
-            created_this_session: self.created_this_session(),
-            passed_checks: passed_check_count(self.repo_status.as_ref(), self.just_pushed),
-            can_push: can_push_now(self.repo_status.as_ref(), self.status_unconfirmed),
-            action_hold: &self.action_hold,
-            on_action_hold_start: Message::ActionHoldStart,
-            on_action_hold_cancel: Message::CancelAllHolds,
             schedule_expanded: self.schedule_expanded,
             saved_start_hour,
             saved_end_hour,
@@ -2893,7 +2882,6 @@ impl App {
             lock_unverified: self.current_lock().lock_unverified,
             ahead_count: self.repo_status.as_ref().map_or(0, |s| s.ahead_count),
             can_push: can_push_now(self.repo_status.as_ref(), self.status_unconfirmed),
-            selected_step_id: self.session.selected_step_id,
         })
     }
 
@@ -2935,7 +2923,7 @@ impl App {
             text(title)
                 .font(theme::type_scale::HEADLINE.font)
                 .size(theme::type_scale::HEADLINE.size)
-                .color(colors::TEXT_PRIMARY.scale_alpha(stagger.alpha(0)))
+                .color(role::LABEL.scale_alpha(stagger.alpha(0)))
                 .into()
         });
         let blocks = column(
@@ -3095,9 +3083,9 @@ impl App {
             .push(inspector(title, help, inner, self.view_action_row()));
         if let Some(kind) = active_stage {
             let accent = if kind == ActivityKind::Push {
-                colors::ACCENT_GREEN
+                role::SUCCESS
             } else {
-                colors::ACCENT_BLUE
+                role::PRIMARY
             };
             // Inset so the bar stays inside the panel's rounded corners.
             card_stack = card_stack.push(
@@ -3208,19 +3196,19 @@ impl App {
                 top_shimmer_bar(
                     self.anim.shimmer_phase,
                     self.anim.reduced_motion,
-                    colors::ACCENT_BLUE,
+                    role::PRIMARY,
                 ),
                 container(
                     row![
                         text("Contribution Heatmap")
                             .font(theme::UI_FONT_SEMIBOLD)
                             .size(16)
-                            .color(colors::TEXT_PRIMARY)
+                            .color(role::LABEL)
                             .width(Length::Fill),
                         text("Đang đồng bộ lịch sử…")
-                            .font(theme::MONO_FONT_MEDIUM)
+                            .font(theme::UI_FONT_MEDIUM)
                             .size(11)
-                            .color(colors::ACCENT_BLUE),
+                            .color(glass::accent_text()),
                     ]
                     .spacing(10)
                     .align_y(Alignment::Center),
@@ -3321,8 +3309,8 @@ impl App {
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style {
-            background: Some(Background::Color(colors::BG_CANVAS.scale_alpha(alpha))),
-            text_color: Some(colors::TEXT_PRIMARY.scale_alpha(alpha)),
+            background: Some(Background::Color(role::BACKDROP_BASE.scale_alpha(alpha))),
+            text_color: Some(role::LABEL.scale_alpha(alpha)),
             ..container::Style::default()
         });
 
@@ -3394,7 +3382,7 @@ impl App {
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
-            text_color: Some(colors::TEXT_PRIMARY),
+            text_color: Some(role::LABEL),
             ..container::Style::default()
         });
 
@@ -5851,30 +5839,6 @@ pub mod tests {
         assert_eq!(app.draft_counts.get(&d).copied(), Some(2), "draft survives a failure");
     }
 
-    #[test]
-    fn created_banner_is_hidden_once_the_batch_is_pushed() {
-        let mut app = synced_ready_app();
-        app.session.select_step(StepId::Commits);
-        let d = days_ago(&app, 1);
-        execute_through_preview(&mut app, "b1", &d, 3);
-        assert_eq!(app.created_this_session(), Some(3));
-
-        app.session.activity_start(ActivityKind::Push);
-        let _ = app.update(push_ok());
-        assert_eq!(app.created_this_session(), None);
-
-        // Commits made outside the app show up as ahead again: still no "Đã tạo +n".
-        let _ = app.update(Message::ReloadRepoStatus);
-        let seq = app.reload_seq;
-        let _ = app.update(Message::ReloadRepoStatusCompleted {
-            seq,
-            target_repo: app.bound_repo_path().to_string(),
-            result: Ok(sample_repo_status_for_app(5)),
-        });
-        assert_eq!(app.repo_status.as_ref().map(|s| s.ahead_count), Some(5));
-        assert_eq!(app.created_this_session(), None);
-    }
-
     /// Every text of the whole window at the default size, with where it is laid out.
     fn window_texts(app: &App) -> Vec<(iced::Rectangle, String)> {
         use iced_runtime::core::layout::{Layout, Limits};
@@ -6423,14 +6387,14 @@ pub mod tests {
             &mut renderer,
             &app_theme,
             &iced_runtime::core::renderer::Style {
-                text_color: colors::TEXT_PRIMARY,
+                text_color: role::LABEL,
             },
             iced::mouse::Cursor::Unavailable,
         );
         let rgba = renderer.screenshot(
             iced::Size::new(width, height),
             1.0,
-            colors::BG_CANVAS,
+            role::BACKDROP_BASE,
         );
         drop(ui);
         let png = encode_rgba_png(width, height, &rgba);

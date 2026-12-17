@@ -14,7 +14,7 @@ use iced::{
 
 use crate::glass;
 use crate::icons::{self, IconKind};
-use crate::theme::{colors, radii, tokens, UI_FONT, UI_FONT_MEDIUM, UI_FONT_SEMIBOLD};
+use crate::theme::{role, radii, tokens, UI_FONT, UI_FONT_MEDIUM, UI_FONT_SEMIBOLD};
 
 #[derive(Debug, Clone)]
 pub struct HoldConfirmState {
@@ -166,22 +166,22 @@ impl<Message> HoldConfirmButton<Message> {
         let color = if self.disabled {
             if self.ghost {
                 match self.tone {
-                    HoldTone::Danger => colors::DANGER.scale_alpha(0.50),
-                    HoldTone::Secondary | HoldTone::Primary => colors::TEXT_MUTED,
+                    HoldTone::Danger => role::DANGER.scale_alpha(0.50),
+                    HoldTone::Secondary | HoldTone::Primary => role::SECONDARY_LABEL,
                 }
             } else {
-                colors::TEXT_MUTED
+                role::SECONDARY_LABEL
             }
         } else if self.ghost {
             match self.tone {
-                HoldTone::Danger => colors::DANGER,
-                HoldTone::Secondary => colors::TEXT_PRIMARY,
-                HoldTone::Primary => colors::ACCENT_GREEN,
+                HoldTone::Danger => role::DANGER,
+                HoldTone::Secondary => role::LABEL,
+                HoldTone::Primary => role::SUCCESS,
             }
         } else {
             match self.tone {
                 HoldTone::Danger | HoldTone::Primary => Color::WHITE,
-                HoldTone::Secondary => colors::TEXT_PRIMARY,
+                HoldTone::Secondary => role::LABEL,
             }
         };
         (size, font, color)
@@ -192,55 +192,55 @@ impl<Message> HoldConfirmButton<Message> {
         if self.ghost {
             if self.disabled {
                 let border = match self.tone {
-                    HoldTone::Danger => colors::DANGER.scale_alpha(tokens::DISABLED_BORDER_ALPHA),
+                    HoldTone::Danger => role::DANGER.scale_alpha(tokens::DISABLED_BORDER_ALPHA),
                     HoldTone::Primary => {
-                        colors::ACCENT_GREEN.scale_alpha(tokens::DISABLED_BORDER_ALPHA)
+                        role::SUCCESS.scale_alpha(tokens::DISABLED_BORDER_ALPHA)
                     }
-                    HoldTone::Secondary => colors::BORDER,
+                    HoldTone::Secondary => role::BORDER_SOLID,
                 };
-                return (Color::TRANSPARENT, border, colors::BG_ELEVATED, text_color);
+                return (Color::TRANSPARENT, border, role::CONTROL_SOLID, text_color);
             }
             return match self.tone {
                 HoldTone::Danger => (
                     if hovered {
-                        colors::DANGER.scale_alpha(0.10)
+                        role::DANGER.scale_alpha(0.10)
                     } else {
                         Color::TRANSPARENT
                     },
                     if hovered || self.pressing {
-                        colors::DANGER.scale_alpha(tokens::HOVER_BORDER_ALPHA)
+                        role::DANGER.scale_alpha(tokens::HOVER_BORDER_ALPHA)
                     } else {
-                        colors::DANGER.scale_alpha(tokens::PILL_BORDER_ALPHA)
+                        role::DANGER.scale_alpha(tokens::PILL_BORDER_ALPHA)
                     },
-                    colors::DANGER.scale_alpha(0.35),
+                    role::DANGER.scale_alpha(0.35),
                     text_color,
                 ),
                 HoldTone::Secondary => (
                     if hovered {
-                        colors::BG_ELEVATED.scale_alpha(0.50)
+                        role::CONTROL_SOLID.scale_alpha(0.50)
                     } else {
                         Color::TRANSPARENT
                     },
                     if self.pressing {
-                        colors::ACCENT_BLUE
+                        role::PRIMARY
                     } else {
-                        colors::BORDER
+                        role::BORDER_SOLID
                     },
-                    colors::ACCENT_BLUE.scale_alpha(0.30),
+                    role::PRIMARY.scale_alpha(0.30),
                     text_color,
                 ),
                 HoldTone::Primary => (
                     if hovered {
-                        colors::ACCENT_GREEN_DIM.scale_alpha(0.18)
+                        role::HEAT[2].scale_alpha(0.18)
                     } else {
                         Color::TRANSPARENT
                     },
-                    colors::ACCENT_GREEN.scale_alpha(if hovered || self.pressing {
+                    role::SUCCESS.scale_alpha(if hovered || self.pressing {
                         tokens::HOVER_BORDER_ALPHA
                     } else {
                         tokens::PILL_BORDER_ALPHA
                     }),
-                    colors::ACCENT_GREEN_DIM.scale_alpha(0.45),
+                    role::HEAT[2].scale_alpha(0.45),
                     text_color,
                 ),
             };
@@ -248,45 +248,45 @@ impl<Message> HoldConfirmButton<Message> {
 
         if self.disabled {
             (
-                colors::BG_SURFACE,
-                colors::BORDER,
-                colors::BG_ELEVATED,
+                role::SURFACE_SOLID,
+                role::BORDER_SOLID,
+                role::CONTROL_SOLID,
                 text_color,
             )
         } else {
             match self.tone {
                 HoldTone::Danger => (
                     if hovered {
-                        Color::from_rgb8(0x2d, 0x16, 0x19)
+                        role::HOLD_DANGER_HOVER
                     } else {
-                        colors::BG_ELEVATED
+                        role::CONTROL_SOLID
                     },
-                    colors::DANGER,
-                    colors::DANGER.scale_alpha(0.45),
+                    role::DANGER,
+                    role::DANGER.scale_alpha(0.45),
                     text_color,
                 ),
                 HoldTone::Secondary => (
                     if hovered {
-                        Color::from_rgb8(0x29, 0x2f, 0x38)
+                        role::HOLD_SECONDARY_HOVER
                     } else {
-                        colors::BG_ELEVATED
+                        role::CONTROL_SOLID
                     },
                     if self.pressing {
-                        colors::ACCENT_BLUE
+                        role::PRIMARY
                     } else {
-                        colors::BORDER
+                        role::BORDER_SOLID
                     },
-                    colors::ACCENT_BLUE.scale_alpha(0.35),
+                    role::PRIMARY.scale_alpha(0.35),
                     text_color,
                 ),
                 HoldTone::Primary => (
                     if hovered {
-                        Color::from_rgb8(0x1b, 0x35, 0x24)
+                        role::HOLD_PRIMARY_HOVER
                     } else {
-                        colors::BG_ELEVATED
+                        role::CONTROL_SOLID
                     },
-                    colors::ACCENT_GREEN,
-                    colors::ACCENT_GREEN_DIM.scale_alpha(0.65),
+                    role::SUCCESS,
+                    role::HEAT[2].scale_alpha(0.65),
                     text_color,
                 ),
             }
@@ -1025,14 +1025,14 @@ mod tests {
 
         let (bg, border, _fill, text) = btn.palette(false);
         assert_eq!(bg, Color::TRANSPARENT);
-        assert_eq!(border, colors::DANGER.scale_alpha(0.40));
-        assert_eq!(text, colors::DANGER);
+        assert_eq!(border, role::DANGER.scale_alpha(0.40));
+        assert_eq!(text, role::DANGER);
 
         let disabled_btn = idle_button().height(28.0).ghost(true).disabled(true);
         let (dbg, dborder, _dfill, dtext) = disabled_btn.palette(false);
         assert_eq!(dbg, Color::TRANSPARENT);
-        assert_eq!(dborder, colors::DANGER.scale_alpha(0.25));
-        assert_eq!(dtext, colors::DANGER.scale_alpha(0.50));
+        assert_eq!(dborder, role::DANGER.scale_alpha(0.25));
+        assert_eq!(dtext, role::DANGER.scale_alpha(0.50));
     }
 
     #[test]
@@ -1067,7 +1067,7 @@ mod tests {
             &mut renderer,
             &theme,
             &iced_runtime::core::renderer::Style {
-                text_color: colors::TEXT_PRIMARY,
+                text_color: role::LABEL,
             },
             mouse::Cursor::Unavailable,
         );
@@ -1148,8 +1148,8 @@ mod tests {
     #[test]
     fn ghost_primary_palette_aligns_with_ghost_danger_alphas() {
         let idle = idle_button().tone(HoldTone::Primary).ghost(true);
-        assert_eq!(idle.palette(false).1, colors::ACCENT_GREEN.scale_alpha(0.40));
-        assert_eq!(idle.palette(true).1, colors::ACCENT_GREEN.scale_alpha(0.60));
+        assert_eq!(idle.palette(false).1, role::SUCCESS.scale_alpha(0.40));
+        assert_eq!(idle.palette(true).1, role::SUCCESS.scale_alpha(0.60));
 
         let mut pressing_state = HoldConfirmState::new(Duration::from_millis(1000));
         pressing_state.start(Instant::now());
@@ -1164,7 +1164,7 @@ mod tests {
         .ghost(true);
         assert_eq!(
             pressing.palette(false).1,
-            colors::ACCENT_GREEN.scale_alpha(0.60)
+            role::SUCCESS.scale_alpha(0.60)
         );
 
         let disabled = idle_button()
@@ -1173,7 +1173,7 @@ mod tests {
             .disabled(true);
         assert_eq!(
             disabled.palette(false).1,
-            colors::ACCENT_GREEN.scale_alpha(0.25)
+            role::SUCCESS.scale_alpha(0.25)
         );
     }
 
@@ -1190,8 +1190,8 @@ mod tests {
             let [r, g, b, _] = c.into_rgba8();
             [r, g, b]
         };
-        let bg_elevated = rgb(colors::BG_ELEVATED);
-        let bg_canvas = rgb(colors::BG_CANVAS);
+        let bg_elevated = rgb(role::CONTROL_SOLID);
+        let bg_canvas = rgb(role::BACKDROP_BASE);
 
         let pixel_rgb = |rgba: &[u8], x: u32, y: u32| -> [u8; 3] {
             let idx = ((y * width + x) * 4) as usize;
@@ -1229,14 +1229,14 @@ mod tests {
                 &mut renderer,
                 &theme,
                 &iced_runtime::core::renderer::Style {
-                    text_color: colors::TEXT_PRIMARY,
+                    text_color: role::LABEL,
                 },
                 mouse::Cursor::Unavailable,
             );
             let rgba = renderer.screenshot(
                 iced::Size::new(width, height),
                 1.0,
-                colors::BG_CANVAS,
+                role::BACKDROP_BASE,
             );
 
             let left_px = pixel_rgb(&rgba, filled_x, 28);

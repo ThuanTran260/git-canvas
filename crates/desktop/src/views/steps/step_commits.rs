@@ -9,7 +9,7 @@ use iced::{Alignment, Border, Element, Length};
 
 use crate::glass;
 use crate::icons::{self, IconKind};
-use crate::theme::{self, colors, radii, tokens};
+use crate::theme::{self, role, radii, tokens};
 use crate::views::steps::{
     banner, input_style, status_pill, sub_card, text_editor_style, Stagger,
 };
@@ -153,19 +153,6 @@ pub struct StepCommitsProps<'a, Message> {
     pub confirmed_large_batch: bool,
     pub undo_hold: &'a HoldConfirmState,
     pub ahead_count: u32,
-    // Unread since the banner left Step 4; remove together with their values in app.rs.
-    #[allow(dead_code)]
-    pub created_this_session: Option<u32>,
-    #[allow(dead_code)]
-    pub passed_checks: usize,
-    #[allow(dead_code)]
-    pub can_push: bool,
-    #[allow(dead_code)]
-    pub action_hold: &'a HoldConfirmState,
-    #[allow(dead_code)]
-    pub on_action_hold_start: Message,
-    #[allow(dead_code)]
-    pub on_action_hold_cancel: Message,
     pub schedule_expanded: bool,
     pub saved_start_hour: u8,
     pub saved_end_hour: u8,
@@ -188,7 +175,7 @@ pub struct StepCommitsProps<'a, Message> {
     pub stagger: Stagger,
 }
 
-/// Preview table columns, sized to their mono text so the message keeps room in the inspector.
+/// Preview table columns, sized to their mono text so the message takes the rest of the row.
 const DATE_COLUMN_W: f32 = 76.0;
 const TIME_COLUMN_W: f32 = 66.0;
 
@@ -214,7 +201,7 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
             column![
                 text("Giờ bắt đầu (0–23)")
                     .size(11)
-                    .color(colors::TEXT_MUTED),
+                    .color(role::SECONDARY_LABEL),
                 text_input("9", &props.schedule_start_text)
                     .on_input(props.on_schedule_start_input)
                     .padding([7, 10])
@@ -227,7 +214,7 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
             column![
                 text("Giờ kết thúc (0–23)")
                     .size(11)
-                    .color(colors::TEXT_MUTED),
+                    .color(role::SECONDARY_LABEL),
                 text_input("22", &props.schedule_end_text)
                     .on_input(props.on_schedule_end_input)
                     .padding([7, 10])
@@ -243,7 +230,7 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
         let templates_editor = column![
             text("Mẫu commit message (mỗi dòng một mẫu, hỗ trợ {date})")
                 .size(11)
-                .color(colors::TEXT_MUTED),
+                .color(role::SECONDARY_LABEL),
             text_editor(props.schedule_templates_editor)
                 .placeholder("chore: update activity log ({date})")
                 .on_action(props.on_schedule_templates_action)
@@ -259,12 +246,12 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
             row![
                 text("Khung giờ Commit & Mẫu Message")
                     .size(13)
-                    .color(colors::TEXT_PRIMARY)
+                    .color(role::LABEL)
                     .width(Length::Fill),
                 text(summary)
                     .font(theme::MONO_FONT)
                     .size(11)
-                    .color(colors::TEXT_MUTED),
+                    .color(role::SECONDARY_LABEL),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -274,7 +261,7 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
         .spacing(8);
 
         if let Err(ref err) = schedule_validation {
-            schedule_block = schedule_block.push(banner(err.clone(), colors::DANGER));
+            schedule_block = schedule_block.push(banner(err.clone(), role::DANGER));
         }
 
         let mut save_schedule_btn = button(text("Lưu khung giờ & message").size(12))
@@ -298,17 +285,17 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
                 text("Ngày")
                     .font(theme::UI_FONT_MEDIUM)
                     .size(11)
-                    .color(colors::TEXT_MUTED)
+                    .color(role::SECONDARY_LABEL)
                     .width(Length::Fixed(DATE_COLUMN_W)),
                 text("Thời gian")
                     .font(theme::UI_FONT_MEDIUM)
                     .size(11)
-                    .color(colors::TEXT_MUTED)
+                    .color(role::SECONDARY_LABEL)
                     .width(Length::Fixed(TIME_COLUMN_W)),
                 text("Commit message")
                     .font(theme::UI_FONT_MEDIUM)
                     .size(11)
-                    .color(colors::TEXT_MUTED)
+                    .color(role::SECONDARY_LABEL)
                     .width(Length::Fill),
             ]
             .spacing(8),
@@ -335,17 +322,17 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
                         text(&item.date)
                             .font(theme::MONO_FONT)
                             .size(12)
-                            .color(colors::TEXT_PRIMARY)
+                            .color(role::LABEL)
                             .width(Length::Fixed(DATE_COLUMN_W)),
                         text(format_commit_time(&item.iso_timestamp))
                             .font(theme::MONO_FONT)
                             .size(12)
-                            .color(colors::TEXT_MUTED)
+                            .color(role::SECONDARY_LABEL)
                             .width(Length::Fixed(TIME_COLUMN_W)),
                         text(&item.message)
                             .font(theme::MONO_FONT)
                             .size(12)
-                            .color(colors::TEXT_PRIMARY)
+                            .color(role::LABEL)
                             .width(Length::Fill)
                             .wrapping(text::Wrapping::WordOrGlyph),
                     ]
@@ -372,7 +359,7 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
 
         let mut preview_col = column![table_card].spacing(8).width(Length::Fill);
         if let Some(caption) = truncated_caption {
-            preview_col = preview_col.push(text(caption).size(11).color(colors::TEXT_MUTED));
+            preview_col = preview_col.push(text(caption).size(11).color(role::SECONDARY_LABEL));
         }
         preview_col = preview_col.push(
             text(format!(
@@ -380,7 +367,7 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
                 preview.total_commits
             ))
             .size(11)
-            .color(colors::TEXT_MUTED),
+            .color(role::SECONDARY_LABEL),
         );
         blocks.push(preview_col.into());
     } else if !props.planned_entries_empty {
@@ -390,13 +377,13 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
                 props.planned_commit_total
             ))
             .size(12)
-            .color(colors::TEXT_MUTED),
+            .color(role::SECONDARY_LABEL),
         ));
     } else if props.ahead_count == 0 {
         blocks.push(sub_card(
             text("Chưa có ô nháp hợp lệ cho năm đang chọn — hãy tô trên biểu đồ hoặc dùng Auto-fill ở Bước 3.")
                 .size(12)
-                .color(colors::TEXT_MUTED),
+                .color(role::SECONDARY_LABEL),
         ));
     }
 
@@ -421,7 +408,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
     let stagger = props.stagger;
     let mut reload_preview_btn = button(
         row![
-            icons::icon(IconKind::Refresh, 14.0, colors::TEXT_MUTED),
+            icons::icon(IconKind::Refresh, 14.0, role::SECONDARY_LABEL),
             text("Tải lại preview")
                 .font(theme::UI_FONT_MEDIUM)
                 .size(11),
@@ -445,14 +432,14 @@ pub fn step_commits<'a, Message: Clone + 'a>(
     };
     let schedule_toggle_btn = button(
         row![
-            icons::icon(IconKind::Schedule, 14.0, colors::TEXT_MUTED),
+            icons::icon(IconKind::Schedule, 14.0, role::SECONDARY_LABEL),
             text(format!(
                 "Khung giờ & mẫu ({}:00–{}:00)",
                 props.saved_start_hour, props.saved_end_hour
             ))
             .font(theme::UI_FONT_MEDIUM)
             .size(11),
-            icons::icon(schedule_chevron, 14.0, colors::TEXT_MUTED),
+            icons::icon(schedule_chevron, 14.0, role::SECONDARY_LABEL),
         ]
         .spacing(6)
         .height(Length::Fill)
@@ -489,9 +476,9 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                 preview.exceeds_safe_threshold,
             ),
             if preview.exceeds_safe_threshold {
-                colors::WARNING
+                role::WARNING
             } else {
-                colors::ACCENT_GREEN
+                role::SUCCESS
             },
         ));
     }
@@ -507,7 +494,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                 column![
                     text(warning)
                         .size(12)
-                        .color(colors::WARNING)
+                        .color(role::WARNING)
                         .wrapping(text::Wrapping::WordOrGlyph),
                     button(text("Mở Bước 2 →").size(11))
                         .padding([4, 10])
@@ -519,7 +506,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
             )
             .padding([8, 10])
             .width(Length::Fill)
-            .style(glass::banner_style(colors::WARNING))
+            .style(glass::banner_style(role::WARNING))
             .into(),
         );
     }
@@ -539,7 +526,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                 column![
                     text("Trạng thái repo chưa được xác nhận sau lỗi thao tác gần nhất — hãy tải lại trạng thái trước khi tạo/hoàn tác commit.")
                         .size(12)
-                        .color(colors::WARNING)
+                        .color(role::WARNING)
                         .wrapping(text::Wrapping::WordOrGlyph),
                     reload_btn,
                 ]
@@ -547,7 +534,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
             )
             .padding([8, 10])
             .width(Length::Fill)
-            .style(glass::banner_style(colors::WARNING))
+            .style(glass::banner_style(role::WARNING))
             .into(),
         );
     }
@@ -568,7 +555,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                 let s = glass::sub_card_style(theme);
                 container::Style {
                     border: Border {
-                        color: colors::WARNING.scale_alpha(tokens::BANNER_BORDER_ALPHA),
+                        color: role::WARNING.scale_alpha(tokens::BANNER_BORDER_ALPHA),
                         width: 1.0,
                         radius: radii::CONTROL.into(),
                     },
@@ -580,7 +567,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                 container(
                     column![
                         row![
-                            icons::icon(IconKind::WarningTriangle, 20.0, colors::WARNING),
+                            icons::icon(IconKind::WarningTriangle, 20.0, role::WARNING),
                             column![
                                 text(format!(
                                     "Đợt tạo lớn ({} commits) vượt ngưỡng an toàn {}",
@@ -588,14 +575,14 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                                 ))
                                 .font(theme::UI_FONT_SEMIBOLD)
                                 .size(12)
-                                .color(colors::WARNING)
+                                .color(role::WARNING)
                                 .wrapping(text::Wrapping::WordOrGlyph),
                                 text(format!(
                                     "Tick ô bên dưới để mở khóa nút Tạo {} commits (Local) ở cuối cột này.",
                                     preview.total_commits
                                 ))
                                 .size(12)
-                                .color(colors::TEXT_PRIMARY)
+                                .color(role::LABEL)
                                 .wrapping(text::Wrapping::WordOrGlyph),
                             ]
                             .spacing(2)
@@ -610,7 +597,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                 )
                 .padding([8, 12])
                 .width(Length::Fill)
-                .style(glass::banner_style(colors::WARNING))
+                .style(glass::banner_style(role::WARNING))
                 .into(),
             );
         }
@@ -622,21 +609,21 @@ pub fn step_commits<'a, Message: Clone + 'a>(
             column![
                 text("Lệnh kiểm tra thủ công (terminal)")
                     .size(12)
-                    .color(colors::TEXT_PRIMARY),
+                    .color(role::LABEL),
                 container(
                     column![
                         text("git status")
                             .font(theme::MONO_FONT)
                             .size(11)
-                            .color(colors::TEXT_MUTED),
+                            .color(role::SECONDARY_LABEL),
                         text("git log -n 5 --oneline")
                             .font(theme::MONO_FONT)
                             .size(11)
-                            .color(colors::TEXT_MUTED),
+                            .color(role::SECONDARY_LABEL),
                         text("git push -u origin main")
                             .font(theme::MONO_FONT)
                             .size(11)
-                            .color(colors::TEXT_MUTED),
+                            .color(role::SECONDARY_LABEL),
                     ]
                     .spacing(3),
                 )
@@ -661,7 +648,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::colors;
+    use crate::theme::role;
     use git_canvas_core::models::BatchRecord;
 
     fn sample_repo_status(has_batch: bool, pushed: bool) -> RepoStatus {
@@ -821,7 +808,7 @@ mod tests {
 
     #[test]
     fn repo_health_warning_triggers_on_unready_repo_or_email_mismatch() {
-        let _ = colors::WARNING;
+        let _ = role::WARNING;
         assert!(repo_health_warning(None, false, false).is_some());
         let ready = sample_repo_status(false, false);
         assert!(repo_health_warning(Some(&ready), true, true).is_some());
@@ -887,7 +874,6 @@ mod tests {
     /// Blocks of the detail area with no preview, no draft cell and `ahead_count` unpushed.
     fn empty_draft_detail_blocks(ahead_count: u32) -> usize {
         let undo_hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
-        let action_hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
         let editor = text_editor::Content::new();
         // Bound to a local so the blocks drop before the values they borrow.
         let blocks = commits_detail(StepCommitsProps {
@@ -905,12 +891,6 @@ mod tests {
             confirmed_large_batch: false,
             undo_hold: &undo_hold,
             ahead_count,
-            created_this_session: None,
-            passed_checks: 4,
-            can_push: ahead_count > 0,
-            action_hold: &action_hold,
-            on_action_hold_start: (),
-            on_action_hold_cancel: (),
             schedule_expanded: false,
             saved_start_hour: 9,
             saved_end_hour: 22,
@@ -954,7 +934,6 @@ mod tests {
         }
 
         let undo_hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
-        let action_hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
         let editor = text_editor::Content::new();
         let status = sample_repo_status(true, false);
 
@@ -973,12 +952,6 @@ mod tests {
             confirmed_large_batch: false,
             undo_hold: &undo_hold,
             ahead_count: 3,
-            created_this_session: Some(3),
-            passed_checks: 4,
-            can_push: true,
-            action_hold: &action_hold,
-            on_action_hold_start: Hit::PushHold,
-            on_action_hold_cancel: Hit::Other,
             schedule_expanded: false,
             saved_start_hour: 9,
             saved_end_hour: 22,
@@ -1023,8 +996,6 @@ mod tests {
             ToggleLargeBatch(bool),
             UndoStart,
             UndoCancel,
-            ActionStart,
-            ActionCancel,
             ToggleSchedule,
             StartInput(String),
             EndInput(String),
@@ -1033,7 +1004,6 @@ mod tests {
         }
 
         let undo_hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
-        let action_hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
         let editor = text_editor::Content::with_text("chore: log ({date})");
         let status = sample_repo_status(false, false);
         let preview = sample_preview(2, false);
@@ -1053,12 +1023,6 @@ mod tests {
             confirmed_large_batch: false,
             undo_hold: &undo_hold,
             ahead_count: 0,
-            created_this_session: None,
-            passed_checks: 4,
-            can_push: false,
-            action_hold: &action_hold,
-            on_action_hold_start: TestMsg::ActionStart,
-            on_action_hold_cancel: TestMsg::ActionCancel,
             schedule_expanded: false,
             saved_start_hour: 9,
             saved_end_hour: 22,
@@ -1101,8 +1065,6 @@ mod tests {
             ToggleLargeBatch(bool),
             UndoStart,
             UndoCancel,
-            ActionStart,
-            ActionCancel,
             ToggleSchedule,
             StartInput(String),
             EndInput(String),
@@ -1111,7 +1073,6 @@ mod tests {
         }
 
         let undo_hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
-        let action_hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
         let editor = text_editor::Content::with_text("chore: log ({date})");
         let status = sample_repo_status(false, false);
         let preview = sample_preview(540, true);
@@ -1131,12 +1092,6 @@ mod tests {
             confirmed_large_batch: false,
             undo_hold: &undo_hold,
             ahead_count: 0,
-            created_this_session: None,
-            passed_checks: 4,
-            can_push: false,
-            action_hold: &action_hold,
-            on_action_hold_start: TestMsg::ActionStart,
-            on_action_hold_cancel: TestMsg::ActionCancel,
             schedule_expanded: true,
             saved_start_hour: 9,
             saved_end_hour: 22,

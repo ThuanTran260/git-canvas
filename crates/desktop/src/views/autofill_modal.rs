@@ -16,7 +16,7 @@ use iced::{
 
 use crate::glass;
 use crate::icons::{self, IconKind};
-use crate::theme::{self, colors, radii};
+use crate::theme::{self, role, radii};
 use crate::views::steps::{banner, input_style};
 
 pub const MODAL_WIDTH_PX: f32 = 576.0;
@@ -611,7 +611,7 @@ impl<Message> canvas::Program<Message> for MiniHeatmapPreview {
                         rect.size(),
                         radii::CELL.into(),
                     );
-                    let fill = colors::HEATMAP_LEVELS[usize::from(level.min(4))];
+                    let fill = role::HEAT[usize::from(level.min(4))];
                     frame.fill(&fill_path, fill);
                     if level == 0 {
                         let (stroke_pos, stroke_size, stroke_radius) =
@@ -624,7 +624,7 @@ impl<Message> canvas::Program<Message> for MiniHeatmapPreview {
                         frame.stroke(
                             &stroke_path,
                             canvas::Stroke::default()
-                                .with_color(colors::BORDER.scale_alpha(0.40))
+                                .with_color(role::BORDER_SOLID.scale_alpha(0.40))
                                 .with_width(1.0),
                         );
                     }
@@ -665,9 +665,9 @@ fn mode_tab_button<'a, Message: Clone + 'a>(
             button::Style {
                 background: Some(Background::Color(Color::TRANSPARENT)),
                 text_color: if hovered {
-                    colors::TEXT_PRIMARY
+                    role::LABEL
                 } else {
-                    colors::TEXT_MUTED
+                    role::SECONDARY_LABEL
                 },
                 border: Border {
                     color: Color::TRANSPARENT,
@@ -690,14 +690,14 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgba8(0, 0, 0, 0.62))),
+                background: Some(Background::Color(role::SCRIM.scale_alpha(0.62))),
                 ..container::Style::default()
             }),
     )
     .on_press(props.on_close.clone());
 
     let close_btn = button(
-        container(icons::icon(IconKind::Close, 14.0, colors::TEXT_MUTED))
+        container(icons::icon(IconKind::Close, 14.0, role::SECONDARY_LABEL))
             .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Alignment::Center)
@@ -711,11 +711,11 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
 
     let header = row![
         row![
-            icons::icon(IconKind::MagicWand, 16.0, colors::ACCENT_BLUE),
+            icons::icon(IconKind::MagicWand, 16.0, role::PRIMARY),
             text("Auto-fill biểu đồ đóng góp")
                 .font(theme::UI_FONT_SEMIBOLD)
                 .size(15)
-                .color(colors::TEXT_PRIMARY),
+                .color(role::LABEL),
         ]
         .spacing(8)
         .align_y(Alignment::Center),
@@ -757,10 +757,10 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
             row![
                 text("Xem trước mẫu tô (20 tuần mẫu)")
                     .size(12)
-                    .color(colors::TEXT_MUTED),
+                    .color(role::SECONDARY_LABEL),
                 space::horizontal(),
                 text(format!("Dự kiến: +{projected_added} commits"))
-                    .font(theme::MONO_FONT_MEDIUM)
+                    .font(theme::UI_FONT_MEDIUM)
                     .size(11)
                     .color(glass::accent_text()),
             ]
@@ -794,10 +794,10 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
                 text("Mật độ phủ ô")
                     .font(theme::UI_FONT_MEDIUM)
                     .size(12)
-                    .color(colors::TEXT_PRIMARY),
+                    .color(role::LABEL),
                 space::horizontal(),
                 text(format!("{density_val}%"))
-                    .font(theme::MONO_FONT_MEDIUM)
+                    .font(theme::UI_FONT_MEDIUM)
                     .size(11)
                     .color(glass::accent_text()),
             ]
@@ -806,25 +806,25 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
                 .width(Length::Fill)
                 .style(theme::github_slider_style),
             row![
-                text("Cường độ:").size(12).color(colors::TEXT_MUTED),
+                text("Cường độ:").size(12).color(role::SECONDARY_LABEL),
                 text_input("1", &props.state.min_commits)
                     .on_input(props.on_min_commits_change)
                     .padding([4, 6])
                     .size(11)
-                    .font(theme::MONO_FONT)
+                    .font(theme::UI_FONT)
                     .width(Length::Fixed(40.0))
                     .style(input_style),
-                text("–").size(12).color(colors::TEXT_MUTED),
+                text("–").size(12).color(role::SECONDARY_LABEL),
                 text_input("5", &props.state.max_commits)
                     .on_input(props.on_max_commits_change)
                     .padding([4, 6])
                     .size(11)
-                    .font(theme::MONO_FONT)
+                    .font(theme::UI_FONT)
                     .width(Length::Fixed(40.0))
                     .style(input_style),
                 text("commit/ô")
                     .size(12)
-                    .color(colors::TEXT_MUTED)
+                    .color(role::SECONDARY_LABEL)
                     .wrapping(text::Wrapping::None),
             ]
             .spacing(5)
@@ -841,7 +841,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
             text("Khoảng ngày áp dụng")
                 .font(theme::UI_FONT_MEDIUM)
                 .size(12)
-                .color(colors::TEXT_PRIMARY),
+                .color(role::LABEL),
             row![
                 text_input("2026-01-01", &props.state.from_date)
                     .on_input(props.on_from_date_change)
@@ -850,7 +850,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
                     .font(theme::MONO_FONT_MEDIUM)
                     .width(Length::Fill)
                     .style(input_style),
-                text("→").size(12).color(colors::TEXT_MUTED),
+                text("→").size(12).color(role::SECONDARY_LABEL),
                 text_input("2026-12-31", &props.state.to_date)
                     .on_input(props.on_to_date_change)
                     .padding([5, 8])
@@ -863,7 +863,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
             .align_y(Alignment::Center),
             text(format!("Năm đang chọn: {}", props.year_label))
                 .size(12)
-                .color(colors::TEXT_MUTED),
+                .color(role::SECONDARY_LABEL),
         ]
         .spacing(10),
     )
@@ -926,7 +926,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
     let footer = row![
         text("Chỉ lưu vào nháp, chưa tạo commit")
             .size(12)
-            .color(colors::TEXT_MUTED),
+            .color(role::SECONDARY_LABEL),
         space::horizontal(),
         cancel_btn,
         apply_btn,
@@ -944,13 +944,13 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
             .on_input(props.on_pixel_text_change)
             .padding([7, 10])
             .size(12)
-            .font(theme::MONO_FONT)
+            .font(theme::UI_FONT)
             .style(input_style),
         );
     }
     body = body.push(preview_card).push(cards_row).push(checkboxes_row);
     if let Some(err) = props.state.validation_error.as_deref() {
-        body = body.push(banner(err, colors::DANGER));
+        body = body.push(banner(err, role::DANGER));
     }
     body = body.push(footer);
 

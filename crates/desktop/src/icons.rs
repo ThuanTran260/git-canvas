@@ -3,7 +3,9 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use git_canvas_core::workflow::StepId;
 use iced::widget::canvas;
-use iced::{color, Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
+use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
+
+use crate::theme::role;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,24 +320,24 @@ impl<Message> canvas::Program<Message> for BrandIconProgram {
                 Size::new(60.0 * scale, 60.0 * scale),
                 (14.0 * scale).into(),
             );
-            frame.fill(&outer, color!(0x0d1117));
+            frame.fill(&outer, role::LOGO_TILE);
             frame.stroke(
                 &outer,
                 canvas::Stroke::default()
-                    .with_color(color!(0x30363d))
+                    .with_color(role::LOGO_EDGE)
                     .with_width(2.0 * scale),
             );
 
             const CELLS: [(f32, f32, Color); 9] = [
-                (10.0, 10.0, color!(0x161b22)),
-                (26.0, 10.0, color!(0x216e39)),
-                (42.0, 10.0, color!(0x30a14e)),
-                (10.0, 26.0, color!(0x216e39)),
-                (26.0, 26.0, color!(0x40c463)),
-                (42.0, 26.0, color!(0x56d364)),
-                (10.0, 42.0, color!(0x30a14e)),
-                (26.0, 42.0, color!(0x56d364)),
-                (42.0, 42.0, color!(0x40c463)),
+                (10.0, 10.0, role::LOGO_CELLS[0]),
+                (26.0, 10.0, role::LOGO_CELLS[1]),
+                (42.0, 10.0, role::LOGO_CELLS[2]),
+                (10.0, 26.0, role::LOGO_CELLS[1]),
+                (26.0, 26.0, role::LOGO_CELLS[3]),
+                (42.0, 26.0, role::LOGO_CELLS[4]),
+                (10.0, 42.0, role::LOGO_CELLS[2]),
+                (26.0, 42.0, role::LOGO_CELLS[4]),
+                (42.0, 42.0, role::LOGO_CELLS[3]),
             ];
             let cell_size = Size::new(12.0 * scale, 12.0 * scale);
             let cell_radius = (3.0 * scale).into();
@@ -806,7 +808,7 @@ mod tests {
             iced::Pixels(13.0),
         );
         let theme = crate::theme::dark_theme();
-        let bg = crate::theme::colors::BG_CANVAS;
+        let bg = crate::theme::role::BACKDROP_BASE;
 
         let render_one = |renderer: &mut iced_tiny_skia::Renderer, elem: Element<'_, ()>| {
             let size = Size::new(24.0, 24.0);
@@ -815,7 +817,7 @@ mod tests {
                 renderer,
                 &theme,
                 &iced_runtime::core::renderer::Style {
-                    text_color: crate::theme::colors::TEXT_PRIMARY,
+                    text_color: crate::theme::role::LABEL,
                 },
                 iced::mouse::Cursor::Unavailable,
             );
@@ -833,7 +835,7 @@ mod tests {
         for kind in all_icons {
             render_one(
                 &mut renderer,
-                icon(kind, 24.0, crate::theme::colors::TEXT_PRIMARY),
+                icon(kind, 24.0, crate::theme::role::LABEL),
             );
         }
         render_one(&mut renderer, brand_icon(24.0));

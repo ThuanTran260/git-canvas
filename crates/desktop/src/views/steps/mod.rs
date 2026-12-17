@@ -294,7 +294,7 @@ pub(crate) fn status_pill<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     container(
         text(label.into())
-            .font(theme::MONO_FONT_MEDIUM)
+            .font(theme::UI_FONT_MEDIUM)
             .size(11)
             .color(glass::readable_accent_text(accent))
             .wrapping(text::Wrapping::WordOrGlyph),

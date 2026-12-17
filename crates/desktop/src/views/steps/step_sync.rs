@@ -7,7 +7,7 @@ use iced::widget::{button, column, container, pick_list, row, text, text_input};
 use iced::{Alignment, Element, Length};
 
 use crate::glass;
-use crate::theme::{self, colors};
+use crate::theme::{self, role};
 use crate::views::inspector::ACTION_H;
 use crate::views::loading::{boot_sync_checklist_card, boot_sync_steps};
 use crate::views::split_wrap_row;
@@ -118,15 +118,15 @@ pub fn sync_detail<'a, Message: Clone + 'a>(
                         sync.username, sync.total_contributions
                     ))
                     .size(13)
-                    .color(colors::TEXT_PRIMARY)
+                    .color(role::LABEL)
                     .wrapping(text::Wrapping::WordOrGlyph),
-                    status_pill(source_label(sync.source), colors::ACCENT_BLUE),
+                    status_pill(source_label(sync.source), role::PRIMARY),
                     status_pill(
                         estimate_label,
                         if sync.is_estimated_count {
-                            colors::WARNING
+                            role::WARNING
                         } else {
-                            colors::ACCENT_GREEN
+                            role::SUCCESS
                         },
                     ),
                 ]
@@ -136,7 +136,7 @@ pub fn sync_detail<'a, Message: Clone + 'a>(
                 .vertical_spacing(6),
                 text(format!("Khoảng: {} · {private_label}", sync.year))
                     .size(11)
-                    .color(colors::TEXT_MUTED)
+                    .color(role::SECONDARY_LABEL)
                     .wrapping(text::Wrapping::WordOrGlyph),
             ]
             .spacing(4),
@@ -147,7 +147,7 @@ pub fn sync_detail<'a, Message: Clone + 'a>(
         blocks.push(sub_card(
             text("Chưa có dữ liệu đóng góp — hãy bấm 'Tải lại biểu đồ' ở cột bên phải.")
                 .size(12)
-                .color(colors::TEXT_MUTED),
+                .color(role::SECONDARY_LABEL),
         ));
     }
     blocks
@@ -194,7 +194,7 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
         (AuthMode::Pat, "PAT (RAM)"),
     ];
 
-    let mut mode_row = row![text("Nguồn:").size(12).color(colors::TEXT_MUTED)]
+    let mut mode_row = row![text("Nguồn:").size(12).color(role::SECONDARY_LABEL)]
         .spacing(6)
         .align_y(Alignment::Center);
 
@@ -224,11 +224,11 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
     let gh_pill: Element<'a, Message> = match props.account {
         Some(acc) if acc.authenticated => status_pill(
             format!("gh: @{}", acc.login.as_deref().unwrap_or("user")),
-            colors::ACCENT_GREEN,
+            role::SUCCESS,
         ),
-        Some(acc) if !acc.gh_installed => status_pill("Chưa cài gh", colors::WARNING),
-        Some(_) => status_pill("gh chưa đăng nhập", colors::TEXT_MUTED),
-        None => status_pill("Đang kiểm tra gh", colors::TEXT_MUTED),
+        Some(acc) if !acc.gh_installed => status_pill("Chưa cài gh", role::WARNING),
+        Some(_) => status_pill("gh chưa đăng nhập", role::SECONDARY_LABEL),
+        None => status_pill("Đang kiểm tra gh", role::SECONDARY_LABEL),
     };
 
     let source_bar = split_wrap_row(
@@ -252,7 +252,7 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
         .on_input_maybe((!props.username_locked).then_some(props.on_username_input))
         .padding([8, 10])
         .size(13)
-        .font(theme::MONO_FONT)
+        .font(theme::UI_FONT)
         .width(Length::Fill)
         .style(input_style);
     if can_submit {
@@ -268,7 +268,7 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
     )
     .padding([8, 10])
     .text_size(13)
-    .font(theme::MONO_FONT_MEDIUM)
+    .font(theme::UI_FONT_MEDIUM)
     .width(Length::Fill)
     .style(pick_list_style)
     .menu_style(pick_list_menu_style);
@@ -283,7 +283,7 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
             .on_input(props.on_pat_input)
             .padding([8, 10])
             .size(13)
-            .font(theme::MONO_FONT)
+            .font(theme::UI_FONT)
             .width(Length::Fill)
             .style(input_style);
         if can_submit {
@@ -294,11 +294,11 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
             column![
                 text("Personal Access Token (chỉ đọc contribution)")
                     .size(12)
-                    .color(colors::TEXT_PRIMARY),
+                    .color(role::LABEL),
                 pat_field,
                 banner(
                     "PAT chỉ giữ tạm trong RAM, tự xóa khi đổi chế độ hoặc hoàn tất tải dữ liệu và không bao giờ ghi ra đĩa.",
-                    colors::WARNING,
+                    role::WARNING,
                 ),
             ]
             .spacing(8),
@@ -307,7 +307,7 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
     }
 
     if let Some(err) = props.sync_error {
-        blocks.push(banner(err, colors::DANGER));
+        blocks.push(banner(err, role::DANGER));
     }
 
     if props.matched_sync.is_some() {

@@ -7,14 +7,14 @@ use iced::widget::{
     button, column, container, mouse_area, opaque, row, scrollable, space, text, toggler,
 };
 use iced::{
-    Alignment, Background, Border, Color, Element, Event, Length, Padding, Rectangle, Renderer,
+    Alignment, Background, Border, Element, Event, Length, Padding, Rectangle, Renderer,
     Size, Theme, Vector,
 };
 
 use crate::anim::AnimState;
 use crate::glass;
 use crate::icons::{self, IconKind};
-use crate::theme::{self, colors};
+use crate::theme::{self, role};
 use crate::views::target_repo_card::{target_repo_card, TargetRepoCardProps};
 
 pub const DRAWER_WIDTH_PX: f32 = 360.0;
@@ -51,31 +51,31 @@ pub struct StepGuide {
 pub fn step_guide(step: StepId) -> StepGuide {
     match step {
         StepId::Sync => StepGuide {
-            step_label: "HƯỚNG DẪN BƯỚC 1/5",
+            step_label: "Hướng dẫn bước 1/5",
             title: "Đồng bộ biểu đồ GitHub",
             explanation: "Tải contribution graph hiện tại từ GitHub để khóa các ô đã có commit thật và tránh tô đè ngoài ý muốn. Bạn có thể dùng GitHub CLI, chế độ Public hoặc PAT chỉ giữ trong RAM.",
             next_tip: "Tiếp theo: kiểm tra hoặc chọn repository đích ở Bước 2.",
         },
         StepId::Repo => StepGuide {
-            step_label: "HƯỚNG DẪN BƯỚC 2/5",
+            step_label: "Hướng dẫn bước 2/5",
             title: "Chọn & kiểm tra Repo đích",
             explanation: "Chọn một git repository riêng biệt chỉ dùng cho contribution để mọi thao tác tạo/hoàn tác commit luôn an toàn. Đối chiếu git user.email trùng với email GitHub để các ô xanh hiển thị đúng.",
             next_tip: "Tiếp theo: tô trực tiếp trên biểu đồ hoặc dùng Auto-fill ở Bước 3.",
         },
         StepId::Paint => StepGuide {
-            step_label: "HƯỚNG DẪN BƯỚC 3/5",
+            step_label: "Hướng dẫn bước 3/5",
             title: "Tô heatmap & Auto-fill",
             explanation: "Nhấp hoặc kéo chuột trái để tô số commit nháp theo mức cọ đang chọn, nhấp chuột phải để xóa ô. Khi focus vào bảng, bạn có thể dùng phím mũi tên và Space/Enter để chỉnh từng ngày.",
             next_tip: "Tiếp theo: xem trước dry-run và tạo commit cục bộ ở Bước 4.",
         },
         StepId::Commits => StepGuide {
-            step_label: "HƯỚNG DẪN BƯỚC 4/5",
+            step_label: "Hướng dẫn bước 4/5",
             title: "Tạo Commit cục bộ",
             explanation: "Thiết lập khung giờ và mẫu message, sau đó chạy dry-run để kiểm tra tổng số commit trước khi ghi vào repo. Mỗi đợt commit đều lưu lịch sử để bạn có thể Undo an toàn nếu chưa push.",
             next_tip: "Tiếp theo: kiểm tra số commit chờ push và đẩy lên GitHub ở Bước 5.",
         },
         StepId::Push => StepGuide {
-            step_label: "HƯỚNG DẪN BƯỚC 5/5",
+            step_label: "Hướng dẫn bước 5/5",
             title: "Push lên GitHub",
             explanation: "Kiểm tra lại remote origin và số commit đang chờ ở tab Repo đích. Giữ nút xác nhận để push an toàn qua 4 lớp bảo vệ lên GitHub.",
             next_tip: "Sau khi push xong, quay lại Bước 1 để làm mới và xem biểu đồ mới.",
@@ -119,10 +119,7 @@ pub fn drawer_overlay<'a, Message: Clone + 'a>(
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_| container::Style {
-                background: Some(Background::Color(Color::from_rgba8(
-                    0,
-                    0,
-                    0,
+                background: Some(Background::Color(role::SCRIM.scale_alpha(
                     0.56 * progress,
                 ))),
                 ..container::Style::default()
@@ -199,7 +196,7 @@ fn drawer_header<'a, Message: Clone + 'a>(
 
     let close = button(
         row![
-            icons::icon(IconKind::Close, 12.0, colors::TEXT_MUTED),
+            icons::icon(IconKind::Close, 12.0, role::SECONDARY_LABEL),
             text("Đóng").size(12),
         ]
         .spacing(5)
@@ -228,7 +225,7 @@ fn drawer_tab_button<'a, Message: Clone + 'a>(
                 let s = glass::elevated_panel_style(theme);
                 button::Style {
                     background: s.background,
-                    text_color: colors::TEXT_PRIMARY,
+                    text_color: role::LABEL,
                     border: s.border,
                     snap: true,
                     ..button::Style::default()
@@ -237,9 +234,9 @@ fn drawer_tab_button<'a, Message: Clone + 'a>(
                 button::Style {
                     background: None,
                     text_color: if hovered {
-                        colors::TEXT_PRIMARY
+                        role::LABEL
                     } else {
-                        colors::TEXT_MUTED
+                        role::SECONDARY_LABEL
                     },
                     border: Border {
                         radius: 6.0.into(),
@@ -332,14 +329,14 @@ fn step_stepper<'a, Message: 'a>(selected: StepId) -> Element<'a, Message> {
 
         let body: Element<'a, Message> = if current {
             column![
-                text(guide.title).size(13).color(colors::TEXT_PRIMARY),
-                text(guide.explanation).size(12).color(colors::TEXT_MUTED),
+                text(guide.title).size(13).color(role::LABEL),
+                text(guide.explanation).size(12).color(role::SECONDARY_LABEL),
                 next_tip_box(guide.next_tip),
             ]
             .spacing(6)
             .into()
         } else {
-            text(guide.title).size(12).color(colors::TEXT_MUTED).into()
+            text(guide.title).size(12).color(role::SECONDARY_LABEL).into()
         };
 
         list = list.push(
@@ -366,9 +363,9 @@ fn step_stepper<'a, Message: 'a>(selected: StepId) -> Element<'a, Message> {
 
 fn step_badge<'a, Message: 'a>(step: StepId, current: bool) -> Element<'a, Message> {
     let (fill, edge, label) = if current {
-        (colors::ACCENT_BLUE, colors::ACCENT_BLUE, colors::BG_CANVAS)
+        (role::PRIMARY, role::PRIMARY, role::BACKDROP_BASE)
     } else {
-        (colors::BG_ELEVATED, colors::BORDER, colors::TEXT_MUTED)
+        (role::CONTROL_SOLID, role::BORDER_SOLID, role::SECONDARY_LABEL)
     };
     container(text(step.as_u8().to_string()).size(11).color(label))
         .width(Length::Fixed(STEP_BADGE_PX))
@@ -396,16 +393,16 @@ fn next_tip_box<'a, Message: 'a>(tip: &'a str) -> Element<'a, Message> {
     )
     .padding([8, 10])
     .width(Length::Fill)
-    .style(glass::banner_style(colors::ACCENT_BLUE))
+    .style(glass::banner_style(role::PRIMARY))
     .into()
 }
 
 fn keycap<'a, Message: 'a>(label: &'a str) -> Element<'a, Message> {
     container(
         text(label)
-            .font(theme::MONO_FONT)
+            .font(theme::UI_FONT_MEDIUM)
             .size(11)
-            .color(colors::TEXT_PRIMARY),
+            .color(role::LABEL),
     )
     .padding([1, 6])
     .style(|theme| {
@@ -424,7 +421,7 @@ fn keycap<'a, Message: 'a>(label: &'a str) -> Element<'a, Message> {
 fn shortcuts_card<'a, Message: 'a>() -> Element<'a, Message> {
     let mut list = column![text("Phím tắt trên biểu đồ")
         .size(11)
-        .color(colors::TEXT_MUTED)]
+        .color(role::SECONDARY_LABEL)]
     .spacing(8);
     for (keys, action) in SHORTCUTS {
         list = list.push(
@@ -432,7 +429,7 @@ fn shortcuts_card<'a, Message: 'a>() -> Element<'a, Message> {
                 container(keycap(keys)).width(Length::Fixed(KEYCAP_COLUMN_PX)),
                 text(action)
                     .size(12)
-                    .color(colors::TEXT_MUTED)
+                    .color(role::SECONDARY_LABEL)
                     .width(Length::Fill)
                     .wrapping(text::Wrapping::WordOrGlyph),
             ]
@@ -452,17 +449,17 @@ fn reduced_motion_row<'a, Message: Clone + 'a>(
     on_toggle: Message,
 ) -> Element<'a, Message> {
     let labels = column![
-        text("Giảm chuyển động").size(13).color(colors::TEXT_PRIMARY),
+        text("Giảm chuyển động").size(13).color(role::LABEL),
         text("Tắt hiệu ứng trượt, mờ dần và đếm số")
             .size(11)
-            .color(colors::TEXT_MUTED),
+            .color(role::SECONDARY_LABEL),
     ]
     .spacing(2)
     .width(Length::Fill);
 
     container(
         row![
-            icons::icon(IconKind::ReducedMotion, 16.0, colors::TEXT_MUTED),
+            icons::icon(IconKind::ReducedMotion, 16.0, role::SECONDARY_LABEL),
             labels,
             toggler(enabled)
                 .size(18)

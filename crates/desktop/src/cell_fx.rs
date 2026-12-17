@@ -8,23 +8,17 @@
 use std::f32::consts::{PI, TAU};
 use std::time::Instant;
 
-use iced::{color, Color};
+use iced::Color;
 
-use crate::theme::colors::{HEATMAP_LEVELS, TEXT_PRIMARY};
+use crate::theme::role::{self, HEAT, LABEL};
 
 /// `(week_idx, day_idx)` into `CalendarGrid.weeks`.
 pub type CellKey = (usize, usize);
 
 pub const MAX_EFFECTS: usize = 64;
-pub const LIGHT_COLORS: [Color; 5] = [
-    color!(0x8b949e),
-    color!(0x2ea043),
-    color!(0x3fb950),
-    color!(0x56d364),
-    color!(0x7ee787),
-];
-pub const PLUS_COLOR: Color = color!(0x7ee787);
-pub const MINUS_COLOR: Color = color!(0xff7b72);
+pub const LIGHT_COLORS: [Color; 5] = role::FX_LIGHT;
+pub const PLUS_COLOR: Color = role::FX_PLUS;
+pub const MINUS_COLOR: Color = role::FX_MINUS;
 
 const CELL_RADIUS_PX: f32 = 2.5;
 
@@ -215,7 +209,7 @@ impl Spark {
                     vy: angle.sin() * speed,
                     size_px: rng.range(2.6, 4.4),
                     spin_rad_s: rng.sign() * rng.range(240.0, 540.0).to_radians(),
-                    color: if i % 2 == 0 { light } else { TEXT_PRIMARY },
+                    color: if i % 2 == 0 { light } else { LABEL },
                 }
             })
             .collect()
@@ -896,7 +890,7 @@ fn sheen_start_ms(cells: usize) -> f32 {
 }
 
 fn level_color(level: u8) -> Color {
-    HEATMAP_LEVELS[usize::from(level.min(4))]
+    HEAT[usize::from(level.min(4))]
 }
 
 fn light_color(level: u8) -> Color {
@@ -960,7 +954,7 @@ fn ease_out_back(x: f32) -> f32 {
 mod tests {
     use super::*;
     use crate::glass::composite_over;
-    use crate::theme::colors::HEATMAP_LEVELS;
+    use crate::theme::role::HEAT;
     use crate::theme::role;
     use std::time::Duration;
 
@@ -1080,7 +1074,7 @@ mod tests {
         fx.spawn_paint(t0, (5, 2), 0, 2, PaintOrigin::Press);
         fx.spawn_paint(t0 + ms(100), (5, 2), 2, 4, PaintOrigin::Press);
         let now = t0 + ms(120);
-        assert_eq!(fx.modifier(now, (5, 2), GEO).fill, Some(HEATMAP_LEVELS[2]));
+        assert_eq!(fx.modifier(now, (5, 2), GEO).fill, Some(HEAT[2]));
         assert_eq!(count_ink(&fx.shapes(now, GEO)), 1);
     }
 
@@ -1102,7 +1096,7 @@ mod tests {
         let now = t0 + ms(10);
         assert!(fx.modifier(now, (1, 1), GEO).scale < 1.0);
         let third = fx.modifier(now, (3, 1), GEO);
-        assert_eq!(third.fill, Some(HEATMAP_LEVELS[4]));
+        assert_eq!(third.fill, Some(HEAT[4]));
         assert_eq!(third.scale, 1.0);
     }
 

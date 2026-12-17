@@ -25,7 +25,7 @@ use crate::app::tests::{
 use crate::app::{App, Message};
 use crate::cell_fx::PaintOrigin;
 use crate::glass;
-use crate::theme::{self, colors};
+use crate::theme::{self, role};
 use crate::views::autofill_modal::{
     autofill_modal_overlay, AutoFillModalProps, AutoFillModalState, AutoFillMode,
 };
@@ -314,7 +314,7 @@ fn render_element_rgba<'a, M: 'a>(
         &mut renderer,
         &app_theme,
         &iced_runtime::core::renderer::Style {
-            text_color: colors::TEXT_PRIMARY,
+            text_color: role::LABEL,
         },
         iced::mouse::Cursor::Unavailable,
     );
@@ -1059,7 +1059,7 @@ fn r2_green_and_future_cells_have_zero_diagonal_slash() {
         height as f32,
     );
 
-    let rgba = render_element_rgba(elem, width, height, colors::BG_CANVAS);
+    let rgba = render_element_rgba(elem, width, height, role::BACKDROP_BASE);
 
     let mut checked_green_cells = 0usize;
     let mut checked_future_cells = 0usize;
@@ -1076,7 +1076,7 @@ fn r2_green_and_future_cells_have_zero_diagonal_slash() {
 
             if cell.display_level > 0 && cell.locked && cell.planned_count == 0 {
                 checked_green_cells += 1;
-                let expected = colors::HEATMAP_LEVELS[cell.display_level.min(4) as usize].into_rgba8();
+                let expected = role::HEAT[cell.display_level.min(4) as usize].into_rgba8();
                 let expected_rgb = [expected[0], expected[1], expected[2]];
                 for py in (y0 + 2)..(y0 + side - 2) {
                     for px in (x0 + 2)..(x0 + side - 2) {
@@ -1093,7 +1093,7 @@ fn r2_green_and_future_cells_have_zero_diagonal_slash() {
                 checked_future_cells += 1;
                 // Level 0 is translucent, so the pixel is its composite over the canvas.
                 let expected =
-                    glass::composite_over(colors::HEATMAP_L0, colors::BG_CANVAS).into_rgba8();
+                    glass::composite_over(role::HEAT[0], role::BACKDROP_BASE).into_rgba8();
                 let expected_rgb = [expected[0], expected[1], expected[2]];
                 for py in (y0 + 2)..(y0 + side - 2) {
                     for px in (x0 + 2)..(x0 + side - 2) {
@@ -1119,11 +1119,11 @@ fn r2_green_and_future_cells_have_zero_diagonal_slash() {
 #[test]
 fn r3_canvas_borders_are_symmetric_and_unclipped() {
     let bg_surface_rgb = {
-        let c = colors::BG_SURFACE.into_rgba8();
+        let c = role::SURFACE_SOLID.into_rgba8();
         [c[0], c[1], c[2]]
     };
     let bg_canvas_rgb = {
-        let c = colors::BG_CANVAS.into_rgba8();
+        let c = role::BACKDROP_BASE.into_rgba8();
         [c[0], c[1], c[2]]
     };
 
@@ -1144,7 +1144,7 @@ fn r3_canvas_borders_are_symmetric_and_unclipped() {
         let wrapped: Element<'_, ()> = iced::widget::container(btn)
             .padding(pad as u16)
             .style(|_| iced::widget::container::Style {
-                background: Some(Background::Color(colors::BG_SURFACE)),
+                background: Some(Background::Color(role::SURFACE_SOLID)),
                 ..iced::widget::container::Style::default()
             })
             .into();
@@ -1167,11 +1167,11 @@ fn r3_canvas_borders_are_symmetric_and_unclipped() {
         let wrapped2: Element<'_, ()> = iced::widget::container(btn2)
             .padding(pad as u16)
             .style(|_| iced::widget::container::Style {
-                background: Some(Background::Color(colors::BG_SURFACE)),
+                background: Some(Background::Color(role::SURFACE_SOLID)),
                 ..iced::widget::container::Style::default()
             })
             .into();
-        let rgba = render_element_rgba(wrapped2, 320, 80, colors::BG_SURFACE);
+        let rgba = render_element_rgba(wrapped2, 320, 80, role::SURFACE_SOLID);
 
         let mid_x = bx + bw / 2;
         let mid_y = by + bh / 2;
@@ -1253,7 +1253,7 @@ fn r3_canvas_borders_are_symmetric_and_unclipped() {
         let pad_top = 2.0 * (1.0 - preview_bounds(0.0).y.fract()).fract();
         let canvas_bounds = preview_bounds(pad_top);
         assert_eq!(canvas_bounds.y.fract(), 0.0, "preview must be pixel aligned");
-        let rgba = render_element_rgba(padded_modal(pad_top), 700, 640, colors::BG_CANVAS);
+        let rgba = render_element_rgba(padded_modal(pad_top), 700, 640, role::BACKDROP_BASE);
 
         // Top-left cell (0,0) and bottom-right cell (19,6)
         for (col, row) in [(0u32, 0u32), (19u32, 6u32)] {
@@ -1298,7 +1298,7 @@ fn export_round_snapshots_when_enabled() {
 
     for (name, app) in build_audit_states() {
         for (w, h, tag) in [(1360u32, 900u32, "1360x900"), (960u32, 680u32, "960x680")] {
-            let rgba = render_element_rgba(app.view(), w, h, colors::BG_CANVAS);
+            let rgba = render_element_rgba(app.view(), w, h, role::BACKDROP_BASE);
             write_png(&format!("{name}_{tag}.png"), w, h, rgba);
         }
     }
@@ -1324,14 +1324,14 @@ fn export_round_snapshots_when_enabled() {
         .center_x(Length::Fill)
         .center_y(Length::Fill)
         .style(|_| iced::widget::container::Style {
-            background: Some(Background::Color(colors::BG_SURFACE)),
+            background: Some(Background::Color(role::SURFACE_SOLID)),
             ..iced::widget::container::Style::default()
         });
         write_png(
             "widget_hold_push.png",
             260,
             80,
-            render_element_rgba(push_btn.into(), 260, 80, colors::BG_SURFACE),
+            render_element_rgba(push_btn.into(), 260, 80, role::SURFACE_SOLID),
         );
 
         let mut holding_state = HoldConfirmState::new(Duration::from_millis(900));
@@ -1356,14 +1356,14 @@ fn export_round_snapshots_when_enabled() {
         .center_x(Length::Fill)
         .center_y(Length::Fill)
         .style(|_| iced::widget::container::Style {
-            background: Some(Background::Color(colors::BG_SURFACE)),
+            background: Some(Background::Color(role::SURFACE_SOLID)),
             ..iced::widget::container::Style::default()
         });
         write_png(
             "widget_hold_push_holding.png",
             260,
             80,
-            render_element_rgba(push_holding_btn.into(), 260, 80, colors::BG_SURFACE),
+            render_element_rgba(push_holding_btn.into(), 260, 80, role::SURFACE_SOLID),
         );
 
         let push_disabled_btn = iced::widget::container(hold_confirm_button(
@@ -1385,14 +1385,14 @@ fn export_round_snapshots_when_enabled() {
         .center_x(Length::Fill)
         .center_y(Length::Fill)
         .style(|_| iced::widget::container::Style {
-            background: Some(Background::Color(colors::BG_SURFACE)),
+            background: Some(Background::Color(role::SURFACE_SOLID)),
             ..iced::widget::container::Style::default()
         });
         write_png(
             "widget_hold_push_disabled.png",
             260,
             80,
-            render_element_rgba(push_disabled_btn.into(), 260, 80, colors::BG_SURFACE),
+            render_element_rgba(push_disabled_btn.into(), 260, 80, role::SURFACE_SOLID),
         );
 
         let clear_btn = iced::widget::container(hold_confirm_button(
@@ -1408,14 +1408,14 @@ fn export_round_snapshots_when_enabled() {
         .center_x(Length::Fill)
         .center_y(Length::Fill)
         .style(|_| iced::widget::container::Style {
-            background: Some(Background::Color(colors::BG_SURFACE)),
+            background: Some(Background::Color(role::SURFACE_SOLID)),
             ..iced::widget::container::Style::default()
         });
         write_png(
             "widget_hold_clear.png",
             220,
             72,
-            render_element_rgba(clear_btn.into(), 220, 72, colors::BG_SURFACE),
+            render_element_rgba(clear_btn.into(), 220, 72, role::SURFACE_SOLID),
         );
     }
 
@@ -1466,7 +1466,7 @@ fn export_round_snapshots_when_enabled() {
         ))
         .padding(12)
         .style(|_| iced::widget::container::Style {
-            background: Some(Background::Color(colors::BG_SURFACE)),
+            background: Some(Background::Color(role::SURFACE_SOLID)),
             ..iced::widget::container::Style::default()
         })
         .into();
@@ -1474,7 +1474,7 @@ fn export_round_snapshots_when_enabled() {
             "widget_heatmap_only_empty.png",
             924,
             192,
-            render_element_rgba(elem, 924, 192, colors::BG_SURFACE),
+            render_element_rgba(elem, 924, 192, role::SURFACE_SOLID),
         );
     }
 
@@ -1505,7 +1505,7 @@ fn export_round_snapshots_when_enabled() {
             "widget_autofill_preview.png",
             640,
             600,
-            render_element_rgba(modal_elem, 640, 600, colors::BG_CANVAS),
+            render_element_rgba(modal_elem, 640, 600, role::BACKDROP_BASE),
         );
     }
 }
@@ -1537,8 +1537,8 @@ fn r4_liquid_glass_surfaces_render_gradients_specular_rims_and_shadow_budget() {
     )
     .padding(10)
     .into();
-    let card_rgba = render_element_rgba(card, 220, 120, colors::BG_CANVAS);
-    let canvas = colors::BG_CANVAS.into_rgba8();
+    let card_rgba = render_element_rgba(card, 220, 120, role::BACKDROP_BASE);
+    let canvas = role::BACKDROP_BASE.into_rgba8();
     let bg_canvas_rgb = [canvas[0], canvas[1], canvas[2]];
 
     // Specular rim at (110, 10), (110, 109), (10, 60), (209, 60)
@@ -1575,7 +1575,7 @@ fn r4_liquid_glass_surfaces_render_gradients_specular_rims_and_shadow_budget() {
     .spacing(12)
     .padding(10)
     .into();
-    let btn_rgba = render_element_rgba(buttons_elem, 260, 60, colors::BG_CANVAS);
+    let btn_rgba = render_element_rgba(buttons_elem, 260, 60, role::BACKDROP_BASE);
     let pri_top = pixel_rgb(&btn_rgba, 260, 65, 12);
     let pri_bot = pixel_rgb(&btn_rgba, 260, 65, 41);
     let primary = theme::role::PRIMARY.into_rgba8();
@@ -1592,7 +1592,7 @@ fn r4_liquid_glass_surfaces_render_gradients_specular_rims_and_shadow_budget() {
     let mut app_drawer = configure_synced_app("ThuanTran260", &[], 1);
     let _ = app_drawer.update(Message::ToggleDrawer(DrawerTab::Guide));
     tick_frames(&mut app_drawer, 45);
-    let drawer_rgba = render_element_rgba(app_drawer.view(), 1120, 740, colors::BG_CANVAS);
+    let drawer_rgba = render_element_rgba(app_drawer.view(), 1120, 740, role::BACKDROP_BASE);
     assert_eq!(drawer_rgba.len(), 1120 * 740 * 4);
 }
 
@@ -1604,7 +1604,7 @@ fn r5_tiny_skia_damage_and_frame_budget() {
     let phys = iced::Size::new(size.width as u32, size.height as u32);
     let app_theme = theme::dark_theme();
     let style = iced_runtime::core::renderer::Style {
-        text_color: colors::TEXT_PRIMARY,
+        text_color: role::LABEL,
     };
 
     // 1. Unchanged frame damage on main canvas.
@@ -1657,7 +1657,7 @@ fn r5_tiny_skia_damage_and_frame_budget() {
         &style,
         iced::mouse::Cursor::Unavailable,
     );
-    let _ = blank_r.screenshot(phys, 1.0, colors::BG_CANVAS);
+    let _ = blank_r.screenshot(phys, 1.0, role::BACKDROP_BASE);
     let mut blank_cache = blank_ui.into_cache();
     let blank_start = Instant::now();
     for _ in 0..10 {
@@ -1669,7 +1669,7 @@ fn r5_tiny_skia_damage_and_frame_budget() {
             &style,
             iced::mouse::Cursor::Unavailable,
         );
-        let _ = blank_r.screenshot(phys, 1.0, colors::BG_CANVAS);
+        let _ = blank_r.screenshot(phys, 1.0, role::BACKDROP_BASE);
         blank_cache = ui.into_cache();
     }
     let blank_screenshot_ms = blank_start.elapsed().as_secs_f64() * 1000.0 / 10.0;
@@ -1687,7 +1687,7 @@ fn r5_tiny_skia_damage_and_frame_budget() {
                 &style,
                 iced::mouse::Cursor::Unavailable,
             );
-            let _ = r.screenshot(phys, 1.0, colors::BG_CANVAS);
+            let _ = r.screenshot(phys, 1.0, role::BACKDROP_BASE);
             let mut prev = r.layers().to_vec();
             ui_cache = warmup_ui.into_cache();
 
@@ -1721,7 +1721,7 @@ fn r5_tiny_skia_damage_and_frame_budget() {
                 total_damage_area += grouped.iter().map(|rc| rc.width * rc.height).sum::<f32>();
                 last_grouped = grouped;
                 prev = cur;
-                let _rgba = r.screenshot(phys, 1.0, colors::BG_CANVAS);
+                let _rgba = r.screenshot(phys, 1.0, role::BACKDROP_BASE);
                 total_full_secs += frame_start.elapsed().as_secs_f64();
                 ui_cache = ui.into_cache();
             }
@@ -1826,4 +1826,347 @@ fn r5_tiny_skia_damage_and_frame_budget() {
             "paint_fx release scene_ms {paint_scene_ms:.2}ms exceeded 25ms budget"
         );
     }
+}
+
+// ---- Source audits (spec §4.2 and §4.4) ----
+
+/// `(path relative to src, source)` of every Rust file in the crate.
+fn crate_sources() -> Vec<(String, String)> {
+    fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).expect("read source dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                walk(&path, root, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                let name = path.strip_prefix(root).expect("under src");
+                let name = name.to_string_lossy().replace('\\', "/");
+                let source = std::fs::read_to_string(&path).expect("read source");
+                out.push((name, source.replace("\r\n", "\n")));
+            }
+        }
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut out = Vec::new();
+    walk(&root, &root, &mut out);
+    out.sort();
+    assert!(out.len() > 20, "source scan found only {} files", out.len());
+    out
+}
+
+/// The source above the file's test module.
+fn without_tests(source: &str) -> &str {
+    let mut offset = 0;
+    while let Some(found) = source[offset..].find("#[cfg(test)]\n") {
+        let start = offset + found;
+        offset = start + "#[cfg(test)]\n".len();
+        let item = source[offset..].lines().next().unwrap_or_default();
+        if item.starts_with("mod ") || item.starts_with("pub(crate) mod ") {
+            return &source[..start];
+        }
+    }
+    source
+}
+
+/// Whether `source` builds a colour from a literal with `constructor`.
+fn builds_literal_colour(source: &str, constructor: &str) -> bool {
+    source
+        .match_indices(constructor)
+        .any(|(at, _)| source[at + constructor.len()..].trim_start().starts_with(|c: char| c.is_ascii_digit()))
+}
+
+#[test]
+fn no_hex_colours_outside_theme() {
+    let offenders: Vec<String> = crate_sources()
+        .into_iter()
+        .filter(|(name, _)| name != "theme.rs")
+        .filter(|(_, source)| {
+            [
+                concat!("color!", "("),
+                concat!("Color::from_rgb8", "("),
+                concat!("Color::from_rgba8", "("),
+            ]
+            .iter()
+            .any(|constructor| builds_literal_colour(source, constructor))
+        })
+        .map(|(name, _)| name)
+        .collect();
+    assert!(offenders.is_empty(), "literal colours outside theme.rs: {offenders:?}");
+}
+
+#[test]
+fn no_legacy_colors_module() {
+    let legacy = concat!("colors", "::");
+    let mut offenders: Vec<String> = Vec::new();
+    for (name, source) in crate_sources() {
+        if name == "theme.rs" {
+            assert!(
+                !source.contains(concat!("mod ", "colors")),
+                "the legacy alias module is still in theme.rs"
+            );
+        } else if source.contains(legacy) {
+            offenders.push(name);
+        }
+    }
+    assert!(offenders.is_empty(), "legacy colour names in: {offenders:?}");
+}
+
+/// `(file, function, uses)`: the only places data is set in the mono face — dates,
+/// times, commit messages, counts in tables, SHAs, paths and the commands shown as code.
+const MONO_DATA_SITES: &[(&str, &str, usize)] = &[
+    // Date range fields.
+    ("views/autofill_modal.rs", "autofill_modal_overlay", 2),
+    // Schedule hours and templates, the commit table and the manual git commands.
+    ("views/steps/step_commits.rs", "commits_detail", 7),
+    ("views/steps/step_commits.rs", "step_commits", 3),
+    // Planned dates and counts.
+    ("views/steps/step_paint.rs", "draft_list", 2),
+    ("views/steps/step_paint.rs", "stat_row", 1),
+    // Path, HEAD, remote URL and commit counts.
+    ("views/steps/step_repo.rs", "repo_detail", 7),
+    // Repository path and remote URL fields.
+    ("views/steps/step_repo.rs", "step_repo", 3),
+    // Local folder path.
+    ("views/target_repo_card.rs", "target_repo_card", 2),
+];
+
+#[test]
+fn mono_font_only_in_data_sites() {
+    let mut found: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for (name, source) in crate_sources() {
+        if name == "theme.rs" {
+            continue;
+        }
+        let mut function = String::new();
+        for line in without_tests(&source).lines() {
+            let line = line.trim_start();
+            if line.starts_with("//") || line.starts_with("use ") {
+                continue;
+            }
+            let declaration = ["fn ", "pub fn ", "pub(crate) fn "]
+                .iter()
+                .find_map(|prefix| line.strip_prefix(prefix));
+            if let Some(rest) = declaration {
+                function = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+            }
+            let uses = [
+                concat!("MONO_", "FONT"),
+                concat!("Font::", "MONOSPACE"),
+                concat!("JetBrains ", "Mono"),
+            ]
+            .iter()
+            .map(|needle| line.matches(needle).count())
+            .sum::<usize>();
+            if uses > 0 {
+                *found.entry((name.clone(), function.clone())).or_default() += uses;
+            }
+        }
+    }
+    let allowed: BTreeMap<(String, String), usize> = MONO_DATA_SITES
+        .iter()
+        .map(|(file, function, uses)| ((file.to_string(), function.to_string()), *uses))
+        .collect();
+    assert_eq!(found, allowed, "mono face used outside the data sites (left: found)");
+}
+
+/// The string literals of `source` with their line numbers; comments are skipped.
+fn string_literals(source: &str) -> Vec<(usize, String)> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut literals = Vec::new();
+    let mut line = 1;
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\n' => line += 1,
+            '/' if chars.get(i + 1) == Some(&'/') => {
+                while i + 1 < chars.len() && chars[i + 1] != '\n' {
+                    i += 1;
+                }
+            }
+            // A char literal such as `'"'`; lifetimes fall through.
+            '\'' if chars.get(i + 1) == Some(&'\\') => {
+                i += 2;
+                while i + 1 < chars.len() && chars[i + 1] != '\'' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            '\'' if chars.get(i + 2) == Some(&'\'') => i += 2,
+            '"' => {
+                let start = line;
+                let mut literal = String::new();
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' {
+                        i += 1;
+                        // Escapes carry no letters of their own.
+                        if chars.get(i) == Some(&'u') {
+                            while i < chars.len() && chars[i] != '}' {
+                                i += 1;
+                            }
+                        }
+                    } else {
+                        literal.push(chars[i]);
+                    }
+                    if chars.get(i) == Some(&'\n') {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+                literals.push((start, literal));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    literals
+}
+
+/// Acronyms and the git ref that stay upper case; none is longer than four letters.
+const ACRONYMS: &[&str] = &[
+    "PAT", "SHA", "URL", "API", "OK", "UTF", "CLI", "GIT", "CTA", "RAM", "HEAD",
+];
+/// Sample art the Auto-fill draws on the heatmap, not a label.
+const PIXEL_TEXT_SAMPLE: &str = "HELLO";
+
+/// Whether a literal reads as an ALL-CAPS label. `{placeholders}` are ignored.
+fn is_all_caps_label(literal: &str) -> bool {
+    let mut visible = String::new();
+    let mut depth = 0usize;
+    for c in literal.chars() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => visible.push(c),
+            _ => {}
+        }
+    }
+    let letters = visible.chars().filter(|c| c.is_alphabetic()).count();
+    letters >= 3
+        && !visible.chars().any(char::is_lowercase)
+        && visible
+            .split(|c: char| !c.is_alphabetic())
+            .filter(|word| !word.is_empty())
+            .any(|word| !ACRONYMS.contains(&word))
+}
+
+#[test]
+fn no_all_caps_labels() {
+    assert!(ACRONYMS.iter().all(|word| word.len() <= 4));
+    assert!(is_all_caps_label("HƯỚNG DẪN BƯỚC {n}/5"));
+    assert!(is_all_caps_label("REPO ĐÍCH"));
+    assert!(!is_all_caps_label("PAT (RAM)"));
+    assert!(!is_all_caps_label("{HEAD} · Nhánh"));
+
+    // Upper-casing at run time: the pixel font's input (drawn as cells, never as text)
+    // and the avatar initial, a single letter.
+    const UPPERCASED_AT_RUN_TIME: &[(&str, usize)] =
+        &[("views/autofill_modal.rs", 1), ("views/sidebar.rs", 1)];
+    let mut offenders: Vec<String> = Vec::new();
+    for (name, source) in crate_sources() {
+        if !name.starts_with("views/") {
+            continue;
+        }
+        // `env!` names a build variable, not copy.
+        let code = without_tests(&source).replace("env!(\"CARGO_PKG_VERSION\")", "");
+        for (line, literal) in string_literals(&code) {
+            if literal != PIXEL_TEXT_SAMPLE && is_all_caps_label(&literal) {
+                offenders.push(format!("{name}:{line} {literal:?}"));
+            }
+        }
+        let uppercased = code.matches("uppercase()").count();
+        let allowed = UPPERCASED_AT_RUN_TIME
+            .iter()
+            .find(|(file, _)| *file == name)
+            .map_or(0, |(_, uses)| *uses);
+        if uppercased != allowed {
+            offenders.push(format!("{name}: {uppercased} upper-casing calls, {allowed} allowed"));
+        }
+    }
+    assert!(offenders.is_empty(), "ALL-CAPS labels:\n{}", offenders.join("\n"));
+}
+
+// ---- Layout acceptance (spec §5.1) ----
+
+/// The absolute bounds of the three columns, found by their window-padding edges.
+fn find_columns(node: &Node, origin: Point, window: Size) -> Option<[(Rectangle, &Node); 3]> {
+    let abs = node.bounds() + iced::Vector::new(origin.x, origin.y);
+    let children = node.children();
+    if let [side, center, inspector] = children {
+        let pad = theme::space::WINDOW_PAD;
+        let edges = (
+            abs.x + side.bounds().x,
+            abs.x + inspector.bounds().x + inspector.bounds().width,
+        );
+        if edges == (pad, window.width - pad) {
+            let column = |child: &Node| child.bounds() + iced::Vector::new(abs.x, abs.y);
+            return Some([
+                (column(side), side),
+                (column(center), center),
+                (column(inspector), inspector),
+            ]);
+        }
+    }
+    children
+        .iter()
+        .find_map(|child| find_columns(child, abs.position(), window))
+}
+
+#[test]
+fn acceptance_only_inspector_and_detail_scroll_at_default_and_min_size() {
+    let states = build_audit_states();
+    let mut steps_seen = std::collections::BTreeSet::new();
+
+    for (name, app) in states.iter().filter(|(name, _)| name.starts_with("step")) {
+        steps_seen.insert(&name[..5]);
+        for size in [Size::new(1360.0, 860.0), Size::new(1120.0, 720.0)] {
+            let at = format!("[{name} @ {}x{}]", size.width, size.height);
+            let (root, op, violations) = measure_and_audit(app.view(), size, name);
+            assert!(violations.is_empty(), "{violations:?}");
+            assert_eq!(root.size(), size, "{at}: the window layout outgrew the viewport");
+
+            let [(side, _), (center, center_node), (inspector, _)] =
+                find_columns(&root, Point::ORIGIN, size)
+                    .unwrap_or_else(|| panic!("{at}: no three-column shell"));
+            for column in [side, center, inspector] {
+                assert_eq!(
+                    column.height,
+                    size.height - 2.0 * theme::space::WINDOW_PAD,
+                    "{at}: a column does not fill the window: {column:?}"
+                );
+            }
+
+            let [hero, detail] = center_node.children() else {
+                panic!("{at}: the center column is hero over detail");
+            };
+            let detail = detail.bounds() + iced::Vector::new(center.x, center.y);
+            assert!(detail.height >= 120.0, "{at}: the hero starves the detail area: {detail:?}");
+            assert!(
+                hero.bounds().height + detail.height <= center.height,
+                "{at}: hero and detail overlap"
+            );
+
+            for (bounds, content) in &op.scrollables {
+                if content.height <= bounds.height + BOUNDS_EPSILON
+                    && content.width <= bounds.width + BOUNDS_EPSILON
+                {
+                    continue;
+                }
+                assert!(
+                    rect_contains(inspector, *bounds) || rect_contains(detail, *bounds),
+                    "{at}: a panel outside the inspector and detail area scrolls: {bounds:?}"
+                );
+                eprintln!(
+                    "{at} scrolls in the {}: {:.0} px of {:.0}",
+                    if rect_contains(inspector, *bounds) { "inspector" } else { "detail area" },
+                    content.height,
+                    bounds.height
+                );
+            }
+        }
+    }
+
+    assert_eq!(steps_seen.into_iter().collect::<Vec<_>>(), ["step1", "step2", "step3", "step4", "step5"]);
 }

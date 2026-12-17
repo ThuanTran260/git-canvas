@@ -8,7 +8,7 @@ use iced::widget::canvas;
 use iced::{keyboard, Color, Element, Length, Point, Rectangle, Size, Theme, Vector};
 
 use crate::cell_fx::{CellFx, CellKey, CellModifier, FxGeometry, FxShape, PaintOrigin};
-use crate::theme::{colors, inset_rect_for_stroke, type_scale, UI_FONT};
+use crate::theme::{role, inset_rect_for_stroke, type_scale, UI_FONT};
 use crate::widgets::wheel::wheel_notch;
 
 pub const LEFT_LABEL_WIDTH: f32 = 34.0;
@@ -623,7 +623,7 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
                         frame.fill_rectangle(
                             Point::new(top_left.x - 0.5, top_left.y - 0.5),
                             Size::new(layout.cell_size + 1.0, layout.cell_size + 1.0),
-                            colors::BG_SURFACE,
+                            role::SURFACE_SOLID,
                         );
                     }
                     draw_in_range_cell(
@@ -683,7 +683,7 @@ fn draw_grid_layer(
         frame.fill_text(canvas::Text {
             content: month.label.clone(),
             position: Point::new(x, 3.0),
-            color: colors::TEXT_MUTED,
+            color: role::SECONDARY_LABEL,
             size: type_scale::CAPTION2.size.into(),
             font: type_scale::CAPTION2.font,
             ..Default::default()
@@ -695,7 +695,7 @@ fn draw_grid_layer(
         frame.fill_text(canvas::Text {
             content: label.to_string(),
             position: Point::new(2.0, y),
-            color: colors::TEXT_MUTED,
+            color: role::SECONDARY_LABEL,
             size: type_scale::CAPTION2.size.into(),
             font: type_scale::CAPTION2.font,
             align_y: iced::alignment::Vertical::Center,
@@ -712,7 +712,7 @@ fn draw_grid_layer(
                 let cell_rect = Rectangle::new(top_left, cell_size);
                 let fill_path =
                     canvas::Path::rounded_rectangle(top_left, cell_size, CELL_RADIUS.into());
-                frame.fill(&fill_path, colors::BG_CANVAS.scale_alpha(0.4));
+                frame.fill(&fill_path, role::BACKDROP_BASE.scale_alpha(0.4));
                 let (stroke_pos, stroke_size, stroke_radius) =
                     inset_rect_for_stroke(cell_rect, CELL_RADIUS, 1.0);
                 let stroke_path = canvas::Path::rounded_rectangle(
@@ -723,7 +723,7 @@ fn draw_grid_layer(
                 frame.stroke(
                     &stroke_path,
                     canvas::Stroke::default()
-                        .with_color(colors::BORDER.scale_alpha(0.22))
+                        .with_color(role::BORDER_SOLID.scale_alpha(0.22))
                         .with_width(1.0),
                 );
                 continue;
@@ -754,7 +754,7 @@ fn draw_in_range_cell(
         return;
     }
     let cell_size = Size::new(cell_size_px, cell_size_px);
-    let base = colors::HEATMAP_LEVELS[cell.display_level.min(4) as usize];
+    let base = role::HEAT[cell.display_level.min(4) as usize];
     let (fill_color, rect) = apply_modifier(base, Rectangle::new(top_left, cell_size), m);
     let side = rect.width;
     let cell_radius = CELL_RADIUS * m.scale.min(1.0);
@@ -771,15 +771,15 @@ fn draw_in_range_cell(
             frame.stroke(
                 &stroke_path,
                 canvas::Stroke::default()
-                    .with_color(colors::ACCENT_BLUE.scale_alpha(0.8 * m.alpha))
+                    .with_color(role::PRIMARY.scale_alpha(0.8 * m.alpha))
                     .with_width(1.0),
             );
             let dot = canvas::Path::circle(marker_at, 1.6);
-            frame.fill(&dot, colors::ACCENT_BLUE.scale_alpha(m.alpha));
+            frame.fill(&dot, role::PRIMARY.scale_alpha(m.alpha));
         }
         CellMarker::Pending => {
             let stroke = canvas::Stroke::default()
-                .with_color(colors::ACCENT_GREEN.scale_alpha(m.alpha))
+                .with_color(role::SUCCESS.scale_alpha(m.alpha))
                 .with_width(1.0);
             frame.stroke(&stroke_path, stroke);
             frame.stroke(&canvas::Path::circle(marker_at, 1.8), stroke);
@@ -788,7 +788,7 @@ fn draw_in_range_cell(
             frame.stroke(
                 &stroke_path,
                 canvas::Stroke::default()
-                    .with_color(colors::BORDER.scale_alpha(0.45 * m.alpha))
+                    .with_color(role::BORDER_SOLID.scale_alpha(0.45 * m.alpha))
                     .with_width(1.0),
             );
         }
@@ -947,7 +947,7 @@ fn draw_overlay_layer<Message>(
                 frame.stroke(
                     &focus_rect,
                     canvas::Stroke::default()
-                        .with_color(colors::ACCENT_BLUE)
+                        .with_color(role::PRIMARY)
                         .with_width(2.0),
                 );
             }
@@ -996,7 +996,7 @@ fn draw_overlay_layer<Message>(
     let tooltip_size = Size::new(tooltip_w.round(), tooltip_h);
     let tooltip_rect = Rectangle::new(tooltip_pos, tooltip_size);
     let tooltip_path = canvas::Path::rounded_rectangle(tooltip_pos, tooltip_size, 5.0.into());
-    frame.fill(&tooltip_path, colors::BG_CANVAS.scale_alpha(0.96));
+    frame.fill(&tooltip_path, role::BACKDROP_BASE.scale_alpha(0.96));
     let (tt_stroke_pos, tt_stroke_size, tt_stroke_radius) =
         inset_rect_for_stroke(tooltip_rect, 5.0, 1.0);
     let tooltip_stroke_path =
@@ -1004,13 +1004,13 @@ fn draw_overlay_layer<Message>(
     frame.stroke(
         &tooltip_stroke_path,
         canvas::Stroke::default()
-            .with_color(colors::BORDER)
+            .with_color(role::BORDER_SOLID)
             .with_width(1.0),
     );
     frame.fill_text(canvas::Text {
         content: tooltip,
         position: Point::new(tooltip_pos.x + 10.0, tooltip_pos.y + tooltip_h * 0.5),
-        color: colors::TEXT_PRIMARY,
+        color: role::LABEL,
         size: 11.5.into(),
         font: UI_FONT,
         align_y: iced::alignment::Vertical::Center,

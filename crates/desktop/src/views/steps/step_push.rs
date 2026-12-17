@@ -6,7 +6,7 @@ use iced::{Alignment, Element, Length, Theme};
 
 use crate::glass;
 use crate::icons::{self, IconKind};
-use crate::theme::{self, colors};
+use crate::theme::{self, role};
 use crate::views::inspector::ACTION_H;
 use crate::views::steps::step_commits::reload_status_button_state;
 use crate::views::steps::{status_pill, sub_card, Stagger};
@@ -149,8 +149,8 @@ pub fn push_ready_line(ahead_count: u32, branch: Option<&str>) -> String {
     }
 }
 
-/// The single push hold button shared by Steps 4 and 5; both send the same
-/// hold messages, so the app's `can_push_now` guard covers either entry point.
+/// Step 5's push hold in the action row, the only way to push; the app re-checks
+/// `can_push_now` when the hold completes.
 pub fn push_hold_button<'a, Message: Clone + 'a>(
     state: &HoldConfirmState,
     on_start: Message,
@@ -167,7 +167,7 @@ pub fn push_hold_button<'a, Message: Clone + 'a>(
     )
 }
 
-/// Green card used for "Push hoàn tất" and the Step 4 commits-waiting banner.
+/// Green card used for "Push hoàn tất".
 pub fn success_card_style(theme: &Theme) -> container::Style {
     glass::success_card_style(theme)
 }
@@ -203,9 +203,9 @@ pub struct StepPushProps<'a, Message> {
 
 fn check_row<'a, Message: 'a>(item: &PushCheckItem) -> Element<'a, Message> {
     let (accent, badge) = match item.state {
-        PushCheckState::Ok => (colors::ACCENT_GREEN, "OK"),
-        PushCheckState::Warning => (colors::WARNING, "Chờ"),
-        PushCheckState::Blocked => (colors::DANGER, "Chặn"),
+        PushCheckState::Ok => (role::SUCCESS, "OK"),
+        PushCheckState::Warning => (role::WARNING, "Chờ"),
+        PushCheckState::Blocked => (role::DANGER, "Chặn"),
     };
 
     let icon_el: Element<'a, Message> = if item.state == PushCheckState::Ok {
@@ -220,12 +220,12 @@ fn check_row<'a, Message: 'a>(item: &PushCheckItem) -> Element<'a, Message> {
             text(item.title)
                 .font(theme::UI_FONT_MEDIUM)
                 .size(11)
-                .color(colors::TEXT_PRIMARY)
+                .color(role::LABEL)
                 .wrapping(text::Wrapping::WordOrGlyph),
             text(item.detail.clone())
-                .font(theme::MONO_FONT_MEDIUM)
+                .font(theme::UI_FONT_MEDIUM)
                 .size(11)
-                .color(colors::TEXT_MUTED)
+                .color(role::SECONDARY_LABEL)
                 .wrapping(text::Wrapping::WordOrGlyph),
         ]
         .spacing(2)
@@ -261,15 +261,15 @@ pub fn push_detail<'a, Message: 'a>(
             text(checklist_title(passed))
                 .font(theme::UI_FONT_SEMIBOLD)
                 .size(12)
-                .color(colors::TEXT_PRIMARY)
+                .color(role::LABEL)
                 .width(Length::Fill),
             text("Non-fast-forward blocked")
-                .font(theme::MONO_FONT_MEDIUM)
+                .font(theme::UI_FONT_MEDIUM)
                 .size(11)
                 .color(if passed == 4 {
-                    colors::ACCENT_GREEN
+                    role::SUCCESS
                 } else {
-                    colors::TEXT_MUTED
+                    role::SECONDARY_LABEL
                 }),
         ]
         .spacing(8)
@@ -312,7 +312,7 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
     let mut blocks: Vec<Element<'a, Message>> = vec![text(action_title)
         .font(theme::UI_FONT_SEMIBOLD)
         .size(12)
-        .color(colors::TEXT_PRIMARY)
+        .color(role::LABEL)
         .wrapping(text::Wrapping::WordOrGlyph)
         .into()];
 
@@ -322,7 +322,7 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
                 column![
                     text("Chưa đủ điều kiện push: cần khởi tạo repo và gắn Origin ở Bước 2.")
                         .size(12)
-                        .color(colors::WARNING)
+                        .color(role::WARNING)
                         .wrapping(text::Wrapping::WordOrGlyph),
                     button(text("Tới Bước 2 →").size(11))
                         .padding([5, 10])
@@ -334,7 +334,7 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
             )
             .padding([8, 10])
             .width(Length::Fill)
-            .style(glass::banner_style(colors::WARNING))
+            .style(glass::banner_style(role::WARNING))
             .into(),
         );
     }
@@ -353,7 +353,7 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
             column![
                 text("Trạng thái repo chưa được xác nhận sau lỗi thao tác gần nhất — hãy tải lại trạng thái trước khi push.")
                     .size(12)
-                    .color(colors::WARNING)
+                    .color(role::WARNING)
                     .wrapping(text::Wrapping::WordOrGlyph),
                 reload_btn,
             ]
@@ -377,20 +377,20 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
             container(
                 column![
                     row![
-                        icons::icon(IconKind::Check, 16.0, colors::ACCENT_GREEN),
+                        icons::icon(IconKind::Check, 16.0, role::SUCCESS),
                         text("Push hoàn tất")
                             .size(13)
-                            .color(colors::ACCENT_GREEN),
+                            .color(role::SUCCESS),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
                     text(summary_text)
                         .size(12)
-                        .color(colors::TEXT_PRIMARY)
+                        .color(role::LABEL)
                         .wrapping(text::Wrapping::WordOrGlyph),
                     text("GitHub có thể mất vài phút để cập nhật biểu đồ contribution.")
                         .size(12)
-                        .color(colors::TEXT_MUTED)
+                        .color(role::SECONDARY_LABEL)
                         .wrapping(text::Wrapping::WordOrGlyph),
                     button(text("Làm mới biểu đồ").size(12))
                         .padding([6, 12])

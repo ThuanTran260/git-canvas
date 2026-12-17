@@ -10,7 +10,7 @@ use iced::{Alignment, Border, Color, Element, Length, Point, Rectangle, Size, Th
 use crate::anim::{self, AnimState};
 use crate::glass;
 use crate::icons::{self, IconKind};
-use crate::theme::{self, colors, tokens};
+use crate::theme::{self, role, tokens};
 
 pub fn safe_github_open_url(meta: &TargetRepoMeta) -> Option<&str> {
     meta.github_web_url
@@ -130,9 +130,9 @@ impl<Message> canvas::Program<Message> for TransferRailProgram {
 
             if self.is_pushing {
                 if self.reduced_motion {
-                    frame.fill(&track_path, colors::ACCENT_BLUE.scale_alpha(0.75));
+                    frame.fill(&track_path, role::PRIMARY.scale_alpha(0.75));
                 } else {
-                    frame.fill(&track_path, colors::ACCENT_BLUE.scale_alpha(0.24));
+                    frame.fill(&track_path, role::PRIMARY.scale_alpha(0.24));
                     let (x, pill_w) = transfer_shimmer_pill(bounds.width, self.shimmer_phase);
                     let clip_rect = Rectangle::new(Point::new(0.0, track_y), track_size);
                     frame.with_clip(clip_rect, |clipped| {
@@ -141,13 +141,13 @@ impl<Message> canvas::Program<Message> for TransferRailProgram {
                             Size::new(pill_w, track_h),
                             radius,
                         );
-                        clipped.fill(&pill, colors::ACCENT_BLUE);
+                        clipped.fill(&pill, role::PRIMARY);
                     });
                 }
             } else if self.glow > 0.05 {
-                frame.fill(&track_path, colors::ACCENT_GREEN.scale_alpha(0.45 + 0.55 * self.glow));
+                frame.fill(&track_path, role::SUCCESS.scale_alpha(0.45 + 0.55 * self.glow));
             } else {
-                frame.fill(&track_path, colors::BORDER);
+                frame.fill(&track_path, role::BORDER_SOLID);
             }
         })]
     }
@@ -184,45 +184,45 @@ fn transfer_indicator<'a, Message: 'a>(
     let border_color = if glow > 0.05 {
         Color {
             a: 0.45 + 0.55 * glow,
-            ..colors::ACCENT_GREEN
+            ..role::SUCCESS
         }
     } else if is_pushing {
-        colors::ACCENT_BLUE.scale_alpha(0.7)
+        role::PRIMARY.scale_alpha(0.7)
     } else {
-        colors::BORDER
+        role::BORDER_SOLID
     };
 
     let bg_color = if glow > 0.05 {
-        colors::ACCENT_GREEN_DIM.scale_alpha(0.25 * glow)
+        role::HEAT[2].scale_alpha(0.25 * glow)
     } else {
-        colors::BG_CANVAS
+        role::BACKDROP_BASE
     };
 
     let github_icon_color = if glow > 0.05 {
-        colors::ACCENT_GREEN
+        role::SUCCESS
     } else if has_remote {
-        colors::TEXT_PRIMARY
+        role::LABEL
     } else {
-        colors::TEXT_MUTED
+        role::SECONDARY_LABEL
     };
 
     container(
         row![
             text("Local")
-                .font(theme::MONO_FONT_MEDIUM)
+                .font(theme::UI_FONT_MEDIUM)
                 .size(11)
-                .color(colors::TEXT_PRIMARY),
+                .color(role::LABEL),
             rail,
             icons::icon(IconKind::GitHub, 12.0, github_icon_color),
             text(target_label)
-                .font(theme::MONO_FONT_MEDIUM)
+                .font(theme::UI_FONT_MEDIUM)
                 .size(11)
                 .color(if glow > 0.05 {
-                    colors::ACCENT_GREEN
+                    role::SUCCESS
                 } else if has_remote {
-                    colors::TEXT_PRIMARY
+                    role::LABEL
                 } else {
-                    colors::TEXT_MUTED
+                    role::SECONDARY_LABEL
                 }),
         ]
         .spacing(8)
@@ -274,7 +274,7 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
     props: TargetRepoCardProps<'a, 'b, Message>,
 ) -> Element<'a, Message> {
     let header_row = row![
-        text("REPO ĐÍCH").size(11).color(colors::TEXT_MUTED),
+        text("Repo đích").size(11).color(role::SECONDARY_LABEL),
         space::horizontal(),
     ]
     .align_y(Alignment::Center);
@@ -286,10 +286,10 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
                 header_row,
                 text("Chưa chọn repo đích")
                     .size(13)
-                    .color(colors::TEXT_PRIMARY),
+                    .color(role::LABEL),
                 text("Chọn hoặc khởi tạo một git repository riêng để chứa commit đóng góp.")
                     .size(12)
-                    .color(colors::TEXT_MUTED),
+                    .color(role::SECONDARY_LABEL),
                 button(text("Chọn ở Bước 2 →").size(12))
                     .padding([6, 11])
                     .style(glass::primary_button_style)
@@ -324,7 +324,7 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
             text(parent.to_string())
                 .font(theme::MONO_FONT)
                 .size(11)
-                .color(colors::TEXT_MUTED)
+                .color(role::SECONDARY_LABEL)
                 .wrapping(text::Wrapping::Glyph),
         );
     }
@@ -333,14 +333,14 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
             text(leaf_name)
                 .font(theme::MONO_FONT)
                 .size(13)
-                .color(colors::TEXT_PRIMARY)
+                .color(role::LABEL)
                 .width(Length::Fill)
                 .wrapping(text::Wrapping::WordOrGlyph),
             pill(
                 branch_label,
-                colors::ACCENT_BLUE,
-                colors::BG_ELEVATED,
-                colors::BORDER,
+                glass::accent_text(),
+                role::CONTROL_SOLID,
+                role::BORDER_SOLID,
             ),
         ]
         .spacing(6)
@@ -348,7 +348,7 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
     );
 
     let local_path_row = row![
-        icons::icon(IconKind::Folder, 15.0, colors::ACCENT_BLUE),
+        icons::icon(IconKind::Folder, 15.0, role::PRIMARY),
         path_details,
     ]
     .spacing(8)
@@ -367,9 +367,9 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
         .filter(|s| !s.is_empty())
     {
         let (vis_label, vis_color) = match props.meta.visibility {
-            RepoVisibility::Private => ("Private", colors::WARNING),
-            RepoVisibility::Public => ("Public", colors::ACCENT_GREEN),
-            RepoVisibility::Unknown => ("Remote", colors::TEXT_MUTED),
+            RepoVisibility::Private => ("Private", role::WARNING),
+            RepoVisibility::Public => ("Public", role::SUCCESS),
+            RepoVisibility::Unknown => ("Remote", role::SECONDARY_LABEL),
         };
 
         let mut remote_actions = row![
@@ -393,15 +393,15 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
         column![
             row![
                 text(remote_label.to_string())
-                    .font(theme::MONO_FONT)
+                    .font(theme::UI_FONT)
                     .size(12)
-                    .color(colors::TEXT_PRIMARY)
+                    .color(role::LABEL)
                     .width(Length::Fill)
                     .wrapping(text::Wrapping::WordOrGlyph),
                 pill(
                     vis_label,
                     vis_color,
-                    colors::BG_ELEVATED,
+                    role::CONTROL_SOLID,
                     vis_color.scale_alpha(tokens::PILL_BORDER_ALPHA),
                 ),
             ]
@@ -415,7 +415,7 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
         row![
             text("Chưa gắn Origin")
                 .size(12)
-                .color(colors::WARNING)
+                .color(role::WARNING)
                 .width(Length::Fill),
             button(text("Gắn Origin").size(11))
                 .padding([4, 9])
@@ -431,17 +431,17 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
     let ahead_count = props.anim.ahead_display();
     let counters_row = row![
         text(format!("{commits_count} commit"))
-            .font(theme::MONO_FONT)
+            .font(theme::UI_FONT)
             .size(12)
-            .color(colors::TEXT_PRIMARY),
+            .color(role::LABEL),
         space::horizontal(),
         text(format!("↑ {ahead_count} chờ push"))
-            .font(theme::MONO_FONT)
+            .font(theme::UI_FONT)
             .size(12)
             .color(if ahead_count > 0 {
-                colors::ACCENT_BLUE
+                glass::accent_text()
             } else {
-                colors::TEXT_MUTED
+                role::SECONDARY_LABEL
             }),
     ]
     .align_y(Alignment::Center);
@@ -450,29 +450,29 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
     let account_ref = props.account.unwrap_or(&fallback_account);
     let email_eval = evaluate_email_match(&status.author_email, account_ref);
     let (email_label, email_color) = match email_eval.status {
-        EmailMatchStatus::Matched => ("Email khớp", colors::ACCENT_GREEN),
-        EmailMatchStatus::NoreplyMatched => ("Noreply khớp", colors::ACCENT_GREEN),
-        EmailMatchStatus::Mismatch => ("Email lệch", colors::WARNING),
-        EmailMatchStatus::Unknown => ("Chưa đối chiếu email", colors::TEXT_MUTED),
+        EmailMatchStatus::Matched => ("Email khớp", role::SUCCESS),
+        EmailMatchStatus::NoreplyMatched => ("Noreply khớp", role::SUCCESS),
+        EmailMatchStatus::Mismatch => ("Email lệch", role::WARNING),
+        EmailMatchStatus::Unknown => ("Chưa đối chiếu email", role::SECONDARY_LABEL),
     };
 
     let (clean_label, clean_color) = if status.is_working_tree_clean {
-        ("Repo rỗng / sạch", colors::ACCENT_GREEN)
+        ("Repo rỗng / sạch", role::SUCCESS)
     } else {
-        ("Working tree có thay đổi", colors::WARNING)
+        ("Working tree có thay đổi", role::WARNING)
     };
 
     let pills_row = row![
         pill(
             email_label,
             email_color,
-            colors::BG_ELEVATED,
+            role::CONTROL_SOLID,
             email_color.scale_alpha(tokens::PILL_BORDER_ALPHA),
         ),
         pill(
             clean_label,
             clean_color,
-            colors::BG_ELEVATED,
+            role::CONTROL_SOLID,
             clean_color.scale_alpha(tokens::PILL_BORDER_ALPHA),
         ),
     ]
@@ -497,11 +497,11 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
                 "Repo Private: nhớ bật \"Include private contributions\" trên trang cá nhân GitHub để các ô xanh hiển thị công khai.",
             )
             .size(11)
-            .color(colors::WARNING),
+            .color(role::WARNING),
         )
         .padding([8, 10])
         .width(Length::Fill)
-        .style(glass::banner_style(colors::WARNING));
+        .style(glass::banner_style(role::WARNING));
         content = content.push(reminder);
     }
 
@@ -519,7 +519,7 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
             if glow > 0.05 {
                 style.border.color = Color {
                     a: 0.45 + 0.55 * glow,
-                    ..colors::ACCENT_GREEN
+                    ..role::SUCCESS
                 };
             }
             style
@@ -699,7 +699,7 @@ mod tests {
             &mut renderer,
             &theme,
             &iced_runtime::core::renderer::Style {
-                text_color: colors::TEXT_PRIMARY,
+                text_color: role::LABEL,
             },
             iced::mouse::Cursor::Unavailable,
         );

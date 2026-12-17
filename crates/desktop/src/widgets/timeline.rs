@@ -3,7 +3,7 @@
 use git_canvas_core::workflow::{NodeVisual, WorkflowStep};
 use iced::Color;
 
-use crate::theme::{colors, tokens};
+use crate::theme::{role, tokens};
 
 pub fn step_badge_display(
     step: &WorkflowStep,
@@ -13,29 +13,29 @@ pub fn step_badge_display(
     if is_warning && !matches!(visual, NodeVisual::Running | NodeVisual::Failed) {
         return Some((
             "Cảnh báo".to_string(),
-            colors::WARNING.scale_alpha(0.15),
-            colors::WARNING.scale_alpha(tokens::PILL_BORDER_ALPHA),
-            colors::WARNING,
+            role::WARNING.scale_alpha(0.15),
+            role::WARNING.scale_alpha(tokens::PILL_BORDER_ALPHA),
+            role::WARNING,
         ));
     }
     let badge = step.badge.as_ref()?;
     let (bg, border, text) = match visual {
         NodeVisual::Failed => (
-            colors::DANGER.scale_alpha(0.15),
-            colors::DANGER.scale_alpha(tokens::PILL_BORDER_ALPHA),
-            colors::DANGER,
+            role::DANGER.scale_alpha(0.15),
+            role::DANGER.scale_alpha(tokens::PILL_BORDER_ALPHA),
+            role::DANGER,
         ),
         NodeVisual::Done => (
-            colors::ACCENT_GREEN_DIM.scale_alpha(0.15),
-            colors::ACCENT_GREEN.scale_alpha(tokens::PILL_BORDER_ALPHA),
-            colors::ACCENT_GREEN,
+            role::HEAT[2].scale_alpha(0.15),
+            role::SUCCESS.scale_alpha(tokens::PILL_BORDER_ALPHA),
+            role::SUCCESS,
         ),
         NodeVisual::Current | NodeVisual::Running => (
-            colors::ACCENT_BLUE.scale_alpha(0.15),
-            colors::ACCENT_BLUE.scale_alpha(tokens::PILL_BORDER_ALPHA),
-            colors::ACCENT_BLUE,
+            role::PRIMARY.scale_alpha(0.15),
+            role::PRIMARY.scale_alpha(tokens::PILL_BORDER_ALPHA),
+            role::PRIMARY,
         ),
-        NodeVisual::Upcoming => (colors::BG_CANVAS, colors::BORDER, colors::TEXT_MUTED),
+        NodeVisual::Upcoming => (role::BACKDROP_BASE, role::BORDER_SOLID, role::SECONDARY_LABEL),
     };
     Some((badge.clone(), bg, border, text))
 }
@@ -59,7 +59,7 @@ mod tests {
         let (label, _bg, _border, text_color) =
             step_badge_display(&step, NodeVisual::Current, true).expect("warning badge");
         assert_eq!(label, "Cảnh báo");
-        assert_eq!(text_color, colors::WARNING);
+        assert_eq!(text_color, role::WARNING);
 
         let (normal_label, _, _, _) =
             step_badge_display(&step, NodeVisual::Current, false).expect("normal badge");
@@ -69,6 +69,6 @@ mod tests {
         let (failed_label, _, _, failed_color) =
             step_badge_display(&step, NodeVisual::Failed, true).expect("failed badge");
         assert_eq!(failed_label, "Preview");
-        assert_eq!(failed_color, colors::DANGER);
+        assert_eq!(failed_color, role::DANGER);
     }
 }
