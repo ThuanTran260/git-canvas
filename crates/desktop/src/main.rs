@@ -171,6 +171,7 @@ fn run(
 
     let services = build_app_services().map_err(std::io::Error::other)?;
 
+    let window = app::window_plan(None);
     let builder = theme::BUNDLED_FONTS.into_iter().fold(
         iced::application(
             move || app::App::boot(Arc::clone(&services)),
@@ -187,8 +188,8 @@ fn run(
         .executor::<SingleWorkerTokioExecutor>()
         .subscription(app::App::subscription)
         .window(iced::window::Settings {
-            size: iced::Size::new(1120.0, 740.0),
-            min_size: Some(iced::Size::new(960.0, 680.0)),
+            size: window.size,
+            min_size: Some(window.min_size),
             icon: load_window_icon(),
             // The app decides when to close, so a running repository operation can finish.
             exit_on_close_request: false,

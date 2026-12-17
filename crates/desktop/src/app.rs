@@ -37,7 +37,7 @@ use iced::widget::{
     button, column, container, image, opaque, operation, row, scrollable, space, text,
     text_editor, Stack,
 };
-use iced::{Alignment, Background, Border, Element, Length, Padding, Subscription, Task};
+use iced::{Alignment, Background, Border, Element, Length, Padding, Size, Subscription, Task};
 
 use crate::anim::AnimState;
 use crate::cell_fx::{CellFx, CellKey, FxKind, PaintOrigin};
@@ -77,6 +77,33 @@ use crate::widgets::heatmap::{
 use crate::widgets::hold_button::HoldConfirmState;
 use crate::widgets::timeline::progress_timeline;
 use crate::widgets::toast::{toast_stack, ToastKind, ToastStack};
+
+const DEFAULT_WINDOW_SIZE: Size = Size::new(1360.0, 860.0);
+const MIN_WINDOW_SIZE: Size = Size::new(1120.0, 720.0);
+/// Share of the monitor the window may take, leaving room for the taskbar.
+const MONITOR_FIT_RATIO: f32 = 0.9;
+
+/// Window dimensions, in logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowPlan {
+    pub size: Size,
+    pub min_size: Size,
+}
+
+/// The default window, shrunk per axis on monitors too small to hold it.
+pub fn window_plan(monitor: Option<Size>) -> WindowPlan {
+    let size = monitor.map_or(DEFAULT_WINDOW_SIZE, |monitor| {
+        Size::new(
+            DEFAULT_WINDOW_SIZE.width.min(monitor.width * MONITOR_FIT_RATIO),
+            DEFAULT_WINDOW_SIZE.height.min(monitor.height * MONITOR_FIT_RATIO),
+        )
+    });
+    let min_size = Size::new(
+        MIN_WINDOW_SIZE.width.min(size.width),
+        MIN_WINDOW_SIZE.height.min(size.height),
+    );
+    WindowPlan { size, min_size }
+}
 
 const YEAR_COLUMN_WIDTH: f32 = 72.0;
 
@@ -230,6 +257,8 @@ pub enum Message {
     CloseDrawer,
     WindowFocused,
     CloseRequested(iced::window::Id),
+    /// The logical size of the monitor the window opened on.
+    MonitorMeasured(Option<Size>),
     HeatmapPaint(String, PaintOrigin),
     HeatmapErase(String),
     HeatmapFocusDate(String),
@@ -487,6 +516,7 @@ impl App {
             Self::load_config_task(&services),
             Self::load_account_task(&services, false),
             Self::load_repos_task(&services, 0, false),
+            Self::measure_monitor_task(),
         ]);
 
         let app = Self {
@@ -566,6 +596,24 @@ impl App {
             toasts: ToastStack::default(),
         };
         (app, startup_task)
+    }
+
+    fn measure_monitor_task() -> Task<Message> {
+        iced::window::latest()
+            .and_then(iced::window::monitor_size)
+            .map(Message::MonitorMeasured)
+    }
+
+    fn fit_window_task(monitor: Option<Size>) -> Task<Message> {
+        let plan = window_plan(monitor);
+        if plan == window_plan(None) {
+            return Task::none();
+        }
+        iced::window::latest().and_then(move |id| {
+            // Lower the minimum first, or the OS refuses to shrink below the old one.
+            iced::window::set_min_size(id, Some(plan.min_size))
+                .chain(iced::window::resize(id, plan.size))
+        })
     }
 
     fn load_config_task(services: &Arc<AppServices>) -> Task<Message> {
@@ -2501,6 +2549,7 @@ impl App {
                 self.autofill_modal.open = false;
                 self.refresh_autofill_preview();
             }
+            Message::MonitorMeasured(monitor) => return Self::fit_window_task(monitor),
             Message::DismissToast(id) => {
                 self.heatmap_focus_active = false;
                 self.toasts.dismiss(id);
@@ -3397,6 +3446,43 @@ pub mod tests {
         tick_frames(&mut app, 25);
         assert!(!app.needs_animation_frames(), "boot settled");
         app
+    }
+
+    #[test]
+    fn window_plan_keeps_defaults_on_1080p() {
+        let p = window_plan(Some(Size::new(1920.0, 1080.0)));
+        assert_eq!(p.size, Size::new(1360.0, 860.0));
+        assert_eq!(p.min_size, Size::new(1120.0, 720.0));
+    }
+
+    #[test]
+    fn window_plan_clamps_on_1366x768() {
+        let p = window_plan(Some(Size::new(1366.0, 768.0)));
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        assert!(near(p.size.width, 1229.4) && near(p.size.height, 691.2));
+        assert!(near(p.min_size.width, 1120.0) && near(p.min_size.height, 691.2));
+    }
+
+    #[test]
+    fn window_plan_without_monitor_uses_defaults() {
+        assert_eq!(window_plan(None).size, Size::new(1360.0, 860.0));
+    }
+
+    #[test]
+    fn boot_queries_the_monitor_alongside_the_startup_loads() {
+        let (_, task) = App::boot(test_services());
+        assert_eq!(task.units(), 4, "config, account, repos and monitor");
+    }
+
+    #[test]
+    fn monitor_measurement_refits_the_window_only_when_it_is_too_small() {
+        let (mut app, _) = App::boot(test_services());
+        let large = app.update(Message::MonitorMeasured(Some(Size::new(1920.0, 1080.0))));
+        assert_eq!(large.units(), 0, "defaults already fit");
+        let unknown = app.update(Message::MonitorMeasured(None));
+        assert_eq!(unknown.units(), 0, "no monitor, keep the defaults");
+        let small = app.update(Message::MonitorMeasured(Some(Size::new(1366.0, 768.0))));
+        assert!(small.units() > 0, "window is resized to fit");
     }
 
     #[test]
