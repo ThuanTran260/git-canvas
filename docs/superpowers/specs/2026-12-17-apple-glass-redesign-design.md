@@ -1,7 +1,7 @@
 # Design Doc: Apple-style Glass Redesign (low-RAM)
 
 **Date:** 2026-12-17
-**Status:** Builder check done (2026-12-17); owner decisions 1a, 2a and b (overlay blur) recorded; awaiting owner approval
+**Status:** Builder check done (2026-12-17); owner decisions 1a, 2a, b (overlay blur) and baked edge refraction recorded; approved by owner 2026-12-17 (plan: `docs/superpowers/plans/2026-12-17-apple-glass-redesign.md`)
 **Repo / base:** `E:\luyentaphe\portfolio\Tool`, branch `main` at `d6dcfc9` (Rust workspace; desktop app `crates/desktop`, iced 0.14, renderer `tiny-skia` only)
 **Preview:** `%TEMP%\gcf-design-shots\preview.html` (clickable HTML mock of the target look, no real blur). Reference screenshot of today's UI: `%TEMP%\gcf-design-shots\current-main.png`.
 
