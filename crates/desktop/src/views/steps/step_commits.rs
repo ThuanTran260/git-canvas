@@ -407,7 +407,7 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
             .size(12)
             .color(colors::TEXT_MUTED),
         ));
-    } else {
+    } else if props.ahead_count == 0 {
         blocks.push(sub_card(
             text("Chưa có ô nháp hợp lệ cho năm đang chọn — hãy tô trên biểu đồ hoặc dùng Auto-fill ở Bước 3.")
                 .size(12)
@@ -959,6 +959,64 @@ mod tests {
             preview_badge_text(540, 500, true),
             "540 commit · Vượt ngưỡng an toàn 500"
         );
+    }
+
+    /// Blocks of the detail area with no preview, no draft cell and `ahead_count` unpushed.
+    fn empty_draft_detail_blocks(ahead_count: u32) -> usize {
+        let undo_hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
+        let action_hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
+        let editor = text_editor::Content::new();
+        // Bound to a local so the blocks drop before the values they borrow.
+        let blocks = commits_detail(StepCommitsProps {
+            config_loaded: true,
+            busy: false,
+            status_unconfirmed: false,
+            reloading_status: false,
+            repo_ready: true,
+            email_mismatch: false,
+            lock_unverified: false,
+            planned_entries_empty: true,
+            planned_commit_total: 0,
+            repo_status: None,
+            preview: None,
+            confirmed_large_batch: false,
+            undo_hold: &undo_hold,
+            ahead_count,
+            created_this_session: None,
+            passed_checks: 4,
+            can_push: ahead_count > 0,
+            action_hold: &action_hold,
+            on_action_hold_start: (),
+            on_action_hold_cancel: (),
+            schedule_expanded: false,
+            saved_start_hour: 9,
+            saved_end_hour: 22,
+            saved_template_count: 1,
+            schedule_start_text: "9".to_string(),
+            schedule_end_text: "22".to_string(),
+            schedule_templates_text: String::new(),
+            schedule_templates_editor: &editor,
+            on_select_step: |_| (),
+            on_reload_status: (),
+            on_generate_preview: (),
+            on_toggle_large_batch_confirm: |_| (),
+            on_undo_hold_start: (),
+            on_undo_hold_cancel: (),
+            on_toggle_schedule: (),
+            on_schedule_start_input: |_| (),
+            on_schedule_end_input: |_| (),
+            on_schedule_templates_action: |_| (),
+            on_save_schedule: (),
+            stagger: Stagger::settled(),
+        });
+        blocks.len()
+    }
+
+    #[test]
+    fn commits_detail_hides_the_paint_hint_while_commits_await_push() {
+        // The only block possible here is the "no draft cells" hint.
+        assert_eq!(empty_draft_detail_blocks(0), 1);
+        assert_eq!(empty_draft_detail_blocks(3), 0);
     }
 
     #[test]
