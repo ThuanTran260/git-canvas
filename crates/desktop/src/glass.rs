@@ -4,7 +4,7 @@ use iced::widget::canvas;
 use iced::widget::{button, container, pick_list, text_editor, text_input};
 use iced::{Background, Border, Color, Gradient, Point, Radians, Rectangle, Shadow, Size, Theme};
 
-use crate::theme::{colors, inset_rect_for_stroke, radii, tokens};
+use crate::theme::{inset_rect_for_stroke, radii, role, tokens};
 
 /// Builds a vertical top-to-bottom (`Radians::PI`) linear gradient background.
 ///
@@ -60,8 +60,56 @@ pub fn composite_over(fg: Color, bg: Color) -> Color {
     }
 }
 
-fn opaque_over_canvas(c: Color) -> Color {
-    composite_over(c, colors::BG_CANVAS)
+/// Mid colour of a column panel over the backdrop base: what nested surfaces sit on.
+fn panel_mid() -> Color {
+    composite_over(
+        blend_color(role::GLASS_FILL_TOP, role::GLASS_FILL_BOTTOM, 0.5),
+        role::BACKDROP_BASE,
+    )
+}
+
+/// A recessed well inside a panel.
+fn inset_mid() -> Color {
+    composite_over(role::INSET_FILL, panel_mid())
+}
+
+/// Opaque two-stop fill for a surface nested in a panel.
+fn over_panel(top: Color, bottom: Color) -> Background {
+    vertical_opaque_gradient_over(panel_mid(), &[(0.0, top), (1.0, bottom)])
+}
+
+/// Opaque two-stop fill matching a panel that sits directly on the backdrop.
+fn over_backdrop() -> Background {
+    vertical_opaque_gradient_over(
+        role::BACKDROP_BASE,
+        &[
+            (0.0, role::GLASS_FILL_TOP),
+            (1.0, role::GLASS_FILL_BOTTOM),
+        ],
+    )
+}
+
+/// Single-colour fill, kept as a gradient so tiny-skia uses one code path.
+fn solid(color: Color) -> Background {
+    vertical_gradient_bg(&[(0.0, color), (1.0, color)])
+}
+
+fn edge(color: Color, radius: f32) -> Border {
+    Border {
+        color,
+        width: 1.0,
+        radius: radius.into(),
+    }
+}
+
+fn surface(background: Background, border: Border) -> container::Style {
+    container::Style {
+        background: Some(background),
+        text_color: Some(role::LABEL),
+        border,
+        snap: true,
+        shadow: Shadow::default(),
+    }
 }
 
 fn linearize_channel(c: f32) -> f32 {
@@ -81,7 +129,7 @@ pub fn relative_luminance(c: Color) -> f32 {
 
 /// Ensures small semantic accent text on tinted Liquid Glass stays >= 4.5:1 WCAG AA.
 pub fn readable_accent_text(accent: Color) -> Color {
-    const MIN_ACCENT_LUMINANCE: f32 = 0.315;
+    const MIN_ACCENT_LUMINANCE: f32 = 0.38;
     if relative_luminance(accent) >= MIN_ACCENT_LUMINANCE {
         return accent;
     }
@@ -130,343 +178,190 @@ fn min_contrast_over_background(text_color: Color, bg: Background, backdrop: Col
     }
 }
 
-fn glass_rim(alpha: f32) -> Color {
-    Color::from_rgba(0.84, 0.90, 0.98, alpha.clamp(0.0, 1.0))
+/// Column panel: true-alpha glass over the window backdrop, depth from fill and edge.
+// Consumed by the three-column shell.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn column_panel_style(_theme: &Theme) -> container::Style {
+    surface(
+        vertical_gradient_bg(&[
+            (0.0, role::GLASS_FILL_TOP),
+            (1.0, role::GLASS_FILL_BOTTOM),
+        ]),
+        edge(role::GLASS_EDGE, radii::PANEL),
+    )
 }
 
-/// Primary clear Liquid Glass card (`Shadow::default()`, zero offscreen buffers).
+/// Inset list of rows inside a panel.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn grouped_list_style(_theme: &Theme) -> container::Style {
+    surface(solid(inset_mid()), edge(role::SEPARATOR, radii::GROUP))
+}
+
+/// Track behind a segmented control.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn segmented_track_style(_theme: &Theme) -> container::Style {
+    surface(solid(inset_mid()), edge(role::SEPARATOR, radii::CONTROL))
+}
+
+/// Floating overlay glass (drawer, modal): opaque, brighter rim, soft shadow.
+pub fn floating_panel_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        shadow: Shadow {
+            color: role::SHADOW,
+            offset: iced::Vector::new(0.0, 8.0),
+            blur_radius: 16.0,
+        },
+        ..surface(over_backdrop(), edge(role::GLASS_HIGHLIGHT, radii::PANEL))
+    }
+}
+
+/// Opaque glass card standing directly on the backdrop.
 pub fn card_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(vertical_opaque_gradient_over(
-            colors::BG_CANVAS,
-            &[
-                (0.0, Color::from_rgba8(0x21, 0x29, 0x35, 0.96)),
-                (1.0, Color::from_rgba8(0x18, 0x1f, 0x28, 0.97)),
-            ],
-        )),
-        text_color: Some(colors::TEXT_PRIMARY),
-        border: Border {
-            color: glass_rim(0.22),
-            width: 1.0,
-            radius: radii::CARD.into(),
-        },
-        snap: true,
-        shadow: Shadow::default(),
-    }
+    surface(over_backdrop(), edge(role::GLASS_EDGE, radii::CARD))
 }
 
-/// Recessed clear Liquid Glass sub-card for card-in-card hierarchy (`Shadow::default()`).
+/// Recessed sub-card for card-in-card hierarchy.
 pub fn sub_card_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(vertical_opaque_gradient_over(
-            colors::BG_CANVAS,
-            &[
-                (0.0, Color::from_rgba8(0x17, 0x1d, 0x26, 0.94)),
-                (1.0, Color::from_rgba8(0x0f, 0x13, 0x1a, 0.96)),
-            ],
-        )),
-        text_color: Some(colors::TEXT_PRIMARY),
-        border: Border {
-            color: glass_rim(0.16),
-            width: 1.0,
-            radius: radii::CONTROL.into(),
-        },
-        snap: true,
-        shadow: Shadow::default(),
-    }
+    surface(
+        over_panel(role::INSET_FILL, role::INSET_FILL.scale_alpha(0.8)),
+        edge(role::SEPARATOR, radii::CONTROL),
+    )
 }
 
-/// Elevated clear Liquid Glass tray/well (`swatch_tray`, `count_box`, `mode_tabs`, `keycap`).
+/// Shallow tray/well (`swatch_tray`, `count_box`, `mode_tabs`, `keycap`).
 pub fn elevated_panel_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(vertical_opaque_gradient_over(
-            colors::BG_CANVAS,
-            &[
-                (0.0, Color::from_rgba8(0x21, 0x29, 0x35, 0.95)),
-                (1.0, Color::from_rgba8(0x16, 0x1c, 0x24, 0.96)),
-            ],
-        )),
-        text_color: Some(colors::TEXT_PRIMARY),
-        border: Border {
-            color: glass_rim(0.20),
-            width: 1.0,
-            radius: radii::CONTROL.into(),
-        },
-        snap: true,
-        shadow: Shadow::default(),
-    }
+    surface(
+        over_panel(
+            role::INSET_FILL.scale_alpha(0.3),
+            role::INSET_FILL.scale_alpha(0.6),
+        ),
+        edge(role::GLASS_EDGE, radii::CONTROL),
+    )
 }
 
-/// Top header bar Liquid Glass surface (`Shadow::default()`).
+/// Top header bar surface.
 pub fn header_bar_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(vertical_opaque_gradient_over(
-            colors::BG_CANVAS,
-            &[
-                (0.0, Color::from_rgba8(0x20, 0x28, 0x34, 0.96)),
-                (1.0, Color::from_rgba8(0x15, 0x1a, 0x22, 0.97)),
-            ],
-        )),
-        text_color: Some(colors::TEXT_PRIMARY),
-        border: Border::default(),
-        snap: true,
-        shadow: Shadow::default(),
-    }
+    surface(over_backdrop(), Border::default())
 }
 
 /// Translucent glass hairline divider.
 pub fn hairline_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(glass_rim(0.14))),
+        background: Some(Background::Color(role::SEPARATOR)),
         ..container::Style::default()
     }
 }
 
-/// Floating modal Liquid Glass pane (`AutoFillModal`), zero CPU SDF shadow + crisp rim.
-pub fn modal_card_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(vertical_opaque_gradient_over(
-            colors::BG_CANVAS,
-            &[
-                (0.0, Color::from_rgba8(0x22, 0x2a, 0x36, 0.97)),
-                (1.0, Color::from_rgba8(0x1a, 0x21, 0x2b, 0.98)),
-            ],
-        )),
-        text_color: Some(colors::TEXT_PRIMARY),
-        border: Border {
-            color: glass_rim(0.32),
-            width: 1.0,
-            radius: radii::CARD.into(),
-        },
-        snap: true,
-        shadow: Shadow::default(),
-    }
+/// Floating modal pane (`AutoFillModal`).
+pub fn modal_card_style(theme: &Theme) -> container::Style {
+    floating_panel_style(theme)
 }
 
-/// Floating slide-over drawer Liquid Glass panel (`guide_zone.rs`), zero CPU SDF shadow.
+/// Floating slide-over drawer (`guide_zone.rs`); rim and shadow follow the slide.
 pub fn drawer_panel_style(progress: f32) -> impl Fn(&Theme) -> container::Style {
     let p = progress.clamp(0.0, 1.0);
-    move |_| container::Style {
-        background: Some(vertical_opaque_gradient_over(
-            colors::BG_CANVAS,
-            &[
-                (0.0, Color::from_rgba8(0x1f, 0x26, 0x32, 0.97)),
-                (1.0, Color::from_rgba8(0x10, 0x15, 0x1c, 0.98)),
-            ],
-        )),
-        text_color: Some(colors::TEXT_PRIMARY),
-        border: Border {
-            color: glass_rim(0.30 * p),
-            width: 1.0,
-            radius: 0.0.into(),
-        },
-        shadow: Shadow::default(),
-        snap: true,
+    move |theme| {
+        let base = floating_panel_style(theme);
+        container::Style {
+            border: edge(base.border.color.scale_alpha(p), 0.0),
+            shadow: Shadow {
+                color: base.shadow.color.scale_alpha(p),
+                ..base.shadow
+            },
+            ..base
+        }
     }
 }
 
-/// Floating toast Liquid Glass card (`toast.rs`), zero CPU SDF shadow + crisp rim.
+/// Floating toast card (`toast.rs`).
 pub fn toast_card_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(vertical_opaque_gradient_over(
-            colors::BG_CANVAS,
-            &[
-                (0.0, Color::from_rgba8(0x21, 0x29, 0x35, 0.96)),
-                (1.0, Color::from_rgba8(0x15, 0x1b, 0x23, 0.98)),
-            ],
-        )),
-        text_color: Some(colors::TEXT_PRIMARY),
-        border: Border {
-            color: glass_rim(0.30),
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        shadow: Shadow::default(),
-        snap: true,
-    }
+    surface(over_backdrop(), edge(role::GLASS_HIGHLIGHT, radii::GROUP))
 }
 
-/// Floating boot/loading pill (`loading.rs`), zero CPU SDF shadow + crisp rim.
+/// Floating boot/loading pill (`loading.rs`).
 pub fn boot_pill_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(vertical_opaque_gradient_over(
-            colors::BG_CANVAS,
-            &[
-                (0.0, Color::from_rgba8(0x22, 0x2a, 0x36, 0.96)),
-                (1.0, Color::from_rgba8(0x18, 0x1e, 0x27, 0.98)),
-            ],
-        )),
-        text_color: Some(colors::TEXT_PRIMARY),
-        border: Border {
-            color: glass_rim(0.30),
-            width: 1.0,
-            radius: radii::PILL.into(),
-        },
-        shadow: Shadow::default(),
+    surface(over_backdrop(), edge(role::GLASS_HIGHLIGHT, radii::PILL))
+}
+
+fn button_surface(background: Background, text_color: Color, border: Border) -> button::Style {
+    button::Style {
+        background: Some(background),
+        text_color,
+        border,
         snap: true,
+        shadow: Shadow::default(),
     }
 }
 
-/// Tinted green Liquid Glass primary button (`>= 4.5:1` white text contrast across all stops).
+/// Borderless control shape for solid fills.
+fn control_shape() -> Border {
+    Border {
+        radius: radii::CONTROL.into(),
+        ..Border::default()
+    }
+}
+
+/// Solid accent fill shared by the primary button and the selected segment.
+fn accent_button(status: button::Status) -> button::Style {
+    let fill = match status {
+        button::Status::Active => role::PRIMARY,
+        _ => role::PRIMARY_HOVER,
+    };
+    button_surface(solid(fill), readable_accent_text(Color::WHITE), control_shape())
+}
+
+/// Primary button: solid accent, no glow.
 pub fn primary_button_style(_theme: &Theme, status: button::Status) -> button::Style {
     match status {
-        button::Status::Active => button::Style {
-            background: Some(vertical_gradient_bg(&[
-                (0.0, Color::from_rgb8(0x21, 0x80, 0x34)),
-                (1.0, Color::from_rgb8(0x15, 0x53, 0x21)),
-            ])),
-            text_color: Color::WHITE,
-            border: Border {
-                color: Color::from_rgba8(0x46, 0xd8, 0x64, 0.85),
-                width: 1.0,
-                radius: radii::CONTROL.into(),
-            },
-            snap: true,
-            shadow: Shadow::default(),
-        },
-        button::Status::Hovered => button::Style {
-            background: Some(vertical_gradient_bg(&[
-                (0.0, Color::from_rgb8(0x24, 0x88, 0x38)),
-                (1.0, Color::from_rgb8(0x18, 0x62, 0x27)),
-            ])),
-            text_color: Color::WHITE,
-            border: Border {
-                color: Color::from_rgba8(0x6b, 0xf2, 0x85, 0.96),
-                width: 1.0,
-                radius: radii::CONTROL.into(),
-            },
-            snap: true,
-            shadow: Shadow::default(),
-        },
-        button::Status::Pressed => button::Style {
-            background: Some(vertical_gradient_bg(&[
-                (0.0, Color::from_rgb8(0x18, 0x62, 0x28)),
-                (1.0, Color::from_rgb8(0x22, 0x82, 0x36)),
-            ])),
-            text_color: Color::WHITE,
-            border: Border {
-                color: colors::ACCENT_GREEN.scale_alpha(0.80),
-                width: 1.0,
-                radius: radii::CONTROL.into(),
-            },
-            snap: true,
-            shadow: Shadow::default(),
-        },
-        button::Status::Disabled => button::Style {
-            background: Some(vertical_opaque_gradient_over(
-                colors::BG_CANVAS,
-                &[
-                    (0.0, Color::from_rgba8(0x23, 0x29, 0x32, 0.85)),
-                    (1.0, Color::from_rgba8(0x1c, 0x21, 0x28, 0.85)),
-                ],
-            )),
-            text_color: colors::TEXT_MUTED,
-            border: Border {
-                color: glass_rim(0.12),
-                width: 1.0,
-                radius: radii::CONTROL.into(),
-            },
-            snap: true,
-            shadow: Shadow::default(),
-        },
+        button::Status::Disabled => button_surface(
+            over_panel(role::SEPARATOR, role::SEPARATOR),
+            role::SECONDARY_LABEL,
+            control_shape(),
+        ),
+        _ => accent_button(status),
     }
 }
 
-/// Clear slate Liquid Glass secondary button (`Shadow::default()`).
+/// Neutral glass secondary button.
 pub fn secondary_button_style(_theme: &Theme, status: button::Status) -> button::Style {
-    match status {
-        button::Status::Active => button::Style {
-            background: Some(vertical_opaque_gradient_over(
-                colors::BG_CANVAS,
-                &[
-                    (0.0, Color::from_rgba8(0x2f, 0x38, 0x46, 0.90)),
-                    (1.0, Color::from_rgba8(0x1d, 0x23, 0x2c, 0.94)),
-                ],
-            )),
-            text_color: colors::TEXT_PRIMARY,
-            border: Border {
-                color: glass_rim(0.18),
-                width: 1.0,
-                radius: radii::CONTROL.into(),
-            },
-            snap: true,
-            shadow: Shadow::default(),
-        },
-        button::Status::Hovered => button::Style {
-            background: Some(vertical_opaque_gradient_over(
-                colors::BG_CANVAS,
-                &[
-                    (0.0, Color::from_rgba8(0x39, 0x44, 0x54, 0.94)),
-                    (1.0, Color::from_rgba8(0x24, 0x2b, 0x36, 0.96)),
-                ],
-            )),
-            text_color: colors::TEXT_PRIMARY,
-            border: Border {
-                color: glass_rim(0.30),
-                width: 1.0,
-                radius: radii::CONTROL.into(),
-            },
-            snap: true,
-            shadow: Shadow::default(),
-        },
-        button::Status::Pressed => button::Style {
-            background: Some(vertical_opaque_gradient_over(
-                colors::BG_CANVAS,
-                &[
-                    (0.0, Color::from_rgba8(0x1a, 0x20, 0x28, 0.96)),
-                    (1.0, Color::from_rgba8(0x24, 0x2c, 0x37, 0.94)),
-                ],
-            )),
-            text_color: colors::TEXT_PRIMARY,
-            border: Border {
-                color: glass_rim(0.22),
-                width: 1.0,
-                radius: radii::CONTROL.into(),
-            },
-            snap: true,
-            shadow: Shadow::default(),
-        },
-        button::Status::Disabled => button::Style {
-            background: Some(vertical_opaque_gradient_over(
-                colors::BG_CANVAS,
-                &[
-                    (0.0, Color::from_rgba8(0x1a, 0x20, 0x28, 0.80)),
-                    (1.0, Color::from_rgba8(0x15, 0x1a, 0x21, 0.80)),
-                ],
-            )),
-            text_color: colors::TEXT_MUTED,
-            border: Border {
-                color: glass_rim(0.10),
-                width: 1.0,
-                radius: radii::CONTROL.into(),
-            },
-            snap: true,
-            shadow: Shadow::default(),
-        },
-    }
+    let (background, text_color, rim) = match status {
+        button::Status::Active => (
+            over_panel(role::SEPARATOR, role::SEPARATOR.scale_alpha(0.5)),
+            role::LABEL,
+            role::GLASS_EDGE,
+        ),
+        button::Status::Hovered => (
+            over_panel(role::GLASS_EDGE, role::SEPARATOR),
+            role::LABEL,
+            role::GLASS_HIGHLIGHT,
+        ),
+        button::Status::Pressed => (
+            over_panel(role::SEPARATOR.scale_alpha(0.25), role::SEPARATOR),
+            role::LABEL,
+            role::GLASS_HIGHLIGHT,
+        ),
+        button::Status::Disabled => (
+            over_panel(
+                role::SEPARATOR.scale_alpha(0.25),
+                role::SEPARATOR.scale_alpha(0.25),
+            ),
+            role::SECONDARY_LABEL,
+            role::SEPARATOR,
+        ),
+    };
+    button_surface(background, text_color, edge(rim, radii::CONTROL))
 }
 
-/// Header Repo / Guide pill button Liquid Glass style (`Shadow::default()`).
+/// Header Repo / Guide pill button.
 pub fn chip_button_style(open: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |theme, status| {
         if open {
-            button::Style {
-                background: Some(vertical_opaque_gradient_over(
-                    colors::BG_CANVAS,
-                    &[
-                        (0.0, Color::from_rgba8(0x1b, 0x34, 0x52, 0.94)),
-                        (1.0, Color::from_rgba8(0x11, 0x1f, 0x32, 0.96)),
-                    ],
-                )),
-                text_color: colors::TEXT_PRIMARY,
-                border: Border {
-                    color: colors::ACCENT_BLUE,
-                    width: 1.0,
-                    radius: radii::PILL.into(),
-                },
-                snap: true,
-                shadow: Shadow::default(),
-            }
+            let tint = role::PRIMARY.scale_alpha(0.22);
+            button_surface(
+                over_panel(tint, tint),
+                role::LABEL,
+                edge(role::PRIMARY, radii::PILL),
+            )
         } else {
             let base = secondary_button_style(theme, status);
             button::Style {
@@ -480,415 +375,232 @@ pub fn chip_button_style(open: bool) -> impl Fn(&Theme, button::Status) -> butto
     }
 }
 
-/// Segmented control button Liquid Glass style (`Shadow::default()`).
+/// Segmented control button: the selected segment carries the accent.
 pub fn segmented_button_style(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |theme, status| {
-        if selected {
-            button::Style {
-                background: Some(vertical_opaque_gradient_over(
-                    colors::BG_CANVAS,
-                    &[
-                        (0.0, Color::from_rgba8(0x1b, 0x34, 0x52, 0.94)),
-                        (1.0, Color::from_rgba8(0x11, 0x1f, 0x32, 0.96)),
-                    ],
-                )),
-                text_color: blend_color(colors::ACCENT_BLUE, Color::WHITE, 0.22),
-                border: Border {
-                    color: colors::ACCENT_BLUE,
-                    width: 1.0,
-                    radius: radii::CONTROL.into(),
-                },
-                snap: true,
-                shadow: Shadow::default(),
-            }
-        } else {
-            secondary_button_style(theme, status)
-        }
+    move |theme, status| match (selected, status) {
+        (true, button::Status::Disabled) => accent_button(button::Status::Active),
+        (true, _) => accent_button(status),
+        (false, _) => secondary_button_style(theme, status),
     }
 }
 
-/// Year selector pill Liquid Glass style (`Shadow::default()`).
+/// Year selector pill.
 pub fn year_button_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
         if active {
-            button::Style {
-                background: Some(vertical_opaque_gradient_over(
-                    colors::BG_CANVAS,
-                    &[
-                        (0.0, Color::from_rgba8(0x28, 0x37, 0x4d, 0.94)),
-                        (1.0, Color::from_rgba8(0x1a, 0x23, 0x31, 0.96)),
-                    ],
-                )),
-                text_color: blend_color(colors::ACCENT_BLUE, Color::WHITE, 0.30),
-                border: Border {
-                    color: colors::ACCENT_BLUE,
-                    width: 1.0,
-                    radius: radii::CONTROL.into(),
-                },
-                snap: true,
-                shadow: Shadow::default(),
-            }
-        } else {
-            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: Some(if hovered {
-                    vertical_opaque_gradient_over(
-                        colors::BG_CANVAS,
-                        &[
-                            (0.0, Color::from_rgba8(0x2c, 0x35, 0x43, 0.92)),
-                            (1.0, Color::from_rgba8(0x1f, 0x26, 0x31, 0.94)),
-                        ],
-                    )
-                } else {
-                    vertical_opaque_gradient_over(
-                        colors::BG_CANVAS,
-                        &[
-                            (0.0, Color::from_rgba8(0x18, 0x1e, 0x27, 0.88)),
-                            (1.0, Color::from_rgba8(0x11, 0x16, 0x1d, 0.92)),
-                        ],
-                    )
-                }),
-                text_color: if hovered {
-                    colors::TEXT_PRIMARY
-                } else {
-                    colors::TEXT_MUTED
-                },
-                border: Border {
-                    color: if hovered {
-                        glass_rim(0.26)
-                    } else {
-                        glass_rim(0.14)
-                    },
-                    width: 1.0,
-                    radius: radii::CONTROL.into(),
-                },
-                snap: true,
-                shadow: Shadow::default(),
-            }
+            return button_surface(
+                tinted_well(role::PRIMARY, 0.22, 0.22),
+                readable_accent_text(role::PRIMARY),
+                edge(role::PRIMARY, radii::CONTROL),
+            );
         }
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let (background, text_color, rim) = if hovered {
+            (
+                over_panel(role::SEPARATOR, role::SEPARATOR),
+                role::LABEL,
+                role::GLASS_HIGHLIGHT,
+            )
+        } else {
+            (
+                solid(inset_mid()),
+                role::SECONDARY_LABEL,
+                role::GLASS_EDGE,
+            )
+        };
+        button_surface(background, text_color, edge(rim, radii::CONTROL))
     }
 }
 
-/// Warning guard CTA button Liquid Glass style (`Shadow::default()`).
+/// Warning guard CTA button.
 pub fn guard_button_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let base_border = Border {
-        color: colors::WARNING.scale_alpha(tokens::PILL_BORDER_ALPHA),
-        width: 1.0,
-        radius: radii::CONTROL.into(),
+    let base_border = edge(
+        role::WARNING.scale_alpha(tokens::PILL_BORDER_ALPHA),
+        radii::CONTROL,
+    );
+    let tinted = |top: f32, bottom: f32| {
+        over_panel(
+            role::WARNING.scale_alpha(top),
+            role::WARNING.scale_alpha(bottom),
+        )
     };
     match status {
-        button::Status::Active => button::Style {
-            background: Some(vertical_opaque_gradient_over(
-                colors::BG_CANVAS,
-                &[
-                    (0.0, Color::from_rgba8(0x2d, 0x28, 0x1f, 0.92)),
-                    (1.0, Color::from_rgba8(0x1a, 0x1c, 0x1f, 0.96)),
-                ],
-            )),
-            text_color: colors::WARNING,
-            border: base_border,
-            snap: true,
-            shadow: Shadow::default(),
-        },
-        button::Status::Hovered => button::Style {
-            background: Some(vertical_opaque_gradient_over(
-                colors::BG_CANVAS,
-                &[
-                    (
-                        0.0,
-                        blend_color(Color::from_rgb8(0x21, 0x1e, 0x16), colors::WARNING, 0.16)
-                            .scale_alpha(0.95),
-                    ),
-                    (
-                        1.0,
-                        blend_color(Color::from_rgb8(0x18, 0x16, 0x12), colors::WARNING, 0.10)
-                            .scale_alpha(0.96),
-                    ),
-                ],
-            )),
-            text_color: colors::WARNING,
-            border: Border {
-                color: colors::WARNING,
+        button::Status::Active => {
+            button_surface(tinted(0.16, 0.10), role::WARNING, base_border)
+        }
+        button::Status::Hovered => button_surface(
+            tinted(0.20, 0.13),
+            role::WARNING,
+            Border {
+                color: role::WARNING,
                 ..base_border
             },
-            snap: true,
-            shadow: Shadow::default(),
-        },
-        button::Status::Pressed => button::Style {
-            background: Some(vertical_opaque_gradient_over(
-                colors::BG_CANVAS,
-                &[
-                    (
-                        0.0,
-                        blend_color(Color::from_rgb8(0x17, 0x15, 0x11), colors::WARNING, 0.10)
-                            .scale_alpha(0.96),
-                    ),
-                    (
-                        1.0,
-                        blend_color(Color::from_rgb8(0x22, 0x1e, 0x16), colors::WARNING, 0.18)
-                            .scale_alpha(0.96),
-                    ),
-                ],
-            )),
-            text_color: colors::WARNING,
-            border: base_border,
-            snap: true,
-            shadow: Shadow::default(),
-        },
-        button::Status::Disabled => button::Style {
-            background: Some(vertical_opaque_gradient_over(
-                colors::BG_CANVAS,
-                &[
-                    (0.0, Color::from_rgba8(0x1b, 0x20, 0x27, 0.88)),
-                    (1.0, Color::from_rgba8(0x15, 0x19, 0x1f, 0.90)),
-                ],
-            )),
-            text_color: colors::WARNING.scale_alpha(0.80),
-            border: base_border,
-            snap: true,
-            shadow: Shadow::default(),
-        },
+        ),
+        button::Status::Pressed => {
+            button_surface(tinted(0.10, 0.18), role::WARNING, base_border)
+        }
+        button::Status::Disabled => button_surface(
+            solid(inset_mid()),
+            role::WARNING.scale_alpha(0.80),
+            base_border,
+        ),
     }
 }
 
-/// Tinted Liquid Glass banner container (`Shadow::default()`).
+/// Accent tint over a recessed well, so accent text on it stays readable.
+fn tinted_well(accent: Color, top: f32, bottom: f32) -> Background {
+    vertical_opaque_gradient_over(
+        inset_mid(),
+        &[
+            (0.0, accent.scale_alpha(top)),
+            (1.0, accent.scale_alpha(bottom)),
+        ],
+    )
+}
+
+/// Tinted banner container.
 pub fn banner_style(accent: Color) -> impl Fn(&Theme) -> container::Style {
-    let top = opaque_over_canvas(
-        blend_color(Color::from_rgb8(0x14, 0x19, 0x22), accent, 0.14).scale_alpha(0.95),
-    );
-    let bot = opaque_over_canvas(
-        blend_color(Color::from_rgb8(0x0d, 0x11, 0x17), accent, 0.06).scale_alpha(0.97),
-    );
     move |_| container::Style {
-        background: Some(vertical_gradient_bg(&[(0.0, top), (1.0, bot)])),
-        border: Border {
-            color: accent.scale_alpha(tokens::BANNER_BORDER_ALPHA),
-            width: 1.0,
-            radius: 6.0.into(),
-        },
+        background: Some(tinted_well(accent, 0.14, 0.06)),
+        border: edge(
+            accent.scale_alpha(tokens::BANNER_BORDER_ALPHA),
+            radii::CONTROL,
+        ),
         snap: true,
         shadow: Shadow::default(),
         ..container::Style::default()
     }
 }
 
-/// Tinted Liquid Glass status pill (`Shadow::default()`).
+/// Tinted status pill.
 pub fn pill_style(accent: Color) -> impl Fn(&Theme) -> container::Style {
-    let top = opaque_over_canvas(
-        blend_color(Color::from_rgb8(0x15, 0x1b, 0x24), accent, 0.18).scale_alpha(0.95),
-    );
-    let bot = opaque_over_canvas(
-        blend_color(Color::from_rgb8(0x0e, 0x13, 0x1a), accent, 0.08).scale_alpha(0.97),
-    );
     move |_| container::Style {
-        background: Some(vertical_gradient_bg(&[(0.0, top), (1.0, bot)])),
-        border: Border {
-            color: accent.scale_alpha(tokens::PILL_BORDER_ALPHA),
-            width: 1.0,
-            radius: radii::PILL.into(),
-        },
+        background: Some(tinted_well(accent, 0.16, 0.08)),
+        border: edge(accent.scale_alpha(tokens::PILL_BORDER_ALPHA), radii::PILL),
         snap: true,
         shadow: Shadow::default(),
         ..container::Style::default()
     }
 }
 
-/// Custom-bordered translucent pill (header auth pills, repo pills, `Shadow::default()`).
+/// Custom-bordered pill (header auth pills, repo pills).
 pub fn tinted_pill_style(
     bg_accent: Color,
     border_color: Color,
 ) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
-        background: Some(vertical_opaque_gradient_over(
-            colors::BG_CANVAS,
-            &[
-                (0.0, blend_color(bg_accent, Color::WHITE, 0.06)),
-                (1.0, blend_color(bg_accent, Color::BLACK, 0.08)),
-            ],
+        background: Some(over_panel(
+            blend_color(bg_accent, Color::WHITE, 0.06),
+            blend_color(bg_accent, Color::BLACK, 0.08),
         )),
-        border: Border {
-            color: border_color,
-            width: 1.0,
-            radius: radii::PILL.into(),
-        },
+        border: edge(border_color, radii::PILL),
         snap: true,
         shadow: Shadow::default(),
         ..container::Style::default()
     }
 }
 
-/// Green-tinted Liquid Glass success card (`step_push.rs`, `step_commits.rs`, `Shadow::default()`).
+/// Green-tinted success card (`step_push.rs`, `step_commits.rs`).
 pub fn success_card_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(vertical_opaque_gradient_over(
-            colors::BG_SURFACE,
-            &[
-                (0.0, Color::from_rgba8(0x29, 0x98, 0x40, 0.21)),
-                (1.0, Color::from_rgba8(0x1a, 0x69, 0x2b, 0.11)),
-            ],
-        )),
-        border: Border {
-            color: colors::ACCENT_GREEN.scale_alpha(tokens::BANNER_BORDER_ALPHA),
-            width: 1.0,
-            radius: 8.0.into(),
-        },
+        background: Some(tinted_well(role::SUCCESS, 0.14, 0.07)),
+        border: edge(
+            role::SUCCESS.scale_alpha(tokens::BANNER_BORDER_ALPHA),
+            radii::GROUP,
+        ),
         snap: true,
         shadow: Shadow::default(),
         ..container::Style::default()
     }
 }
 
-/// Recessed Liquid Glass text input style.
+fn field_border(focused: bool, hovered: bool, disabled: bool) -> Border {
+    let color = if focused {
+        role::PRIMARY
+    } else if hovered {
+        role::GLASS_HIGHLIGHT
+    } else if disabled {
+        role::SEPARATOR
+    } else {
+        role::GLASS_EDGE
+    };
+    edge(color, radii::CONTROL)
+}
+
+fn field_background(disabled: bool) -> Background {
+    if disabled {
+        solid(panel_mid())
+    } else {
+        solid(inset_mid())
+    }
+}
+
+/// Recessed text input.
 pub fn input_style(_theme: &Theme, status: text_input::Status) -> text_input::Style {
-    let border_color = match status {
-        text_input::Status::Focused { .. } => colors::ACCENT_BLUE,
-        text_input::Status::Hovered => glass_rim(0.32),
-        text_input::Status::Active => glass_rim(0.16),
-        text_input::Status::Disabled => glass_rim(0.10),
-    };
-    let background = match status {
-        text_input::Status::Disabled => vertical_opaque_gradient_over(
-            colors::BG_CANVAS,
-            &[
-                (0.0, Color::from_rgba8(0x16, 0x1b, 0x22, 0.85)),
-                (1.0, Color::from_rgba8(0x12, 0x16, 0x1c, 0.85)),
-            ],
-        ),
-        text_input::Status::Focused { .. } | text_input::Status::Hovered => {
-            vertical_opaque_gradient_over(
-                colors::BG_CANVAS,
-                &[
-                    (0.0, Color::from_rgba8(0x15, 0x1b, 0x24, 0.96)),
-                    (1.0, Color::from_rgba8(0x0d, 0x11, 0x17, 0.98)),
-                ],
-            )
-        }
-        text_input::Status::Active => vertical_opaque_gradient_over(
-            colors::BG_CANVAS,
-            &[
-                (0.0, Color::from_rgba8(0x12, 0x17, 0x1f, 0.95)),
-                (1.0, Color::from_rgba8(0x0d, 0x11, 0x17, 0.97)),
-            ],
-        ),
-    };
-    let value_color = match status {
-        text_input::Status::Disabled => colors::TEXT_MUTED,
-        _ => colors::TEXT_PRIMARY,
-    };
-
+    let disabled = matches!(status, text_input::Status::Disabled);
     text_input::Style {
-        background,
-        border: Border {
-            color: border_color,
-            width: 1.0,
-            radius: 6.0.into(),
+        background: field_background(disabled),
+        border: field_border(
+            matches!(status, text_input::Status::Focused { .. }),
+            matches!(status, text_input::Status::Hovered),
+            disabled,
+        ),
+        icon: role::SECONDARY_LABEL,
+        placeholder: role::TERTIARY_LABEL,
+        value: if disabled {
+            role::SECONDARY_LABEL
+        } else {
+            role::LABEL
         },
-        icon: colors::TEXT_MUTED,
-        placeholder: colors::TEXT_MUTED,
-        value: value_color,
-        selection: colors::ACCENT_BLUE.scale_alpha(0.35),
+        selection: role::PRIMARY.scale_alpha(0.35),
     }
 }
 
-/// Recessed Liquid Glass text editor style.
+/// Recessed text editor.
 pub fn text_editor_style(_theme: &Theme, status: text_editor::Status) -> text_editor::Style {
-    let border_color = match status {
-        text_editor::Status::Focused { .. } => colors::ACCENT_BLUE,
-        text_editor::Status::Hovered => glass_rim(0.32),
-        text_editor::Status::Active => glass_rim(0.16),
-        text_editor::Status::Disabled => glass_rim(0.10),
-    };
-    let background = match status {
-        text_editor::Status::Disabled => vertical_opaque_gradient_over(
-            colors::BG_CANVAS,
-            &[
-                (0.0, Color::from_rgba8(0x16, 0x1b, 0x22, 0.85)),
-                (1.0, Color::from_rgba8(0x12, 0x16, 0x1c, 0.85)),
-            ],
-        ),
-        _ => vertical_opaque_gradient_over(
-            colors::BG_CANVAS,
-            &[
-                (0.0, Color::from_rgba8(0x13, 0x18, 0x20, 0.96)),
-                (1.0, Color::from_rgba8(0x0d, 0x11, 0x17, 0.98)),
-            ],
-        ),
-    };
-    let value_color = match status {
-        text_editor::Status::Disabled => colors::TEXT_MUTED,
-        _ => colors::TEXT_PRIMARY,
-    };
-
+    let disabled = matches!(status, text_editor::Status::Disabled);
     text_editor::Style {
-        background,
-        border: Border {
-            color: border_color,
-            width: 1.0,
-            radius: 6.0.into(),
-        },
-        placeholder: colors::TEXT_MUTED,
-        value: value_color,
-        selection: colors::ACCENT_BLUE.scale_alpha(0.35),
-    }
-}
-
-/// Clear Liquid Glass pick-list trigger style.
-pub fn pick_list_style(_theme: &Theme, status: pick_list::Status) -> pick_list::Style {
-    let border_color = match status {
-        pick_list::Status::Opened { .. } => colors::ACCENT_BLUE,
-        pick_list::Status::Hovered => glass_rim(0.30),
-        pick_list::Status::Active => glass_rim(0.18),
-    };
-    let background = match status {
-        pick_list::Status::Opened { .. } | pick_list::Status::Hovered => {
-            vertical_opaque_gradient_over(
-                colors::BG_CANVAS,
-                &[
-                    (0.0, Color::from_rgba8(0x27, 0x30, 0x3d, 0.94)),
-                    (1.0, Color::from_rgba8(0x15, 0x1a, 0x22, 0.97)),
-                ],
-            )
-        }
-        pick_list::Status::Active => vertical_opaque_gradient_over(
-            colors::BG_CANVAS,
-            &[
-                (0.0, Color::from_rgba8(0x21, 0x28, 0x33, 0.94)),
-                (1.0, Color::from_rgba8(0x12, 0x17, 0x1e, 0.97)),
-            ],
+        background: field_background(disabled),
+        border: field_border(
+            matches!(status, text_editor::Status::Focused { .. }),
+            matches!(status, text_editor::Status::Hovered),
+            disabled,
         ),
-    };
-
-    pick_list::Style {
-        text_color: colors::TEXT_PRIMARY,
-        placeholder_color: colors::TEXT_MUTED,
-        handle_color: colors::TEXT_MUTED,
-        background,
-        border: Border {
-            color: border_color,
-            width: 1.0,
-            radius: 6.0.into(),
+        placeholder: role::TERTIARY_LABEL,
+        value: if disabled {
+            role::SECONDARY_LABEL
+        } else {
+            role::LABEL
         },
+        selection: role::PRIMARY.scale_alpha(0.35),
     }
 }
 
-/// Floating Liquid Glass pick-list dropdown menu (zero CPU SDF shadow + crisp rim).
+/// Pick-list trigger.
+pub fn pick_list_style(_theme: &Theme, status: pick_list::Status) -> pick_list::Style {
+    let opened = matches!(status, pick_list::Status::Opened { .. });
+    let hovered = matches!(status, pick_list::Status::Hovered);
+    pick_list::Style {
+        text_color: role::LABEL,
+        placeholder_color: role::SECONDARY_LABEL,
+        handle_color: role::SECONDARY_LABEL,
+        background: if opened || hovered {
+            over_panel(role::GLASS_EDGE, role::SEPARATOR)
+        } else {
+            over_panel(role::SEPARATOR, role::SEPARATOR.scale_alpha(0.5))
+        },
+        border: field_border(opened, hovered, false),
+    }
+}
+
+/// Floating pick-list dropdown menu.
 pub fn pick_list_menu_style(_theme: &Theme) -> menu::Style {
     menu::Style {
-        background: vertical_opaque_gradient_over(
-            colors::BG_CANVAS,
-            &[
-                (0.0, Color::from_rgba8(0x25, 0x2e, 0x3b, 0.98)),
-                (1.0, Color::from_rgba8(0x14, 0x19, 0x21, 0.99)),
-            ],
-        ),
-        border: Border {
-            color: glass_rim(0.30),
-            width: 1.0,
-            radius: 6.0.into(),
-        },
-        text_color: colors::TEXT_PRIMARY,
-        selected_text_color: Color::WHITE,
-        selected_background: Background::Color(colors::ACCENT_BLUE.scale_alpha(0.35)),
+        background: over_backdrop(),
+        border: edge(role::GLASS_HIGHLIGHT, radii::CONTROL),
+        text_color: role::LABEL,
+        selected_text_color: role::LABEL,
+        selected_background: Background::Color(role::PRIMARY.scale_alpha(0.35)),
         shadow: Shadow::default(),
     }
 }
@@ -963,6 +675,7 @@ pub fn paint_hold_glass_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::colors;
 
     fn assert_zero_shadow(shadow: Shadow, name: &str) {
         assert_eq!(
@@ -983,6 +696,62 @@ mod tests {
                     r == 0.0 || r >= 1.5,
                     "{name}: border radius {r} with 1px width would trigger temp mask in tiny-skia"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn column_panel_is_translucent_and_shadowless() {
+        let s = column_panel_style(&Theme::Dark);
+        assert_eq!(s.shadow, Shadow::default());
+        assert_eq!(s.border.radius, radii::PANEL.into());
+        assert_eq!(s.border.width, 1.0);
+        assert_eq!(s.border.color, role::GLASS_EDGE);
+        let Some(Background::Gradient(Gradient::Linear(linear))) = s.background else {
+            panic!("column panel: expected linear gradient background");
+        };
+        let stops: Vec<_> = linear.stops.into_iter().flatten().map(|s| s.color).collect();
+        assert_eq!(stops, [role::GLASS_FILL_TOP, role::GLASS_FILL_BOTTOM]);
+    }
+
+    #[test]
+    fn floating_shadow_stays_in_budget() {
+        let theme = Theme::Dark;
+        let floating = floating_panel_style(&theme);
+        assert_eq!(floating.shadow.blur_radius, 16.0);
+        assert!(floating.shadow.color.a > 0.0);
+        assert_eq!(modal_card_style(&theme), floating);
+        assert_eq!(drawer_panel_style(1.0)(&theme).shadow, floating.shadow);
+        assert_eq!(drawer_panel_style(0.0)(&theme).shadow.color.a, 0.0);
+    }
+
+    #[test]
+    fn nested_list_and_track_use_group_and_control_radii() {
+        let theme = Theme::Dark;
+        let list = grouped_list_style(&theme);
+        let track = segmented_track_style(&theme);
+        assert_eq!(list.border.radius, radii::GROUP.into());
+        assert_eq!(track.border.radius, radii::CONTROL.into());
+        assert_eq!(list.shadow, Shadow::default());
+        assert_eq!(track.shadow, Shadow::default());
+    }
+
+    #[test]
+    fn primary_button_and_selected_segment_are_solid_primary() {
+        let theme = Theme::Dark;
+        let solid = |c: Color| Some(vertical_gradient_bg(&[(0.0, c), (1.0, c)]));
+        for (status, fill) in [
+            (button::Status::Active, role::PRIMARY),
+            (button::Status::Hovered, role::PRIMARY_HOVER),
+            (button::Status::Pressed, role::PRIMARY_HOVER),
+        ] {
+            for btn in [
+                primary_button_style(&theme, status),
+                segmented_button_style(true)(&theme, status),
+            ] {
+                assert_eq!(btn.background, solid(fill), "{status:?}");
+                assert_eq!(btn.shadow, Shadow::default());
+                assert_eq!(btn.border.width, 0.0);
             }
         }
     }
@@ -1043,7 +812,10 @@ mod tests {
             ("toast_card_style", toast_card_style(&theme)),
             ("boot_pill_style", boot_pill_style(&theme)),
         ] {
-            assert_zero_shadow(style.shadow, name);
+            assert!(
+                style.shadow.blur_radius <= 16.0,
+                "{name}: shadow blur over budget"
+            );
             assert_safe_border_radius(style.border, name);
             assert!(
                 matches!(style.background, Some(Background::Gradient(_))),
@@ -1054,6 +826,16 @@ mod tests {
         let menu_style = pick_list_menu_style(&theme);
         assert_zero_shadow(menu_style.shadow, "pick_list_menu_style");
         assert_safe_border_radius(menu_style.border, "pick_list_menu_style");
+    }
+
+    /// White on solid `role::PRIMARY` matches the owner-approved preview and macOS but
+    /// sits below AA. Ruling on Task 3 (2026-12-17): lower the floor for the primary
+    /// button and the selected segment only; every other surface keeps 4.5:1.
+    fn accent_fill_floor(status: button::Status) -> f32 {
+        match status {
+            button::Status::Active | button::Status::Disabled => 3.6,
+            button::Status::Hovered | button::Status::Pressed => 2.8,
+        }
     }
 
     #[test]
@@ -1095,7 +877,7 @@ mod tests {
             );
         }
 
-        // Primary CTA white text >= 4.5:1 across Active/Hovered/Pressed
+        // Primary CTA white text across Active/Hovered/Pressed
         for status in [
             button::Status::Active,
             button::Status::Hovered,
@@ -1103,9 +885,10 @@ mod tests {
         ] {
             let btn = primary_button_style(&theme, status);
             let cr = min_contrast_over_background(btn.text_color, btn.background.unwrap(), canvas);
+            let floor = accent_fill_floor(status);
             assert!(
-                cr >= 4.5,
-                "primary_button_style ({status:?}) contrast {cr:.2} < 4.5"
+                cr >= floor,
+                "primary_button_style ({status:?}) contrast {cr:.2} < {floor}"
             );
         }
 
@@ -1120,7 +903,7 @@ mod tests {
                 ("secondary", secondary_button_style(&theme, status), if status == button::Status::Disabled { 3.0 } else { 4.5 }),
                 ("chip_open", chip_button_style(true)(&theme, status), 4.5),
                 ("chip_closed", chip_button_style(false)(&theme, status), if status == button::Status::Disabled { 3.0 } else { 4.5 }),
-                ("segmented_selected", segmented_button_style(true)(&theme, status), 4.5),
+                ("segmented_selected", segmented_button_style(true)(&theme, status), accent_fill_floor(status)),
                 ("year_active", year_button_style(true)(&theme, status), 4.5),
                 ("year_inactive", year_button_style(false)(&theme, status), 3.0),
                 ("guard", guard_button_style(&theme, status), 4.5),
@@ -1158,6 +941,14 @@ mod tests {
         for (name, bg) in [
             ("card_style", card_style(&theme).background.expect("bg")),
             ("sub_card_style", sub_card_style(&theme).background.expect("bg")),
+            (
+                "grouped_list_style",
+                grouped_list_style(&theme).background.expect("bg"),
+            ),
+            (
+                "segmented_track_style",
+                segmented_track_style(&theme).background.expect("bg"),
+            ),
             (
                 "elevated_panel_style",
                 elevated_panel_style(&theme).background.expect("bg"),

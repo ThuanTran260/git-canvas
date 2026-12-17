@@ -48,6 +48,7 @@ use crate::views::autofill_modal::{
     autofill_modal_overlay, compute_autofill_preview_and_draft, default_modal_state,
     AutoFillModalProps, AutoFillModalState, AutoFillMode, AutoFillPlan,
 };
+use crate::views::backdrop::window_backdrop;
 use crate::views::guide_zone::{drawer_overlay_below_header, DrawerOverlayProps, DrawerTab};
 use crate::views::loading::{
     activity_status_strip, boot_heatmap_overlay, boot_sync_checklist_card, boot_sync_steps,
@@ -3283,7 +3284,6 @@ impl App {
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
-            background: Some(iced::Background::Color(colors::BG_CANVAS)),
             text_color: Some(colors::TEXT_PRIMARY),
             ..container::Style::default()
         });
@@ -3291,6 +3291,7 @@ impl App {
         let mut root = Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
+            .push(window_backdrop())
             .push(workspace);
         if self.autofill_modal.open {
             root = root.push(autofill_modal_overlay(AutoFillModalProps {

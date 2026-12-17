@@ -68,6 +68,15 @@ pub mod role {
     pub const BACKDROP_GLOW_BLUE: Color = color!(0x1f4e8c);
     pub const BACKDROP_GLOW_TEAL: Color = color!(0x2c8a8f);
     pub const BACKDROP_GLOW_GREEN: Color = color!(0x134a3a);
+    // Peak strength of each backdrop wash. Stronger washes drop `SECONDARY_LABEL`
+    // on a panel below 4.5:1 (limits: blue 0.175, teal 0.089, green 0.248, lower
+    // where two washes overlap).
+    pub const GLOW_PEAK_ALPHA_BLUE: f32 = 0.11;
+    pub const GLOW_PEAK_ALPHA_TEAL: f32 = 0.07;
+    pub const GLOW_PEAK_ALPHA_GREEN: f32 = 0.16;
+
+    /// Drop shadow of floating overlays; column panels cast none.
+    pub const SHADOW: Color = color!(0x000000, 0.45);
 
     /// Contribution levels 0..=4; green stays reserved for data.
     pub const HEAT: [Color; 5] = [

@@ -854,8 +854,8 @@ fn layout_bounds_pass_across_all_states_and_viewports() {
             }
 
             if *name == "drawer_repo_long_names" && size == MIN_VIEWPORT {
-                // `root` (Stack) -> `workspace` (container) -> `column![header, content_stack]`
-                let workspace_col = &_node.children()[0].children()[0];
+                // `root` (Stack: backdrop, workspace) -> `column![header, content_stack]`
+                let workspace_col = &_node.children()[1].children()[0];
                 let header_bounds = workspace_col.children()[0].bounds();
                 let content_stack = &workspace_col.children()[1];
                 let content_stack_bounds = content_stack.bounds();
@@ -1648,7 +1648,7 @@ fn export_round_snapshots_when_enabled() {
 
 #[test]
 fn r4_liquid_glass_surfaces_render_gradients_specular_rims_and_shadow_budget() {
-    use iced::widget::{button, container, space, text};
+    use iced::widget::{button, container, space};
 
     let theme = theme::dark_theme();
 
@@ -1674,7 +1674,8 @@ fn r4_liquid_glass_surfaces_render_gradients_specular_rims_and_shadow_budget() {
     .padding(10)
     .into();
     let card_rgba = render_element_rgba(card, 220, 120, colors::BG_CANVAS);
-    let bg_canvas_rgb = [13u8, 17, 23];
+    let canvas = colors::BG_CANVAS.into_rgba8();
+    let bg_canvas_rgb = [canvas[0], canvas[1], canvas[2]];
 
     // Specular rim at (110, 10), (110, 109), (10, 60), (209, 60)
     for (rx, ry) in [(110, 10), (110, 109), (10, 60), (209, 60)] {
@@ -1691,16 +1692,21 @@ fn r4_liquid_glass_surfaces_render_gradients_specular_rims_and_shadow_budget() {
         "expected Liquid Glass top specular reflection ({top_band:?}) brighter than mid body ({mid_body:?})"
     );
 
-    // Primary and secondary glass buttons also render vertical top-lit gradients cleanly.
+    // The primary button is a flat accent fill; the secondary one stays top-lit glass.
+    // Headless buttons draw as disabled, so paint each `Active` style on a container.
+    let swatch = |style: button::Style| {
+        container(space::Space::new())
+            .width(Length::Fixed(110.0))
+            .height(Length::Fixed(34.0))
+            .style(move |_| container::Style {
+                background: style.background,
+                border: style.border,
+                ..container::Style::default()
+            })
+    };
     let buttons_elem: Element<'_, ()> = iced::widget::row![
-        button(text("Primary").size(12))
-            .width(Length::Fixed(110.0))
-            .height(Length::Fixed(34.0))
-            .style(glass::primary_button_style),
-        button(text("Secondary").size(12))
-            .width(Length::Fixed(110.0))
-            .height(Length::Fixed(34.0))
-            .style(glass::secondary_button_style),
+        swatch(glass::primary_button_style(&theme, button::Status::Active)),
+        swatch(glass::secondary_button_style(&theme, button::Status::Active)),
     ]
     .spacing(12)
     .padding(10)
@@ -1708,9 +1714,14 @@ fn r4_liquid_glass_surfaces_render_gradients_specular_rims_and_shadow_budget() {
     let btn_rgba = render_element_rgba(buttons_elem, 260, 60, colors::BG_CANVAS);
     let pri_top = pixel_rgb(&btn_rgba, 260, 65, 12);
     let pri_bot = pixel_rgb(&btn_rgba, 260, 65, 41);
+    let primary = theme::role::PRIMARY.into_rgba8();
+    let primary_rgb = [primary[0], primary[1], primary[2]];
+    assert_eq!([pri_top, pri_bot], [primary_rgb; 2], "primary must be solid");
+    let sec_top = pixel_rgb(&btn_rgba, 260, 187, 12);
+    let sec_bot = pixel_rgb(&btn_rgba, 260, 187, 41);
     assert!(
-        pri_top[1] > pri_bot[1],
-        "expected primary tinted green glass top ({pri_top:?}) > bottom ({pri_bot:?})"
+        lum(sec_top) > lum(sec_bot),
+        "expected secondary glass top ({sec_top:?}) > bottom ({sec_bot:?})"
     );
 
     // Full app render at 1120x740 with drawer and autofill modal renders cleanly without panic.
