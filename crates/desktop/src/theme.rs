@@ -40,42 +40,122 @@ pub fn register_bundled_fonts_for_test() {
     });
 }
 
-pub mod colors {
+/// Colour roles of the dark palette; code refers to these names, never raw hex.
+// Some roles are consumed only by the glass styles and shell that build on them.
+#[allow(dead_code)]
+pub mod role {
     use iced::{color, Color};
 
-    pub const BG_CANVAS: Color = color!(0x0d1117);
-    pub const BG_SURFACE: Color = color!(0x161b22);
-    pub const BG_ELEVATED: Color = color!(0x21262d);
-    pub const BORDER: Color = color!(0x30363d);
-    pub const TEXT_PRIMARY: Color = color!(0xe6edf3);
-    pub const TEXT_MUTED: Color = color!(0x8b949e);
-    pub const ACCENT_GREEN: Color = color!(0x39d353);
-    pub const ACCENT_GREEN_DIM: Color = color!(0x238636);
-    #[allow(dead_code)]
-    pub const PRIMARY_HOVER: Color = color!(0x2ea043);
-    pub const ACCENT_BLUE: Color = color!(0x58a6ff);
-    pub const WARNING: Color = color!(0xd29922);
-    pub const DANGER: Color = color!(0xf85149);
+    pub const PRIMARY: Color = color!(0x0a84ff);
+    pub const PRIMARY_HOVER: Color = color!(0x409cff);
+    pub const SUCCESS: Color = color!(0x30d158);
+    pub const WARNING: Color = color!(0xffb340);
+    pub const DANGER: Color = color!(0xff453a);
 
-    pub const HEATMAP_L0: Color = color!(0x161b22);
-    pub const HEATMAP_L1: Color = color!(0x0e4429);
-    pub const HEATMAP_L2: Color = color!(0x006d32);
-    pub const HEATMAP_L3: Color = color!(0x26a641);
-    pub const HEATMAP_L4: Color = color!(0x39d353);
+    pub const LABEL: Color = color!(0xffffff, 0.95);
+    pub const SECONDARY_LABEL: Color = color!(0xebebf5, 0.62);
+    // 0.41 is the lowest alpha that keeps 3:1 over a panel on `BACKDROP_BASE` (spec: 0.38).
+    pub const TERTIARY_LABEL: Color = color!(0xebebf5, 0.41);
+    pub const SEPARATOR: Color = color!(0xffffff, 0.08);
 
-    pub const HEATMAP_LEVELS: [Color; 5] = [
-        HEATMAP_L0,
-        HEATMAP_L1,
-        HEATMAP_L2,
-        HEATMAP_L3,
-        HEATMAP_L4,
+    pub const GLASS_FILL_TOP: Color = color!(0xffffff, 0.12);
+    pub const GLASS_FILL_BOTTOM: Color = color!(0xffffff, 0.075);
+    pub const GLASS_EDGE: Color = color!(0xffffff, 0.16);
+    pub const GLASS_HIGHLIGHT: Color = color!(0xffffff, 0.22);
+    pub const INSET_FILL: Color = color!(0x000000, 0.22);
+
+    pub const BACKDROP_BASE: Color = color!(0x0f1d3a);
+    pub const BACKDROP_GLOW_BLUE: Color = color!(0x1f4e8c);
+    pub const BACKDROP_GLOW_TEAL: Color = color!(0x2c8a8f);
+    pub const BACKDROP_GLOW_GREEN: Color = color!(0x134a3a);
+
+    /// Contribution levels 0..=4; green stays reserved for data.
+    pub const HEAT: [Color; 5] = [
+        color!(0xffffff, 0.07),
+        color!(0x0f5a37),
+        color!(0x178a4a),
+        color!(0x25b35c),
+        color!(0x3ee07a),
     ];
 }
 
+/// Legacy names kept as aliases of [`role`] until every view uses roles.
+pub mod colors {
+    use super::role;
+    use iced::{color, Color};
+
+    pub const BG_CANVAS: Color = role::BACKDROP_BASE;
+    // Opaque stand-ins for the glass roles composited over `BACKDROP_BASE`.
+    pub const BG_SURFACE: Color = color!(0x212e49);
+    pub const BG_ELEVATED: Color = color!(0x2c3852);
+    pub const BORDER: Color = color!(0x35415a);
+    pub const TEXT_PRIMARY: Color = role::LABEL;
+    pub const TEXT_MUTED: Color = role::SECONDARY_LABEL;
+    pub const ACCENT_GREEN: Color = role::SUCCESS;
+    pub const ACCENT_GREEN_DIM: Color = role::HEAT[2];
+    #[allow(dead_code)]
+    pub const PRIMARY_HOVER: Color = role::PRIMARY_HOVER;
+    pub const ACCENT_BLUE: Color = role::PRIMARY;
+    pub const WARNING: Color = role::WARNING;
+    pub const DANGER: Color = role::DANGER;
+
+    #[allow(dead_code)]
+    pub const HEATMAP_L0: Color = role::HEAT[0];
+    #[allow(dead_code)]
+    pub const HEATMAP_L1: Color = role::HEAT[1];
+    #[allow(dead_code)]
+    pub const HEATMAP_L2: Color = role::HEAT[2];
+    #[allow(dead_code)]
+    pub const HEATMAP_L3: Color = role::HEAT[3];
+    #[allow(dead_code)]
+    pub const HEATMAP_L4: Color = role::HEAT[4];
+
+    pub const HEATMAP_LEVELS: [Color; 5] = role::HEAT;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextStyle {
+    pub size: f32,
+    pub font: Font,
+}
+
+/// Type scale; hierarchy comes from size and weight only.
+#[allow(dead_code)]
+pub mod type_scale {
+    use super::{TextStyle, UI_FONT, UI_FONT_MEDIUM, UI_FONT_SEMIBOLD};
+
+    const fn style(size: f32, font: iced::Font) -> TextStyle {
+        TextStyle { size, font }
+    }
+
+    // SemiBold is the heaviest bundled Inter face.
+    pub const TITLE: TextStyle = style(28.0, UI_FONT_SEMIBOLD);
+    pub const TITLE2: TextStyle = style(20.0, UI_FONT_SEMIBOLD);
+    pub const HEADLINE: TextStyle = style(15.0, UI_FONT_SEMIBOLD);
+    pub const BODY: TextStyle = style(13.0, UI_FONT);
+    pub const CALLOUT: TextStyle = style(13.0, UI_FONT_MEDIUM);
+    pub const CAPTION: TextStyle = style(12.0, UI_FONT);
+    pub const CAPTION2: TextStyle = style(11.0, UI_FONT_MEDIUM);
+}
+
+/// Layout sizes on an 8 px grid with 4 px subdivisions.
+#[allow(dead_code)]
+pub mod space {
+    pub const WINDOW_PAD: f32 = 12.0;
+    pub const COLUMN_GAP: f32 = 12.0;
+    pub const PANEL_PAD: f32 = 16.0;
+    pub const ROW_MIN_H: f32 = 36.0;
+    pub const CONTROL_H: f32 = 30.0;
+    pub const SEGMENT_H: f32 = 28.0;
+}
+
+#[allow(dead_code)]
 pub mod radii {
     pub const CELL: f32 = 3.0;
-    pub const CONTROL: f32 = 6.0;
-    pub const CARD: f32 = 10.0;
+    pub const CONTROL: f32 = 9.0;
+    pub const GROUP: f32 = 11.0;
+    pub const PANEL: f32 = 14.0;
+    pub const CARD: f32 = PANEL;
     pub const PILL: f32 = 999.0;
 }
 
@@ -113,14 +193,14 @@ pub fn inset_rect_for_stroke(
 
 pub fn dark_theme() -> Theme {
     Theme::custom(
-        "GitHub Dark",
+        "Glass Dark",
         iced::theme::Palette {
-            background: colors::BG_CANVAS,
-            text: colors::TEXT_PRIMARY,
-            primary: colors::ACCENT_BLUE,
-            success: colors::ACCENT_GREEN_DIM,
-            warning: colors::WARNING,
-            danger: colors::DANGER,
+            background: role::BACKDROP_BASE,
+            text: role::LABEL,
+            primary: role::PRIMARY,
+            success: role::SUCCESS,
+            warning: role::WARNING,
+            danger: role::DANGER,
         },
     )
 }
@@ -386,15 +466,113 @@ pub fn warning_confirm_checkbox_style(_theme: &Theme, status: checkbox::Status) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::glass;
 
     #[test]
-    fn dark_theme_uses_github_dark_tokens() {
+    fn dark_theme_is_glass_dark_built_from_roles() {
         let theme = dark_theme();
+        assert_eq!(theme.to_string(), "Glass Dark");
         let palette = theme.palette();
-        assert_eq!(palette.background, colors::BG_CANVAS);
-        assert_eq!(palette.text, colors::TEXT_PRIMARY);
-        assert_eq!(palette.primary, colors::ACCENT_BLUE);
-        assert_eq!(palette.danger, colors::DANGER);
+        assert_eq!(palette.background, role::BACKDROP_BASE);
+        assert_eq!(palette.text, role::LABEL);
+        assert_eq!(palette.primary, role::PRIMARY);
+        assert_eq!(palette.success, role::SUCCESS);
+        assert_eq!(palette.warning, role::WARNING);
+        assert_eq!(palette.danger, role::DANGER);
+    }
+
+    #[test]
+    fn role_tokens_match_spec_values() {
+        assert_eq!(role::PRIMARY, color!(0x0a84ff));
+        assert_eq!(role::DANGER, color!(0xff453a));
+        assert!((role::SECONDARY_LABEL.a - 0.62).abs() < 1e-3);
+        assert_eq!(role::HEAT[4], color!(0x3ee07a));
+    }
+
+    #[test]
+    fn labels_meet_contrast_floor_over_darkest_panel() {
+        // The spec sets the floor over the darkest backdrop point; the glow washes are
+        // guarded where their peak strength is chosen.
+        let panel = glass::composite_over(role::GLASS_FILL_TOP, role::BACKDROP_BASE);
+        for (fg, floor) in [
+            (role::LABEL, 4.5),
+            (role::SECONDARY_LABEL, 4.5),
+            (role::TERTIARY_LABEL, 3.0),
+        ] {
+            let text = glass::composite_over(fg, panel);
+            let ratio = glass::contrast_ratio(text, panel);
+            assert!(ratio >= floor, "{fg:?}: {ratio:.2} < {floor}");
+        }
+    }
+
+    #[test]
+    fn type_scale_matches_spec() {
+        for (style, size, font) in [
+            (type_scale::TITLE, 28.0, UI_FONT_SEMIBOLD),
+            (type_scale::TITLE2, 20.0, UI_FONT_SEMIBOLD),
+            (type_scale::HEADLINE, 15.0, UI_FONT_SEMIBOLD),
+            (type_scale::BODY, 13.0, UI_FONT),
+            (type_scale::CALLOUT, 13.0, UI_FONT_MEDIUM),
+            (type_scale::CAPTION, 12.0, UI_FONT),
+            (type_scale::CAPTION2, 11.0, UI_FONT_MEDIUM),
+        ] {
+            assert_eq!(style.size, size);
+            assert_eq!(style.font, font);
+        }
+    }
+
+    #[test]
+    fn spacing_and_radii_match_spec() {
+        assert_eq!(
+            [
+                space::WINDOW_PAD,
+                space::COLUMN_GAP,
+                space::PANEL_PAD,
+                space::ROW_MIN_H,
+                space::CONTROL_H,
+                space::SEGMENT_H,
+            ],
+            [12.0, 12.0, 16.0, 36.0, 30.0, 28.0]
+        );
+        assert_eq!(
+            [
+                radii::CELL,
+                radii::CONTROL,
+                radii::GROUP,
+                radii::PANEL,
+                radii::PILL,
+                radii::CARD,
+            ],
+            [3.0, 9.0, 11.0, 14.0, 999.0, radii::PANEL]
+        );
+    }
+
+    #[test]
+    fn legacy_color_names_alias_roles() {
+        assert_eq!(colors::BG_CANVAS, role::BACKDROP_BASE);
+        assert_eq!(colors::TEXT_PRIMARY, role::LABEL);
+        assert_eq!(colors::TEXT_MUTED, role::SECONDARY_LABEL);
+        assert_eq!(colors::ACCENT_BLUE, role::PRIMARY);
+        assert_eq!(colors::ACCENT_GREEN, role::SUCCESS);
+        assert_eq!(colors::WARNING, role::WARNING);
+        assert_eq!(colors::DANGER, role::DANGER);
+        assert_eq!(colors::HEATMAP_LEVELS, role::HEAT);
+    }
+
+    #[test]
+    fn opaque_surface_aliases_equal_glass_roles_over_backdrop() {
+        for (name, alias, glass_role) in [
+            ("BG_SURFACE", colors::BG_SURFACE, role::GLASS_FILL_BOTTOM),
+            ("BG_ELEVATED", colors::BG_ELEVATED, role::GLASS_FILL_TOP),
+            ("BORDER", colors::BORDER, role::GLASS_EDGE),
+        ] {
+            let exact = glass::composite_over(glass_role, role::BACKDROP_BASE);
+            assert_eq!(
+                alias.into_rgba8(),
+                exact.into_rgba8(),
+                "{name} drifted from its role composite"
+            );
+        }
     }
 
     #[test]
@@ -577,7 +755,7 @@ mod tests {
         let (pos, size, radius) = inset_rect_for_stroke(rect, radii::CONTROL, 1.0);
         assert_eq!(pos, iced::Point::new(0.5, 0.5));
         assert_eq!(size, iced::Size::new(139.0, 27.0));
-        assert_eq!(radius, 5.5);
+        assert_eq!(radius, 8.5);
 
         let tiny = iced::Rectangle::new(iced::Point::new(4.0, 6.0), iced::Size::new(0.5, 0.5));
         let (t_pos, t_size, t_rad) = inset_rect_for_stroke(tiny, 0.2, 2.0);

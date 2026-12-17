@@ -1186,8 +1186,12 @@ mod tests {
         let height: u32 = 56;
         let viewport = Size::new(width as f32, height as f32);
         let theme = crate::theme::dark_theme();
-        let bg_elevated = [33u8, 38, 45];
-        let bg_canvas = [13u8, 17, 23];
+        let rgb = |c: iced::Color| -> [u8; 3] {
+            let [r, g, b, _] = c.into_rgba8();
+            [r, g, b]
+        };
+        let bg_elevated = rgb(colors::BG_ELEVATED);
+        let bg_canvas = rgb(colors::BG_CANVAS);
 
         let pixel_rgb = |rgba: &[u8], x: u32, y: u32| -> [u8; 3] {
             let idx = ((y * width + x) * 4) as usize;

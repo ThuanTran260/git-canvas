@@ -1119,7 +1119,9 @@ fn r2_green_and_future_cells_have_zero_diagonal_slash() {
                 }
             } else if cell.is_future && cell.locked && cell.display_level == 0 {
                 checked_future_cells += 1;
-                let expected = colors::HEATMAP_L0.into_rgba8();
+                // Level 0 is translucent, so the pixel is its composite over the canvas.
+                let expected =
+                    glass::composite_over(colors::HEATMAP_L0, colors::BG_CANVAS).into_rgba8();
                 let expected_rgb = [expected[0], expected[1], expected[2]];
                 for py in (y0 + 2)..(y0 + side - 2) {
                     for px in (x0 + 2)..(x0 + side - 2) {
@@ -1243,8 +1245,6 @@ fn r3_canvas_borders_and_timeline_halo_are_symmetric_and_unclipped() {
                 on_apply: (),
             })
         };
-        let (node, _, _) = measure_and_audit(make_modal(), Size::new(700.0, 640.0), "mini_preview");
-
         fn find_size_bounds(node: &Node, origin: Point, target: Size) -> Option<Rectangle> {
             let abs = Rectangle {
                 x: origin.x + node.bounds().x,
@@ -1264,9 +1264,24 @@ fn r3_canvas_borders_and_timeline_halo_are_symmetric_and_unclipped() {
             None
         }
         // 20 cols * 13 + 19 * 4 = 336.0; 7 rows * 13 + 6 * 4 = 115.0
-        let canvas_bounds = find_size_bounds(&node, Point::ORIGIN, Size::new(336.0, 115.0))
-            .expect("MiniHeatmapPreview canvas bounds");
-        let rgba = render_element_rgba(make_modal(), 700, 640, colors::BG_CANVAS);
+        let padded_modal = |pad_top: f32| -> Element<'_, ()> {
+            iced::widget::container(make_modal())
+                .padding(iced::Padding::ZERO.top(pad_top))
+                .into()
+        };
+        let preview_bounds = |pad_top: f32| {
+            let (node, _, _) =
+                measure_and_audit(padded_modal(pad_top), Size::new(700.0, 640.0), "mini_preview");
+            find_size_bounds(&node, Point::ORIGIN, Size::new(336.0, 115.0))
+                .expect("MiniHeatmapPreview canvas bounds")
+        };
+        // Centering can put the canvas between pixel rows, where the top and bottom strokes
+        // get different coverage. Nudge it onto whole pixels before comparing them; the
+        // centered modal moves by half of the added top padding.
+        let pad_top = 2.0 * (1.0 - preview_bounds(0.0).y.fract()).fract();
+        let canvas_bounds = preview_bounds(pad_top);
+        assert_eq!(canvas_bounds.y.fract(), 0.0, "preview must be pixel aligned");
+        let rgba = render_element_rgba(padded_modal(pad_top), 700, 640, colors::BG_CANVAS);
 
         // Top-left cell (0,0) and bottom-right cell (19,6)
         for (col, row) in [(0u32, 0u32), (19u32, 6u32)] {

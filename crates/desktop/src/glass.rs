@@ -519,7 +519,7 @@ pub fn year_button_style(active: bool) -> impl Fn(&Theme, button::Status) -> but
                         (1.0, Color::from_rgba8(0x1a, 0x23, 0x31, 0.96)),
                     ],
                 )),
-                text_color: colors::ACCENT_BLUE,
+                text_color: blend_color(colors::ACCENT_BLUE, Color::WHITE, 0.30),
                 border: Border {
                     color: colors::ACCENT_BLUE,
                     width: 1.0,
