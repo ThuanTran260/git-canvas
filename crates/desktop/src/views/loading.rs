@@ -273,7 +273,7 @@ impl<Message> canvas::Program<Message> for SpinnerArc {
     }
 }
 
-/// A `size`×`size` spinner arc. Frozen shared signature used by `slim_header.rs` and others.
+/// A `size`×`size` spinner arc. Frozen shared signature used by `sidebar.rs` and others.
 pub fn spinner_canvas<'a, Message: 'a>(
     phase: f32,
     reduced_motion: bool,

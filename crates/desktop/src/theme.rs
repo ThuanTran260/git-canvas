@@ -170,10 +170,6 @@ pub mod radii {
     pub const PILL: f32 = 999.0;
 }
 
-pub mod spacing {
-    pub const CANVAS_X: f32 = 18.0;
-}
-
 pub mod tokens {
     pub const PILL_BORDER_ALPHA: f32 = 0.40;
     #[allow(dead_code)]

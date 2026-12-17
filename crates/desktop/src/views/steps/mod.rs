@@ -384,7 +384,7 @@ mod tests {
     #[test]
     fn stagger_blocks_past_the_last_slot_share_its_values() {
         let mut anim = AnimState::default();
-        anim.start_stage_transition(1, Direction::Forward);
+        anim.start_stage_transition(Direction::Forward);
         let stagger = Stagger::from_anim(&anim);
         let last = STAGE_MAX_BLOCKS - 1;
         assert_eq!(stagger.alpha(0), 0.0);
@@ -398,7 +398,7 @@ mod tests {
 
         let mut anim = AnimState::default();
         let t0 = Instant::now();
-        anim.start_stage_transition(2, Direction::Forward);
+        anim.start_stage_transition(Direction::Forward);
         anim.tick(t0, false);
 
         let mut prev_alpha = anim.stage_block_alpha(0);

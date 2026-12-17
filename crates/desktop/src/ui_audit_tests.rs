@@ -9,7 +9,7 @@ use git_canvas_core::models::{
     AuthMode, BatchRecord, DayContribution, GitHubRepoSummary, PlannedCommit, PreviewResponse,
     PushRepoResponse, RepoStatus,
 };
-use git_canvas_core::workflow::{compute_workflow_state, StepId, WorkflowInput, WorkflowSession};
+use git_canvas_core::workflow::StepId;
 use iced::advanced::layout::{Limits, Node};
 use iced::advanced::widget::{Operation, Tree};
 use iced::advanced::Layout;
@@ -17,10 +17,9 @@ use iced::{Background, Element, Length, Point, Rectangle, Size};
 use iced_runtime::core::renderer::Headless as _;
 use iced_runtime::user_interface::{Cache, UserInterface};
 
-use crate::anim::AnimState;
 use crate::app::tests::{
     days_ago, encode_rgba_png, execute_through_preview, gh_account, pin_mid_year, push_ok,
-    sample_config_and_status, sample_repo_status_for_app, sample_sync, settled_boot_app,
+    sample_config_and_status, sample_sync, settled_boot_app,
     synced_ready_app, test_services, tick_frames,
 };
 use crate::app::{App, Message};
@@ -39,7 +38,6 @@ use crate::widgets::hold_button::{
     hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone,
 };
 use crate::views::shell;
-use crate::widgets::timeline::progress_timeline;
 use crate::widgets::toast::ToastKind;
 
 const DEFAULT_VIEWPORT: Size = Size::new(1360.0, 900.0);
@@ -1141,7 +1139,7 @@ fn r2_green_and_future_cells_have_zero_diagonal_slash() {
 }
 
 #[test]
-fn r3_canvas_borders_and_timeline_halo_are_symmetric_and_unclipped() {
+fn r3_canvas_borders_are_symmetric_and_unclipped() {
     let bg_surface_rgb = {
         let c = colors::BG_SURFACE.into_rgba8();
         [c[0], c[1], c[2]]
@@ -1301,74 +1299,6 @@ fn r3_canvas_borders_and_timeline_halo_are_symmetric_and_unclipped() {
                 "mini preview ({col},{row}) left {left_px:?} vs right {right_px:?} asymmetric"
             );
         }
-    }
-
-    // 3. progress_timeline (TimelineRail active halo unclipped on all 4 sides)
-    {
-        let wf = compute_workflow_state(&WorkflowInput {
-            matched_sync_username: Some("octocat"),
-            matched_sync_total_contributions: 10,
-            repo_status: Some(&sample_repo_status_for_app(0)),
-            repo_ready: true,
-            is_repo_healthy: true,
-            account_authenticated: true,
-            planned_commit_total: 0,
-            preview_total_commits: None,
-            last_created_batch_count: None,
-        });
-        let session = WorkflowSession::new(StepId::Paint);
-        let anim = AnimState {
-            ring_pos: 2.0,
-            ring_target: 2.0,
-            ..AnimState::default()
-        };
-        let tl: Element<'_, ()> = iced::widget::container(progress_timeline(
-            &wf.steps,
-            &session,
-            &anim,
-            None,
-            |_| (),
-        ))
-        .width(Length::Fixed(900.0))
-        .style(|_| iced::widget::container::Style {
-            background: Some(Background::Color(colors::BG_SURFACE)),
-            ..iced::widget::container::Style::default()
-        })
-        .into();
-
-        let rgba = render_element_rgba(tl, 900, 120, colors::BG_SURFACE);
-        // StepId::Paint is index 2 of 5 -> cx = 2.5 / 5.0 * 900 = 450, cy = 26
-        let cx = 450u32;
-        let top_peak = (1..=5)
-            .map(|y| max_channel_diff(pixel_rgb(&rgba, 900, cx, y), bg_surface_rgb))
-            .max()
-            .unwrap_or(0);
-        let bottom_peak = (47..=51)
-            .map(|y| max_channel_diff(pixel_rgb(&rgba, 900, cx, y), bg_surface_rgb))
-            .max()
-            .unwrap_or(0);
-        let left_peak = (cx - 26..=cx - 21)
-            .map(|x| max_channel_diff(pixel_rgb(&rgba, 900, x, 21), bg_surface_rgb))
-            .max()
-            .unwrap_or(0);
-        let right_peak = (cx + 21..=cx + 26)
-            .map(|x| max_channel_diff(pixel_rgb(&rgba, 900, x, 21), bg_surface_rgb))
-            .max()
-            .unwrap_or(0);
-        let top_edge_y0 = max_channel_diff(pixel_rgb(&rgba, 900, cx, 0), bg_surface_rgb);
-
-        assert!(top_peak > 20, "timeline halo top edge missing (peak={top_peak})");
-        assert!(bottom_peak > 20, "timeline halo bottom edge missing (peak={bottom_peak})");
-        assert!(left_peak > 20, "timeline halo left edge missing (peak={left_peak})");
-        assert!(right_peak > 20, "timeline halo right edge missing (peak={right_peak})");
-        assert!(
-            top_edge_y0 < top_peak,
-            "timeline halo clipped at y=0 (y0={top_edge_y0}, peak={top_peak})"
-        );
-        assert!(
-            top_peak.abs_diff(bottom_peak) <= 8,
-            "timeline halo top ({top_peak}) vs bottom ({bottom_peak}) asymmetric"
-        );
     }
 }
 
@@ -1567,46 +1497,6 @@ fn export_round_snapshots_when_enabled() {
             924,
             192,
             render_element_rgba(elem, 924, 192, colors::BG_SURFACE),
-        );
-    }
-
-    {
-        let wf = compute_workflow_state(&WorkflowInput {
-            matched_sync_username: Some("octocat"),
-            matched_sync_total_contributions: 10,
-            repo_status: Some(&sample_repo_status_for_app(0)),
-            repo_ready: true,
-            is_repo_healthy: true,
-            account_authenticated: true,
-            planned_commit_total: 0,
-            preview_total_commits: None,
-            last_created_batch_count: None,
-        });
-        let session = WorkflowSession::new(StepId::Paint);
-        let anim = AnimState {
-            ring_pos: 2.0,
-            ring_target: 2.0,
-            ..AnimState::default()
-        };
-        let elem: Element<'_, ()> = iced::widget::container(progress_timeline(
-            &wf.steps,
-            &session,
-            &anim,
-            None,
-            |_| (),
-        ))
-        .padding(12)
-        .width(Length::Fill)
-        .style(|_| iced::widget::container::Style {
-            background: Some(Background::Color(colors::BG_SURFACE)),
-            ..iced::widget::container::Style::default()
-        })
-        .into();
-        write_png(
-            "widget_timeline_halo.png",
-            900,
-            130,
-            render_element_rgba(elem, 900, 130, colors::BG_SURFACE),
         );
     }
 

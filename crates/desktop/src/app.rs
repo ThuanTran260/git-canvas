@@ -29,9 +29,9 @@ use git_canvas_core::services::{
 };
 use git_canvas_core::storage::DEFAULT_TEMPLATES;
 use git_canvas_core::workflow::{
-    activity_label, compute_workflow_state, is_repo_ready, resolve_target_repo_meta, ActivityKind,
-    ComputedWorkflow, Direction, RepoFocusTarget, StepId, StepState, TargetRepoMeta,
-    WorkflowInput, WorkflowSession,
+    activity_label, compute_workflow_state, is_repo_ready, node_visual, resolve_target_repo_meta,
+    ActivityKind, ComputedWorkflow, Direction, NodeVisual, RepoFocusTarget, StepId, StepState,
+    TargetRepoMeta, WorkflowInput, WorkflowSession,
 };
 use iced::widget::{
     button, column, container, image, opaque, operation, row, scrollable, space, text,
@@ -42,7 +42,6 @@ use iced::{Alignment, Background, Border, Element, Length, Padding, Point, Size,
 use crate::anim::AnimState;
 use crate::cell_fx::{CellFx, CellKey, FxKind, PaintOrigin};
 use crate::glass::{self, glass_panel};
-use crate::icons::{self, IconKind};
 use crate::pending::PendingPush;
 use crate::theme::{self, colors, radii};
 use crate::views::autofill_modal::{
@@ -50,7 +49,7 @@ use crate::views::autofill_modal::{
     AutoFillModalProps, AutoFillModalState, AutoFillMode, AutoFillPlan,
 };
 use crate::views::backdrop::window_backdrop;
-use crate::views::guide_zone::{drawer_overlay_below_header, DrawerOverlayProps, DrawerTab};
+use crate::views::guide_zone::{drawer_overlay, DrawerOverlayProps, DrawerTab};
 use crate::views::loading::{
     activity_status_strip, boot_heatmap_overlay, boot_sync_checklist_card, boot_sync_steps,
     boot_toolbar_skeleton, boot_year_skeletons, heatmap_loading_overlay, preview_skeleton,
@@ -61,8 +60,9 @@ use crate::views::paint_toolbar::{
     MAX_BRUSH_COUNT, MIN_BRUSH_COUNT,
 };
 use crate::views::shell::three_column;
-use crate::views::slim_header::{
-    repo_chip_label, slim_header, status_dot_color, RepoChipTone, SlimHeaderProps,
+use crate::views::sidebar::{
+    authenticated_login, boot_status_line, icon_rail, repo_chip_label, sidebar, RepoChipTone,
+    SidebarProps, StepGlyph, StepRow,
 };
 use crate::views::split_wrap_row;
 use crate::views::steps::step_commits::{step_commits, StepCommitsProps};
@@ -77,7 +77,7 @@ use crate::widgets::heatmap::{
     find_cell_coords, heatmap_canvas, FxView, HeatmapCaches, HeatmapCanvas,
 };
 use crate::widgets::hold_button::HoldConfirmState;
-use crate::widgets::timeline::progress_timeline;
+use crate::widgets::timeline::step_badge_display;
 use crate::widgets::toast::{toast_stack, ToastKind, ToastStack};
 
 const DEFAULT_WINDOW_SIZE: Size = Size::new(1360.0, 860.0);
@@ -473,11 +473,25 @@ fn normalize_repo_path_str(p: &str) -> String {
     }
 }
 
-fn authenticated_login(account: Option<&GitHubAccountStatus>) -> Option<&str> {
-    account
-        .filter(|a| a.authenticated)
-        .and_then(|a| a.login.as_deref())
-        .filter(|login| !login.is_empty())
+const STEP_TRAILING_MAX_CHARS: usize = 12;
+
+fn step_label(step: StepId) -> &'static str {
+    match step {
+        StepId::Sync => "Đồng bộ GitHub",
+        StepId::Repo => "Repo đích",
+        StepId::Paint => "Tô biểu đồ",
+        StepId::Commits => "Tạo commit",
+        StepId::Push => "Push lên GitHub",
+    }
+}
+
+/// `text` cut to `max_chars`, with an ellipsis, so it cannot squeeze a row's label.
+fn elide(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{kept}…")
 }
 
 fn same_repo_path(a: &str, b: &str) -> bool {
@@ -1010,7 +1024,7 @@ impl App {
         self.repo_status.as_ref().is_some_and(is_repo_ready)
     }
 
-    /// Header status dot: Blocked on a hard Git problem, Ready when the repo can be used
+    /// Repo status dot: Blocked on a hard Git problem, Ready when the repo can be used
     /// (has a remote and no email mismatch), Attention otherwise.
     fn repo_chip_tone(&self) -> RepoChipTone {
         let Some(status) = self.repo_status.as_ref() else {
@@ -1424,7 +1438,7 @@ impl App {
                 self.session.select_step(step);
                 if step != prev_step {
                     self.anim
-                        .start_stage_transition(step.index(), self.session.direction);
+                        .start_stage_transition(self.session.direction);
                 }
             }
             Message::FocusRepoStep(target) => {
@@ -1437,7 +1451,7 @@ impl App {
                 }
                 if prev_step != StepId::Repo {
                     self.anim
-                        .start_stage_transition(StepId::Repo.index(), self.session.direction);
+                        .start_stage_transition(self.session.direction);
                 }
                 return operation::focus(focus_target_id(target));
             }
@@ -2301,7 +2315,7 @@ impl App {
                 self.session.select_step(StepId::Commits);
                 if prev_step != StepId::Commits {
                     self.anim
-                        .start_stage_transition(StepId::Commits.index(), self.session.direction);
+                        .start_stage_transition(self.session.direction);
                 }
                 if !self.session.is_repo_busy()
                     && (self.preview.is_none() || !self.preview_matches_inputs())
@@ -2316,7 +2330,7 @@ impl App {
                 self.session.select_step(StepId::Paint);
                 if prev_step != StepId::Paint {
                     self.anim
-                        .start_stage_transition(StepId::Paint.index(), Direction::Backward);
+                        .start_stage_transition(Direction::Backward);
                 }
             }
             Message::PreviewCompleted(result) => match result {
@@ -2404,10 +2418,7 @@ impl App {
                     let prev_step = self.session.selected_step_id;
                     self.session.advance_after_execute();
                     if self.session.selected_step_id != prev_step {
-                        self.anim.start_stage_transition(
-                            self.session.selected_step_id.index(),
-                            Direction::Forward,
-                        );
+                        self.anim.start_stage_transition(Direction::Forward);
                     }
                     self.toasts.push(
                         ToastKind::Success,
@@ -2541,7 +2552,7 @@ impl App {
                 self.session.select_step(StepId::Sync);
                 if prev_step != StepId::Sync {
                     self.anim
-                        .start_stage_transition(StepId::Sync.index(), self.session.direction);
+                        .start_stage_transition(self.session.direction);
                 }
                 let username = self.effective_username().trim().to_string();
                 let pat_ready =
@@ -3067,74 +3078,66 @@ impl App {
         card_stack.into()
     }
 
-    /// Placeholder rail until the sidebar view lands: keeps both drawers reachable.
-    fn view_rail(&self, repo_chip_tone: RepoChipTone) -> Element<'_, Message> {
-        let drawer_button = |tab: DrawerTab, content: Element<'static, Message>| {
-            button(container(content).center(Length::Fill))
-                .width(Length::Fixed(40.0))
-                .height(Length::Fixed(30.0))
-                .padding(0)
-                .style(glass::chip_button_style(self.active_drawer == Some(tab)))
-                .on_press(Message::ToggleDrawer(tab))
-        };
-        let repo_dot = container(space::Space::new().width(8).height(8)).style(move |_| {
-            container::Style {
-                background: Some(Background::Color(status_dot_color(repo_chip_tone))),
-                border: Border {
-                    radius: radii::PILL.into(),
-                    ..Border::default()
-                },
-                ..container::Style::default()
-            }
-        });
-
-        container(
-            column![
-                icons::brand_icon(22.0),
-                drawer_button(DrawerTab::Repo, repo_dot.into()),
-                drawer_button(
-                    DrawerTab::Guide,
-                    icons::icon(IconKind::Help, 14.0, colors::TEXT_MUTED),
-                ),
-            ]
-            .spacing(12)
-            .align_x(Alignment::Center),
-        )
-        .padding([theme::space::PANEL_PAD, 0.0])
-        .center_x(Length::Fill)
-        .into()
-    }
-
-    fn view_center_column(
-        &self,
-        matched_sync_username: Option<&str>,
-        computed_wf: &ComputedWorkflow,
-    ) -> Element<'_, Message> {
-        let warning_step = self
-            .preview
+    /// The step held back by the >500 commit guard, until the user confirms the batch.
+    fn warning_step(&self) -> Option<StepId> {
+        self.preview
             .as_ref()
             .filter(|_| self.preview_matches_inputs())
             .is_some_and(|p| p.exceeds_safe_threshold && !self.is_large_batch_confirmed_now())
-            .then_some(StepId::Commits);
+            .then_some(StepId::Commits)
+    }
 
+    /// The five rows of the sidebar, from the same state the workflow is computed from.
+    fn step_rows(&self) -> [StepRow; 5] {
+        let workflow = self.compute_workflow();
+        let running = self.session.running_activity();
+        let warning_step = self.warning_step();
+        // The account row already names this login.
+        let shown_login = authenticated_login(self.account_status.as_ref())
+            .filter(|_| self.auth_mode == AuthMode::Gh)
+            .map(|login| format!("@{login}"));
+
+        StepId::all().map(|id| {
+            let step = &workflow.steps[id.index()];
+            let visual = node_visual(step, running, self.session.failed_step_id);
+            let failed = visual == NodeVisual::Failed;
+            let warning = warning_step == Some(id) && visual != NodeVisual::Running;
+            let glyph = if failed || warning {
+                StepGlyph::Warning
+            } else if self.session.selected_step_id == id || visual == NodeVisual::Running {
+                StepGlyph::Active
+            } else if visual == NodeVisual::Done {
+                StepGlyph::Done
+            } else {
+                StepGlyph::Number(id.as_u8())
+            };
+            let trailing = if failed {
+                Some("Lỗi".to_string())
+            } else {
+                step_badge_display(step, visual, warning)
+                    .map(|(badge, ..)| badge)
+                    .filter(|badge| {
+                        let repeats_done =
+                            glyph == StepGlyph::Done && matches!(badge.as_str(), "OK" | "✓");
+                        !repeats_done && shown_login.as_ref() != Some(badge)
+                    })
+                    .map(|badge| elide(&badge, STEP_TRAILING_MAX_CHARS))
+            };
+            StepRow {
+                id,
+                label: step_label(id),
+                glyph,
+                trailing,
+            }
+        })
+    }
+
+    fn view_center_column(&self, matched_sync_username: Option<&str>) -> Element<'_, Message> {
         let contributor_zone = self.view_contributor_zone(matched_sync_username);
-        let timeline_card = container(progress_timeline(
-            &computed_wf.steps,
-            &self.session,
-            &self.anim,
-            warning_step,
-            Message::SelectStep,
-        ))
-        .padding([14, 18])
-        .width(Length::Fill)
-        .style(glass::card_style);
-
         container(
             scrollable(
                 container(
-                    column![contributor_zone, timeline_card]
-                        .spacing(theme::space::COLUMN_GAP)
-                        .width(Length::Fill),
+                    column![contributor_zone].width(Length::Fill),
                 )
                 .padding(Padding {
                     right: SCROLL_GUTTER,
@@ -3162,23 +3165,11 @@ impl App {
         is_git_repo: bool,
     ) -> Element<'_, Message> {
         let alpha = self.anim.boot_splash_eased();
-        let boot_header = slim_header(SlimHeaderProps {
-            auth_mode: self.auth_mode,
-            account: self.account_status.as_ref(),
-            avatar_handle: self.avatar_handle.as_ref(),
-            target_meta: target_meta.clone(),
-            is_git_repo,
-            repo_chip_tone: RepoChipTone::Attention,
-            ahead_count: 0,
-            selected_step_id: StepId::Sync,
-            active_drawer: None,
-            is_syncing: true,
-            spinner_phase: self.anim.spinner_phase,
-            reduced_motion: self.anim.reduced_motion,
-            interactive_chips: false,
-            narrow: false,
-            on_toggle_drawer: Message::ToggleDrawer,
-        });
+        let boot_header = boot_status_line(
+            self.account_status.as_ref(),
+            self.anim.spinner_phase,
+            self.anim.reduced_motion,
+        );
 
         let overlay_msg = if self.account_loading {
             "Đang xác thực phiên GitHub…".to_string()
@@ -3239,43 +3230,6 @@ impl App {
         .clip(true)
         .style(glass::card_style);
 
-        let mut boot_session = WorkflowSession::new(StepId::Sync);
-        boot_session.activity_start(ActivityKind::Sync);
-        let mut boot_anim = self.anim.clone();
-        boot_anim.ring_pos = 0.0;
-        boot_anim.ring_target = 0.0;
-        let mut boot_wf = compute_workflow_state(&WorkflowInput {
-            matched_sync_username: None,
-            matched_sync_total_contributions: 0,
-            repo_status: None,
-            repo_ready: false,
-            is_repo_healthy: false,
-            account_authenticated: self
-                .account_status
-                .as_ref()
-                .is_some_and(|a| a.authenticated),
-            planned_commit_total: 0,
-            preview_total_commits: None,
-            last_created_batch_count: None,
-        });
-        for step in &mut boot_wf.steps {
-            step.badge = Some(if step.id == StepId::Sync {
-                "Đang tải…".to_string()
-            } else {
-                "Chờ".to_string()
-            });
-        }
-        let boot_timeline_card = container(progress_timeline(
-            &boot_wf.steps,
-            &boot_session,
-            &boot_anim,
-            None,
-            |_| Message::AutoFillModalAbsorbClick,
-        ))
-        .padding([14, 18])
-        .width(Length::Fill)
-        .style(glass::card_style);
-
         let repo_label = repo_chip_label(target_meta, is_git_repo);
         let login = authenticated_login(self.account_status.as_ref()).or_else(|| {
             let trimmed = self.sync_username_input.trim();
@@ -3318,7 +3272,7 @@ impl App {
         let main_col = container(
             scrollable(
                 container(
-                    column![boot_heatmap_card, boot_timeline_card, boot_checklist_card]
+                    column![boot_heatmap_card, boot_checklist_card]
                         .spacing(14)
                         .width(Length::Fill),
                 )
@@ -3366,7 +3320,8 @@ impl App {
         let repo_chip_tone = self.repo_chip_tone();
         let matched_sync_username = self.matched_sync().map(|s| s.username.as_str());
 
-        let header = slim_header(SlimHeaderProps {
+        let steps = self.step_rows();
+        let sidebar_props = || SidebarProps {
             auth_mode: self.auth_mode,
             account: self.account_status.as_ref(),
             avatar_handle: self.avatar_handle.as_ref(),
@@ -3374,25 +3329,26 @@ impl App {
             is_git_repo,
             repo_chip_tone,
             ahead_count,
+            branch: self
+                .repo_status
+                .as_ref()
+                .filter(|status| status.is_git_repo)
+                .and_then(|status| status.branch.as_deref()),
             selected_step_id: self.session.selected_step_id,
             active_drawer: self.active_drawer,
             is_syncing: self.sync_loading || self.is_boot_pending(),
             spinner_phase: self.anim.spinner_phase,
             reduced_motion: self.anim.reduced_motion,
             interactive_chips: !self.anim.is_boot_splash_visible(),
-            narrow: true,
             on_toggle_drawer: Message::ToggleDrawer,
-        });
+            on_select_step: Message::SelectStep,
+            steps: steps.clone(),
+        };
         let computed_wf = self.compute_workflow();
-        // Placeholder sidebar until the sidebar view lands. The top inset keeps the header's
-        // own fill clear of the rounded corners.
-        let sidebar = container(header)
-            .padding([radii::PANEL, 4.0])
-            .width(Length::Fill);
         let shell = three_column(
-            glass_panel(sidebar),
-            glass_panel(self.view_rail(repo_chip_tone)),
-            glass_panel(self.view_center_column(matched_sync_username, &computed_wf)),
+            glass_panel(sidebar(sidebar_props())),
+            glass_panel(icon_rail(sidebar_props())),
+            glass_panel(self.view_center_column(matched_sync_username)),
             glass_panel(self.view_stage_card(&computed_wf)),
         );
 
@@ -3400,7 +3356,7 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill)
             .push(shell);
-        let drawer = drawer_overlay_below_header(DrawerOverlayProps {
+        let drawer = drawer_overlay(DrawerOverlayProps {
             // While sliding closed the drawer keeps showing the tab it was closed on.
             active_tab: self.active_drawer.unwrap_or(self.last_drawer_tab),
             selected_step_id: self.session.selected_step_id,
@@ -3998,7 +3954,7 @@ pub mod tests {
         use crate::views::guide_zone::overlay_harness;
 
         let app = settled_boot_app();
-        let rail = overlay_harness::grid(12..76, 12..300);
+        let rail = overlay_harness::grid(12..76, 12..708);
         let messages =
             overlay_harness::click_each(app.view(), iced::Size::new(1120.0, 720.0), rail);
         for tab in [DrawerTab::Repo, DrawerTab::Guide] {
@@ -4016,7 +3972,7 @@ pub mod tests {
         use crate::views::guide_zone::overlay_harness;
 
         let size = iced::Size::new(1360.0, 900.0);
-        let sidebar = || overlay_harness::grid(12..244, 12..300);
+        let sidebar = || overlay_harness::grid(12..244, 12..888);
         let (mut app, _) = App::boot(test_services());
         let messages = overlay_harness::click_each(app.view(), size, sidebar());
         assert!(messages.is_empty(), "clicks reached the workspace: {messages:?}");
@@ -5305,6 +5261,58 @@ pub mod tests {
         assert!(busy.is_empty(), "got {busy:?}");
     }
 
+    /// Drafts 540 commits and previews them, past the safe batch threshold.
+    fn preview_over_threshold(app: &mut App) {
+        for i in 0..90i64 {
+            let day = days_ago(app, i + 50);
+            app.draft_counts.insert(day, 6);
+        }
+        app.rebuild_heatmap_grid();
+        let _ = app.update(Message::GeneratePreview);
+        let _ = app.update(Message::PreviewCompleted(Ok(PreviewResponse {
+            total_commits: 540,
+            exceeds_safe_threshold: true,
+            threshold: SAFE_BATCH_WARNING_THRESHOLD,
+            ..sample_preview_with_commit()
+        })));
+    }
+
+    #[test]
+    fn step_rows_mark_done_active_and_warning() {
+        let mut app = synced_ready_app();
+        preview_over_threshold(&mut app);
+        let _ = app.update(Message::SelectStep(StepId::Paint));
+
+        let rows = app.step_rows();
+        assert_eq!(
+            rows.each_ref().map(|r| r.label),
+            [
+                "Đồng bộ GitHub",
+                "Repo đích",
+                "Tô biểu đồ",
+                "Tạo commit",
+                "Push lên GitHub"
+            ]
+        );
+        assert_eq!(rows[0].glyph, StepGlyph::Done);
+        assert_eq!(rows[2].glyph, StepGlyph::Active);
+        assert_eq!(rows[2].trailing.as_deref(), Some("+540"));
+        assert_eq!(rows[3].glyph, StepGlyph::Warning);
+        assert_eq!(rows[3].trailing.as_deref(), Some("Cảnh báo"));
+        assert_eq!(rows[4].glyph, StepGlyph::Number(5));
+    }
+
+    #[test]
+    fn step_rows_mark_a_failed_step() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SelectStep(StepId::Paint));
+        app.session.failed_step_id = Some(StepId::Push);
+
+        let rows = app.step_rows();
+        assert_eq!(rows[4].glyph, StepGlyph::Warning);
+        assert_eq!(rows[4].trailing.as_deref(), Some("Lỗi"));
+    }
+
     #[test]
     fn repo_chip_tone_follows_repo_health() {
         let (mut app, _) = App::boot(test_services());
@@ -6170,7 +6178,7 @@ pub mod tests {
             render_app_to_png(&app, &out_dir.join("boot_step1.png"));
         }
 
-        // 4. Step 5 Push active with target_repo_card + timeline sliding shimmer
+        // 4. Step 5 Push active with target_repo_card shimmer
         {
             let mut app = settled_boot_app();
             let mut cfg = sample_config_and_status(r"E:\Work\Dump-repo", 12);
@@ -6186,8 +6194,6 @@ pub mod tests {
             let _ = app.update(Message::ToggleDrawer(DrawerTab::Repo));
             let _ = app.update(Message::ToggleReducedMotion);
             app.session.activity_start(ActivityKind::Push);
-            app.anim.ring_pos = 4.0;
-            app.anim.ring_target = 4.0;
             app.anim.shimmer_phase = 0.45;
             app.anim.spinner_phase = 0.35;
             render_app_to_png(&app, &out_dir.join("step5_push_active.png"));

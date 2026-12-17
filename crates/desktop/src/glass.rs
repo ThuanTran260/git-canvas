@@ -282,7 +282,7 @@ pub fn elevated_panel_style(_theme: &Theme) -> container::Style {
     )
 }
 
-/// Top header bar surface.
+/// Table header bar surface.
 pub fn header_bar_style(_theme: &Theme) -> container::Style {
     surface(over_backdrop(), Border::default())
 }
@@ -395,26 +395,41 @@ pub fn secondary_button_style(_theme: &Theme, status: button::Status) -> button:
     button_surface(background, text_color, edge(rim, radii::CONTROL))
 }
 
-/// Header Repo / Guide pill button.
-pub fn chip_button_style(open: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |theme, status| {
-        if open {
+/// Row of the sidebar source list and button of the icon rail; the selected one is tinted blue.
+pub fn source_row_style(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let tint = match (selected, status) {
+            (true, _) => Some(role::PRIMARY.scale_alpha(0.28)),
+            (false, button::Status::Hovered) => Some(role::SEPARATOR),
+            (false, button::Status::Pressed) => Some(role::GLASS_EDGE),
+            (false, button::Status::Active | button::Status::Disabled) => None,
+        };
+        button::Style {
+            background: tint.map(|tint| over_panel(tint, tint)),
+            text_color: role::LABEL,
+            border: control_shape(),
+            snap: true,
+            shadow: Shadow::default(),
+        }
+    }
+}
+
+/// Target repo card at the foot of the sidebar; rimmed blue while its drawer is open.
+pub fn repo_card_style(open: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let (background, rim) = if open {
             let tint = role::PRIMARY.scale_alpha(0.22);
-            button_surface(
-                over_panel(tint, tint),
-                role::LABEL,
-                edge(role::PRIMARY, radii::PILL),
+            (over_panel(tint, tint), role::PRIMARY)
+        } else if hovered {
+            (
+                over_panel(role::SEPARATOR, role::SEPARATOR),
+                role::GLASS_HIGHLIGHT,
             )
         } else {
-            let base = secondary_button_style(theme, status);
-            button::Style {
-                border: Border {
-                    radius: radii::PILL.into(),
-                    ..base.border
-                },
-                ..base
-            }
-        }
+            (solid(inset_mid()), role::SEPARATOR)
+        };
+        button_surface(background, role::LABEL, edge(rim, radii::GROUP))
     }
 }
 
@@ -886,8 +901,9 @@ mod tests {
             for (name, style) in [
                 ("primary_button_style", primary_button_style(&theme, status)),
                 ("secondary_button_style", secondary_button_style(&theme, status)),
-                ("chip_button_open", chip_button_style(true)(&theme, status)),
-                ("chip_button_closed", chip_button_style(false)(&theme, status)),
+                ("source_row_selected", source_row_style(true)(&theme, status)),
+                ("repo_card_open", repo_card_style(true)(&theme, status)),
+                ("repo_card_closed", repo_card_style(false)(&theme, status)),
                 ("segmented_selected", segmented_button_style(true)(&theme, status)),
                 ("year_active", year_button_style(true)(&theme, status)),
                 ("year_inactive", year_button_style(false)(&theme, status)),
@@ -1002,8 +1018,9 @@ mod tests {
         ] {
             for (name, btn, min_ratio) in [
                 ("secondary", secondary_button_style(&theme, status), if status == button::Status::Disabled { 3.0 } else { 4.5 }),
-                ("chip_open", chip_button_style(true)(&theme, status), 4.5),
-                ("chip_closed", chip_button_style(false)(&theme, status), if status == button::Status::Disabled { 3.0 } else { 4.5 }),
+                ("source_row_selected", source_row_style(true)(&theme, status), 4.5),
+                ("repo_card_open", repo_card_style(true)(&theme, status), 4.5),
+                ("repo_card_closed", repo_card_style(false)(&theme, status), 4.5),
                 ("segmented_selected", segmented_button_style(true)(&theme, status), accent_fill_floor(status)),
                 ("year_active", year_button_style(true)(&theme, status), 4.5),
                 ("year_inactive", year_button_style(false)(&theme, status), 3.0),

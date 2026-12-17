@@ -15,7 +15,6 @@ use crate::anim::AnimState;
 use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::theme::{self, colors};
-use crate::views::slim_header::HEADER_HEIGHT_PX;
 use crate::views::target_repo_card::{target_repo_card, TargetRepoCardProps};
 
 pub const DRAWER_WIDTH_PX: f32 = 360.0;
@@ -34,7 +33,7 @@ const SHORTCUTS: [(&str, &str); 6] = [
     ("Space / Enter", "Tô ô đang chọn"),
 ];
 
-/// Which drawer is open: the repo target card or the step guide. Shared by the header chips.
+/// Which drawer is open: the repo target card or the step guide. Shared by the sidebar rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawerTab {
     Repo,
@@ -100,11 +99,11 @@ pub struct DrawerOverlayProps<'a, Message> {
     pub on_open_external_url: fn(String) -> Message,
 }
 
-/// The slide-over drawer layer, laid out below the slim header inside a header-excluded stack.
+/// The slide-over drawer layer, laid out over the whole window.
 ///
 /// The dimmed backdrop and drawer panel swallow every mouse and wheel event. Returns `None` while
 /// the drawer is fully closed.
-pub fn drawer_overlay_below_header<'a, Message: Clone + 'a>(
+pub fn drawer_overlay<'a, Message: Clone + 'a>(
     props: DrawerOverlayProps<'a, Message>,
 ) -> Option<Element<'a, Message>> {
     if !props.anim.is_drawer_visible() {
@@ -131,7 +130,7 @@ pub fn drawer_overlay_below_header<'a, Message: Clone + 'a>(
     )
     .on_press(props.on_close.clone());
 
-    // A tab switch glides the content sideways while the header stays put.
+    // A tab switch glides the content sideways while the drawer header stays put.
     let offset = props.anim.drawer_content_offset_px();
     let tab_body = match props.active_tab {
         DrawerTab::Repo => repo_tab(&props),
@@ -173,23 +172,6 @@ pub fn drawer_overlay_below_header<'a, Message: Clone + 'a>(
     );
 
     Some(blocking)
-}
-
-/// The slide-over drawer layer, laid out over the whole window.
-///
-/// A header-high gap at the top lets the header chips stay clickable; below it the dimmed
-/// backdrop and the drawer panel swallow every mouse and wheel event. Returns `None` while
-/// the drawer is fully closed.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn drawer_overlay<'a, Message: Clone + 'a>(
-    props: DrawerOverlayProps<'a, Message>,
-) -> Option<Element<'a, Message>> {
-    drawer_overlay_below_header(props).map(|blocking| {
-        column![space().height(Length::Fixed(HEADER_HEIGHT_PX)), blocking]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-    })
 }
 
 /// Segmented `Repo đích` / `Hướng dẫn` tabs and the close button.
@@ -856,7 +838,7 @@ mod tests {
     fn drawer_close_button_and_tab_switch_work() {
         let anim = anim_at(1.0);
         // Only the drawer's own header row: the backdrop ends left of this area.
-        let header = overlay_harness::grid(650..1000, 44..110);
+        let header = overlay_harness::grid(650..1000, 4..70);
         let messages = overlay_harness::click_each(
             drawer_over_under(&anim, DrawerTab::Repo),
             SIZE,
@@ -883,21 +865,14 @@ mod tests {
     }
 
     #[test]
-    fn drawer_leaves_header_clickable() {
+    fn drawer_covers_the_window_from_the_top() {
         let anim = anim_at(1.0);
-        let header = overlay_harness::click_each(
+        let top = overlay_harness::click_each(
             drawer_over_under(&anim, DrawerTab::Repo),
             SIZE,
-            [Point::new(500.0, 20.0)],
+            [Point::new(500.0, 4.0)],
         );
-        assert_eq!(header, vec![TestMsg::Under]);
-
-        let backdrop = overlay_harness::click_each(
-            drawer_over_under(&anim, DrawerTab::Repo),
-            SIZE,
-            [Point::new(500.0, 200.0)],
-        );
-        assert_eq!(backdrop, vec![TestMsg::Close]);
+        assert_eq!(top, vec![TestMsg::Close]);
     }
 
     #[test]
@@ -906,9 +881,8 @@ mod tests {
         let visible = DRAWER_WIDTH_PX * anim.drawer_eased();
         let root = overlay_harness::layout(drawer_over_under(&anim, DrawerTab::Guide), SIZE);
 
-        // Stack -> drawer column -> opaque row -> slot -> panel.
-        let drawer = &root.children()[1];
-        let row = &drawer.children()[1];
+        // Stack -> opaque drawer row -> slot -> panel.
+        let row = &root.children()[1];
         let slot = &row.children()[1];
         let panel = &slot.children()[0];
 
@@ -925,7 +899,7 @@ mod tests {
     fn half_open_drawer_routes_clicks_to_visible_panel() {
         let anim = anim_at(0.5);
         let slot_left = (SIZE.width - DRAWER_WIDTH_PX * anim.drawer_eased()) as u16;
-        let header = overlay_harness::grid(slot_left..1000, 44..110);
+        let header = overlay_harness::grid(slot_left..1000, 4..70);
         let messages = overlay_harness::click_each(
             drawer_over_under(&anim, DrawerTab::Repo),
             SIZE,

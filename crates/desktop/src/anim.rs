@@ -3,7 +3,6 @@ use std::time::Instant;
 use git_canvas_core::workflow::Direction;
 
 const SETTLE_EPSILON: f32 = 0.002;
-const SPRING_OMEGA: f32 = 24.0;
 const COUNTER_LERP_RATE: f32 = 26.0;
 const PUSH_GLOW_DURATION_SECS: f32 = 1.0;
 const SPINNER_PERIOD_NORMAL_SECS: f32 = 1.0;
@@ -25,9 +24,6 @@ pub const STAGE_MAX_BLOCKS: usize = 8;
 
 #[derive(Debug, Clone, Default)]
 pub struct AnimState {
-    pub ring_pos: f32,
-    pub ring_target: f32,
-    pub ring_vel: f32,
     /// Seconds since the current step transition started; `None` once every block has settled.
     pub stage_elapsed: Option<f32>,
     /// `+1.0` when blocks enter from the right (forward), `-1.0` from the left (backward).
@@ -114,11 +110,6 @@ impl AnimState {
         self.drawer_content_slide.abs() > SETTLE_EPSILON
     }
 
-    fn ring_moving(&self) -> bool {
-        (self.ring_target - self.ring_pos).abs() > SETTLE_EPSILON
-            || self.ring_vel.abs() > SETTLE_EPSILON
-    }
-
     fn commits_moving(&self) -> bool {
         (self.commits_target - self.commits_anim).abs() > SETTLE_EPSILON
     }
@@ -131,11 +122,10 @@ impl AnimState {
         self.push_glow > SETTLE_EPSILON
     }
 
-    /// Returns `true` only while spring, stagger, counter, one-shot glow, boot splash, or drawer transitions are in flight.
+    /// Returns `true` only while stagger, counter, one-shot glow, boot splash, or drawer transitions are in flight.
     /// When `false` (and no background spinner/hold is running), no frame subscription is attached.
     pub fn is_active(&self) -> bool {
-        self.ring_moving()
-            || self.is_stage_staggering()
+        self.is_stage_staggering()
             || self.commits_moving()
             || self.ahead_moving()
             || self.glow_moving()
@@ -153,7 +143,6 @@ impl AnimState {
             if self.reduced_motion {
                 self.snap_all();
             } else {
-                self.step_spring(dt);
                 self.step_stage(dt);
                 self.step_counters(dt);
                 self.step_glow(dt);
@@ -192,12 +181,8 @@ impl AnimState {
         }
     }
 
-    pub fn start_stage_transition(&mut self, target_step_idx: usize, direction: Direction) {
-        let target = target_step_idx.min(4) as f32;
-        self.ring_target = target;
+    pub fn start_stage_transition(&mut self, direction: Direction) {
         if self.reduced_motion {
-            self.ring_pos = target;
-            self.ring_vel = 0.0;
             self.stage_elapsed = None;
         } else {
             self.stage_elapsed = Some(0.0);
@@ -336,8 +321,6 @@ impl AnimState {
     }
 
     fn snap_all(&mut self) {
-        self.ring_pos = self.ring_target;
-        self.ring_vel = 0.0;
         self.stage_elapsed = None;
         self.commits_anim = self.commits_target;
         self.ahead_anim = self.ahead_target;
@@ -347,29 +330,6 @@ impl AnimState {
         self.drawer_progress = self.drawer_target;
         self.drawer_content_slide = 0.0;
         self.last_tick = None;
-    }
-
-    fn step_spring(&mut self, dt: f32) {
-        if !self.ring_moving() {
-            self.ring_pos = self.ring_target;
-            self.ring_vel = 0.0;
-            return;
-        }
-
-        // Closed-form critically damped spring integration (unconditionally stable for any dt).
-        let delta = self.ring_pos - self.ring_target;
-        let coeff = self.ring_vel + SPRING_OMEGA * delta;
-        let exp = (-SPRING_OMEGA * dt).exp();
-        let next_delta = (delta + coeff * dt) * exp;
-        let next_vel = (self.ring_vel - coeff * SPRING_OMEGA * dt) * exp;
-
-        self.ring_pos = self.ring_target + next_delta;
-        self.ring_vel = next_vel;
-
-        if !self.ring_moving() {
-            self.ring_pos = self.ring_target;
-            self.ring_vel = 0.0;
-        }
     }
 
     fn step_stage(&mut self, dt: f32) {
@@ -450,7 +410,7 @@ mod tests {
     fn stage_blocks_stagger_then_settle() {
         let mut anim = AnimState::default();
         let t0 = Instant::now();
-        anim.start_stage_transition(2, Direction::Forward);
+        anim.start_stage_transition(Direction::Forward);
         assert!(anim.is_active());
         assert!(anim.is_stage_staggering());
 
@@ -467,11 +427,6 @@ mod tests {
             anim.tick(t0 + Duration::from_millis(i * 16), false);
         }
 
-        assert!(
-            (anim.ring_pos - 2.0).abs() <= SETTLE_EPSILON,
-            "ring_pos={}",
-            anim.ring_pos
-        );
         for block in 0..STAGE_MAX_BLOCKS + 2 {
             assert_eq!(anim.stage_block_offset_px(block), 0.0, "block {block}");
             assert_eq!(anim.stage_block_alpha(block), 1.0, "block {block}");
@@ -484,7 +439,7 @@ mod tests {
     #[test]
     fn stage_blocks_backward_are_negative_then_settle() {
         let mut anim = AnimState::default();
-        anim.start_stage_transition(0, Direction::Backward);
+        anim.start_stage_transition(Direction::Backward);
         assert!(anim.is_stage_staggering());
         assert!(anim.stage_block_offset_px(0) < 0.0);
 
@@ -500,7 +455,6 @@ mod tests {
             anim.tick(t0 + Duration::from_millis(i * 16), false);
         }
 
-        assert_eq!(anim.ring_pos, 0.0);
         for block in 0..STAGE_MAX_BLOCKS + 2 {
             assert_eq!(anim.stage_block_offset_px(block), 0.0, "block {block}");
             assert_eq!(anim.stage_block_alpha(block), 1.0, "block {block}");
@@ -534,8 +488,7 @@ mod tests {
         let mut anim = AnimState::default();
         anim.set_reduced_motion(true);
 
-        anim.start_stage_transition(3, Direction::Backward);
-        assert!((anim.ring_pos - 3.0).abs() <= f32::EPSILON);
+        anim.start_stage_transition(Direction::Backward);
         assert!(!anim.is_stage_staggering());
         assert_eq!(anim.stage_block_offset_px(0), 0.0);
         assert!(!anim.is_active());
@@ -776,23 +729,5 @@ mod tests {
         anim.tick(t0 + Duration::from_millis(2000), true);
         anim.tick(t0 + Duration::from_millis(2700), true);
         assert_eq!(anim.shimmer_phase, 0.0);
-    }
-
-    #[test]
-    fn spring_settles_across_full_four_step_jump_within_38_frames() {
-        let mut anim = AnimState::default();
-        let t0 = Instant::now();
-        anim.start_stage_transition(4, Direction::Forward);
-
-        for i in 0..=38 {
-            anim.tick(t0 + Duration::from_millis(i * 16), false);
-        }
-
-        assert!(
-            (anim.ring_pos - 4.0).abs() <= SETTLE_EPSILON,
-            "ring_pos={}",
-            anim.ring_pos
-        );
-        assert!(!anim.is_active());
     }
 }

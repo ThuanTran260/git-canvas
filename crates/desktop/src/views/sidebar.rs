@@ -1,0 +1,878 @@
+//! Left column: macOS-style source list, or the 64 px icon rail on narrow windows.
+
+use git_canvas_core::models::{AuthMode, GitHubAccountStatus};
+use git_canvas_core::workflow::{StepId, TargetRepoMeta};
+use iced::widget::{button, column, container, image, row, scrollable, space, text, tooltip};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
+
+use crate::glass;
+use crate::icons::{self, IconKind};
+use crate::theme::{radii, role, space as layout_space, type_scale, TextStyle};
+use crate::views::guide_zone::DrawerTab;
+use crate::views::loading;
+
+const APP_NAME: &str = "Contribution Filler";
+const SIDE_PAD: f32 = 10.0;
+const GLYPH_SIZE: f32 = 18.0;
+const AVATAR_SIZE: f32 = 28.0;
+const STATUS_DOT_SIZE: f32 = 8.0;
+const RAIL_BUTTON_W: f32 = 40.0;
+const RAIL_BUTTON_H: f32 = 32.0;
+const TOOLTIP_MAX_W: f32 = 360.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoChipTone {
+    Ready,
+    Attention,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepGlyph {
+    Number(u8),
+    Done,
+    /// Amber: the >500 commit guard, or a failed step.
+    Warning,
+    Active,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepRow {
+    pub id: StepId,
+    pub label: &'static str,
+    pub glyph: StepGlyph,
+    pub trailing: Option<String>,
+}
+
+pub fn ahead_pill_text(ahead_count: u32) -> Option<String> {
+    (ahead_count > 0).then(|| format!("↑{ahead_count}"))
+}
+
+pub fn repo_chip_label(meta: &TargetRepoMeta, is_git_repo: bool) -> String {
+    if !is_git_repo {
+        return "Chưa có repo".to_string();
+    }
+    meta.display_remote
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            meta.repo_leaf_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("Chưa có repo")
+        .to_string()
+}
+
+/// Login of the signed-in gh account, if it has a usable one.
+pub fn authenticated_login(account: Option<&GitHubAccountStatus>) -> Option<&str> {
+    account
+        .filter(|a| a.authenticated)
+        .and_then(|a| a.login.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub fn syncing_auth_label(account: Option<&GitHubAccountStatus>) -> String {
+    match authenticated_login(account) {
+        Some(login) => format!("Đang kết nối @{login}…"),
+        None => "Đang kết nối GitHub…".to_string(),
+    }
+}
+
+pub struct SidebarProps<'a, M> {
+    pub auth_mode: AuthMode,
+    pub account: Option<&'a GitHubAccountStatus>,
+    pub avatar_handle: Option<&'a image::Handle>,
+    pub target_meta: TargetRepoMeta,
+    pub is_git_repo: bool,
+    pub repo_chip_tone: RepoChipTone,
+    pub ahead_count: u32,
+    pub branch: Option<&'a str>,
+    pub selected_step_id: StepId,
+    pub active_drawer: Option<DrawerTab>,
+    pub is_syncing: bool,
+    pub spinner_phase: f32,
+    pub reduced_motion: bool,
+    /// Off under the boot splash: rows render but emit nothing.
+    pub interactive_chips: bool,
+    pub on_toggle_drawer: fn(DrawerTab) -> M,
+    pub on_select_step: fn(StepId) -> M,
+    pub steps: [StepRow; 5],
+}
+
+impl<M> SidebarProps<'_, M> {
+    fn drawer_open(&self, tab: DrawerTab) -> bool {
+        self.interactive_chips && self.active_drawer == Some(tab)
+    }
+
+    fn toggle(&self, tab: DrawerTab) -> Option<M> {
+        self.interactive_chips
+            .then(|| (self.on_toggle_drawer)(tab))
+    }
+
+    fn select(&self, step: StepId) -> Option<M> {
+        self.interactive_chips
+            .then(|| (self.on_select_step)(step))
+    }
+
+    fn guide_progress(&self) -> String {
+        format!("{}/5", self.selected_step_id.as_u8())
+    }
+}
+
+/// Rail tooltip of a step dot: the label and count its sidebar row would show.
+pub fn step_tip(row: &StepRow) -> String {
+    match &row.trailing {
+        Some(trailing) => format!("{} · {trailing}", row.label),
+        None => row.label.to_string(),
+    }
+}
+
+/// Rail tooltip of the repo dot: `owner/repo`, branch and ahead count.
+pub fn repo_tip(label: &str, branch: Option<&str>, ahead_count: u32) -> String {
+    let ahead = ahead_pill_text(ahead_count);
+    [Some(label), branch, ahead.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn status_dot_color(tone: RepoChipTone) -> Color {
+    match tone {
+        RepoChipTone::Ready => role::SUCCESS,
+        RepoChipTone::Attention => role::WARNING,
+        RepoChipTone::Blocked => role::DANGER,
+    }
+}
+
+fn styled<'a>(content: impl text::IntoFragment<'a>, style: TextStyle, color: Color) -> text::Text<'a> {
+    text(content)
+        .font(style.font)
+        .size(style.size)
+        .color(color)
+}
+
+fn circle<'a, M: 'a>(
+    size: f32,
+    content: Element<'a, M>,
+    fill: Option<Color>,
+    rim: Color,
+) -> Element<'a, M> {
+    container(content)
+        .center_x(Length::Fixed(size))
+        .center_y(Length::Fixed(size))
+        .clip(true)
+        .style(move |_| container::Style {
+            background: fill.map(Background::Color),
+            border: Border {
+                color: rim,
+                width: 1.0,
+                radius: radii::PILL.into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn dot<'a, M: 'a>(size: f32, color: Color) -> Element<'a, M> {
+    circle(size, space().into(), Some(color), Color::TRANSPARENT)
+}
+
+fn hairline<'a, M: 'a>(width: Length) -> Element<'a, M> {
+    container(space().width(Length::Fill).height(1))
+        .width(width)
+        .style(glass::hairline_style)
+        .into()
+}
+
+fn glyph<'a, M: 'a>(glyph: StepGlyph) -> Element<'a, M> {
+    let boxed = |content: Element<'a, M>| -> Element<'a, M> {
+        container(content)
+            .center_x(Length::Fixed(GLYPH_SIZE))
+            .center_y(Length::Fixed(GLYPH_SIZE))
+            .into()
+    };
+    match glyph {
+        StepGlyph::Number(n) => circle(
+            GLYPH_SIZE,
+            styled(n.to_string(), type_scale::CAPTION2, role::SECONDARY_LABEL).into(),
+            None,
+            role::TERTIARY_LABEL,
+        ),
+        StepGlyph::Done => boxed(icons::icon(IconKind::Check, 14.0, role::SUCCESS)),
+        StepGlyph::Warning => boxed(icons::icon(IconKind::WarningTriangle, 15.0, role::WARNING)),
+        StepGlyph::Active => boxed(dot(10.0, role::PRIMARY)),
+    }
+}
+
+/// Image of the signed-in gh account, else a letter for whichever source is in use.
+fn avatar<'a, M: 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
+    let login = match p.auth_mode {
+        AuthMode::Gh => authenticated_login(p.account),
+        AuthMode::Public | AuthMode::Pat => None,
+    };
+    if let (Some(_), Some(handle)) = (login, p.avatar_handle) {
+        return circle(
+            AVATAR_SIZE,
+            image(handle.clone())
+                .width(AVATAR_SIZE)
+                .height(AVATAR_SIZE)
+                .into(),
+            None,
+            role::GLASS_EDGE,
+        );
+    }
+    let (letter, color) = match p.auth_mode {
+        AuthMode::Gh => (
+            login
+                .and_then(|l| l.chars().next())
+                .map_or_else(|| "?".to_string(), |c| c.to_uppercase().collect()),
+            role::SUCCESS,
+        ),
+        AuthMode::Public => ("P".to_string(), role::PRIMARY),
+        AuthMode::Pat => ("P".to_string(), role::WARNING),
+    };
+    circle(
+        AVATAR_SIZE,
+        styled(letter, type_scale::CALLOUT, color).into(),
+        Some(color.scale_alpha(0.18)),
+        color.scale_alpha(0.60),
+    )
+}
+
+/// `(name, detail)` of the account row.
+fn account_lines<M>(p: &SidebarProps<'_, M>) -> (String, Option<&'static str>) {
+    match p.auth_mode {
+        AuthMode::Gh => match authenticated_login(p.account) {
+            Some(login) => (format!("@{login}"), Some("GitHub CLI")),
+            None => ("GitHub CLI".to_string(), None),
+        },
+        AuthMode::Public => ("Public".to_string(), None),
+        AuthMode::Pat => ("PAT (RAM)".to_string(), None),
+    }
+}
+
+fn spinner<'a, M: 'a>(phase: f32, reduced_motion: bool, size: f32) -> Element<'a, M> {
+    loading::spinner_canvas(phase, reduced_motion, size, 1.6, role::PRIMARY)
+}
+
+fn account_row<'a, M: 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
+    let content = if p.is_syncing {
+        row![
+            container(spinner(p.spinner_phase, p.reduced_motion, 16.0))
+                .center_x(Length::Fixed(AVATAR_SIZE))
+                .center_y(Length::Fixed(AVATAR_SIZE)),
+            styled(
+                syncing_auth_label(p.account),
+                type_scale::CAPTION,
+                role::PRIMARY_HOVER
+            )
+            .width(Length::Fill)
+            .wrapping(text::Wrapping::WordOrGlyph),
+        ]
+    } else {
+        let (name, detail) = account_lines(p);
+        let name_color = if p.auth_mode == AuthMode::Pat {
+            role::WARNING
+        } else {
+            role::LABEL
+        };
+        let mut lines = column![styled(name, type_scale::CALLOUT, name_color)
+            .width(Length::Fill)
+            .wrapping(text::Wrapping::WordOrGlyph)];
+        if let Some(detail) = detail {
+            lines = lines.push(styled(detail, type_scale::CAPTION, role::SECONDARY_LABEL));
+        }
+        row![avatar(p), lines.width(Length::Fill)]
+    };
+    content
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .padding([0.0, 4.0])
+        .into()
+}
+
+/// One source-list row: 18 px leading mark, label, optional trailing text.
+fn source_row<'a, M: Clone + 'a>(
+    leading: Element<'a, M>,
+    label: &'static str,
+    label_color: Color,
+    trailing: Option<(String, Color)>,
+    selected: bool,
+    on_press: Option<M>,
+) -> Element<'a, M> {
+    let mut content = row![
+        leading,
+        styled(label, type_scale::BODY, label_color).width(Length::Fill),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    if let Some((trailing, color)) = trailing {
+        content = content.push(
+            styled(trailing, type_scale::CAPTION2, color).wrapping(text::Wrapping::None),
+        );
+    }
+    button(content)
+        .width(Length::Fill)
+        .padding([(layout_space::ROW_MIN_H - GLYPH_SIZE) / 2.0, 8.0])
+        .style(glass::source_row_style(selected))
+        .on_press_maybe(on_press)
+        .into()
+}
+
+fn step_list<'a, M: Clone + 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
+    let mut list = column![].spacing(2);
+    for step in &p.steps {
+        let selected = step.id == p.selected_step_id;
+        let (label_color, trailing_color) = match step.glyph {
+            StepGlyph::Warning => (role::WARNING, role::WARNING),
+            StepGlyph::Number(_) if !selected => (role::SECONDARY_LABEL, role::SECONDARY_LABEL),
+            _ => (role::LABEL, role::SECONDARY_LABEL),
+        };
+        list = list.push(source_row(
+            glyph(step.glyph),
+            step.label,
+            label_color,
+            step.trailing.clone().map(|t| (t, trailing_color)),
+            selected,
+            p.select(step.id),
+        ));
+    }
+    list = list.push(source_row(
+        container(icons::icon(IconKind::Help, 14.0, role::SECONDARY_LABEL))
+            .center_x(Length::Fixed(GLYPH_SIZE))
+            .into(),
+        "Hướng dẫn",
+        role::LABEL,
+        Some((p.guide_progress(), role::SECONDARY_LABEL)),
+        p.drawer_open(DrawerTab::Guide),
+        p.toggle(DrawerTab::Guide),
+    ));
+    list.into()
+}
+
+fn ahead_pill<'a, M: 'a>(label: String) -> Element<'a, M> {
+    container(
+        styled(
+            label,
+            type_scale::CAPTION2,
+            glass::readable_accent_text(role::PRIMARY),
+        )
+        .wrapping(text::Wrapping::None),
+    )
+    .padding([1, 6])
+    .style(glass::pill_style(role::PRIMARY))
+    .into()
+}
+
+/// Repo name on its own line, so the ahead pill below can never overlap it.
+fn repo_card<'a, M: Clone + 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
+    let name = row![
+        container(dot(STATUS_DOT_SIZE, status_dot_color(p.repo_chip_tone))).padding(Padding {
+            top: 4.0,
+            ..Padding::ZERO
+        }),
+        styled(
+            repo_chip_label(&p.target_meta, p.is_git_repo),
+            type_scale::CALLOUT,
+            role::LABEL
+        )
+        .width(Length::Fill)
+        .wrapping(text::Wrapping::WordOrGlyph),
+    ]
+    .spacing(8);
+    let mut card = column![name].spacing(4);
+
+    let pill = ahead_pill_text(p.ahead_count);
+    if p.branch.is_some() || pill.is_some() {
+        // The branch fills what the pill leaves, so a long branch wraps instead of starving it.
+        let branch = styled(
+            p.branch.unwrap_or_default(),
+            type_scale::CAPTION,
+            role::SECONDARY_LABEL,
+        )
+        .width(Length::Fill)
+        .wrapping(text::Wrapping::WordOrGlyph);
+        let mut detail = row![branch].spacing(6).align_y(Alignment::Center);
+        if let Some(pill) = pill {
+            detail = detail.push(ahead_pill(pill));
+        }
+        card = card.push(detail.padding(Padding {
+            left: STATUS_DOT_SIZE + 8.0,
+            ..Padding::ZERO
+        }));
+    }
+
+    button(card)
+        .width(Length::Fill)
+        .padding(10)
+        .style(glass::repo_card_style(p.drawer_open(DrawerTab::Repo)))
+        .on_press_maybe(p.toggle(DrawerTab::Repo))
+        .into()
+}
+
+pub fn sidebar<'a, M: Clone + 'a>(p: SidebarProps<'a, M>) -> Element<'a, M> {
+    let brand = row![
+        icons::brand_icon(22.0),
+        styled(APP_NAME, type_scale::HEADLINE, role::LABEL),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .padding([0.0, 4.0]);
+    // Scrolls only on screens too short for the whole list; the repo card stays pinned.
+    let body = scrollable(column![account_row(&p), hairline(Length::Fill), step_list(&p)].spacing(12))
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    column![brand, body, repo_card(&p)]
+        .spacing(12)
+        .padding([layout_space::PANEL_PAD, SIDE_PAD])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+fn with_tip<'a, M: 'a>(content: impl Into<Element<'a, M>>, tip: String) -> Element<'a, M> {
+    tooltip(
+        content,
+        container(
+            styled(tip, type_scale::CAPTION, role::LABEL).wrapping(text::Wrapping::WordOrGlyph),
+        )
+        .max_width(TOOLTIP_MAX_W)
+        .padding([6, 10])
+        .style(glass::toast_card_style),
+        tooltip::Position::Right,
+    )
+    .padding(0)
+    .gap(8)
+    .into()
+}
+
+fn rail_button<'a, M: Clone + 'a>(
+    mark: Element<'a, M>,
+    tip: String,
+    selected: bool,
+    on_press: Option<M>,
+) -> Element<'a, M> {
+    with_tip(
+        button(container(mark).center(Length::Fill))
+            .width(Length::Fixed(RAIL_BUTTON_W))
+            .height(Length::Fixed(RAIL_BUTTON_H))
+            .padding(0)
+            .style(glass::source_row_style(selected))
+            .on_press_maybe(on_press),
+        tip,
+    )
+}
+
+fn rail_account<'a, M: 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
+    if p.is_syncing {
+        let spinning = container(spinner(p.spinner_phase, p.reduced_motion, 18.0))
+            .center_x(Length::Fixed(AVATAR_SIZE))
+            .center_y(Length::Fixed(AVATAR_SIZE));
+        return with_tip(spinning, syncing_auth_label(p.account));
+    }
+    let (name, detail) = account_lines(p);
+    let tip = match detail {
+        Some(detail) => format!("{name} · {detail}"),
+        None => name,
+    };
+    with_tip(avatar(p), tip)
+}
+
+pub fn icon_rail<'a, M: Clone + 'a>(p: SidebarProps<'a, M>) -> Element<'a, M> {
+    let mut rail = column![
+        icons::brand_icon(22.0),
+        rail_account(&p),
+        hairline(Length::Fixed(RAIL_BUTTON_W)),
+    ]
+    .spacing(6)
+    .align_x(Alignment::Center);
+    for step in &p.steps {
+        rail = rail.push(rail_button(
+            glyph(step.glyph),
+            step_tip(step),
+            step.id == p.selected_step_id,
+            p.select(step.id),
+        ));
+    }
+    rail = rail.push(rail_button(
+        icons::icon(IconKind::Help, 14.0, role::SECONDARY_LABEL),
+        format!("Hướng dẫn · {}", p.guide_progress()),
+        p.drawer_open(DrawerTab::Guide),
+        p.toggle(DrawerTab::Guide),
+    ));
+    rail = rail.push(space().height(Length::Fill));
+    rail = rail.push(rail_button(
+        dot(STATUS_DOT_SIZE + 2.0, status_dot_color(p.repo_chip_tone)),
+        repo_tip(
+            &repo_chip_label(&p.target_meta, p.is_git_repo),
+            p.branch,
+            p.ahead_count,
+        ),
+        p.drawer_open(DrawerTab::Repo),
+        p.toggle(DrawerTab::Repo),
+    ));
+
+    rail.padding([layout_space::PANEL_PAD, 0.0])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+/// Brand and connection state on top of the boot splash; nothing on it is clickable.
+pub fn boot_status_line<'a, M: 'a>(
+    account: Option<&GitHubAccountStatus>,
+    spinner_phase: f32,
+    reduced_motion: bool,
+) -> Element<'a, M> {
+    row![
+        icons::brand_icon(22.0),
+        styled(APP_NAME, type_scale::HEADLINE, role::LABEL),
+        spinner(spinner_phase, reduced_motion, 14.0),
+        styled(
+            syncing_auth_label(account),
+            type_scale::CAPTION,
+            role::PRIMARY_HOVER
+        )
+        .width(Length::Fill)
+        .wrapping(text::Wrapping::WordOrGlyph),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .padding([layout_space::WINDOW_PAD, 18.0])
+    .width(Length::Fill)
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use git_canvas_core::workflow::RepoVisibility;
+    use iced::advanced::layout::{Limits, Node};
+    use iced::advanced::widget::{Operation, Tree};
+    use iced::advanced::Layout;
+    use iced::{mouse, Event, Point, Rectangle, Size};
+
+    use super::*;
+    use crate::views::guide_zone::overlay_harness;
+    use crate::views::shell::{RAIL_W, SIDEBAR_W};
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Msg {
+        Drawer(DrawerTab),
+        Step(StepId),
+    }
+
+    fn account(login: &str) -> GitHubAccountStatus {
+        GitHubAccountStatus {
+            gh_installed: true,
+            authenticated: true,
+            login: Some(login.to_string()),
+            name: None,
+            avatar_url: None,
+            html_url: None,
+            user_id: None,
+            noreply_email: None,
+            verified_emails: Vec::new(),
+            email_scope_missing: false,
+            error: None,
+        }
+    }
+
+    fn rows() -> [StepRow; 5] {
+        let row = |id, label, glyph, trailing: Option<&str>| StepRow {
+            id,
+            label,
+            glyph,
+            trailing: trailing.map(str::to_string),
+        };
+        [
+            row(StepId::Sync, "Đồng bộ GitHub", StepGlyph::Done, None),
+            row(StepId::Repo, "Repo đích", StepGlyph::Done, None),
+            row(StepId::Paint, "Tô biểu đồ", StepGlyph::Active, Some("+12")),
+            row(StepId::Commits, "Tạo commit", StepGlyph::Warning, Some("Cảnh báo")),
+            row(StepId::Push, "Push lên GitHub", StepGlyph::Number(5), None),
+        ]
+    }
+
+    fn meta(remote: &str) -> TargetRepoMeta {
+        TargetRepoMeta {
+            visibility: RepoVisibility::Public,
+            github_web_url: None,
+            display_remote: Some(remote.to_string()),
+            repo_parent_path: None,
+            repo_leaf_name: None,
+        }
+    }
+
+    fn props<'a>(remote: &str, ahead_count: u32) -> SidebarProps<'a, Msg> {
+        SidebarProps {
+            auth_mode: AuthMode::Gh,
+            account: None,
+            avatar_handle: None,
+            target_meta: meta(remote),
+            is_git_repo: true,
+            repo_chip_tone: RepoChipTone::Ready,
+            ahead_count,
+            branch: Some("main"),
+            selected_step_id: StepId::Paint,
+            active_drawer: None,
+            is_syncing: false,
+            spinner_phase: 0.0,
+            reduced_motion: true,
+            interactive_chips: true,
+            on_toggle_drawer: Msg::Drawer,
+            on_select_step: Msg::Step,
+            steps: rows(),
+        }
+    }
+
+    #[derive(Default)]
+    struct Texts(Vec<(Rectangle, String)>);
+
+    impl Operation<()> for Texts {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+            operate(self);
+        }
+
+        fn text(&mut self, _id: Option<&iced::widget::Id>, bounds: Rectangle, text: &str) {
+            self.0.push((bounds, text.to_string()));
+        }
+    }
+
+    fn renderer() -> iced::Renderer {
+        crate::theme::register_bundled_fonts_for_test();
+        iced_tiny_skia::Renderer::new(crate::theme::UI_FONT, iced::Pixels(13.0))
+    }
+
+    /// Every text the view draws, with its bounds, when laid out at `size`.
+    fn texts(mut view: Element<'_, Msg>, size: Size) -> (Node, Vec<(Rectangle, String)>) {
+        let renderer = renderer();
+        let mut tree = Tree::new(view.as_widget());
+        let node =
+            view.as_widget_mut()
+                .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
+        let mut op = Texts::default();
+        view.as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut op);
+        (node, op.0)
+    }
+
+    fn bounds_of(texts: &[(Rectangle, String)], needle: &str) -> Rectangle {
+        texts
+            .iter()
+            .find(|(_, t)| t == needle)
+            .map(|(b, _)| *b)
+            .unwrap_or_else(|| panic!("missing text {needle:?} in {texts:?}"))
+    }
+
+    /// Whether resting the cursor at `at` raises an overlay (a tooltip).
+    fn hover_raises_overlay(mut view: Element<'_, Msg>, size: Size, at: Point) -> bool {
+        let renderer = renderer();
+        let mut tree = Tree::new(view.as_widget());
+        let node =
+            view.as_widget_mut()
+                .layout(&mut tree, &renderer, &Limits::new(size, size));
+        let mut messages = Vec::new();
+        let mut shell = iced::advanced::Shell::new(&mut messages);
+        view.as_widget_mut().update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::CursorMoved { position: at }),
+            Layout::new(&node),
+            mouse::Cursor::Available(at),
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut shell,
+            &Rectangle::with_size(size),
+        );
+        let raised = view
+            .as_widget_mut()
+            .overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &Rectangle::with_size(size),
+                iced::Vector::ZERO,
+            )
+            .is_some();
+        raised
+    }
+
+    const SIDEBAR_SIZE: Size = Size::new(SIDEBAR_W, 836.0);
+    const RAIL_SIZE: Size = Size::new(RAIL_W, 836.0);
+
+    #[test]
+    fn repo_chip_label_prefers_remote_then_leaf_then_fallback() {
+        let with_remote = TargetRepoMeta {
+            visibility: RepoVisibility::Public,
+            github_web_url: Some("https://github.com/octocat/hello-world".to_string()),
+            display_remote: Some("octocat/hello-world".to_string()),
+            repo_parent_path: Some("E:\\Work\\".to_string()),
+            repo_leaf_name: Some("hello-world".to_string()),
+        };
+        assert_eq!(repo_chip_label(&with_remote, true), "octocat/hello-world");
+
+        let local_only = TargetRepoMeta {
+            visibility: RepoVisibility::Unknown,
+            github_web_url: None,
+            display_remote: None,
+            repo_parent_path: Some("E:\\Work\\".to_string()),
+            repo_leaf_name: Some("contribution-repo".to_string()),
+        };
+        assert_eq!(repo_chip_label(&local_only, true), "contribution-repo");
+        assert_eq!(repo_chip_label(&local_only, false), "Chưa có repo");
+
+        let empty_git_repo = TargetRepoMeta {
+            visibility: RepoVisibility::Unknown,
+            github_web_url: None,
+            display_remote: None,
+            repo_parent_path: None,
+            repo_leaf_name: None,
+        };
+        assert_eq!(repo_chip_label(&empty_git_repo, true), "Chưa có repo");
+    }
+
+    #[test]
+    fn ahead_pill_only_when_ahead() {
+        assert_eq!(ahead_pill_text(0), None);
+        assert_eq!(ahead_pill_text(4), Some("↑4".to_string()));
+    }
+
+    #[test]
+    fn syncing_auth_label_mentions_login_when_authenticated() {
+        assert_eq!(syncing_auth_label(None), "Đang kết nối GitHub…");
+        assert_eq!(
+            syncing_auth_label(Some(&account("ThuanTran260"))),
+            "Đang kết nối @ThuanTran260…"
+        );
+    }
+
+    #[test]
+    fn sidebar_row_click_selects_step() {
+        let (_, found) = texts(sidebar(props("o/r", 0)), SIDEBAR_SIZE);
+        let third = bounds_of(&found, "Tô biểu đồ").center();
+        let hits = overlay_harness::click_each(sidebar(props("o/r", 0)), SIDEBAR_SIZE, [third]);
+        assert_eq!(hits, vec![Msg::Step(StepId::Paint)]);
+    }
+
+    #[test]
+    fn sidebar_reaches_both_drawers_and_stays_silent_when_not_interactive() {
+        let (_, found) = texts(sidebar(props("o/r", 2)), SIDEBAR_SIZE);
+        let points = [
+            bounds_of(&found, "Hướng dẫn").center(),
+            bounds_of(&found, "o/r").center(),
+        ];
+        let hits = overlay_harness::click_each(sidebar(props("o/r", 2)), SIDEBAR_SIZE, points);
+        assert_eq!(
+            hits,
+            vec![Msg::Drawer(DrawerTab::Guide), Msg::Drawer(DrawerTab::Repo)]
+        );
+
+        let silent = SidebarProps {
+            interactive_chips: false,
+            ..props("o/r", 2)
+        };
+        let everywhere = overlay_harness::grid(0..232, 0..836);
+        let hits = overlay_harness::click_each(sidebar(silent), SIDEBAR_SIZE, everywhere);
+        assert!(hits.is_empty(), "got {hits:?}");
+
+        let boot: Element<'_, Msg> = boot_status_line(None, 0.25, false);
+        let hits = overlay_harness::click_each(
+            boot,
+            Size::new(600.0, 40.0),
+            overlay_harness::grid(0..600, 0..40),
+        );
+        assert!(hits.is_empty(), "got {hits:?}");
+    }
+
+    #[test]
+    fn repo_card_wraps_long_names_without_touching_the_ahead_pill() {
+        let long = format!(
+            "very-long-organization-name-exceeding-limit/{}",
+            "super-long-repository-name-segment-".repeat(3)
+        );
+        // 22 characters: short, but already too wide for one line of the column.
+        for remote in ["ThuanTran260/Dump-repo", long.as_str()] {
+            let (node, found) = texts(sidebar(props(remote, 12)), SIDEBAR_SIZE);
+            assert!(node.bounds().width <= SIDEBAR_W);
+            let name = bounds_of(&found, remote);
+            let pill = bounds_of(&found, "↑12");
+            assert!(name.intersection(&pill).is_none(), "{name:?} over {pill:?}");
+            assert!(pill.width >= 16.0, "pill starved: {pill:?}");
+            assert!(pill.height <= 18.0, "pill wrapped: {pill:?}");
+            for bounds in [name, pill] {
+                assert!(
+                    bounds.x >= 0.0 && bounds.x + bounds.width <= SIDEBAR_W,
+                    "{bounds:?} leaves the column"
+                );
+                assert!(bounds.y + bounds.height <= SIDEBAR_SIZE.height);
+            }
+        }
+    }
+
+    #[test]
+    fn usernames_and_repo_names_stay_in_the_column_when_very_long() {
+        let login = account("very-long-github-organization-contributor-handle-2026");
+        let with_account = SidebarProps {
+            account: Some(&login),
+            ..props("o/r", 0)
+        };
+        let (_, found) = texts(sidebar(with_account), SIDEBAR_SIZE);
+        let name = bounds_of(&found, "@very-long-github-organization-contributor-handle-2026");
+        assert!(name.x + name.width <= SIDEBAR_W, "{name:?}");
+    }
+
+    #[test]
+    fn rail_shows_tooltips_not_labels() {
+        let (node, found) = texts(icon_rail(props("o/r", 2)), RAIL_SIZE);
+        assert_eq!(node.bounds().width, RAIL_W);
+        for label in ["Đồng bộ GitHub", "Tô biểu đồ", "Hướng dẫn", "o/r"] {
+            assert!(
+                found.iter().all(|(_, t)| t != label),
+                "rail draws {label:?}"
+            );
+        }
+
+        // The last step still shows its number; hovering it raises its tooltip.
+        let fifth = bounds_of(&found, "5").center();
+        assert!(hover_raises_overlay(
+            icon_rail(props("o/r", 2)),
+            RAIL_SIZE,
+            fifth
+        ));
+        assert!(!hover_raises_overlay(
+            icon_rail(props("o/r", 2)),
+            RAIL_SIZE,
+            Point::new(2.0, 830.0)
+        ));
+    }
+
+    #[test]
+    fn rail_tooltips_carry_what_the_labels_said() {
+        let all = rows();
+        assert_eq!(step_tip(&all[2]), "Tô biểu đồ · +12");
+        assert_eq!(step_tip(&all[0]), "Đồng bộ GitHub");
+        assert_eq!(
+            repo_tip("owner/repo", Some("main"), 2),
+            "owner/repo · main · ↑2"
+        );
+        assert_eq!(repo_tip("Chưa có repo", None, 0), "Chưa có repo");
+    }
+
+    #[test]
+    fn rail_reaches_steps_and_both_drawers() {
+        let points = overlay_harness::grid(0..64, 0..836);
+        let hits = overlay_harness::click_each(icon_rail(props("o/r", 0)), RAIL_SIZE, points);
+        for wanted in StepId::all()
+            .map(Msg::Step)
+            .into_iter()
+            .chain([DrawerTab::Repo, DrawerTab::Guide].map(Msg::Drawer))
+        {
+            assert!(hits.contains(&wanted), "{wanted:?} unreachable: {hits:?}");
+        }
+    }
+}
