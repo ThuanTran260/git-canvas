@@ -149,6 +149,11 @@ pub fn readable_accent_text(accent: Color) -> Color {
     blend_color(accent, Color::WHITE, hi)
 }
 
+/// Accent blue for small text: `role::PRIMARY` itself sits below 4.5:1 on glass.
+pub fn accent_text() -> Color {
+    readable_accent_text(role::PRIMARY)
+}
+
 /// WCAG 2.1 contrast ratio (`1.0..=21.0`) between `fg` (composited over `bg`) and `bg`.
 #[cfg(test)]
 pub fn contrast_ratio(fg: Color, bg: Color) -> f32 {
@@ -253,14 +258,19 @@ pub fn segmented_track_style(_theme: &Theme) -> container::Style {
     surface(solid(inset_mid()), edge(role::SEPARATOR, radii::CONTROL))
 }
 
+/// The elevation shared by everything that floats over the columns.
+fn floating_shadow() -> Shadow {
+    Shadow {
+        color: role::SHADOW,
+        offset: iced::Vector::new(0.0, 8.0),
+        blur_radius: 16.0,
+    }
+}
+
 /// Floating overlay glass (drawer, modal): opaque, brighter rim, soft shadow.
 pub fn floating_panel_style(_theme: &Theme) -> container::Style {
     container::Style {
-        shadow: Shadow {
-            color: role::SHADOW,
-            offset: iced::Vector::new(0.0, 8.0),
-            blur_radius: 16.0,
-        },
+        shadow: floating_shadow(),
         ..surface(over_backdrop(), edge(role::GLASS_HIGHLIGHT, radii::PANEL))
     }
 }
@@ -324,13 +334,24 @@ pub fn drawer_panel_style(progress: f32) -> impl Fn(&Theme) -> container::Style 
 }
 
 /// Floating toast card (`toast.rs`).
-pub fn toast_card_style(_theme: &Theme) -> container::Style {
+pub fn toast_card_style(theme: &Theme) -> container::Style {
+    container::Style {
+        shadow: floating_shadow(),
+        ..tooltip_style(theme)
+    }
+}
+
+/// Tooltip bubble (`sidebar.rs` rail): the toast surface without the elevation.
+pub fn tooltip_style(_theme: &Theme) -> container::Style {
     surface(over_backdrop(), edge(role::GLASS_HIGHLIGHT, radii::GROUP))
 }
 
 /// Floating boot/loading pill (`loading.rs`).
 pub fn boot_pill_style(_theme: &Theme) -> container::Style {
-    surface(over_backdrop(), edge(role::GLASS_HIGHLIGHT, radii::PILL))
+    container::Style {
+        shadow: floating_shadow(),
+        ..surface(over_backdrop(), edge(role::GLASS_HIGHLIGHT, radii::PILL))
+    }
 }
 
 fn button_surface(background: Background, text_color: Color, border: Border) -> button::Style {
@@ -638,7 +659,7 @@ pub fn pick_list_menu_style(_theme: &Theme) -> menu::Style {
         text_color: role::LABEL,
         selected_text_color: role::LABEL,
         selected_background: Background::Color(role::PRIMARY.scale_alpha(0.35)),
-        shadow: Shadow::default(),
+        shadow: floating_shadow(),
     }
 }
 
@@ -918,8 +939,39 @@ mod tests {
         }
 
         let menu_style = pick_list_menu_style(&theme);
-        assert_zero_shadow(menu_style.shadow, "pick_list_menu_style");
         assert_safe_border_radius(menu_style.border, "pick_list_menu_style");
+    }
+
+    #[test]
+    fn toast_boot_pill_and_menu_share_the_floating_elevation() {
+        let theme = Theme::Dark;
+        let floating = floating_panel_style(&theme).shadow;
+        assert_eq!(toast_card_style(&theme).shadow, floating);
+        assert_eq!(boot_pill_style(&theme).shadow, floating);
+        assert_eq!(pick_list_menu_style(&theme).shadow, floating);
+        // A tooltip is not one of the elevated overlays.
+        assert_zero_shadow(tooltip_style(&theme).shadow, "tooltip_style");
+    }
+
+    #[test]
+    fn accent_text_meets_aa_on_the_surfaces_that_carry_it() {
+        let theme = Theme::Dark;
+        let canvas = colors::BG_CANVAS;
+        let card = card_style(&theme).background.expect("bg");
+        // The next-tip banner sits on a card: measure it over the card's lighter stop.
+        let Background::Gradient(Gradient::Linear(linear)) = card else {
+            panic!("card: expected linear gradient background");
+        };
+        let card_top = linear.stops.into_iter().flatten().next().expect("stop").color;
+        for (name, style, backdrop) in [
+            ("guide stepper card", card_style(&theme), canvas),
+            ("autofill sub card", sub_card_style(&theme), canvas),
+            ("next tip banner", banner_style(colors::ACCENT_BLUE)(&theme), card_top),
+        ] {
+            let bg = style.background.expect("bg");
+            let cr = min_contrast_over_background(accent_text(), bg, backdrop);
+            assert!(cr >= 4.5, "{name}: accent text contrast {cr:.2} < 4.5");
+        }
     }
 
     /// White on solid `role::PRIMARY` matches the owner-approved preview and macOS but

@@ -762,7 +762,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
                 text(format!("Dự kiến: +{projected_added} commits"))
                     .font(theme::MONO_FONT_MEDIUM)
                     .size(11)
-                    .color(colors::ACCENT_BLUE),
+                    .color(glass::accent_text()),
             ]
             .align_y(Alignment::Center),
             container(
@@ -799,7 +799,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
                 text(format!("{density_val}%"))
                     .font(theme::MONO_FONT_MEDIUM)
                     .size(11)
-                    .color(colors::ACCENT_BLUE),
+                    .color(glass::accent_text()),
             ]
             .align_y(Alignment::Center),
             slider(0..=100u8, density_val, props.on_density_slider_change)
@@ -998,7 +998,8 @@ mod tests {
         let under = mouse_area(space::Space::new().width(Length::Fill).height(Length::Fill))
             .on_press(TestMsg::Under)
             .on_right_press(TestMsg::Under)
-            .on_middle_press(TestMsg::Under);
+            .on_middle_press(TestMsg::Under)
+            .on_scroll(|_| TestMsg::Under);
         Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
@@ -1058,6 +1059,16 @@ mod tests {
         assert_eq!(on_backdrop, vec![TestMsg::Close]);
         let on_card = overlay_harness::click_each(open_modal(&state), SIZE, [card]);
         assert_eq!(on_card, vec![TestMsg::Absorb]);
+    }
+
+    #[test]
+    fn autofill_modal_swallows_the_wheel() {
+        let state = test_state();
+        // The card, then the dimmed backdrop beside it.
+        for at in [Point::new(500.0, 400.0), Point::new(40.0, 400.0)] {
+            let messages = overlay_harness::scroll(open_modal(&state), SIZE, at);
+            assert!(!messages.contains(&TestMsg::Under), "at {at:?}: {messages:?}");
+        }
     }
 
     #[test]

@@ -474,7 +474,7 @@ fn with_tip<'a, M: 'a>(content: impl Into<Element<'a, M>>, tip: String) -> Eleme
         )
         .max_width(TOOLTIP_MAX_W)
         .padding([6, 10])
-        .style(glass::toast_card_style),
+        .style(glass::tooltip_style),
         tooltip::Position::Right,
     )
     .padding(0)

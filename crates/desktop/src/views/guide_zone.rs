@@ -310,7 +310,7 @@ fn step_stepper<'a, Message: 'a>(selected: StepId) -> Element<'a, Message> {
     let last = steps.len() - 1;
     let mut list = column![text(step_guide(selected).step_label)
         .size(11)
-        .color(colors::ACCENT_BLUE)]
+        .color(glass::accent_text())]
     .spacing(10);
 
     for (index, step) in steps.into_iter().enumerate() {
@@ -391,7 +391,7 @@ fn next_tip_box<'a, Message: 'a>(tip: &'a str) -> Element<'a, Message> {
     container(
         text(tip)
             .size(11)
-            .color(colors::ACCENT_BLUE)
+            .color(glass::accent_text())
             .wrapping(text::Wrapping::WordOrGlyph),
     )
     .padding([8, 10])
@@ -707,6 +707,17 @@ pub(crate) mod overlay_harness {
             .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size))
     }
 
+    /// Messages published by one wheel notch over `at`.
+    pub(crate) fn scroll<Message>(
+        view: Element<'_, Message>,
+        size: Size,
+        at: Point,
+    ) -> Vec<Message> {
+        let delta = mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 };
+        let events = [Event::Mouse(mouse::Event::WheelScrolled { delta })];
+        dispatch(view, size, [at], &events)
+    }
+
     fn renderer() -> iced::Renderer {
         iced_tiny_skia::Renderer::new(crate::theme::UI_FONT, iced::Pixels(16.0))
     }
@@ -783,7 +794,8 @@ mod tests {
         let under = mouse_area(space::Space::new().width(Length::Fill).height(Length::Fill))
             .on_press(TestMsg::Under)
             .on_right_press(TestMsg::Under)
-            .on_middle_press(TestMsg::Under);
+            .on_middle_press(TestMsg::Under)
+            .on_scroll(|_| TestMsg::Under);
         let drawer = drawer_overlay(props(anim, tab)).expect("an open drawer renders");
         Stack::new()
             .width(Length::Fill)
@@ -873,6 +885,32 @@ mod tests {
             [Point::new(500.0, 4.0)],
         );
         assert_eq!(top, vec![TestMsg::Close]);
+    }
+
+    #[test]
+    fn drawer_panel_hugs_right_edge_full_height() {
+        let anim = anim_at(1.0);
+        let root = overlay_harness::layout(drawer_over_under(&anim, DrawerTab::Repo), SIZE);
+
+        // Stack -> opaque drawer row -> slot.
+        let slot = root.children()[1].children()[1].bounds();
+
+        assert_eq!(slot.x + slot.width, SIZE.width);
+        assert_eq!(slot.width, DRAWER_WIDTH_PX);
+        assert_eq!((slot.y, slot.height), (0.0, SIZE.height));
+    }
+
+    #[test]
+    fn drawer_swallows_the_wheel() {
+        let anim = anim_at(1.0);
+        let panel = Point::new(SIZE.width - DRAWER_WIDTH_PX + 6.0, 400.0);
+        let backdrop = Point::new(100.0, 400.0);
+
+        for at in [panel, backdrop] {
+            let messages =
+                overlay_harness::scroll(drawer_over_under(&anim, DrawerTab::Repo), SIZE, at);
+            assert!(!messages.contains(&TestMsg::Under), "at {at:?}: {messages:?}");
+        }
     }
 
     #[test]

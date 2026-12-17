@@ -620,7 +620,7 @@ pub fn boot_sync_checklist_card<'a, Message: Clone + 'a>(
         text(format!("Tiến độ: {clamped_pct}%"))
             .font(theme::MONO_FONT_MEDIUM)
             .size(11)
-            .color(colors::ACCENT_BLUE),
+            .color(glass::accent_text()),
     )
     .padding([2, 8])
     .style(glass::pill_style(colors::ACCENT_BLUE));
