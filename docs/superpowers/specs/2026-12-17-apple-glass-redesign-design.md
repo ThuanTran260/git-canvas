@@ -30,7 +30,7 @@ Problems with today's UI that the redesign also fixes (from the screenshot at 11
 
 **Non-goals**
 - Light mode. Tokens are named by role so it can be added later, but only the dark palette ships now.
-- Real backdrop blur on the column panels, refraction, or any per-frame image effect (the drawer and modal get a one-shot blur, section 5.3b).
+- Real backdrop blur or refraction on the column panels, or any per-frame image effect (the drawer and modal get a one-shot blur with baked edge refraction, section 5.3b).
 - Changing workflow logic, step order, safety guards, or `crates/core`.
 - A custom (frameless) title bar or fake macOS traffic lights; the native Windows title bar stays.
 - New features (update check, stats dashboards).
@@ -44,7 +44,7 @@ Problems with today's UI that the redesign also fixes (from the screenshot at 11
 
 ## 3. Approaches considered
 
-1. **Simulated glass (chosen by owner).** Static backdrop of a few radial/linear gradients drawn once per frame by the renderer as plain fills; panels are translucent gradients with a highlight line and shadow. No blur. RAM ≈ today (~15–20 MB). Looks ~80% of the reference; panels do not blur what is behind them.
+1. **Simulated glass (chosen by owner).** Static backdrop of a few layered linear gradients (iced 0.14 has no radial gradient, see 4.1) drawn once per frame by the renderer as plain fills; panels are translucent gradients with a highlight line and shadow. No blur. RAM ≈ today (~15–20 MB). Looks ~80% of the reference; panels do not blur what is behind them.
 2. **One-time real blur.** Pre-blur a backdrop image at window size, recompute on resize, panels sample that image. Closer to Apple, +10–15 MB and a hitch on resize. Kept as a possible later upgrade for the window backdrop only.
 2b. **One-shot blur for floating overlays only (added, owner decision "b").** Approach 1 everywhere, plus a real blurred backdrop for the drawer and modal made once per opening (section 5.3b). Temporary +~6 MB while an overlay is open.
 3. **Real Liquid Glass via GPU (`wgpu` shader).** Closest look, but RAM returns to ~110 MB. Rejected: violates the owner's RAM condition.
@@ -169,9 +169,10 @@ The owner wants iOS-like Liquid Glass where it shows most: layers that float ove
 - **Blur:** downscale the capture by 4 (e.g. 1360×860 → 340×215, ~0.3 MB), blur it on a background task with the `image` 0.25 crate already in `crates/desktop/Cargo.toml` (`imageops::fast_blur` or a 3-pass box blur, radius chosen so the result reads like iOS "regular" material), then tint it with the glass fill colours.
 - **Show:** the overlay's panel draws the blurred image (`image::Handle::from_rgba`, scaled up with linear filtering) cropped to its own bounds, under the existing glass fill, rim highlight and edge. Until the blur is ready (or if capture fails) the overlay uses today's simulated glass; the open animation does not wait for it.
 - **Lifetime:** the capture and the blurred image are dropped when the overlay finishes closing. RAM rises by at most ~6 MB while an overlay is open and returns to the section 6 budget after it closes. While open, the backdrop is a frozen snapshot (content behind the overlay does not update; the modal and drawer already block it via `opaque(...)`).
-- **Reduced Motion:** blur still applies (it is not motion).
-- **Still out of scope:** edge refraction / lensing, motion-driven specular light, live blur under moving content. These need a GPU renderer (~110 MB measured) and are rejected by the RAM condition.
-- **Fallback rule:** if the first plan task (a spike) shows the screenshot path does not work with this app's tiny-skia setup, or the open becomes visibly slower than 50 ms, drop this section and keep simulated glass everywhere (decision "a").
+- **Edge refraction, baked (owner decision, 2026-12-17):** in the same background task, after the blur, displace the pixels in a band ~12 logical px wide along the overlay panel's rounded edge, like a lens: each pixel in the band samples the blurred image from a point pushed outward along the edge normal, with the offset rising smoothly (e.g. quadratic) from 0 at the inner side of the band to ~8 logical px at the rim. It works on the already-downscaled blurred image (so offsets are divided by 4), uses the panel's final bounds and corner radius, needs no extra buffer beyond one output image of the same size, and costs nothing per frame. The rim highlight stroke from `glass.rs` is drawn on top as today.
+- **Reduced Motion:** blur and refraction still apply (they are not motion).
+- **Still out of scope:** motion-driven specular light, live blur or refraction under moving content, refraction on the column panels. These need a GPU renderer (~110 MB measured) and are rejected by the RAM condition.
+- **Fallback rule:** if the first plan task (a spike) shows the screenshot path does not work with this app's tiny-skia setup, or the open becomes visibly slower than 50 ms, drop this section and keep simulated glass everywhere (decision "a"). The refraction step is measured inside the same 50 ms budget; if blur fits but blur + refraction does not, drop refraction only.
 
 ### 5.4 Glass fills
 
