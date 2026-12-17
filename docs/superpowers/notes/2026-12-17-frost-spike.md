@@ -17,6 +17,21 @@ Release exe built from `d2a5ca7` (same code as `d6dcfc9`; only docs differ). Pri
 
 **Baseline: 12.2 MB** (budget: 25 MB). At 1360×860: 14.0 MB.
 
+## RAM after the redesign (acceptance)
+
+Release exe built from `73d3003`, same counter (`Working Set - Private`), 12 s after launch, three
+launches each, 96 DPI. "Drawer open" means the Guide drawer, opened 5 s after launch by a throwaway
+`GCF_RAM_DRAWER` trigger (reverted, never committed).
+
+| Window (client) | State | Run 1 | Run 2 | Run 3 | Median | Baseline |
+|---|---|---|---|---|---|---|
+| 1360×860 (new default) | closed | 13.88 MB | 13.18 MB | 13.68 MB | **13.7 MB** | 14.0 MB |
+| 1360×860 | Guide drawer open | 14.14 MB | 14.30 MB | 14.38 MB | **14.3 MB** | — |
+| 1120×740 (resized from outside at 4 s) | closed | 11.97 MB | 11.38 MB | 11.95 MB | **12.0 MB** | 12.2 MB |
+
+Closed is under the 25 MB budget. Drawer open is 0.6 MB over closed (limit 1 MB: the overlays use
+simulated glass and hold no image).
+
 ## Method
 
 Throwaway code (reverted, never committed): with `GCF_FROST_SPIKE=1` the app opened at 1360×860,
