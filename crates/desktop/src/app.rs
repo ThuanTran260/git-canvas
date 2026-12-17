@@ -37,7 +37,7 @@ use iced::widget::{
     button, column, container, image, opaque, operation, row, scrollable, space, text,
     text_editor, Stack,
 };
-use iced::{Alignment, Background, Border, Element, Length, Padding, Size, Subscription, Task};
+use iced::{Alignment, Background, Border, Element, Length, Padding, Point, Size, Subscription, Task};
 
 use crate::anim::AnimState;
 use crate::cell_fx::{CellFx, CellKey, FxKind, PaintOrigin};
@@ -82,8 +82,15 @@ use crate::widgets::toast::{toast_stack, ToastKind, ToastStack};
 
 const DEFAULT_WINDOW_SIZE: Size = Size::new(1360.0, 860.0);
 const MIN_WINDOW_SIZE: Size = Size::new(1120.0, 720.0);
-/// Share of the monitor the window may take, leaving room for the taskbar.
+/// Share of the monitor the window may take.
 const MONITOR_FIT_RATIO: f32 = 0.9;
+/// Logical pixels kept free around the client area: side borders, and the title bar plus taskbar.
+const WIDTH_RESERVE: f32 = 32.0;
+const HEIGHT_RESERVE: f32 = 96.0;
+
+/// Logical height of the Windows taskbar and of a native title bar.
+const TASKBAR_HEIGHT: f32 = 48.0;
+const TITLE_BAR_HEIGHT: f32 = 31.0;
 
 /// Window dimensions, in logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -96,8 +103,14 @@ pub struct WindowPlan {
 pub fn window_plan(monitor: Option<Size>) -> WindowPlan {
     let size = monitor.map_or(DEFAULT_WINDOW_SIZE, |monitor| {
         Size::new(
-            DEFAULT_WINDOW_SIZE.width.min(monitor.width * MONITOR_FIT_RATIO),
-            DEFAULT_WINDOW_SIZE.height.min(monitor.height * MONITOR_FIT_RATIO),
+            DEFAULT_WINDOW_SIZE
+                .width
+                .min(monitor.width * MONITOR_FIT_RATIO)
+                .min(monitor.width - WIDTH_RESERVE),
+            DEFAULT_WINDOW_SIZE
+                .height
+                .min(monitor.height * MONITOR_FIT_RATIO)
+                .min(monitor.height - HEIGHT_RESERVE),
         )
     });
     let min_size = Size::new(
@@ -105,6 +118,12 @@ pub fn window_plan(monitor: Option<Size>) -> WindowPlan {
         MIN_WINDOW_SIZE.height.min(size.height),
     );
     WindowPlan { size, min_size }
+}
+
+/// Centres a window of inner `size`, title bar included, in the area above the taskbar.
+fn window_position(monitor: Size, size: Size) -> Point {
+    let free_height = monitor.height - TASKBAR_HEIGHT - TITLE_BAR_HEIGHT - size.height;
+    Point::new((monitor.width - size.width) / 2.0, (free_height / 2.0).max(0.0))
 }
 
 const YEAR_COLUMN_WIDTH: f32 = 72.0;
@@ -609,14 +628,20 @@ impl App {
     }
 
     fn fit_window_task(monitor: Option<Size>) -> Task<Message> {
-        let plan = window_plan(monitor);
+        let Some(monitor) = monitor else {
+            return Task::none();
+        };
+        let plan = window_plan(Some(monitor));
         if plan == window_plan(None) {
             return Task::none();
         }
+        let position = window_position(monitor, plan.size);
         iced::window::latest().and_then(move |id| {
             // Lower the minimum first, or the OS refuses to shrink below the old one.
             iced::window::set_min_size(id, Some(plan.min_size))
                 .chain(iced::window::resize(id, plan.size))
+                // The OS placed the window for its old size, possibly past the taskbar.
+                .chain(iced::window::move_to(id, position))
         })
     }
 
@@ -3524,8 +3549,27 @@ pub mod tests {
     fn window_plan_clamps_on_1366x768() {
         let p = window_plan(Some(Size::new(1366.0, 768.0)));
         let near = |a: f32, b: f32| (a - b).abs() < 0.01;
-        assert!(near(p.size.width, 1229.4) && near(p.size.height, 691.2));
-        assert!(near(p.min_size.width, 1120.0) && near(p.min_size.height, 691.2));
+        assert!(near(p.size.width, 1229.4) && near(p.size.height, 672.0));
+        assert!(near(p.min_size.width, 1120.0) && near(p.min_size.height, 672.0));
+    }
+
+    #[test]
+    fn window_plan_reserves_title_bar_and_taskbar_on_1280x720() {
+        let p = window_plan(Some(Size::new(1280.0, 720.0)));
+        assert_eq!(p.size, Size::new(1152.0, 624.0));
+        assert_eq!(p.min_size, Size::new(1120.0, 624.0));
+    }
+
+    #[test]
+    fn window_position_centres_the_framed_window_above_the_taskbar() {
+        let p = window_position(Size::new(1280.0, 720.0), Size::new(1152.0, 624.0));
+        assert_eq!(p, Point::new(64.0, 8.5));
+    }
+
+    #[test]
+    fn window_position_never_goes_above_the_screen_top() {
+        let p = window_position(Size::new(1366.0, 700.0), Size::new(1229.0, 640.0));
+        assert_eq!(p, Point::new(68.5, 0.0));
     }
 
     #[test]
