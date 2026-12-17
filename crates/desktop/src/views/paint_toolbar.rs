@@ -1,15 +1,15 @@
 use iced::widget::{
     button, checkbox, column, container, mouse_area, opaque, row, slider, space, stack, text,
 };
-use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
+use iced::{Alignment, Background, Border, Color, Element, Length};
 
 use git_canvas_core::draft::MAX_PLANNED_COUNT;
 use git_canvas_core::workflow::StepId;
 
 use crate::glass;
 use crate::icons::{self, IconKind};
-use crate::theme::{self, colors, radii, tokens};
-use crate::views::split_wrap_row_with_divider;
+use crate::theme::{self, colors, type_scale};
+use crate::views::inspector::ACTION_H;
 use crate::widgets::hold_button::{
     hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone,
 };
@@ -43,7 +43,7 @@ pub fn warning_line(exceeds_max: Option<u32>) -> Option<String> {
     exceeds_max.map(exceeds_max_text)
 }
 
-/// Reason the toolbar cannot execute commits directly yet.
+/// Reason the action row cannot execute commits directly yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecuteBlocker {
     NeedLargeBatchConfirm { total: u32, threshold: usize },
@@ -52,7 +52,7 @@ pub enum ExecuteBlocker {
     NeedSyncFetch,
 }
 
-/// The single next step the paint toolbar offers on its right side.
+/// The single next step the action row offers for the draft.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NextAction {
     /// Draft exists with no matching preview yet: jump to Step 4 & preview.
@@ -88,7 +88,7 @@ pub struct NextActionInput {
     pub selected_step_id: StepId,
 }
 
-/// Resolves the right-side toolbar state from draft, preview, safety guards, and step.
+/// Resolves the action row state from draft, preview, safety guards, and step.
 pub fn resolve_next_action(input: NextActionInput) -> NextAction {
     if input.planned_commit_total > 0 {
         if input.lock_unverified {
@@ -166,36 +166,40 @@ pub fn brush_caption(brush_count: u32, level_counts: [u32; 4]) -> String {
     format!("commit/ô · {} (tùy chỉnh)", NAMES[index])
 }
 
-pub struct PaintToolbarProps<'a, Message> {
+const SWATCH_SIZE: f32 = 26.0;
+const SWATCH_RADIUS: f32 = 4.0;
+const RING_WIDTH: f32 = 2.0;
+const RING_GAP: f32 = 1.5;
+
+/// What the Paint step's brush controls show and publish.
+pub struct BrushProps<Message> {
     pub brush_count: u32,
     pub level_counts: [u32; 4],
     pub brush_level: u8,
     pub exceeds_max: Option<u32>,
     pub only_empty_cells: bool,
     pub busy: bool,
-    pub next_action: NextAction,
-    pub clear_draft_hold: &'a HoldConfirmState,
-    pub on_select_brush: Box<dyn Fn(u32) -> Message + 'a>,
-    pub on_step_brush: Box<dyn Fn(i32) -> Message + 'a>,
-    pub on_set_brush: Box<dyn Fn(u32) -> Message + 'a>,
+    pub autofill_enabled: bool,
+    pub on_select_brush: fn(u32) -> Message,
+    pub on_step_brush: fn(i32) -> Message,
+    pub on_set_brush: fn(u32) -> Message,
     pub on_toggle_only_empty: Message,
+    pub on_open_autofill: Message,
+}
+
+/// What the draft's action row slots show and publish.
+pub struct DraftActionProps<'a, Message> {
+    pub next_action: NextAction,
+    pub busy: bool,
+    pub clear_draft_hold: &'a HoldConfirmState,
     pub on_clear_draft_hold_start: Message,
     pub on_clear_draft_hold_cancel: Message,
-    pub on_open_autofill: Message,
     pub on_proceed_to_commits: Message,
     pub on_back_to_edit_draft: Message,
     pub on_execute_commits: Message,
     pub on_go_to_push: Message,
     pub on_select_step: fn(StepId) -> Message,
 }
-
-const SWATCH_SIZE: f32 = 26.0;
-const SWATCH_RADIUS: f32 = 4.0;
-const RING_WIDTH: f32 = 2.0;
-const RING_GAP: f32 = 1.5;
-const SLIDER_WIDTH: f32 = 104.0;
-#[cfg_attr(not(test), allow(dead_code))]
-const TOOLBAR_HEIGHT: f32 = 52.0;
 
 /// One preset swatch (0 = erase, 1..=4 = shades); the selected one gets an inner ring.
 fn swatch<'a, Message: 'a>(index: usize, selected: bool) -> Element<'a, Message> {
@@ -253,46 +257,51 @@ fn swatch<'a, Message: 'a>(index: usize, selected: bool) -> Element<'a, Message>
         .into()
 }
 
-/// Green call-to-action button sized flexibly to its label so text never clips.
+/// A button label centred on a full-width action row slot.
+fn slot_button<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> button::Button<'a, Message> {
+    button(
+        container(content)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    )
+    .padding([0, 4])
+    .width(Length::Fill)
+    .height(Length::Fixed(ACTION_H))
+}
+
+fn slot_label<'a>(label: impl text::IntoFragment<'a>) -> iced::widget::Text<'a> {
+    text(label)
+        .font(theme::UI_FONT_SEMIBOLD)
+        .size(12)
+        .wrapping(text::Wrapping::None)
+}
+
+/// The primary call-to-action of the draft flow.
 fn next_cta<'a, Message: Clone + 'a>(
     label: String,
     with_check: bool,
     on_press: Message,
     busy: bool,
 ) -> Element<'a, Message> {
-    let label_text = text(label)
-        .font(theme::UI_FONT_SEMIBOLD)
-        .size(12)
-        .wrapping(text::Wrapping::None);
     let inner: Element<'a, Message> = if with_check {
         row![
             icons::icon(IconKind::Check, 14.0, Color::WHITE),
-            label_text,
+            slot_label(label),
         ]
         .spacing(6)
         .align_y(Alignment::Center)
         .into()
     } else {
-        label_text.into()
+        slot_label(label).into()
     };
 
-    let mut btn = button(container(inner).center_y(Length::Fill))
-        .padding([0, 12])
-        .width(Length::Shrink)
-        .height(Length::Fixed(32.0))
-        .style(glass::primary_button_style);
+    let mut btn = slot_button(inner).style(glass::primary_button_style);
     if !busy {
         btn = btn.on_press(on_press);
     }
     btn.into()
-}
-
-fn action_divider<'a, Message: 'a>() -> Element<'a, Message> {
-    container(space::Space::new().width(1).height(20))
-        .width(Length::Fixed(1.0))
-        .height(Length::Fixed(20.0))
-        .style(glass::hairline_style)
-        .into()
 }
 
 fn clear_draft_button<'a, Message: Clone + 'a>(
@@ -304,10 +313,10 @@ fn clear_draft_button<'a, Message: Clone + 'a>(
     hold_confirm_button(
         HoldConfirmButton::new(hold, "Xóa draft", "Đang xóa…", on_start, on_cancel)
             .tone(HoldTone::Danger)
-            .height(32.0)
+            .height(ACTION_H)
             .ghost(true)
             .disabled(busy),
-        Length::Shrink,
+        Length::Fill,
     )
 }
 
@@ -315,27 +324,15 @@ fn back_to_edit_button<'a, Message: Clone + 'a>(
     on_press: Message,
     busy: bool,
 ) -> Element<'a, Message> {
-    let mut btn = button(
-        container(
-            text("← Sửa nháp")
-                .font(theme::UI_FONT_SEMIBOLD)
-                .size(12)
-                .wrapping(text::Wrapping::None),
-        )
-        .center_y(Length::Fill),
-    )
-    .padding([0, 12])
-    .height(Length::Fixed(32.0))
-    .style(glass::secondary_button_style);
+    let mut btn = slot_button(slot_label("← Sửa nháp")).style(glass::secondary_button_style);
     if !busy {
         btn = btn.on_press(on_press);
     }
     btn.into()
 }
 
-pub fn paint_toolbar<'a, Message: Clone + 'a>(
-    props: PaintToolbarProps<'a, Message>,
-) -> Element<'a, Message> {
+/// The Paint step's brush: shades, count, the empty-cells lock and Auto-fill.
+pub fn brush_controls<'a, Message: Clone + 'a>(props: BrushProps<Message>) -> Element<'a, Message> {
     let preset_values = [
         0,
         props.level_counts[0],
@@ -359,23 +356,22 @@ pub fn paint_toolbar<'a, Message: Clone + 'a>(
         .padding(3)
         .style(glass::sub_card_style);
 
-    let on_set_brush = props.on_set_brush;
     let on_step_brush = props.on_step_brush;
     let brush_slider: Element<'a, Message> = slider(
         MIN_BRUSH_COUNT..=MAX_BRUSH_COUNT,
         props.brush_count.clamp(MIN_BRUSH_COUNT, MAX_BRUSH_COUNT),
-        on_set_brush,
+        props.on_set_brush,
     )
-    .width(Length::Fixed(SLIDER_WIDTH))
+    .width(Length::Fill)
     .style(theme::github_slider_style)
     .into();
     let slider_control: Element<'a, Message> = if props.busy {
         // iced's slider has no disabled state: block input with an opaque overlay.
         stack![
             brush_slider,
-            opaque(space::Space::new().width(Length::Fixed(SLIDER_WIDTH)).height(Length::Fill))
+            opaque(space::Space::new().width(Length::Fill).height(Length::Fill))
         ]
-        .width(Length::Fixed(SLIDER_WIDTH))
+        .width(Length::Fill)
         .into()
     } else {
         mouse_area(brush_slider)
@@ -383,43 +379,17 @@ pub fn paint_toolbar<'a, Message: Clone + 'a>(
             .into()
     };
 
-    let count_text = text(format!("{}", props.brush_count))
-        .font(theme::MONO_FONT_MEDIUM)
-        .size(11)
-        .color(colors::TEXT_PRIMARY)
-        .wrapping(text::Wrapping::None);
-    let count_box = if props.brush_count < 100 {
-        container(count_text)
-            .width(Length::Fixed(26.0))
-            .height(Length::Fixed(24.0))
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-    } else {
-        container(count_text)
-            .padding([0, 6])
-            .height(Length::Fixed(24.0))
-            .align_y(Alignment::Center)
-    }
-    .style(glass::sub_card_style);
-    let caption = text(brush_caption(props.brush_count, props.level_counts))
-        .font(theme::UI_FONT)
-        .size(12)
-        .color(colors::TEXT_MUTED)
-        .wrapping(text::Wrapping::None);
-
-    let brush_controls = row![
-        text("Cọ:")
-            .font(theme::UI_FONT)
-            .size(12)
-            .color(colors::TEXT_MUTED)
+    let count_box = container(
+        text(format!("{}", props.brush_count))
+            .font(theme::MONO_FONT_MEDIUM)
+            .size(11)
+            .color(colors::TEXT_PRIMARY)
             .wrapping(text::Wrapping::None),
-        swatch_tray,
-        slider_control,
-        count_box,
-        caption,
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
+    )
+    .padding([0, 8])
+    .height(Length::Fixed(24.0))
+    .align_y(Alignment::Center)
+    .style(glass::sub_card_style);
 
     let toggle_msg = props.on_toggle_only_empty;
     let only_empty_toggle = checkbox(props.only_empty_cells)
@@ -434,51 +404,57 @@ pub fn paint_toolbar<'a, Message: Clone + 'a>(
             Some(move |_| toggle_msg.clone())
         });
 
-    let mut autofill_btn = button(
-        container(
-            text("Auto-fill…")
-                .font(theme::UI_FONT_SEMIBOLD)
-                .size(12)
-                .wrapping(text::Wrapping::None),
-        )
-        .center_y(Length::Fill),
-    )
-    .padding([0, 12])
-    .height(Length::Fixed(30.0))
-    .style(glass::secondary_button_style);
-    if !props.busy {
+    let mut autofill_btn = slot_button(slot_label("Auto-fill…")).style(glass::secondary_button_style);
+    if props.autofill_enabled {
         autofill_btn = autofill_btn.on_press(props.on_open_autofill);
     }
 
-    // The right side always shows the single next action; the hairline divider sits between
-    // `left_group` and `next_actions` on single-row layouts and hides automatically when wrapped.
+    let caption = |content: String| {
+        text(content)
+            .font(type_scale::CAPTION.font)
+            .size(type_scale::CAPTION.size)
+            .color(colors::TEXT_MUTED)
+            .wrapping(text::Wrapping::WordOrGlyph)
+    };
+    let mut controls = column![
+        swatch_tray,
+        row![slider_control, count_box]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        caption(brush_caption(props.brush_count, props.level_counts)),
+    ]
+    .spacing(8)
+    .width(Length::Fill);
+    if let Some(warning) = warning_line(props.exceeds_max) {
+        controls = controls.push(caption(warning));
+    }
+    controls.push(only_empty_toggle).push(autofill_btn).into()
+}
+
+/// The draft state machine's action row slots: `(secondary, primary)`.
+pub fn draft_action_slots<'a, Message: Clone + 'a>(
+    props: DraftActionProps<'a, Message>,
+) -> (Option<Element<'a, Message>>, Element<'a, Message>) {
     let label = next_action_label(&props.next_action);
-    let show_divider = !matches!(props.next_action, NextAction::Hint);
-    let next_actions: Element<'a, Message> = match &props.next_action {
-        NextAction::PreviewDraft(_) => row![
-            clear_draft_button(
+    match &props.next_action {
+        NextAction::PreviewDraft(_) => (
+            Some(clear_draft_button(
                 props.clear_draft_hold,
                 props.on_clear_draft_hold_start,
                 props.on_clear_draft_hold_cancel,
                 props.busy,
-            ),
+            )),
             next_cta(label, false, props.on_proceed_to_commits, props.busy),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .into(),
-        NextAction::ExecuteReady(_) => row![
-            back_to_edit_button(props.on_back_to_edit_draft, props.busy),
+        ),
+        NextAction::ExecuteReady(_) => (
+            Some(back_to_edit_button(props.on_back_to_edit_draft, props.busy)),
             next_cta(label, true, props.on_execute_commits, props.busy),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .into(),
+        ),
         NextAction::ExecuteBlocked {
             blocker,
             has_preview,
         } => {
-            let left_slot = if *has_preview {
+            let secondary = if *has_preview {
                 back_to_edit_button(props.on_back_to_edit_draft, props.busy)
             } else {
                 clear_draft_button(
@@ -494,167 +470,105 @@ pub fn paint_toolbar<'a, Message: Clone + 'a>(
                 ExecuteBlocker::NeedLargeBatchConfirm { .. }
                 | ExecuteBlocker::NeedReloadStatus => None,
             };
-            let mut guard_btn = button(
-                container(
-                    text(label)
-                        .font(theme::UI_FONT_SEMIBOLD)
-                        .size(12)
-                        .wrapping(text::Wrapping::None),
-                )
-                .center_y(Length::Fill),
-            )
-            .padding([0, 12])
-            .width(Length::Shrink)
-            .height(Length::Fixed(32.0))
-            .style(glass::guard_button_style);
+            let mut guard_btn = slot_button(slot_label(label)).style(glass::guard_button_style);
             if !props.busy {
                 if let Some(step) = target_step {
                     guard_btn = guard_btn.on_press((props.on_select_step)(step));
                 }
             }
-            row![left_slot, guard_btn]
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .into()
+            (Some(secondary), guard_btn.into())
         }
-        NextAction::GoToPush(_) => next_cta(label, false, props.on_go_to_push, props.busy),
-        NextAction::WaitingOnPushStep(_) => container(
-            text(label)
-                .font(theme::UI_FONT_SEMIBOLD)
-                .size(12)
-                .color(colors::ACCENT_BLUE)
-                .wrapping(text::Wrapping::None),
-        )
-        .padding([0, 12])
-        .width(Length::Shrink)
-        .height(Length::Fixed(32.0))
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
-        .style(|_| container::Style {
-            background: Some(glass::vertical_gradient_bg(&[
-                (0.0, Color::from_rgba8(0x27, 0x32, 0x42, 0.94)),
-                (0.45, Color::from_rgba8(0x1d, 0x25, 0x31, 0.95)),
-                (1.0, Color::from_rgba8(0x17, 0x1d, 0x27, 0.96)),
-            ])),
-            border: Border {
-                color: colors::ACCENT_BLUE.scale_alpha(tokens::PILL_BORDER_ALPHA),
-                width: 1.0,
-                radius: radii::CONTROL.into(),
-            },
-            snap: true,
-            ..container::Style::default()
-        })
-        .into(),
-        NextAction::Hint => text(label)
-            .font(theme::UI_FONT)
-            .size(12)
-            .color(colors::TEXT_MUTED)
-            .wrapping(text::Wrapping::Word)
-            .into(),
-    };
-
-    let hairline = container(space::Space::new().width(Length::Fill).height(1))
-        .width(Length::Fill)
-        .height(Length::Fixed(1.0))
-        .style(glass::hairline_style);
-
-    let left_group = row![brush_controls, only_empty_toggle, autofill_btn]
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .wrap()
-        .vertical_spacing(6);
-
-    let toolbar_row = split_wrap_row_with_divider(
-        left_group,
-        show_divider.then(action_divider),
-        next_actions,
-        10.0,
-        8.0,
-    );
-
-    let mut content = column![
-        hairline,
-        container(toolbar_row)
-            .padding(Padding {
-                top: 9.5,
-                right: 16.0,
-                bottom: 9.5,
-                left: 16.0,
-            })
-            .width(Length::Fill)
-            .align_y(Alignment::Center),
-    ]
-    .spacing(0)
-    .width(Length::Fill);
-    if let Some(warning) = warning_line(props.exceeds_max) {
-        content = content.push(
+        NextAction::GoToPush(_) => (
+            None,
+            next_cta(label, false, props.on_go_to_push, props.busy),
+        ),
+        // Step 5's row is the push hold itself, so there is nothing to announce.
+        NextAction::WaitingOnPushStep(_) => (
+            None,
+            space::Space::new().height(Length::Fixed(ACTION_H)).into(),
+        ),
+        NextAction::Hint => (
+            None,
             container(
-                text(warning)
-                    .font(theme::UI_FONT)
-                    .size(12)
-                    .color(colors::TEXT_MUTED),
+                text(label)
+                    .font(type_scale::CAPTION.font)
+                    .size(type_scale::CAPTION.size)
+                    .color(colors::TEXT_MUTED)
+                    .align_x(Alignment::Center)
+                    .wrapping(text::Wrapping::Word),
             )
-            .padding(Padding {
-                top: 0.0,
-                right: 16.0,
-                bottom: 8.0,
-                left: 16.0,
-            }),
-        );
+            .center_x(Length::Fill)
+            .center_y(Length::Fixed(ACTION_H))
+            .into(),
+        ),
     }
-    content.into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::views::guide_zone::overlay_harness;
+    use crate::views::inspector::{action_row, PRIMARY_W};
     use iced::Size;
 
     #[derive(Debug, Clone, PartialEq)]
     enum TestMsg {
-        Brush(u32),
-        Step(i32),
-        ToggleOnlyEmpty,
         HoldStart,
         HoldCancel,
-        OpenAutofill,
         Proceed,
         BackToEdit,
         Execute,
         GoToPush,
         SelectStep(StepId),
+        Brush(u32),
+        Step(i32),
+        ToggleOnlyEmpty,
+        OpenAutofill,
     }
 
-    const SIZE: Size = Size::new(1400.0, 80.0);
+    /// The action row's content width in the 320 px inspector.
+    const SIZE: Size = Size::new(300.0, ACTION_H);
 
-    fn toolbar(hold: &HoldConfirmState, next_action: NextAction) -> Element<'_, TestMsg> {
-        paint_toolbar(PaintToolbarProps {
-            brush_count: 16,
-            level_counts: [16, 32, 48, 63],
-            brush_level: 1,
-            exceeds_max: None,
-            only_empty_cells: false,
-            busy: false,
+    fn row_for(hold: &HoldConfirmState, next_action: NextAction) -> Element<'_, TestMsg> {
+        let (secondary, primary) = draft_action_slots(DraftActionProps {
             next_action,
+            busy: false,
             clear_draft_hold: hold,
-            on_select_brush: Box::new(TestMsg::Brush),
-            on_step_brush: Box::new(TestMsg::Step),
-            on_set_brush: Box::new(TestMsg::Brush),
-            on_toggle_only_empty: TestMsg::ToggleOnlyEmpty,
             on_clear_draft_hold_start: TestMsg::HoldStart,
             on_clear_draft_hold_cancel: TestMsg::HoldCancel,
-            on_open_autofill: TestMsg::OpenAutofill,
             on_proceed_to_commits: TestMsg::Proceed,
             on_back_to_edit_draft: TestMsg::BackToEdit,
             on_execute_commits: TestMsg::Execute,
             on_go_to_push: TestMsg::GoToPush,
             on_select_step: TestMsg::SelectStep,
+        });
+        action_row(secondary, primary)
+    }
+
+    fn brush<'a>(busy: bool) -> Element<'a, TestMsg> {
+        brush_controls(BrushProps {
+            brush_count: 16,
+            level_counts: [16, 32, 48, 63],
+            brush_level: 1,
+            exceeds_max: Some(63),
+            only_empty_cells: false,
+            busy,
+            autofill_enabled: !busy,
+            on_select_brush: TestMsg::Brush,
+            on_step_brush: TestMsg::Step,
+            on_set_brush: TestMsg::Brush,
+            on_toggle_only_empty: TestMsg::ToggleOnlyEmpty,
+            on_open_autofill: TestMsg::OpenAutofill,
         })
     }
 
-    fn right_half() -> Vec<iced::Point> {
-        overlay_harness::grid(700..1400, 0..80)
+    fn clicks(action: NextAction) -> Vec<TestMsg> {
+        let hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
+        overlay_harness::click_each(
+            row_for(&hold, action),
+            SIZE,
+            overlay_harness::grid(0..300, 0..32),
+        )
     }
 
     fn base_input() -> NextActionInput {
@@ -819,70 +733,44 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_emits_proceed_only_for_preview_draft() {
-        let hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
-        let with_draft = overlay_harness::click_each(
-            toolbar(&hold, NextAction::PreviewDraft(4)),
-            SIZE,
-            right_half(),
-        );
+    fn row_emits_proceed_only_for_preview_draft() {
+        let with_draft = clicks(NextAction::PreviewDraft(4));
         assert!(with_draft.contains(&TestMsg::Proceed), "got {with_draft:?}");
+        assert!(with_draft.contains(&TestMsg::HoldStart), "got {with_draft:?}");
 
-        let hint = overlay_harness::click_each(toolbar(&hold, NextAction::Hint), SIZE, right_half());
-        assert!(!hint.contains(&TestMsg::Proceed), "got {hint:?}");
+        let hint = clicks(NextAction::Hint);
+        assert!(hint.is_empty(), "got {hint:?}");
     }
 
     #[test]
-    fn toolbar_emits_back_and_execute_in_preview_ready_state() {
-        let hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
-        let hits = overlay_harness::click_each(
-            toolbar(&hold, NextAction::ExecuteReady(1)),
-            SIZE,
-            right_half(),
-        );
+    fn row_emits_back_and_execute_in_preview_ready_state() {
+        let hits = clicks(NextAction::ExecuteReady(1));
         assert!(hits.contains(&TestMsg::BackToEdit), "got {hits:?}");
         assert!(hits.contains(&TestMsg::Execute), "got {hits:?}");
         assert!(!hits.contains(&TestMsg::HoldStart), "Xóa draft must be hidden: {hits:?}");
     }
 
     #[test]
-    fn toolbar_blocks_large_batch_until_confirmed() {
-        let hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
-        let hits = overlay_harness::click_each(
-            toolbar(
-                &hold,
-                NextAction::ExecuteBlocked {
-                    blocker: ExecuteBlocker::NeedLargeBatchConfirm {
-                        total: 540,
-                        threshold: 500,
-                    },
-                    has_preview: true,
-                },
-            ),
-            SIZE,
-            right_half(),
-        );
+    fn row_blocks_large_batch_until_confirmed() {
+        let hits = clicks(NextAction::ExecuteBlocked {
+            blocker: ExecuteBlocker::NeedLargeBatchConfirm {
+                total: 540,
+                threshold: 500,
+            },
+            has_preview: true,
+        });
         assert!(hits.contains(&TestMsg::BackToEdit), "got {hits:?}");
         assert!(!hits.contains(&TestMsg::Execute), "got {hits:?}");
     }
 
     #[test]
-    fn toolbar_emits_go_to_push_only_when_not_on_push_step() {
-        let hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
-        let pushes = overlay_harness::click_each(
-            toolbar(&hold, NextAction::GoToPush(3)),
-            SIZE,
-            right_half(),
-        );
+    fn row_emits_go_to_push_only_when_not_on_push_step() {
+        let pushes = clicks(NextAction::GoToPush(3));
         assert!(pushes.contains(&TestMsg::GoToPush), "got {pushes:?}");
         assert!(!pushes.contains(&TestMsg::Proceed), "got {pushes:?}");
 
-        let waiting = overlay_harness::click_each(
-            toolbar(&hold, NextAction::WaitingOnPushStep(3)),
-            SIZE,
-            right_half(),
-        );
-        assert!(!waiting.contains(&TestMsg::GoToPush), "got {waiting:?}");
+        let waiting = clicks(NextAction::WaitingOnPushStep(3));
+        assert!(waiting.is_empty(), "got {waiting:?}");
     }
 
     #[test]
@@ -924,24 +812,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn toolbar_renders_at_52px_single_row_across_states() {
-        crate::theme::register_bundled_fonts_for_test();
-        let hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
-        let layout_node = overlay_harness::layout(toolbar(&hold, NextAction::ExecuteReady(1)), SIZE);
-        assert!(
-            (layout_node.bounds().height - TOOLBAR_HEIGHT).abs() < 0.01,
-            "expected {TOOLBAR_HEIGHT}px toolbar height, got {}",
-            layout_node.bounds().height
-        );
-
-        let mut renderer: iced::Renderer =
-            iced_tiny_skia::Renderer::new(theme::UI_FONT, iced::Pixels(13.0));
-        let dark = crate::theme::dark_theme();
-        for action in [
+    fn every_state() -> [NextAction; 7] {
+        [
             NextAction::Hint,
-            NextAction::PreviewDraft(4),
-            NextAction::ExecuteReady(4),
+            NextAction::PreviewDraft(540),
+            NextAction::ExecuteReady(540),
             NextAction::ExecuteBlocked {
                 blocker: ExecuteBlocker::NeedLargeBatchConfirm {
                     total: 540,
@@ -949,88 +824,48 @@ mod tests {
                 },
                 has_preview: true,
             },
-            NextAction::GoToPush(4),
-            NextAction::WaitingOnPushStep(4),
-        ] {
-            let mut ui = iced_runtime::UserInterface::build(
-                toolbar(&hold, action),
-                SIZE,
-                iced_runtime::user_interface::Cache::new(),
-                &mut renderer,
-            );
-            ui.draw(
-                &mut renderer,
-                &dark,
-                &iced_runtime::core::renderer::Style {
-                    text_color: colors::TEXT_PRIMARY,
-                },
-                iced::mouse::Cursor::Unavailable,
-            );
+            NextAction::ExecuteBlocked {
+                blocker: ExecuteBlocker::NeedRepoSetup,
+                has_preview: false,
+            },
+            NextAction::GoToPush(540),
+            NextAction::WaitingOnPushStep(1),
+        ]
+    }
+
+    #[test]
+    fn action_row_keeps_one_height_and_primary_width_across_states() {
+        crate::theme::register_bundled_fonts_for_test();
+        let hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
+        // The row's content width in the 320 px and 300 px inspectors.
+        for width in [300.0, 280.0] {
+            for action in every_state() {
+                let node = overlay_harness::layout(
+                    row_for(&hold, action.clone()),
+                    Size::new(width, 200.0),
+                );
+                assert_eq!(node.bounds().height, ACTION_H, "{action:?} at {width}");
+                let primary = node.children()[1].bounds();
+                assert_eq!(primary.width, PRIMARY_W, "{action:?} at {width}");
+                assert_eq!(primary.x + primary.width, width, "{action:?} at {width}");
+            }
         }
     }
 
     #[test]
-    fn toolbar_wraps_cleanly_at_narrow_width_and_expands_long_ctas_past_192px() {
+    fn brush_controls_fit_the_inspector_and_publish_unless_busy() {
         crate::theme::register_bundled_fonts_for_test();
-        let hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
-        let narrow_size = Size::new(924.0, 200.0);
+        // The inspector body at its 300 px size.
+        let size = Size::new(268.0, 400.0);
+        let node = overlay_harness::layout(brush(false), size);
+        assert!(node.bounds().width <= size.width, "{:?}", node.bounds());
 
-        for action in [
-            NextAction::PreviewDraft(540),
-            NextAction::ExecuteReady(540),
-            NextAction::WaitingOnPushStep(1),
-            NextAction::GoToPush(12),
-            NextAction::ExecuteBlocked {
-                blocker: ExecuteBlocker::NeedLargeBatchConfirm {
-                    total: 540,
-                    threshold: 500,
-                },
-                has_preview: true,
-            },
-        ] {
-            let root = overlay_harness::layout(toolbar(&hold, action.clone()), narrow_size);
-            let b = root.bounds();
-            assert!(
-                b.width <= narrow_size.width + 0.5,
-                "{action:?} overflowed narrow width: {}",
-                b.width
-            );
-            assert!(
-                b.height >= TOOLBAR_HEIGHT - 0.01,
-                "{action:?} unexpected height: {}",
-                b.height
-            );
-            if matches!(
-                action,
-                NextAction::PreviewDraft(_)
-                    | NextAction::ExecuteReady(_)
-                    | NextAction::ExecuteBlocked { .. }
-            ) {
-                assert!(
-                    b.height > TOOLBAR_HEIGHT + 10.0,
-                    "{action:?} should wrap onto 2 rows at 924px, got height {}",
-                    b.height
-                );
-            }
+        let area = overlay_harness::grid(0..268, 0..400);
+        let hits = overlay_harness::click_each(brush(false), size, area.clone());
+        for expected in [TestMsg::ToggleOnlyEmpty, TestMsg::OpenAutofill, TestMsg::Brush(16)] {
+            assert!(hits.contains(&expected), "missing {expected:?}");
         }
-
-        // Verify WaitingOnPushStep(1) wraps cleanly when narrower (820px) and expands past 192px.
-        let very_narrow = overlay_harness::layout(
-            toolbar(&hold, NextAction::WaitingOnPushStep(1)),
-            Size::new(820.0, 200.0),
-        );
-        assert!(very_narrow.bounds().width <= 820.5);
-        assert!(very_narrow.bounds().height > TOOLBAR_HEIGHT + 10.0);
-
-        let wide_waiting =
-            overlay_harness::layout(toolbar(&hold, NextAction::WaitingOnPushStep(1)), SIZE);
-        let toolbar_container = &wide_waiting.children()[1];
-        let split_row = &toolbar_container.children()[0];
-        let pill_node = &split_row.children()[1];
-        assert!(
-            pill_node.bounds().width > 192.0,
-            "expected WaitingOnPushStep(1) pill > 192px, got {}",
-            pill_node.bounds().width
-        );
+        let busy = overlay_harness::click_each(brush(true), size, area);
+        assert!(busy.is_empty(), "got {busy:?}");
     }
 }

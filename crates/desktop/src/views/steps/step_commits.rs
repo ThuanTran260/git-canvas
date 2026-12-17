@@ -10,7 +10,6 @@ use iced::{Alignment, Border, Element, Length};
 use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::theme::{self, colors, radii, tokens};
-use crate::views::split_wrap_row;
 use crate::views::steps::{
     banner, input_style, status_pill, sub_card, text_editor_style, Stagger,
 };
@@ -392,7 +391,7 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
         }
         preview_col = preview_col.push(
             text(format!(
-                "Nhấn 'Tạo {} commit (Local)' trên thanh công cụ để ghi vào repo cục bộ, hoặc '← Sửa nháp' để chỉnh lại trên biểu đồ.",
+                "Nhấn 'Tạo {} commit (Local)' ở cột bên phải để ghi vào repo cục bộ, hoặc '← Sửa nháp' để chỉnh lại trên biểu đồ.",
                 preview.total_commits
             ))
             .size(11)
@@ -402,7 +401,7 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
     } else if !props.planned_entries_empty {
         blocks.push(sub_card(
             text(format!(
-                "Nhấn 'Xem trước {} commit →' trên thanh công cụ (hoặc 'Tải lại preview') để xem danh sách dry-run trước khi tạo.",
+                "Nhấn 'Xem trước {} commit →' ở cột bên phải (hoặc 'Tải lại preview') để xem danh sách dry-run trước khi tạo.",
                 props.planned_commit_total
             ))
             .size(12)
@@ -419,6 +418,7 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
     blocks
 }
 
+/// Step 4's inspector body: preview and schedule tools, the undo hold and the guards.
 pub fn step_commits<'a, Message: Clone + 'a>(
     props: StepCommitsProps<'a, Message>,
 ) -> Element<'a, Message> {
@@ -445,6 +445,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
         .height(Length::Fill)
         .align_y(Alignment::Center),
     )
+    .width(Length::Fill)
     .height(Length::Fixed(28.0))
     .padding([0, 12])
     .style(glass::secondary_button_style);
@@ -472,15 +473,11 @@ pub fn step_commits<'a, Message: Clone + 'a>(
         .height(Length::Fill)
         .align_y(Alignment::Center),
     )
+    .width(Length::Fill)
     .height(Length::Fixed(28.0))
     .padding([0, 12])
     .style(glass::secondary_button_style)
     .on_press(props.on_toggle_schedule);
-
-    let header_divider = container(space::Space::new().width(1).height(18))
-        .width(Length::Fixed(1.0))
-        .height(Length::Fixed(18.0))
-        .style(glass::hairline_style);
 
     let undo_btn = hold_confirm_button(
         HoldConfirmButton::new(
@@ -495,17 +492,12 @@ pub fn step_commits<'a, Message: Clone + 'a>(
         .ghost(true)
         .icon(Some(IconKind::Undo))
         .disabled(!gating.can_undo),
-        Length::Shrink,
+        Length::Fill,
     );
 
-    let mut header_left = row![text("Bước 4 — Xem trước & kiểm tra")
-        .font(theme::UI_FONT_SEMIBOLD)
-        .size(15)
-        .color(colors::TEXT_PRIMARY.scale_alpha(stagger.alpha(0)))]
-    .spacing(10)
-    .align_y(Alignment::Center);
+    let mut blocks: Vec<Element<'a, Message>> = Vec::new();
     if let Some(preview) = props.preview {
-        header_left = header_left.push(status_pill(
+        blocks.push(status_pill(
             preview_badge_text(
                 preview.total_commits,
                 preview.threshold,
@@ -518,43 +510,27 @@ pub fn step_commits<'a, Message: Clone + 'a>(
             },
         ));
     }
-
-    let header_actions = row![
-        reload_preview_btn,
-        schedule_toggle_btn,
-        header_divider,
-        undo_btn,
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center)
-    .wrap()
-    .vertical_spacing(6);
-
-    let header_row = split_wrap_row(
-        header_left.wrap().vertical_spacing(6),
-        header_actions,
-        10.0,
-        8.0,
+    blocks.push(
+        column![reload_preview_btn, schedule_toggle_btn, undo_btn]
+            .spacing(8)
+            .into(),
     );
-
-    let mut blocks: Vec<Element<'a, Message>> = vec![header_row];
 
     if let Some(warning) = repo_health_warning(props.repo_status, props.repo_ready, props.email_mismatch) {
         blocks.push(
             container(
-                row![
+                column![
                     text(warning)
                         .size(12)
                         .color(colors::WARNING)
-                        .width(Length::Fill)
                         .wrapping(text::Wrapping::WordOrGlyph),
                     button(text("Mở Bước 2 →").size(11))
                         .padding([4, 10])
+                        .width(Length::Fill)
                         .style(glass::secondary_button_style)
                         .on_press((props.on_select_step)(StepId::Repo)),
                 ]
-                .spacing(8)
-                .align_y(Alignment::Center),
+                .spacing(8),
             )
             .padding([8, 10])
             .width(Length::Fill)
@@ -568,22 +544,21 @@ pub fn step_commits<'a, Message: Clone + 'a>(
             reload_status_button_state(props.busy, props.reloading_status);
         let mut reload_btn = button(text(reload_label).size(11))
             .padding([5, 10])
+            .width(Length::Fill)
             .style(glass::secondary_button_style);
         if reload_enabled {
             reload_btn = reload_btn.on_press(props.on_reload_status);
         }
         blocks.push(
             container(
-                row![
+                column![
                     text("Trạng thái repo chưa được xác nhận sau lỗi thao tác gần nhất — hãy tải lại trạng thái trước khi tạo/hoàn tác commit.")
                         .size(12)
                         .color(colors::WARNING)
-                        .width(Length::Fill)
                         .wrapping(text::Wrapping::WordOrGlyph),
                     reload_btn,
                 ]
-                .spacing(8)
-                .align_y(Alignment::Center),
+                .spacing(8),
             )
             .padding([8, 10])
             .width(Length::Fill)
@@ -674,7 +649,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                                 .color(colors::WARNING)
                                 .wrapping(text::Wrapping::WordOrGlyph),
                                 text(format!(
-                                    "Tick ô bên dưới để mở khóa nút Tạo {} commits (Local) trên thanh công cụ.",
+                                    "Tick ô bên dưới để mở khóa nút Tạo {} commits (Local) ở cuối cột này.",
                                     preview.total_commits
                                 ))
                                 .size(12)
@@ -1057,8 +1032,9 @@ mod tests {
             stagger: Stagger::settled(),
         });
 
-        let header_points = overlay_harness::grid(400..1200, 0..56);
-        let hits = overlay_harness::click_each(view, Size::new(1280.0, 500.0), header_points);
+        // The tools lead the inspector body.
+        let header_points = overlay_harness::grid(0..280, 0..160);
+        let hits = overlay_harness::click_each(view, Size::new(280.0, 500.0), header_points);
         assert!(hits.contains(&TestMsg::GeneratePreview), "got {hits:?}");
         assert!(hits.contains(&TestMsg::ToggleSchedule), "got {hits:?}");
     }

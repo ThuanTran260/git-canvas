@@ -1,7 +1,7 @@
 //! Center hero: the year's headline, the year segmented control and the heatmap.
 
 use iced::widget::{button, column, container, pick_list, row, space, text};
-use iced::{Alignment, Border, Element, Length, Padding};
+use iced::{Alignment, Border, Element, Length};
 
 use crate::glass;
 use crate::theme::{radii, role, space as layout, type_scale, TextStyle};
@@ -27,8 +27,6 @@ pub struct HeroProps<'a, Message> {
     pub heatmap: Element<'a, Message>,
     /// Draft and pending counters, left of the legend.
     pub badges: Vec<Element<'a, Message>>,
-    /// Spans the panel's full width and brings its own padding.
-    pub toolbar: Element<'a, Message>,
 }
 
 /// Splits the years into the segments on show and the ones left for the overflow menu.
@@ -168,17 +166,10 @@ pub fn hero<'a, Message: Clone + 'a>(props: HeroProps<'a, Message>) -> Element<'
     .spacing(12)
     .width(Length::Fill);
 
-    column![
-        container(body)
-            .padding(Padding {
-                bottom: 8.0,
-                ..Padding::new(layout::PANEL_PAD)
-            })
-            .width(Length::Fill),
-        props.toolbar,
-    ]
-    .width(Length::Fill)
-    .into()
+    container(body)
+        .padding(layout::PANEL_PAD)
+        .width(Length::Fill)
+        .into()
 }
 
 #[cfg(test)]

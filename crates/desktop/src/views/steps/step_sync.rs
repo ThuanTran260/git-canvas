@@ -3,11 +3,12 @@ use git_canvas_core::models::{
     AuthMode, ContributionsResponse, ContributionsSource, GitHubAccountStatus,
 };
 use git_canvas_core::workflow::StepId;
-use iced::widget::{button, column, pick_list, row, space, text, text_input};
+use iced::widget::{button, column, container, pick_list, row, text, text_input};
 use iced::{Alignment, Element, Length};
 
 use crate::glass;
 use crate::theme::{self, colors};
+use crate::views::inspector::ACTION_H;
 use crate::views::loading::{boot_sync_checklist_card, boot_sync_steps};
 use crate::views::split_wrap_row;
 use crate::views::steps::{
@@ -144,7 +145,7 @@ pub fn sync_detail<'a, Message: Clone + 'a>(
 
     if blocks.is_empty() {
         blocks.push(sub_card(
-            text("Chưa có dữ liệu đóng góp — hãy Fetch GitHub ở cột bên phải.")
+            text("Chưa có dữ liệu đóng góp — hãy bấm 'Tải lại biểu đồ' ở cột bên phải.")
                 .size(12)
                 .color(colors::TEXT_MUTED),
         ));
@@ -152,7 +153,41 @@ pub fn sync_detail<'a, Message: Clone + 'a>(
     blocks
 }
 
+/// Whether the chart can be fetched with what is typed.
+fn can_submit<Message>(props: &StepSyncProps<'_, Message>) -> bool {
+    !props.sync_loading
+        && !props.username_input.trim().is_empty()
+        && (props.auth_mode != AuthMode::Pat || !props.pat_input.trim().is_empty())
+}
+
+/// Step 1's action row primary: fetch the chart.
+pub fn sync_primary<'a, Message: Clone + 'a>(
+    props: StepSyncProps<'a, Message>,
+) -> Element<'a, Message> {
+    let label = if props.sync_loading {
+        "Đang tải…"
+    } else {
+        "Tải lại biểu đồ"
+    };
+    let can_submit = can_submit(&props);
+    let mut fetch_btn = button(
+        container(text(label).font(theme::UI_FONT_SEMIBOLD).size(12))
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    )
+    .padding([0, 8])
+    .width(Length::Fill)
+    .height(Length::Fixed(ACTION_H))
+    .style(glass::primary_button_style);
+    if can_submit {
+        fetch_btn = fetch_btn.on_press(props.on_submit_fetch);
+    }
+    fetch_btn.into()
+}
+
+/// Step 1's inspector body: the source, the account and the year to read.
 pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> Element<'a, Message> {
+    let can_submit = can_submit(&props);
     let modes = [
         (AuthMode::Gh, "gh Keyring"),
         (AuthMode::Public, "Public"),
@@ -207,10 +242,6 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
         8.0,
     );
 
-    let can_submit = !props.sync_loading
-        && !props.username_input.trim().is_empty()
-        && (props.auth_mode != AuthMode::Pat || !props.pat_input.trim().is_empty());
-
     let year_choices: Vec<YearChoice> = get_year_options(props.current_year)
         .into_iter()
         .map(|(option, _label)| YearChoice { option })
@@ -222,7 +253,7 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
         .padding([8, 10])
         .size(13)
         .font(theme::MONO_FONT)
-        .width(Length::FillPortion(3))
+        .width(Length::Fill)
         .style(input_style);
     if can_submit {
         username_field = username_field.on_submit(props.on_submit_fetch.clone());
@@ -238,40 +269,13 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
     .padding([8, 10])
     .text_size(13)
     .font(theme::MONO_FONT_MEDIUM)
-    .width(Length::Fixed(130.0))
+    .width(Length::Fill)
     .style(pick_list_style)
     .menu_style(pick_list_menu_style);
 
-    let fetch_label = if props.sync_loading {
-        "Đang tải…"
-    } else {
-        "Fetch GitHub"
-    };
-    let mut fetch_btn = button(
-        text(fetch_label)
-            .font(theme::UI_FONT_SEMIBOLD)
-            .size(12),
-    )
-    .padding([8, 14])
-    .style(glass::primary_button_style);
-    if can_submit {
-        fetch_btn = fetch_btn.on_press(props.on_submit_fetch.clone());
-    }
-
-    let query_row = row![username_field, year_picker, fetch_btn]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
     let stagger = props.stagger;
-    let mut blocks: Vec<Element<'a, Message>> = vec![
-        text("Bước 1 — Đồng bộ GitHub")
-            .font(theme::UI_FONT_SEMIBOLD)
-            .size(15)
-            .color(colors::TEXT_PRIMARY.scale_alpha(stagger.alpha(0)))
-            .into(),
-        source_bar,
-        query_row.into(),
-    ];
+    let mut blocks: Vec<Element<'a, Message>> =
+        vec![source_bar, username_field.into(), year_picker.into()];
 
     if props.auth_mode == AuthMode::Pat {
         let mut pat_field = text_input("ghp_...", props.pat_input)
@@ -307,13 +311,12 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
     }
 
     if props.matched_sync.is_some() {
-        let next_btn = button(text("Tiếp sang Bước 2 →").size(12))
-            .padding([7, 12])
-            .style(glass::primary_button_style)
-            .on_press((props.on_select_step)(StepId::Repo));
         blocks.push(
-            row![space::horizontal(), next_btn]
-                .align_y(Alignment::Center)
+            button(text("Tiếp sang Bước 2 →").size(12))
+                .padding([7, 12])
+                .width(Length::Fill)
+                .style(glass::secondary_button_style)
+                .on_press((props.on_select_step)(StepId::Repo))
                 .into(),
         );
     }

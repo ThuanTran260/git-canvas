@@ -57,9 +57,10 @@ use crate::views::loading::{
     boot_toolbar_skeleton, boot_year_skeletons, heatmap_loading_overlay, preview_skeleton,
     top_shimmer_bar,
 };
+use crate::views::inspector::{action_row, inspector, scrolling_body};
 use crate::views::paint_toolbar::{
-    paint_toolbar, resolve_next_action, step_brush_count, NextActionInput, PaintToolbarProps,
-    MAX_BRUSH_COUNT, MIN_BRUSH_COUNT,
+    draft_action_slots, resolve_next_action, step_brush_count, BrushProps, DraftActionProps,
+    NextAction, NextActionInput, MAX_BRUSH_COUNT, MIN_BRUSH_COUNT,
 };
 use crate::views::shell::three_column;
 use crate::views::sidebar::{
@@ -69,13 +70,15 @@ use crate::views::sidebar::{
 use crate::views::steps::step_commits::{commits_detail, step_commits, StepCommitsProps};
 use crate::views::steps::step_paint::{draft_list, step_paint, StepPaintProps};
 use crate::views::steps::step_push::{
-    can_push_now, passed_check_count, push_detail, step_push, StepPushProps,
+    can_push_now, passed_check_count, push_detail, push_hold_button, step_push, StepPushProps,
 };
 use crate::views::steps::step_repo::{
-    focus_target_id, repo_detail, step_repo, RepoPickOption, StepRepoProps,
+    focus_target_id, repo_detail, repo_primary, step_repo, RepoPickOption, StepRepoProps,
 };
 use crate::views::steps::Stagger;
-use crate::views::steps::step_sync::{step_sync, sync_detail, StepSyncProps, YearChoice};
+use crate::views::steps::step_sync::{
+    step_sync, sync_detail, sync_primary, StepSyncProps, YearChoice,
+};
 use crate::widgets::heatmap::{
     find_cell_coords, heatmap_canvas, heatmap_fitted_height, FxView, HeatmapCaches, HeatmapCanvas,
 };
@@ -143,9 +146,6 @@ const ACTION_HOLD_DURATION: Duration = Duration::from_millis(1100);
 /// Padding of the boot overlay's column.
 const MAIN_PADDING_Y: f32 = 12.0;
 const MAIN_PADDING_X: f32 = 18.0;
-
-/// Room kept right of scrolling content for the scrollbar.
-const SCROLL_GUTTER: f32 = 12.0;
 
 const AVATAR_MAX_DIM: u32 = 36;
 const MAX_AVATAR_DECODE_DIM: u32 = 4096;
@@ -479,30 +479,7 @@ fn window_focus_event(
 
 /// Panel padding around a vertical scrollable, whose gutter is part of the right padding.
 fn scrolling_panel_body(content: Element<'_, Message>) -> container::Container<'_, Message> {
-    let viewport = container(
-        scrollable(
-            container(content)
-                .padding(Padding {
-                    right: SCROLL_GUTTER,
-                    ..Padding::ZERO
-                })
-                .width(Length::Fill),
-        )
-        .width(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .clip(true);
-
-    container(viewport)
-        .padding(Padding {
-            top: theme::space::PANEL_PAD,
-            right: theme::space::PANEL_PAD - SCROLL_GUTTER,
-            bottom: theme::space::PANEL_PAD,
-            left: theme::space::PANEL_PAD,
-        })
-        .width(Length::Fill)
-        .height(Length::Fill)
+    scrolling_body(content, theme::space::PANEL_PAD, theme::space::PANEL_PAD)
 }
 
 impl App {
@@ -1148,6 +1125,26 @@ impl App {
         )
     }
 
+    /// The brush as the Paint step's inspector shows it.
+    fn brush_props(&self) -> BrushProps<Message> {
+        let (level_counts, brush_level, exceeds_max) = self.toolbar_levels();
+        let busy = self.session.is_repo_busy();
+        BrushProps {
+            brush_count: self.brush_count,
+            level_counts,
+            brush_level,
+            exceeds_max,
+            only_empty_cells: self.only_empty_cells,
+            busy,
+            autofill_enabled: !(busy || self.current_lock().lock_unverified),
+            on_select_brush: Message::SetBrushCount,
+            on_step_brush: Message::StepBrushCount,
+            on_set_brush: Message::SetBrushCount,
+            on_toggle_only_empty: Message::ToggleOnlyEmptyCells,
+            on_open_autofill: Message::OpenAutoFillModal,
+        }
+    }
+
     /// Step 3 summary figures, taken from the draft cells that would really be committed.
     fn step_paint_props(&self) -> StepPaintProps<Message> {
         let lock = self.current_lock();
@@ -1156,13 +1153,11 @@ impl App {
             .iter()
             .map(|e| u32::try_from(e.count.max(0)).unwrap_or(u32::MAX));
         StepPaintProps {
+            brush: self.brush_props(),
             planned_commit_total: counts.clone().fold(0u32, u32::saturating_add),
             planned_day_count: planned_entries.len(),
             max_cell_count: counts.max().unwrap_or(0),
             lock_unverified: lock.lock_unverified,
-            busy: self.session.is_repo_busy(),
-            on_open_autofill: Message::OpenAutoFillModal,
-            on_select_step: Message::SelectStep,
             stagger: Stagger::from_anim(&self.anim),
         }
     }
@@ -2720,7 +2715,7 @@ impl App {
         badges
     }
 
-    /// Headline, year control, heatmap, legend and the paint toolbar.
+    /// Headline, year control, heatmap and legend.
     fn view_hero(&self) -> Element<'_, Message> {
         let weeks = self.heatmap_grid.weeks.len();
         let heatmap = responsive(move |size| {
@@ -2739,53 +2734,6 @@ impl App {
                 self.year_option.label(),
             ));
         }
-
-        let has_matching_preview = self.preview.is_some() && self.preview_matches_inputs();
-        let (level_counts, brush_level, exceeds_max) = self.toolbar_levels();
-        let ahead = self.repo_status.as_ref().map_or(0, |s| s.ahead_count);
-        let (preview_total, exceeds_safe_threshold, safe_threshold) = match self.preview.as_ref() {
-            Some(p) if has_matching_preview => (
-                u32::try_from(p.total_commits).unwrap_or(u32::MAX),
-                p.exceeds_safe_threshold,
-                p.threshold,
-            ),
-            _ => (0, false, SAFE_BATCH_WARNING_THRESHOLD),
-        };
-        let toolbar = paint_toolbar(PaintToolbarProps {
-            brush_count: self.brush_count,
-            level_counts,
-            brush_level,
-            exceeds_max,
-            only_empty_cells: self.only_empty_cells,
-            busy: self.session.is_repo_busy(),
-            next_action: resolve_next_action(NextActionInput {
-                planned_commit_total: self.heatmap_grid.total_planned,
-                has_matching_preview,
-                preview_total,
-                exceeds_safe_threshold,
-                safe_threshold,
-                confirmed_large_batch: self.is_large_batch_confirmed_now(),
-                repo_ready: self.repo_ready(),
-                status_unconfirmed: self.status_unconfirmed,
-                lock_unverified: self.current_lock().lock_unverified,
-                ahead_count: ahead,
-                can_push: can_push_now(self.repo_status.as_ref(), self.status_unconfirmed),
-                selected_step_id: self.session.selected_step_id,
-            }),
-            clear_draft_hold: &self.clear_draft_hold,
-            on_select_brush: Box::new(Message::SetBrushCount),
-            on_step_brush: Box::new(Message::StepBrushCount),
-            on_set_brush: Box::new(Message::SetBrushCount),
-            on_toggle_only_empty: Message::ToggleOnlyEmptyCells,
-            on_clear_draft_hold_start: Message::ClearDraftHoldStart,
-            on_clear_draft_hold_cancel: Message::CancelAllHolds,
-            on_open_autofill: Message::OpenAutoFillModal,
-            on_proceed_to_commits: Message::ProceedToCommitsFromDraft,
-            on_back_to_edit_draft: Message::BackToEditDraft,
-            on_execute_commits: Message::ExecuteCommits,
-            on_go_to_push: Message::SelectStep(StepId::Push),
-            on_select_step: Message::SelectStep,
-        });
 
         let draft_cells = self
             .heatmap_grid
@@ -2814,7 +2762,6 @@ impl App {
             on_select_year: Message::SelectYear,
             heatmap: heatmap.into(),
             badges: self.heatmap_badges(),
-            toolbar,
         })
     }
 
@@ -2909,6 +2856,33 @@ impl App {
         )
     }
 
+    /// The draft flow's next step, from the draft, its preview, the guards and the step.
+    fn next_action(&self) -> NextAction {
+        let has_matching_preview = self.preview.is_some() && self.preview_matches_inputs();
+        let (preview_total, exceeds_safe_threshold, safe_threshold) = match self.preview.as_ref() {
+            Some(p) if has_matching_preview => (
+                u32::try_from(p.total_commits).unwrap_or(u32::MAX),
+                p.exceeds_safe_threshold,
+                p.threshold,
+            ),
+            _ => (0, false, SAFE_BATCH_WARNING_THRESHOLD),
+        };
+        resolve_next_action(NextActionInput {
+            planned_commit_total: self.heatmap_grid.total_planned,
+            has_matching_preview,
+            preview_total,
+            exceeds_safe_threshold,
+            safe_threshold,
+            confirmed_large_batch: self.is_large_batch_confirmed_now(),
+            repo_ready: self.repo_ready(),
+            status_unconfirmed: self.status_unconfirmed,
+            lock_unverified: self.current_lock().lock_unverified,
+            ahead_count: self.repo_status.as_ref().map_or(0, |s| s.ahead_count),
+            can_push: can_push_now(self.repo_status.as_ref(), self.status_unconfirmed),
+            selected_step_id: self.session.selected_step_id,
+        })
+    }
+
     /// The panel under the hero: the selected step's lists and tables. Controls stay in
     /// the inspector.
     fn view_detail_area(&self) -> Element<'_, Message> {
@@ -2963,70 +2937,126 @@ impl App {
         scrolling_panel_body(blocks.into()).into()
     }
 
-    fn view_stage_card(&self, computed_wf: &ComputedWorkflow) -> Element<'_, Message> {
+    fn step_repo_props(&self) -> StepRepoProps<'_, Message> {
+        let step2_done = self
+            .compute_workflow()
+            .steps
+            .get(StepId::Repo.index())
+            .is_some_and(|s| s.state == StepState::Done);
+        StepRepoProps {
+            config_loaded: self.config_loaded,
+            config_loading: self.config_loading,
+            config_error: self.config_error.as_deref(),
+            busy: self.session.is_repo_busy(),
+            bound_repo_path: self.bound_repo_path(),
+            repo_path_draft: self.repo_path_draft.as_deref(),
+            author_name_draft: self.author_name_draft.as_deref(),
+            author_email_draft: self.author_email_draft.as_deref(),
+            remote_url_draft: self.remote_url_draft.as_deref(),
+            editing_origin: self.editing_origin,
+            repo_status: self.repo_status.as_ref(),
+            account: self.account_status.as_ref(),
+            repos: &self.repos,
+            repos_loading: self.repos_loading,
+            repos_error: self.repos_error.as_deref(),
+            step2_done,
+            on_retry_config: Message::RetryLoadConfig,
+            on_repo_path_input: Message::RepoPathInput,
+            on_pick_folder: Message::PickRepoFolder,
+            on_bind_repo: Message::BindRepoPath,
+            on_init_repo: Message::InitDedicatedRepo,
+            on_author_name_input: Message::AuthorNameInput,
+            on_author_email_input: Message::AuthorEmailInput,
+            on_use_noreply: Message::UseNoreplyEmail,
+            on_save_author: Message::SaveLocalAuthor,
+            on_remote_url_input: Message::RemoteUrlInput,
+            on_start_edit_origin: Message::StartEditOrigin,
+            on_cancel_edit_origin: Message::CancelEditOrigin,
+            on_save_origin: Message::SaveOrigin,
+            on_select_gh_repo: Message::SelectGhRepo,
+            on_refresh_repos: Message::RefreshGhRepos,
+            on_select_step: Message::SelectStep,
+            stagger: Stagger::from_anim(&self.anim),
+        }
+    }
+
+    /// The buttons pinned under the inspector for the selected step.
+    fn view_action_row(&self) -> Element<'_, Message> {
+        let busy = self.session.is_repo_busy();
+        let (secondary, primary) = match self.session.selected_step_id {
+            StepId::Sync => (None, sync_primary(self.step_sync_props())),
+            StepId::Repo => (None, repo_primary(self.step_repo_props())),
+            StepId::Paint | StepId::Commits => draft_action_slots(DraftActionProps {
+                next_action: self.next_action(),
+                busy,
+                clear_draft_hold: &self.clear_draft_hold,
+                on_clear_draft_hold_start: Message::ClearDraftHoldStart,
+                on_clear_draft_hold_cancel: Message::CancelAllHolds,
+                on_proceed_to_commits: Message::ProceedToCommitsFromDraft,
+                on_back_to_edit_draft: Message::BackToEditDraft,
+                on_execute_commits: Message::ExecuteCommits,
+                on_go_to_push: Message::SelectStep(StepId::Push),
+                on_select_step: Message::SelectStep,
+            }),
+            StepId::Push => {
+                let can_push =
+                    can_push_now(self.repo_status.as_ref(), self.status_unconfirmed);
+                (
+                    None,
+                    push_hold_button(
+                        &self.action_hold,
+                        Message::ActionHoldStart,
+                        Message::CancelAllHolds,
+                        busy || !can_push,
+                    ),
+                )
+            }
+        };
+        action_row(secondary, primary)
+    }
+
+    /// The right column: the selected step's controls over its action row.
+    fn view_inspector(&self) -> Element<'_, Message> {
         let step = self.session.selected_step_id;
         let stagger = Stagger::from_anim(&self.anim);
 
-        let inner: Element<'_, Message> = match step {
-            StepId::Sync => step_sync(self.step_sync_props()),
-            StepId::Repo => {
-                let step2_done = computed_wf
-                    .steps
-                    .get(StepId::Repo.index())
-                    .is_some_and(|s| s.state == StepState::Done);
-                step_repo(StepRepoProps {
-                    config_loaded: self.config_loaded,
-                    config_loading: self.config_loading,
-                    config_error: self.config_error.as_deref(),
+        let (title, help, inner): (_, _, Element<'_, Message>) = match step {
+            StepId::Sync => (
+                "Bước 1 — Đồng bộ GitHub",
+                "Chọn nguồn, tài khoản và năm cần đọc.",
+                step_sync(self.step_sync_props()),
+            ),
+            StepId::Repo => (
+                "Bước 2 — Repo đích & Email",
+                "Chọn repo riêng, author local và remote origin.",
+                step_repo(self.step_repo_props()),
+            ),
+            StepId::Paint => (
+                "Bước 3 — Tô & Auto-fill",
+                "Chọn cọ rồi tô trên biểu đồ, hoặc dùng Auto-fill.",
+                step_paint(self.step_paint_props()),
+            ),
+            StepId::Commits => (
+                "Bước 4 — Xem trước & kiểm tra",
+                "Kiểm tra danh sách dry-run trước khi tạo commit cục bộ.",
+                step_commits(self.step_commits_props()),
+            ),
+            StepId::Push => (
+                "Bước 5 — Push lên GitHub",
+                "Giữ nút 1.1 giây để xác nhận push an toàn (không dùng force).",
+                step_push(StepPushProps {
                     busy: self.session.is_repo_busy(),
-                    bound_repo_path: self.bound_repo_path(),
-                    repo_path_draft: self.repo_path_draft.as_deref(),
-                    author_name_draft: self.author_name_draft.as_deref(),
-                    author_email_draft: self.author_email_draft.as_deref(),
-                    remote_url_draft: self.remote_url_draft.as_deref(),
-                    editing_origin: self.editing_origin,
+                    status_unconfirmed: self.status_unconfirmed,
+                    reloading_status: self.reloading_status,
                     repo_status: self.repo_status.as_ref(),
-                    account: self.account_status.as_ref(),
-                    repos: &self.repos,
-                    repos_loading: self.repos_loading,
-                    repos_error: self.repos_error.as_deref(),
-                    step2_done,
-                    on_retry_config: Message::RetryLoadConfig,
-                    on_repo_path_input: Message::RepoPathInput,
-                    on_pick_folder: Message::PickRepoFolder,
-                    on_bind_repo: Message::BindRepoPath,
-                    on_init_repo: Message::InitDedicatedRepo,
-                    on_author_name_input: Message::AuthorNameInput,
-                    on_author_email_input: Message::AuthorEmailInput,
-                    on_use_noreply: Message::UseNoreplyEmail,
-                    on_save_author: Message::SaveLocalAuthor,
-                    on_remote_url_input: Message::RemoteUrlInput,
-                    on_start_edit_origin: Message::StartEditOrigin,
-                    on_cancel_edit_origin: Message::CancelEditOrigin,
-                    on_save_origin: Message::SaveOrigin,
-                    on_select_gh_repo: Message::SelectGhRepo,
-                    on_refresh_repos: Message::RefreshGhRepos,
+                    just_pushed: self.just_pushed,
+                    last_push_summary: self.last_push_summary.as_ref(),
                     on_select_step: Message::SelectStep,
+                    on_refetch_after_push: Message::RefetchAfterPush,
+                    on_reload_status: Message::ReloadRepoStatus,
                     stagger,
-                })
-            }
-            StepId::Paint => step_paint(self.step_paint_props()),
-            StepId::Commits => step_commits(self.step_commits_props()),
-            StepId::Push => step_push(StepPushProps {
-                busy: self.session.is_repo_busy(),
-                status_unconfirmed: self.status_unconfirmed,
-                reloading_status: self.reloading_status,
-                repo_status: self.repo_status.as_ref(),
-                just_pushed: self.just_pushed,
-                last_push_summary: self.last_push_summary.as_ref(),
-                action_hold: &self.action_hold,
-                on_action_hold_start: Message::ActionHoldStart,
-                on_action_hold_cancel: Message::CancelAllHolds,
-                on_select_step: Message::SelectStep,
-                on_refetch_after_push: Message::RefetchAfterPush,
-                on_reload_status: Message::ReloadRepoStatus,
-                stagger,
-            }),
+                }),
+            ),
         };
 
         let active_stage = self.stage_activity();
@@ -3045,12 +3075,10 @@ impl App {
             None => inner,
         };
 
-        let stage_body = scrolling_panel_body(inner);
-
         let mut card_stack = Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
-            .push(stage_body);
+            .push(inspector(title, help, inner, self.view_action_row()));
         if let Some(kind) = active_stage {
             let accent = if kind == ActivityKind::Push {
                 colors::ACCENT_GREEN
@@ -3318,12 +3346,11 @@ impl App {
             on_select_step: Message::SelectStep,
             steps: steps.clone(),
         };
-        let computed_wf = self.compute_workflow();
         let shell = three_column(
             glass_panel(sidebar(sidebar_props())),
             glass_panel(icon_rail(sidebar_props())),
             self.view_center_column(),
-            glass_panel(self.view_stage_card(&computed_wf)),
+            glass_panel(self.view_inspector()),
         );
 
         let mut content_stack = Stack::new()
@@ -4835,6 +4862,212 @@ pub mod tests {
         let _ = app.update(Message::ActionHoldStart);
         let _ = app.update(Message::AnimationTick(Instant::now() + Duration::from_millis(1200)));
         assert_eq!(app.session.running_activity(), None);
+    }
+
+    /// Messages published by clicking everywhere in the inspector's action row.
+    fn action_row_clicks(app: &App) -> Vec<Message> {
+        use crate::views::guide_zone::overlay_harness;
+        overlay_harness::click_each(
+            app.view_action_row(),
+            iced::Size::new(300.0, 40.0),
+            overlay_harness::grid(0..300, 0..40),
+        )
+    }
+
+    /// Messages published by clicking everywhere above the inspector's action row.
+    fn inspector_body_clicks(app: &App) -> Vec<Message> {
+        use crate::views::guide_zone::overlay_harness;
+        overlay_harness::click_each(
+            app.view_inspector(),
+            iced::Size::new(320.0, 900.0),
+            overlay_harness::grid(0..320, 0..830),
+        )
+    }
+
+    /// The distinct messages the action row can publish, by their debug names.
+    fn action_row_messages(app: &App) -> BTreeSet<String> {
+        action_row_clicks(app)
+            .iter()
+            .map(|message| format!("{message:?}"))
+            .collect()
+    }
+
+    fn names(expected: &[&str]) -> BTreeSet<String> {
+        expected.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn push_hold_lives_in_action_row_and_is_guarded() {
+        let holds = |messages: Vec<Message>| {
+            messages
+                .iter()
+                .any(|m| matches!(m, Message::ActionHoldStart))
+        };
+        let mut app = app_on_step4_with_commits_ahead();
+        app.session.selected_step_id = StepId::Push;
+        assert!(holds(action_row_clicks(&app)));
+        assert!(!holds(inspector_body_clicks(&app)), "the hold left the body");
+
+        app.status_unconfirmed = true;
+        assert!(!holds(action_row_clicks(&app)), "unconfirmed status");
+        app.status_unconfirmed = false;
+
+        app.repo_status.as_mut().expect("status").ahead_count = 0;
+        assert!(!holds(action_row_clicks(&app)), "nothing to push");
+        app.repo_status.as_mut().expect("status").ahead_count = 2;
+
+        app.session.activity_start(ActivityKind::Preview);
+        assert!(!holds(action_row_clicks(&app)), "repository busy");
+    }
+
+    #[test]
+    fn paint_cta_states_unchanged() {
+        // Hint, then the push hand-off once commits wait locally.
+        let (mut app, date) = app_with_ready_repo_and_draft();
+        app.only_empty_cells = false;
+        app.session.selected_step_id = StepId::Paint;
+        app.draft_counts.clear();
+        app.rebuild_heatmap_grid();
+        assert_eq!(action_row_messages(&app), names(&[]));
+        app.repo_status.as_mut().expect("status").ahead_count = 2;
+        assert_eq!(action_row_messages(&app), names(&["SelectStep(Push)"]));
+
+        // A: a draft without a preview.
+        app.draft_counts.insert(date, 4);
+        app.rebuild_heatmap_grid();
+        let editing = names(&[
+            "CancelAllHolds",
+            "ClearDraftHoldStart",
+            "ProceedToCommitsFromDraft",
+        ]);
+        assert_eq!(action_row_messages(&app), editing);
+
+        // B: a matching preview, on Paint and on Commits.
+        app.preview_request_key = Some(app.current_preview_input_key());
+        app.preview = Some(sample_preview_with_commit());
+        let ready = names(&["BackToEditDraft", "ExecuteCommits"]);
+        for step in [StepId::Paint, StepId::Commits] {
+            app.session.selected_step_id = step;
+            assert_eq!(action_row_messages(&app), ready, "{step:?}");
+        }
+
+        // C: each guard keeps its own message.
+        app.status_unconfirmed = true;
+        assert_eq!(action_row_messages(&app), names(&["BackToEditDraft"]));
+        app.status_unconfirmed = false;
+
+        app.repo_status.as_mut().expect("status").is_detached_head = true;
+        assert_eq!(
+            action_row_messages(&app),
+            names(&["BackToEditDraft", "SelectStep(Repo)"])
+        );
+        app.repo_status.as_mut().expect("status").is_detached_head = false;
+
+        app.only_empty_cells = true;
+        app.sync_result = None;
+        assert_eq!(
+            action_row_messages(&app),
+            names(&["CancelAllHolds", "ClearDraftHoldStart", "SelectStep(Sync)"])
+        );
+        app.only_empty_cells = false;
+
+        preview_over_threshold(&mut app);
+        assert_eq!(action_row_messages(&app), names(&["BackToEditDraft"]));
+
+        // Nothing is offered while the repository is busy.
+        app.session.activity_start(ActivityKind::Execute);
+        assert_eq!(action_row_messages(&app), names(&[]));
+    }
+
+    #[test]
+    fn undo_hold_not_in_action_row() {
+        let undoes = |messages: Vec<Message>| {
+            messages
+                .iter()
+                .any(|m| matches!(m, Message::UndoHoldStart))
+        };
+        let mut app = app_on_step4_with_commits_ahead();
+        app.repo_status.as_mut().expect("status").latest_batch = Some(BatchRecord {
+            id: "b1".to_string(),
+            repo_path: r"C:\ContribFillerTests\default-repo".to_string(),
+            branch_name: "main".to_string(),
+            before_head_sha: Some("aaa".to_string()),
+            after_head_sha: "bbb".to_string(),
+            commit_count: 2,
+            created_at: "2026-01-10T10:00:00Z".to_string(),
+            first_date: "2026-01-10".to_string(),
+            last_date: "2026-01-10".to_string(),
+        });
+        for drafted in [true, false] {
+            if !drafted {
+                app.draft_counts.clear();
+                app.rebuild_heatmap_grid();
+            }
+            assert!(!undoes(action_row_clicks(&app)), "drafted: {drafted}");
+            assert!(undoes(inspector_body_clicks(&app)), "drafted: {drafted}");
+        }
+    }
+
+    #[test]
+    fn sync_action_row_reloads_the_chart() {
+        let (mut app, _) = app_with_ready_repo_and_draft();
+        app.session.selected_step_id = StepId::Sync;
+        assert_eq!(action_row_messages(&app), names(&["SubmitFetch"]));
+
+        app.sync_loading = true;
+        assert_eq!(action_row_messages(&app), names(&[]));
+    }
+
+    #[test]
+    fn repo_action_row_carries_the_step_main_action() {
+        let (mut app, _) = app_with_ready_repo_and_draft();
+        app.session.selected_step_id = StepId::Repo;
+        assert_eq!(action_row_messages(&app), names(&["SelectStep(Paint)"]));
+
+        app.editing_origin = true;
+        assert_eq!(action_row_messages(&app), names(&["SaveOrigin"]));
+
+        app.author_name_draft = Some("Someone".to_string());
+        assert_eq!(action_row_messages(&app), names(&["SaveLocalAuthor"]));
+        assert!(
+            !inspector_body_clicks(&app)
+                .iter()
+                .any(|m| matches!(m, Message::SaveLocalAuthor)),
+            "the promoted button is not repeated in the body"
+        );
+
+        app.repo_path_draft = Some(r"C:\ContribFillerTests\other".to_string());
+        assert_eq!(action_row_messages(&app), names(&["InitDedicatedRepo"]));
+    }
+
+    #[test]
+    fn paint_controls_live_in_the_inspector() {
+        use crate::views::guide_zone::overlay_harness;
+
+        let (mut app, _) = app_with_ready_repo_and_draft();
+        app.only_empty_cells = false;
+        app.session.selected_step_id = StepId::Paint;
+        let is_control = |m: &Message| {
+            matches!(
+                m,
+                Message::OpenAutoFillModal
+                    | Message::ToggleOnlyEmptyCells
+                    | Message::SetBrushCount(_)
+            )
+        };
+        let body = inspector_body_clicks(&app);
+        for expected in ["OpenAutoFillModal", "ToggleOnlyEmptyCells", "SetBrushCount"] {
+            assert!(
+                body.iter().any(|m| format!("{m:?}").starts_with(expected)),
+                "inspector is missing {expected}"
+            );
+        }
+        let hero = overlay_harness::click_each(
+            app.view_hero(),
+            iced::Size::new(760.0, 836.0),
+            overlay_harness::grid(0..760, 60..836),
+        );
+        assert!(!hero.iter().any(is_control), "controls left the center");
     }
 
     #[test]

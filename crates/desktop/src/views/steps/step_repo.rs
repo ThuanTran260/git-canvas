@@ -7,11 +7,12 @@ use git_canvas_core::models::{
     EmailMatchStatus, GitHubAccountStatus, GitHubRepoSummary, RepoStatus,
 };
 use git_canvas_core::workflow::{RepoFocusTarget, StepId};
-use iced::widget::{button, column, pick_list, row, space, text, text_input};
-use iced::{Alignment, Element, Font, Length};
+use iced::widget::{button, column, container, pick_list, row, text, text_input};
+use iced::{Element, Font, Length};
 
 use crate::glass;
 use crate::theme::{self, colors};
+use crate::views::inspector::ACTION_H;
 use crate::views::split_wrap_row;
 use crate::views::steps::{
     banner, grouped_list, input_style, pick_list_menu_style, pick_list_style, status_pill,
@@ -173,127 +174,220 @@ pub fn repo_detail<'a, Message: 'a>(status: Option<&'a RepoStatus>) -> Vec<Eleme
 
 const FACT_LABEL_W: f32 = 132.0;
 
-pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> Element<'a, Message> {
+/// The button Step 2 promotes to the action row. Every other button stays in the body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepoAction {
+    Init,
+    SaveAuthor,
+    SaveOrigin,
+    NextStep,
+}
+
+/// What Step 2's fields hold and which of its buttons may be pressed.
+struct RepoForm<'a> {
+    repo_path: &'a str,
+    author_name: &'a str,
+    author_email: &'a str,
+    remote_url: &'a str,
+    existing_remote: Option<&'a str>,
+    repo_unbound: bool,
+    can_modify_repo_path: bool,
+    author_disabled: bool,
+    origin_disabled: bool,
+    show_origin_editor: bool,
+    action: RepoAction,
+}
+
+fn repo_form<'a, Message>(props: &StepRepoProps<'a, Message>) -> RepoForm<'a> {
     let is_git_repo = props.repo_status.is_some_and(|s| s.is_git_repo);
-    let current_repo_path = form_value(props.repo_path_draft, props.bound_repo_path);
-    let repo_unbound = is_repo_path_unbound(current_repo_path, props.bound_repo_path);
+    let repo_path = form_value(props.repo_path_draft, props.bound_repo_path);
+    let repo_unbound = is_repo_path_unbound(repo_path, props.bound_repo_path);
 
-    let saved_author_name = props
-        .repo_status
-        .map_or("", |s| s.author_name.as_str());
-    let saved_author_email = props
-        .repo_status
-        .map_or("", |s| s.author_email.as_str());
-    let current_author_name = form_value(props.author_name_draft, saved_author_name);
-    let current_author_email = form_value(props.author_email_draft, saved_author_email);
+    let saved_name = props.repo_status.map_or("", |s| s.author_name.as_str());
+    let saved_email = props.repo_status.map_or("", |s| s.author_email.as_str());
+    let author_name = form_value(props.author_name_draft, saved_name);
+    let author_email = form_value(props.author_email_draft, saved_email);
+    let author_pending = author_name != saved_name
+        || author_email != saved_email
+        || saved_name.trim().is_empty()
+        || saved_email.trim().is_empty();
 
-    let saved_remote_url = props
-        .repo_status
-        .and_then(|s| s.remote_url.as_deref())
-        .unwrap_or("");
-    let current_remote_url = form_value(props.remote_url_draft, saved_remote_url);
+    let saved_remote = props.repo_status.and_then(|s| s.remote_url.as_deref());
+    let remote_url = form_value(props.remote_url_draft, saved_remote.unwrap_or(""));
+    let existing_remote = saved_remote.filter(|s| !s.trim().is_empty());
+    let show_origin_editor = should_show_origin_editor(existing_remote, props.editing_origin);
 
+    let action = if repo_unbound || !is_git_repo {
+        RepoAction::Init
+    } else if author_pending {
+        RepoAction::SaveAuthor
+    } else if show_origin_editor && !(props.step2_done && remote_url.trim().is_empty()) {
+        RepoAction::SaveOrigin
+    } else if props.step2_done {
+        RepoAction::NextStep
+    } else {
+        RepoAction::SaveAuthor
+    };
+
+    RepoForm {
+        repo_path,
+        author_name,
+        author_email,
+        remote_url,
+        existing_remote,
+        repo_unbound,
+        can_modify_repo_path: props.config_loaded && !props.busy && !repo_path.trim().is_empty(),
+        author_disabled: is_author_save_disabled(
+            props.config_loaded,
+            props.busy,
+            is_git_repo,
+            repo_path,
+            props.bound_repo_path,
+        ),
+        origin_disabled: is_origin_save_disabled(
+            props.config_loaded,
+            props.busy,
+            is_git_repo,
+            repo_path,
+            props.bound_repo_path,
+            remote_url,
+        ),
+        show_origin_editor,
+        action,
+    }
+}
+
+/// Step 2's action row primary: the one thing the repository needs next.
+pub fn repo_primary<'a, Message: Clone + 'a>(
+    props: StepRepoProps<'a, Message>,
+) -> Element<'a, Message> {
+    let form = repo_form(&props);
+    let (label, on_press) = match form.action {
+        RepoAction::Init => (
+            "Khởi tạo Repo mới",
+            form.can_modify_repo_path.then_some(props.on_init_repo),
+        ),
+        RepoAction::SaveAuthor => (
+            "Lưu Author Local",
+            (!form.author_disabled).then_some(props.on_save_author),
+        ),
+        RepoAction::SaveOrigin => (
+            "Lưu Origin",
+            (!form.origin_disabled).then_some(props.on_save_origin),
+        ),
+        RepoAction::NextStep => (
+            "Tiếp sang Bước 3 →",
+            Some((props.on_select_step)(StepId::Paint)),
+        ),
+    };
+    let mut btn = button(
+        container(text(label).font(theme::UI_FONT_SEMIBOLD).size(12))
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+    )
+    .padding([0, 8])
+    .width(Length::Fill)
+    .height(Length::Fixed(ACTION_H))
+    .style(glass::primary_button_style);
+    if let Some(message) = on_press {
+        btn = btn.on_press(message);
+    }
+    btn.into()
+}
+
+/// A secondary button spanning the inspector, inert without `on_press`.
+fn wide_button<'a, Message: Clone + 'a>(
+    label: &'a str,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
+    let mut btn = button(text(label).size(12).width(Length::Fill).center())
+        .padding([6, 11])
+        .width(Length::Fill)
+        .style(glass::secondary_button_style);
+    if let Some(message) = on_press {
+        btn = btn.on_press(message);
+    }
+    btn.into()
+}
+
+/// Step 2's inspector body: the folder, the author and the origin.
+pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> Element<'a, Message> {
+    let form = repo_form(&props);
     let stagger = props.stagger;
-    let mut blocks: Vec<Element<'a, Message>> = vec![text("Bước 2 — Repo đích & Email")
-        .size(16)
-        .color(colors::TEXT_PRIMARY.scale_alpha(stagger.alpha(0)))
-        .into()];
+    let mut blocks: Vec<Element<'a, Message>> = Vec::new();
 
     if !props.config_loaded {
         let error_msg = props
             .config_error
             .unwrap_or("Không thể tải cấu hình repository cục bộ.");
-        let mut retry_btn = button(
-            text(if props.config_loading {
-                "Đang tải…"
-            } else {
-                "Thử lại"
-            })
-            .size(12),
-        )
-        .padding([6, 12])
-        .style(glass::secondary_button_style);
-        if !props.config_loading {
-            retry_btn = retry_btn.on_press(props.on_retry_config);
-        }
+        let retry_label = if props.config_loading {
+            "Đang tải…"
+        } else {
+            "Thử lại"
+        };
 
         blocks.push(sub_card(
-            row![
+            column![
                 text(error_msg)
                     .size(12)
                     .color(colors::DANGER)
-                    .width(Length::Fill)
                     .wrapping(text::Wrapping::WordOrGlyph),
-                retry_btn,
+                wide_button(
+                    retry_label,
+                    (!props.config_loading).then_some(props.on_retry_config),
+                ),
             ]
-            .spacing(10)
-            .align_y(Alignment::Center),
+            .spacing(8),
         ));
     }
 
     // Block 1: Repo Path
-    let can_modify_repo_path =
-        props.config_loaded && !props.busy && !current_repo_path.trim().is_empty();
-
-    let mut pick_btn = button(text("Chọn thư mục…").size(12))
-        .padding([6, 11])
-        .style(glass::secondary_button_style);
-    if props.config_loaded && !props.busy {
-        pick_btn = pick_btn.on_press(props.on_pick_folder);
-    }
-
-    let mut bind_btn = button(text("Gắn Repo này").size(12))
-        .padding([6, 11])
-        .style(glass::secondary_button_style);
-    if can_modify_repo_path {
-        bind_btn = bind_btn.on_press(props.on_bind_repo);
-    }
-
-    let mut init_btn = button(text("Khởi tạo Repo mới").size(12))
-        .padding([6, 11])
-        .style(glass::primary_button_style);
-    if can_modify_repo_path {
-        init_btn = init_btn.on_press(props.on_init_repo);
-    }
-
     let refusal = unsafe_config_refusal(props.repo_status);
     let path_badge = match props.repo_status {
         Some(_) if refusal.is_some() => status_pill("Repo bị từ chối", colors::DANGER),
-        Some(s) if s.is_git_repo =>status_pill("Git repo hợp lệ", colors::ACCENT_GREEN),
+        Some(s) if s.is_git_repo => status_pill("Git repo hợp lệ", colors::ACCENT_GREEN),
         Some(s) if s.exists => status_pill("Thư mục chưa init git", colors::WARNING),
         Some(_) => status_pill("Chưa tồn tại (sẽ tạo khi init)", colors::TEXT_MUTED),
         None => status_pill("Chưa kiểm tra", colors::TEXT_MUTED),
     };
 
     let mut repo_block = column![
-        row![
+        split_wrap_row(
             text("Thư mục Repository riêng")
                 .size(13)
-                .color(colors::TEXT_PRIMARY)
-                .width(Length::Fill),
+                .color(colors::TEXT_PRIMARY),
             path_badge,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-        text_input("Đường dẫn thư mục git repo riêng…", current_repo_path)
+            8.0,
+            6.0,
+        ),
+        text_input("Đường dẫn thư mục git repo riêng…", form.repo_path)
             .id(REPO_PATH_INPUT_ID)
             .on_input(props.on_repo_path_input)
             .padding([8, 10])
             .size(12)
             .font(theme::MONO_FONT)
             .style(input_style),
-        row![pick_btn, bind_btn, init_btn]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .wrap()
-            .vertical_spacing(6),
+        wide_button(
+            "Chọn thư mục…",
+            (props.config_loaded && !props.busy).then_some(props.on_pick_folder),
+        ),
+        wide_button(
+            "Gắn Repo này",
+            form.can_modify_repo_path.then_some(props.on_bind_repo),
+        ),
     ]
     .spacing(8);
+    if form.action != RepoAction::Init {
+        repo_block = repo_block.push(wide_button(
+            "Khởi tạo Repo mới",
+            form.can_modify_repo_path.then_some(props.on_init_repo),
+        ));
+    }
 
     if let Some(message) = refusal {
         repo_block = repo_block.push(banner(message, colors::DANGER));
     }
-    if repo_unbound {
+    if form.repo_unbound {
         repo_block = repo_block.push(banner(UNBOUND_REPO_HINT, colors::WARNING));
     }
     blocks.push(sub_card(repo_block));
@@ -301,7 +395,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
     // Block 2: Author & Email
     let fallback_acc = unauthenticated_account();
     let acc_ref = props.account.unwrap_or(&fallback_acc);
-    let eval = evaluate_email_match(current_author_email, acc_ref);
+    let eval = evaluate_email_match(form.author_email, acc_ref);
     let (badge_label, badge_color) = match eval.status {
         EmailMatchStatus::Matched => ("Matched", colors::ACCENT_GREEN),
         EmailMatchStatus::NoreplyMatched => ("NoreplyMatched", colors::ACCENT_GREEN),
@@ -309,79 +403,53 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
         EmailMatchStatus::Unknown => ("Unknown", colors::TEXT_MUTED),
     };
 
-    let author_disabled = is_author_save_disabled(
-        props.config_loaded,
-        props.busy,
-        is_git_repo,
-        current_repo_path,
-        props.bound_repo_path,
-    );
-
-    let mut save_author_btn = button(text("Lưu Author Local").size(12))
-        .padding([6, 12])
-        .style(glass::primary_button_style);
-    if !author_disabled {
-        save_author_btn = save_author_btn.on_press(props.on_save_author);
+    let mut author_block = column![
+        split_wrap_row(
+            text("Author & Email cục bộ")
+                .size(13)
+                .color(colors::TEXT_PRIMARY),
+            status_pill(badge_label, badge_color),
+            8.0,
+            6.0,
+        ),
+        text_input("git user.name", form.author_name)
+            .on_input(props.on_author_name_input)
+            .padding([8, 10])
+            .size(12)
+            .width(Length::Fill)
+            .style(input_style),
+        text_input("git user.email", form.author_email)
+            .on_input(props.on_author_email_input)
+            .padding([8, 10])
+            .size(12)
+            .font(theme::MONO_FONT)
+            .width(Length::Fill)
+            .style(input_style),
+        banner(eval.hint, badge_color),
+    ]
+    .spacing(8);
+    if form.action != RepoAction::SaveAuthor {
+        author_block = author_block.push(wide_button(
+            "Lưu Author Local",
+            (!form.author_disabled).then_some(props.on_save_author),
+        ));
     }
-
-    let mut author_actions = row![save_author_btn]
-        .spacing(8)
-        .align_y(Alignment::Center);
     if let Some(noreply) = eval.suggested_noreply {
-        if !author_disabled {
-            author_actions = author_actions.push(
-                button(text("Dùng GitHub noreply").size(12))
-                    .padding([6, 11])
-                    .style(glass::secondary_button_style)
-                    .on_press((props.on_use_noreply)(noreply)),
-            );
+        if !form.author_disabled {
+            author_block = author_block.push(wide_button(
+                "Dùng GitHub noreply",
+                Some((props.on_use_noreply)(noreply)),
+            ));
         }
     }
 
-    let mut author_block = column![
-        row![
-            text("Author & Email cục bộ")
-                .size(13)
-                .color(colors::TEXT_PRIMARY)
-                .width(Length::Fill),
-            status_pill(badge_label, badge_color),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-        row![
-            text_input("git user.name", current_author_name)
-                .on_input(props.on_author_name_input)
-                .padding([8, 10])
-                .size(12)
-                .width(Length::Fill)
-                .style(input_style),
-            text_input("git user.email", current_author_email)
-                .on_input(props.on_author_email_input)
-                .padding([8, 10])
-                .size(12)
-                .font(theme::MONO_FONT)
-                .width(Length::Fill)
-                .style(input_style),
-        ]
-        .spacing(8),
-        banner(eval.hint, badge_color),
-        author_actions.wrap().vertical_spacing(6),
-    ]
-    .spacing(8);
-
-    if repo_unbound {
+    if form.repo_unbound {
         author_block = author_block.push(banner(UNBOUND_REPO_HINT, colors::WARNING));
     }
     blocks.push(sub_card(author_block));
 
     // Block 3: Integrated GitHub Origin
-    let existing_remote = props
-        .repo_status
-        .and_then(|s| s.remote_url.as_deref())
-        .filter(|s| !s.trim().is_empty());
-    let show_origin_editor = should_show_origin_editor(existing_remote, props.editing_origin);
-
-    let origin_badge = if let Some(remote) = existing_remote {
+    let origin_badge = if let Some(remote) = form.existing_remote {
         status_pill(
             props
                 .repo_status
@@ -403,36 +471,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
 
     let mut origin_block = column![origin_header].spacing(8);
 
-    if show_origin_editor {
-        let origin_disabled = is_origin_save_disabled(
-            props.config_loaded,
-            props.busy,
-            is_git_repo,
-            current_repo_path,
-            props.bound_repo_path,
-            current_remote_url,
-        );
-
-        let mut save_origin_btn = button(text("Lưu Origin").size(12))
-            .padding([6, 12])
-            .style(glass::primary_button_style);
-        if !origin_disabled {
-            save_origin_btn = save_origin_btn.on_press(props.on_save_origin);
-        }
-
-        let mut origin_actions = row![save_origin_btn]
-            .spacing(8)
-            .align_y(Alignment::Center);
-
-        if existing_remote.is_some() {
-            origin_actions = origin_actions.push(
-                button(text("Hủy").size(12))
-                    .padding([6, 11])
-                    .style(glass::secondary_button_style)
-                    .on_press(props.on_cancel_edit_origin),
-            );
-        }
-
+    if form.show_origin_editor {
         let repo_options: Vec<RepoPickOption> = props
             .repos
             .iter()
@@ -444,38 +483,33 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
             .collect();
         let selected_option = repo_options
             .iter()
-            .find(|opt| opt.clone_url == current_remote_url.trim())
+            .find(|opt| opt.clone_url == form.remote_url.trim())
             .cloned();
 
-        let refresh_repos_label = if props.repos_loading {
-            "Đang tải DS…"
-        } else {
-            "Tải lại DS repo"
-        };
-        let mut refresh_repos_btn = button(text(refresh_repos_label).size(12))
-            .padding([6, 11])
-            .style(glass::secondary_button_style);
-        if !props.repos_loading {
-            refresh_repos_btn = refresh_repos_btn.on_press(props.on_refresh_repos);
-        }
-
-        let mut quick_pick_row = row![text("Chọn nhanh từ gh:").size(12).color(colors::TEXT_MUTED)]
-            .spacing(8)
-            .align_y(Alignment::Center);
+        origin_block = origin_block
+            .push(
+                text_input("https://github.com/<user>/<repo>.git", form.remote_url)
+                    .id(ORIGIN_URL_INPUT_ID)
+                    .on_input(props.on_remote_url_input)
+                    .padding([8, 10])
+                    .size(12)
+                    .font(theme::MONO_FONT)
+                    .style(input_style),
+            )
+            .push(text("Chọn nhanh từ gh:").size(12).color(colors::TEXT_MUTED));
 
         if repo_options.is_empty() {
-            quick_pick_row = quick_pick_row.push(
+            origin_block = origin_block.push(
                 text(if props.repos_loading {
                     "Đang tải danh sách repo…"
                 } else {
                     "Chưa có repo nào từ gh"
                 })
                 .size(12)
-                .color(colors::TEXT_MUTED)
-                .width(Length::Fill),
+                .color(colors::TEXT_MUTED),
             );
         } else {
-            quick_pick_row = quick_pick_row.push(
+            origin_block = origin_block.push(
                 pick_list(repo_options, selected_option, props.on_select_gh_repo)
                     .placeholder("Chọn repository GitHub…")
                     .padding([6, 10])
@@ -485,61 +519,52 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
                     .menu_style(pick_list_menu_style),
             );
         }
-        quick_pick_row = quick_pick_row.push(refresh_repos_btn);
-
-        origin_block = origin_block
-            .push(
-                text_input("https://github.com/<user>/<repo>.git", current_remote_url)
-                    .id(ORIGIN_URL_INPUT_ID)
-                    .on_input(props.on_remote_url_input)
-                    .padding([8, 10])
-                    .size(12)
-                    .font(theme::MONO_FONT)
-                    .style(input_style),
-            )
-            .push(quick_pick_row);
+        let refresh_repos_label = if props.repos_loading {
+            "Đang tải DS…"
+        } else {
+            "Tải lại DS repo"
+        };
+        origin_block = origin_block.push(wide_button(
+            refresh_repos_label,
+            (!props.repos_loading).then_some(props.on_refresh_repos),
+        ));
 
         if let Some(repos_err) = props.repos_error {
             origin_block = origin_block.push(banner(repos_err, colors::DANGER));
         }
 
-        origin_block = origin_block.push(origin_actions);
-    } else if let Some(remote) = existing_remote {
-        origin_block = origin_block.push(
-            row![
+        if form.action != RepoAction::SaveOrigin {
+            origin_block = origin_block.push(wide_button(
+                "Lưu Origin",
+                (!form.origin_disabled).then_some(props.on_save_origin),
+            ));
+        }
+        if form.existing_remote.is_some() {
+            origin_block = origin_block.push(wide_button("Hủy", Some(props.on_cancel_edit_origin)));
+        }
+    } else if let Some(remote) = form.existing_remote {
+        origin_block = origin_block
+            .push(
                 text(remote.to_string())
                     .font(theme::MONO_FONT)
                     .size(12)
                     .color(colors::TEXT_PRIMARY)
                     .width(Length::Fill)
                     .wrapping(text::Wrapping::WordOrGlyph),
-                button(text("Đổi Origin").size(12))
-                    .padding([6, 11])
-                    .style(glass::secondary_button_style)
-                    .on_press(props.on_start_edit_origin),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        );
+            )
+            .push(wide_button("Đổi Origin", Some(props.on_start_edit_origin)));
     }
 
-    if repo_unbound {
+    if form.repo_unbound {
         origin_block = origin_block.push(banner(UNBOUND_REPO_HINT, colors::WARNING));
     }
     blocks.push(sub_card(origin_block));
 
-    if props.step2_done {
-        blocks.push(
-            row![
-                space::horizontal(),
-                button(text("Tiếp sang Bước 3: Tô biểu đồ →").size(12))
-                    .padding([7, 13])
-                    .style(glass::primary_button_style)
-                    .on_press((props.on_select_step)(StepId::Paint)),
-            ]
-            .align_y(Alignment::Center)
-            .into(),
-        );
+    if props.step2_done && form.action != RepoAction::NextStep {
+        blocks.push(wide_button(
+            "Tiếp sang Bước 3: Tô biểu đồ →",
+            Some((props.on_select_step)(StepId::Paint)),
+        ));
     }
 
     column(

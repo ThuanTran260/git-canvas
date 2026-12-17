@@ -7,6 +7,7 @@ use iced::{Alignment, Element, Length, Theme};
 use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::theme::{self, colors};
+use crate::views::inspector::ACTION_H;
 use crate::views::steps::step_commits::reload_status_button_state;
 use crate::views::steps::{status_pill, sub_card, Stagger};
 use crate::widgets::hold_button::{hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone};
@@ -159,10 +160,10 @@ pub fn push_hold_button<'a, Message: Clone + 'a>(
     hold_confirm_button(
         HoldConfirmButton::new(state, "Giữ để Push", "Đang xác nhận Push…", on_start, on_cancel)
             .tone(HoldTone::Primary)
-            .height(34.0)
+            .height(ACTION_H)
             .icon(Some(IconKind::CloudUpload))
             .disabled(disabled),
-        Length::Shrink,
+        Length::Fill,
     )
 }
 
@@ -194,9 +195,6 @@ pub struct StepPushProps<'a, Message> {
     pub repo_status: Option<&'a RepoStatus>,
     pub just_pushed: bool,
     pub last_push_summary: Option<&'a PushRepoResponse>,
-    pub action_hold: &'a HoldConfirmState,
-    pub on_action_hold_start: Message,
-    pub on_action_hold_cancel: Message,
     pub on_select_step: fn(StepId) -> Message,
     pub on_refetch_after_push: Message,
     pub on_reload_status: Message,
@@ -293,8 +291,9 @@ pub fn push_detail<'a, Message: 'a>(
     vec![sub_card(checklist_col)]
 }
 
+/// Step 5's inspector body: what is about to be pushed and anything standing in the way.
+/// The push itself is the hold in the action row.
 pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> Element<'a, Message> {
-    let can_push = can_push_now(props.repo_status, props.status_unconfirmed);
     let is_git_repo = props.repo_status.is_some_and(|s| s.is_git_repo);
     let has_remote = props
         .repo_status
@@ -304,71 +303,34 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
     let stagger = props.stagger;
     let ahead_count = props.repo_status.map_or(0, |s| s.ahead_count);
     let branch_name = props.repo_status.and_then(|s| s.branch.as_deref());
-    let mut header_row = row![text("Bước 5 — Push lên GitHub")
-        .font(theme::UI_FONT_SEMIBOLD)
-        .size(15)
-        .color(colors::TEXT_PRIMARY.scale_alpha(stagger.alpha(0)))]
-    .spacing(10)
-    .align_y(Alignment::Center);
-    if ahead_count > 0 && !props.just_pushed {
-        let branch_label = branch_name.unwrap_or("main");
-        header_row = header_row.push(status_pill(
-            format!("origin/{branch_label} · {ahead_count} commit chờ đẩy"),
-            colors::ACCENT_BLUE,
-        ));
-    }
 
-    let mut blocks: Vec<Element<'a, Message>> = vec![header_row.wrap().vertical_spacing(6).into()];
-
-    // The push action leads; the checklist below explains why it is enabled or not.
     let action_title = if ahead_count > 0 && !props.just_pushed {
         push_ready_line(ahead_count, branch_name)
     } else {
         "Đẩy commit lên remote origin".to_string()
     };
-    let push_btn = push_hold_button(
-        props.action_hold,
-        props.on_action_hold_start,
-        props.on_action_hold_cancel,
-        props.busy || !can_push,
-    );
-    blocks.push(sub_card(
-        row![
-            column![
-                text(action_title)
-                    .font(theme::UI_FONT_SEMIBOLD)
-                    .size(12)
-                    .color(colors::TEXT_PRIMARY)
-                    .wrapping(text::Wrapping::WordOrGlyph),
-                text("Giữ nút 1.1 giây để xác nhận push an toàn (không dùng force).")
-                    .size(12)
-                    .color(colors::TEXT_MUTED)
-                    .wrapping(text::Wrapping::WordOrGlyph),
-            ]
-            .spacing(2)
-            .width(Length::Fill),
-            push_btn,
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    ));
+    let mut blocks: Vec<Element<'a, Message>> = vec![text(action_title)
+        .font(theme::UI_FONT_SEMIBOLD)
+        .size(12)
+        .color(colors::TEXT_PRIMARY)
+        .wrapping(text::Wrapping::WordOrGlyph)
+        .into()];
 
     if !is_git_repo || !has_remote {
         blocks.push(
             container(
-                row![
+                column![
                     text("Chưa đủ điều kiện push: cần khởi tạo repo và gắn Origin ở Bước 2.")
                         .size(12)
                         .color(colors::WARNING)
-                        .width(Length::Fill)
                         .wrapping(text::Wrapping::WordOrGlyph),
                     button(text("Tới Bước 2 →").size(11))
                         .padding([5, 10])
+                        .width(Length::Fill)
                         .style(glass::secondary_button_style)
                         .on_press((props.on_select_step)(StepId::Repo)),
                 ]
-                .spacing(8)
-                .align_y(Alignment::Center),
+                .spacing(8),
             )
             .padding([8, 10])
             .width(Length::Fill)
@@ -382,21 +344,20 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
             reload_status_button_state(props.busy, props.reloading_status);
         let mut reload_btn = button(text(reload_label).size(11))
             .padding([5, 10])
+            .width(Length::Fill)
             .style(glass::secondary_button_style);
         if reload_enabled {
             reload_btn = reload_btn.on_press(props.on_reload_status);
         }
         blocks.push(
-            row![
+            column![
                 text("Trạng thái repo chưa được xác nhận sau lỗi thao tác gần nhất — hãy tải lại trạng thái trước khi push.")
                     .size(12)
                     .color(colors::WARNING)
-                    .width(Length::Fill)
                     .wrapping(text::Wrapping::WordOrGlyph),
                 reload_btn,
             ]
             .spacing(8)
-            .align_y(Alignment::Center)
             .into(),
         );
     }
@@ -414,30 +375,30 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
 
         blocks.push(
             container(
-                row![
-                    icons::icon(IconKind::Check, 16.0, colors::ACCENT_GREEN),
-                    column![
+                column![
+                    row![
+                        icons::icon(IconKind::Check, 16.0, colors::ACCENT_GREEN),
                         text("Push hoàn tất")
                             .size(13)
                             .color(colors::ACCENT_GREEN),
-                        text(summary_text)
-                            .size(12)
-                            .color(colors::TEXT_PRIMARY)
-                            .wrapping(text::Wrapping::WordOrGlyph),
-                        text("GitHub có thể mất vài phút để cập nhật biểu đồ contribution.")
-                            .size(12)
-                            .color(colors::TEXT_MUTED)
-                            .wrapping(text::Wrapping::WordOrGlyph),
                     ]
-                    .spacing(2)
-                    .width(Length::Fill),
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    text(summary_text)
+                        .size(12)
+                        .color(colors::TEXT_PRIMARY)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    text("GitHub có thể mất vài phút để cập nhật biểu đồ contribution.")
+                        .size(12)
+                        .color(colors::TEXT_MUTED)
+                        .wrapping(text::Wrapping::WordOrGlyph),
                     button(text("Làm mới biểu đồ").size(12))
                         .padding([6, 12])
-                        .style(glass::primary_button_style)
+                        .width(Length::Fill)
+                        .style(glass::secondary_button_style)
                         .on_press(props.on_refetch_after_push),
                 ]
-                .spacing(10)
-                .align_y(Alignment::Center),
+                .spacing(6),
             )
             .padding(12)
             .width(Length::Fill)

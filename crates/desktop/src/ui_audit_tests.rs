@@ -30,7 +30,10 @@ use crate::views::autofill_modal::{
     autofill_modal_overlay, AutoFillModalProps, AutoFillModalState, AutoFillMode,
 };
 use crate::views::guide_zone::{DrawerTab, DRAWER_WIDTH_PX};
-use crate::views::paint_toolbar::{paint_toolbar, NextAction, PaintToolbarProps};
+use crate::views::inspector::{action_row, ACTION_H};
+use crate::views::paint_toolbar::{
+    brush_controls, draft_action_slots, BrushProps, DraftActionProps, NextAction,
+};
 use crate::widgets::heatmap::{
     compute_heatmap_layout, heatmap_canvas, HeatmapCaches, HeatmapCanvas,
 };
@@ -861,21 +864,23 @@ fn layout_bounds_pass_across_all_states_and_viewports() {
             all_violations.append(&mut violations);
 
             if *name == "step5_push_ready" {
-                let target_text = "Đang ở Bước 5 · 1 commit chờ push";
-                let found = op
+                assert!(
+                    !op.texts.iter().any(|(_, txt)| txt.starts_with("Đang ở Bước 5")),
+                    "[{name}] the D2 pill is dropped"
+                );
+                let hold = op
                     .texts
                     .iter()
-                    .find(|(_, txt)| txt == target_text)
-                    .map(|(b, _)| *b);
-                let text_bounds = found.unwrap_or_else(|| {
-                    panic!("[{name} @ {}x{}] missing toolbar pill text {target_text:?}", size.width, size.height);
-                });
+                    .find(|(_, txt)| txt == "Giữ để Push")
+                    .map(|(b, _)| *b)
+                    .unwrap_or_else(|| {
+                        panic!("[{name} @ {}x{}] missing the push hold", size.width, size.height);
+                    });
                 assert!(
-                    text_bounds.width > 168.0,
-                    "[{name} @ {}x{}] pill text unexpectedly narrow: {:?}",
+                    hold.y + hold.height > size.height - 60.0 && hold.height < 20.0,
+                    "[{name} @ {}x{}] the hold is not in the action row: {hold:?}",
                     size.width,
-                    size.height,
-                    text_bounds
+                    size.height
                 );
             }
 
@@ -897,7 +902,7 @@ fn layout_bounds_pass_across_all_states_and_viewports() {
                 assert_stage_controls_clear_scrollbar_gutter(
                     &_node,
                     &op,
-                    &["Làm mới gh", "Đang tải…"],
+                    &["Làm mới gh"],
                     name,
                     size,
                 );
@@ -907,7 +912,7 @@ fn layout_bounds_pass_across_all_states_and_viewports() {
                 assert_stage_controls_clear_scrollbar_gutter(
                     &_node,
                     &op,
-                    &["Làm mới gh", "Fetch GitHub"],
+                    &["Làm mới gh"],
                     name,
                     size,
                 );
@@ -934,124 +939,71 @@ fn layout_bounds_pass_across_all_states_and_viewports() {
 }
 
 #[test]
-fn step5_toolbar_pill_and_paint_toolbar_wrap_responsively() {
+fn paint_controls_and_action_row_fit_the_inspector() {
     let hold_state = HoldConfirmState::new(Duration::from_millis(900));
-    let make_toolbar = |next_action: NextAction, exceeds_max: Option<u32>| {
-        paint_toolbar(PaintToolbarProps {
+    let make_row = |next_action: NextAction| {
+        let (secondary, primary) = draft_action_slots(DraftActionProps {
+            next_action,
+            busy: false,
+            clear_draft_hold: &hold_state,
+            on_clear_draft_hold_start: (),
+            on_clear_draft_hold_cancel: (),
+            on_proceed_to_commits: (),
+            on_back_to_edit_draft: (),
+            on_execute_commits: (),
+            on_go_to_push: (),
+            on_select_step: |_| (),
+        });
+        action_row(secondary, primary)
+    };
+
+    // The row's content width in the 320 px and 300 px inspectors.
+    for width in [300.0, 280.0] {
+        for (action, labels) in [
+            (NextAction::PreviewDraft(540), ["Xóa draft", "Xem trước 540 commit →"]),
+            (NextAction::ExecuteReady(540), ["← Sửa nháp", "Tạo 540 commit (Local)"]),
+        ] {
+            let (node, op, violations) =
+                measure_and_audit(make_row(action), Size::new(width, 80.0), "action_row");
+            assert!(violations.is_empty(), "{width}: {violations:?}");
+            assert_eq!(node.size().height, ACTION_H, "{width}");
+            let bounds = labels.map(|label| {
+                op.texts
+                    .iter()
+                    .find(|(_, text)| text == label)
+                    .map(|(bounds, _)| *bounds)
+                    .unwrap_or_else(|| panic!("{width}: missing {label:?}"))
+            });
+            for (label, bound) in labels.iter().zip(bounds) {
+                assert!(bound.height < 20.0, "{width}: {label:?} wrapped: {bound:?}");
+            }
+            assert!(
+                bounds[0].x >= 0.0 && bounds[0].x + bounds[0].width < bounds[1].x,
+                "{width}: labels collide: {bounds:?}"
+            );
+            assert!(bounds[1].x + bounds[1].width <= width, "{width}: {bounds:?}");
+        }
+    }
+
+    for exceeds_max in [None, Some(12)] {
+        let controls = brush_controls(BrushProps {
             brush_count: 4,
             level_counts: [1, 4, 8, 12],
             brush_level: 2,
             exceeds_max,
             only_empty_cells: true,
             busy: false,
-            next_action,
-            clear_draft_hold: &hold_state,
-            on_select_brush: Box::new(|_| ()),
-            on_step_brush: Box::new(|_| ()),
-            on_set_brush: Box::new(|_| ()),
+            autofill_enabled: true,
+            on_select_brush: |_| (),
+            on_step_brush: |_| (),
+            on_set_brush: |_| (),
             on_toggle_only_empty: (),
-            on_clear_draft_hold_start: (),
-            on_clear_draft_hold_cancel: (),
             on_open_autofill: (),
-            on_proceed_to_commits: (),
-            on_back_to_edit_draft: (),
-            on_execute_commits: (),
-            on_go_to_push: (),
-            on_select_step: |_| (),
-        })
-    };
-
-    // Single-row 52.0 px at 1360x900 (inner card width 1322 px) for WaitingOnPushStep(1)
-    let (node_wide, op_wide, violations_wide) = measure_and_audit(
-        make_toolbar(NextAction::WaitingOnPushStep(1), None),
-        Size::new(1322.0, 200.0),
-        "paint_toolbar_1360",
-    );
-    assert!(violations_wide.is_empty(), "{violations_wide:?}");
-    assert!(
-        (node_wide.size().height - 52.0).abs() <= 0.5,
-        "expected 52.0 px single-row toolbar at 1360x900, got {}",
-        node_wide.size().height
-    );
-
-    // Check pill width > 192.0 and >= text_width + 24.0 horizontal padding
-    let target_text = "Đang ở Bước 5 · 1 commit chờ push";
-    let text_bounds = op_wide
-        .texts
-        .iter()
-        .find(|(_, t)| t == target_text)
-        .map(|(b, _)| *b)
-        .expect("WaitingOnPushStep label present");
-    fn find_pill_parent(node: &Node, origin: Point, target: Rectangle) -> Option<Rectangle> {
-        let abs = Rectangle {
-            x: origin.x + node.bounds().x,
-            y: origin.y + node.bounds().y,
-            width: node.bounds().width,
-            height: node.bounds().height,
-        };
-        for child in node.children() {
-            let child_abs = Rectangle {
-                x: abs.x + child.bounds().x,
-                y: abs.y + child.bounds().y,
-                width: child.bounds().width,
-                height: child.bounds().height,
-            };
-            if rect_approx_eq(child_abs, target) && (abs.height - 32.0).abs() <= 0.5 {
-                return Some(abs);
-            }
-            if let Some(found) = find_pill_parent(child, abs.position(), target) {
-                return Some(found);
-            }
-        }
-        None
-    }
-    let pill_bounds = find_pill_parent(&node_wide, Point::ORIGIN, text_bounds)
-        .expect("container pill around WaitingOnPushStep label");
-    assert!(
-        pill_bounds.width > 192.0,
-        "WaitingOnPushStep pill must expand past 192.0 px, got {:.1}",
-        pill_bounds.width
-    );
-    assert!(
-        pill_bounds.width >= text_bounds.width + 23.5,
-        "pill width {:.1} must fit text {:.1} + 24 px horizontal padding",
-        pill_bounds.width,
-        text_bounds.width
-    );
-
-    // At 960x680 (inner card width 922 px), wider actions wrap onto 2 rows and all controls stay in bounds
-    for (action, expects_wrap) in [
-        (NextAction::WaitingOnPushStep(1), false),
-        (NextAction::PreviewDraft(540), true),
-        (NextAction::ExecuteReady(540), true),
-    ] {
-        let (node_narrow, _, violations_narrow) = measure_and_audit(
-            make_toolbar(action.clone(), None),
-            Size::new(922.0, 240.0),
-            "paint_toolbar_960",
-        );
-        assert!(
-            violations_narrow.is_empty(),
-            "toolbar overflow at 960x680 for {action:?}: {violations_narrow:?}"
-        );
-        assert!(
-            node_narrow.size().width <= 922.5,
-            "toolbar width overflow at 960x680 for {action:?}: {:?}",
-            node_narrow.size()
-        );
-        if expects_wrap {
-            assert!(
-                node_narrow.size().height > 52.0,
-                "expected wrapped multi-row toolbar at 960x680 for {action:?}, got {:?}",
-                node_narrow.size()
-            );
-        } else {
-            assert!(
-                node_narrow.size().height >= 52.0,
-                "expected >= 52px toolbar at 960x680 for {action:?}, got {:?}",
-                node_narrow.size()
-            );
-        }
+        });
+        // The inspector body at its narrowest.
+        let (_, _, violations) =
+            measure_and_audit(controls, Size::new(268.0, 400.0), "brush_controls");
+        assert!(violations.is_empty(), "{violations:?}");
     }
 }
 

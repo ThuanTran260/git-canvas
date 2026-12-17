@@ -1,13 +1,16 @@
 use std::time::{Duration, Instant};
 
 use iced::widget::{button, column, container, opaque, row, space, text};
-use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Theme};
 
 use crate::glass;
-use crate::theme::{colors, UI_FONT};
+use crate::theme::{colors, space as space_tokens, UI_FONT};
+use crate::views::inspector::ACTION_AREA_H;
 
 pub const DEFAULT_TOAST_LIFETIME: Duration = Duration::from_millis(3500);
 pub const MAX_VISIBLE_TOASTS: usize = 4;
+/// Gap between the toasts and the window's top and right edges.
+const EDGE_INSET: f32 = 20.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastKind {
@@ -188,7 +191,14 @@ pub fn toast_stack<'a, Message: Clone + 'a>(
         .height(Length::Fill)
         .align_right(Length::Fill)
         .align_bottom(Length::Fill)
-        .padding(20)
+        // The bottom inset clears the inspector's action row, whose buttons a toast
+        // (an error one never expires) must not cover.
+        .padding(Padding {
+            top: EDGE_INSET,
+            right: EDGE_INSET,
+            bottom: space_tokens::WINDOW_PAD + ACTION_AREA_H + 8.0,
+            left: EDGE_INSET,
+        })
         .into()
 }
 
@@ -198,6 +208,20 @@ mod tests {
     use crate::views::guide_zone::overlay_harness;
     use iced::widget::{mouse_area, Stack};
     use iced::{Point, Size};
+
+    #[test]
+    fn toasts_stay_above_the_inspector_action_row() {
+        let size = Size::new(1360.0, 860.0);
+        let mut stack = ToastStack::default();
+        stack.push(ToastKind::Error, "Push failed", Instant::now());
+        let node = overlay_harness::layout(toast_stack(&stack, |id| id), size);
+
+        // Container -> list -> the one card.
+        let list = &node.children()[0];
+        let card_bottom = list.bounds().y + list.bounds().height;
+        let row_top = size.height - space_tokens::WINDOW_PAD - ACTION_AREA_H;
+        assert!(card_bottom <= row_top, "{card_bottom} > {row_top}");
+    }
 
     #[test]
     fn toast_stack_auto_expires_after_3500ms() {
@@ -305,9 +329,9 @@ mod tests {
     }
 
     const SIZE: Size = Size::new(1000.0, 800.0);
-    // One short toast occupies x 620..980 and ends at y 780.
-    const TOAST_BODY: Point = Point::new(760.0, 758.0);
-    const DISMISS_BUTTON: Point = Point::new(958.0, 758.0);
+    // One short toast occupies x 620..980 and ends at y 728, above the action row.
+    const TOAST_BODY: Point = Point::new(760.0, 706.0);
+    const DISMISS_BUTTON: Point = Point::new(958.0, 706.0);
 
     /// The toast stack over a layer that reports every press as `Under`.
     fn toasts_over_workspace(stack: &ToastStack) -> Element<'_, TestMsg> {
