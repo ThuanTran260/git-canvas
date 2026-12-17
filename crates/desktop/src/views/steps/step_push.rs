@@ -251,8 +251,49 @@ fn check_card<'a, Message: 'a>(item: &PushCheckItem) -> Element<'a, Message> {
         .into()
 }
 
+/// Step 5's detail area: the four safety checks, two to a row.
+pub fn push_detail<'a, Message: 'a>(
+    status: Option<&RepoStatus>,
+    just_pushed: bool,
+) -> Vec<Element<'a, Message>> {
+    let checklist = build_push_checklist(status, just_pushed);
+    let passed = passed_check_count(status, just_pushed);
+    let checklist_header = column![
+        row![
+            text(checklist_title(passed))
+                .font(theme::UI_FONT_SEMIBOLD)
+                .size(12)
+                .color(colors::TEXT_PRIMARY)
+                .width(Length::Fill),
+            text("Non-fast-forward blocked")
+                .font(theme::MONO_FONT_MEDIUM)
+                .size(11)
+                .color(if passed == 4 {
+                    colors::ACCENT_GREEN
+                } else {
+                    colors::TEXT_MUTED
+                }),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        container(space::Space::new().width(Length::Fill).height(1))
+            .width(Length::Fill)
+            .height(Length::Fixed(1.0))
+            .style(glass::hairline_style),
+    ]
+    .spacing(6);
+    let mut checklist_col = column![checklist_header].spacing(8);
+    for pair in checklist_grid_rows(&checklist) {
+        let mut grid_row = row![].spacing(8).width(Length::Fill);
+        for item in pair {
+            grid_row = grid_row.push(check_card(item));
+        }
+        checklist_col = checklist_col.push(grid_row);
+    }
+    vec![sub_card(checklist_col)]
+}
+
 pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> Element<'a, Message> {
-    let checklist = build_push_checklist(props.repo_status, props.just_pushed);
     let can_push = can_push_now(props.repo_status, props.status_unconfirmed);
     let is_git_repo = props.repo_status.is_some_and(|s| s.is_git_repo);
     let has_remote = props
@@ -311,41 +352,6 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
         .spacing(10)
         .align_y(Alignment::Center),
     ));
-
-    let passed = passed_check_count(props.repo_status, props.just_pushed);
-    let checklist_header = column![
-        row![
-            text(checklist_title(passed))
-                .font(theme::UI_FONT_SEMIBOLD)
-                .size(12)
-                .color(colors::TEXT_PRIMARY)
-                .width(Length::Fill),
-            text("Non-fast-forward blocked")
-                .font(theme::MONO_FONT_MEDIUM)
-                .size(11)
-                .color(if passed == 4 {
-                    colors::ACCENT_GREEN
-                } else {
-                    colors::TEXT_MUTED
-                }),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-        container(space::Space::new().width(Length::Fill).height(1))
-            .width(Length::Fill)
-            .height(Length::Fixed(1.0))
-            .style(glass::hairline_style),
-    ]
-    .spacing(6);
-    let mut checklist_col = column![checklist_header].spacing(8);
-    for pair in checklist_grid_rows(&checklist) {
-        let mut grid_row = row![].spacing(8).width(Length::Fill);
-        for item in pair {
-            grid_row = grid_row.push(check_card(item));
-        }
-        checklist_col = checklist_col.push(grid_row);
-    }
-    blocks.push(sub_card(checklist_col));
 
     if !is_git_repo || !has_remote {
         blocks.push(

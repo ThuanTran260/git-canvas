@@ -8,13 +8,14 @@ use git_canvas_core::models::{
 };
 use git_canvas_core::workflow::{RepoFocusTarget, StepId};
 use iced::widget::{button, column, pick_list, row, space, text, text_input};
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Element, Font, Length};
 
 use crate::glass;
 use crate::theme::{self, colors};
 use crate::views::split_wrap_row;
 use crate::views::steps::{
-    banner, input_style, pick_list_menu_style, pick_list_style, status_pill, sub_card, Stagger,
+    banner, grouped_list, input_style, pick_list_menu_style, pick_list_style, status_pill,
+    sub_card, Stagger,
 };
 
 pub const REPO_PATH_INPUT_ID: &str = "repo-path-input";
@@ -110,6 +111,67 @@ pub struct StepRepoProps<'a, Message> {
     pub on_select_step: fn(StepId) -> Message,
     pub stagger: Stagger,
 }
+
+/// Step 2's detail area: what Git reports about the bound repository.
+pub fn repo_detail<'a, Message: 'a>(status: Option<&'a RepoStatus>) -> Vec<Element<'a, Message>> {
+    // A refused or missing repository has no facts worth trusting.
+    let Some(status) = status.filter(|s| s.is_git_repo && s.unsafe_config_key.is_none()) else {
+        return vec![sub_card(
+            text("Chưa có git repository hợp lệ để hiển thị chi tiết.")
+                .size(12)
+                .color(colors::TEXT_MUTED),
+        )];
+    };
+
+    let fact = |label: &'static str, value: String, font: Font| -> Element<'a, Message> {
+        row![
+            text(label)
+                .size(12)
+                .color(colors::TEXT_MUTED)
+                .width(Length::Fixed(FACT_LABEL_W)),
+            text(value)
+                .font(font)
+                .size(12)
+                .color(colors::TEXT_PRIMARY)
+                .width(Length::Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        ]
+        .spacing(12)
+        .into()
+    };
+    let branch = match (&status.branch, status.is_detached_head) {
+        (_, true) => "HEAD rời".to_string(),
+        (Some(branch), false) => branch.clone(),
+        (None, false) => "—".to_string(),
+    };
+    let head = status
+        .head_sha
+        .as_deref()
+        .map_or("—", |sha| sha.get(..7).unwrap_or(sha));
+    let tree = if status.is_working_tree_clean {
+        "Sạch"
+    } else {
+        "Có thay đổi"
+    };
+
+    vec![grouped_list([
+        fact("Đường dẫn", status.repo_path.clone(), theme::MONO_FONT),
+        fact("Nhánh", branch, theme::UI_FONT),
+        fact("HEAD", head.to_string(), theme::MONO_FONT),
+        fact(
+            "Remote origin",
+            status.remote_url.clone().unwrap_or_else(|| "—".to_string()),
+            theme::MONO_FONT,
+        ),
+        fact("Chờ push", status.ahead_count.to_string(), theme::MONO_FONT),
+        fact("Phía sau remote", status.behind_count.to_string(), theme::MONO_FONT),
+        fact("Tổng commit", status.total_commit_count.to_string(), theme::MONO_FONT),
+        fact("Tệp được theo dõi", status.tracked_file_count.to_string(), theme::MONO_FONT),
+        fact("Working tree", tree.to_string(), theme::UI_FONT),
+    ])]
+}
+
+const FACT_LABEL_W: f32 = 132.0;
 
 pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> Element<'a, Message> {
     let is_git_repo = props.repo_status.is_some_and(|s| s.is_git_repo);

@@ -1,3 +1,4 @@
+use git_canvas_core::models::CommitEntryInput;
 use git_canvas_core::workflow::StepId;
 use iced::widget::{button, column, container, row, text};
 use iced::{Border, Element, Length};
@@ -5,7 +6,7 @@ use iced::{Border, Element, Length};
 use crate::glass;
 use crate::theme::{self, colors};
 use crate::views::split_wrap_row;
-use crate::views::steps::{banner, sub_card, Stagger};
+use crate::views::steps::{banner, grouped_list, sub_card, Stagger};
 
 pub struct StepPaintProps<Message> {
     pub planned_commit_total: u32,
@@ -74,6 +75,33 @@ pub fn step_paint<'a, Message: Clone + 'a>(props: StepPaintProps<Message>) -> El
     )
     .spacing(10)
     .into()
+}
+
+/// Step 3's detail area: every day the draft would commit on, oldest first.
+pub fn draft_list<'a, Message: 'a>(entries: Vec<CommitEntryInput>) -> Vec<Element<'a, Message>> {
+    if entries.is_empty() {
+        return vec![sub_card(
+            text("Chưa có ô nháp nào — tô trên biểu đồ hoặc dùng Auto-fill.")
+                .size(12)
+                .color(colors::TEXT_MUTED),
+        )];
+    }
+    let rows = entries.into_iter().map(|entry| {
+        row![
+            text(entry.date)
+                .font(theme::MONO_FONT)
+                .size(12)
+                .color(colors::TEXT_PRIMARY)
+                .width(Length::Fill),
+            text(format!("{} commit", entry.count))
+                .font(theme::MONO_FONT)
+                .size(12)
+                .color(colors::TEXT_MUTED),
+        ]
+        .spacing(8)
+        .into()
+    });
+    vec![grouped_list(rows)]
 }
 
 /// One draft figure: a large mono value over a small muted caption.

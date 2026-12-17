@@ -3,7 +3,7 @@ use git_canvas_core::git::unsafe_repo_config_message;
 use git_canvas_core::models::{PlannedCommit, PreviewResponse, RepoStatus};
 use git_canvas_core::workflow::StepId;
 use iced::widget::{
-    button, checkbox, column, container, row, scrollable, space, text, text_editor, text_input,
+    button, checkbox, column, container, row, space, text, text_editor, text_input,
 };
 use iced::{Alignment, Border, Element, Length};
 
@@ -208,6 +208,217 @@ pub struct StepCommitsProps<'a, Message> {
 const DATE_COLUMN_W: f32 = 76.0;
 const TIME_COLUMN_W: f32 = 66.0;
 
+/// Step 4's detail area: the schedule editor, then the dry-run table or what leads to one.
+pub fn commits_detail<'a, Message: Clone + 'a>(
+    props: StepCommitsProps<'a, Message>,
+) -> Vec<Element<'a, Message>> {
+    let mut blocks: Vec<Element<'a, Message>> = Vec::new();
+
+    if props.schedule_expanded {
+        let schedule_validation = validate_schedule(
+            &props.schedule_start_text,
+            &props.schedule_end_text,
+            &props.schedule_templates_text,
+        );
+        let summary = schedule_summary_text(
+            props.saved_start_hour,
+            props.saved_end_hour,
+            props.saved_template_count,
+        );
+
+        let hours_row = row![
+            column![
+                text("Giờ bắt đầu (0–23)")
+                    .size(11)
+                    .color(colors::TEXT_MUTED),
+                text_input("9", &props.schedule_start_text)
+                    .on_input(props.on_schedule_start_input)
+                    .padding([7, 10])
+                    .size(12)
+                    .font(theme::MONO_FONT)
+                    .style(input_style),
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+            column![
+                text("Giờ kết thúc (0–23)")
+                    .size(11)
+                    .color(colors::TEXT_MUTED),
+                text_input("22", &props.schedule_end_text)
+                    .on_input(props.on_schedule_end_input)
+                    .padding([7, 10])
+                    .size(12)
+                    .font(theme::MONO_FONT)
+                    .style(input_style),
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+        ]
+        .spacing(10);
+
+        let templates_editor = column![
+            text("Mẫu commit message (mỗi dòng một mẫu, hỗ trợ {date})")
+                .size(11)
+                .color(colors::TEXT_MUTED),
+            text_editor(props.schedule_templates_editor)
+                .placeholder("chore: update activity log ({date})")
+                .on_action(props.on_schedule_templates_action)
+                .height(Length::Fixed(86.0))
+                .padding([6, 8])
+                .size(12)
+                .font(theme::MONO_FONT)
+                .style(text_editor_style),
+        ]
+        .spacing(4);
+
+        let mut schedule_block = column![
+            row![
+                text("Khung giờ Commit & Mẫu Message")
+                    .size(13)
+                    .color(colors::TEXT_PRIMARY)
+                    .width(Length::Fill),
+                text(summary)
+                    .font(theme::MONO_FONT)
+                    .size(11)
+                    .color(colors::TEXT_MUTED),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            hours_row,
+            templates_editor,
+        ]
+        .spacing(8);
+
+        if let Err(ref err) = schedule_validation {
+            schedule_block = schedule_block.push(banner(err.clone(), colors::DANGER));
+        }
+
+        let mut save_schedule_btn = button(text("Lưu khung giờ & message").size(12))
+            .padding([7, 13])
+            .style(glass::primary_button_style);
+        if props.config_loaded && !props.busy && schedule_validation.is_ok() {
+            save_schedule_btn = save_schedule_btn.on_press(props.on_save_schedule);
+        }
+        schedule_block = schedule_block.push(
+            row![space::horizontal(), save_schedule_btn].align_y(Alignment::Center),
+        );
+
+        blocks.push(sub_card(schedule_block));
+    }
+
+    if let Some(preview) = props.preview {
+        let (rows, truncated_caption) = visible_preview_rows(preview);
+
+        let table_header = container(
+            row![
+                text("Ngày")
+                    .font(theme::UI_FONT_MEDIUM)
+                    .size(11)
+                    .color(colors::TEXT_MUTED)
+                    .width(Length::Fixed(DATE_COLUMN_W)),
+                text("Thời gian")
+                    .font(theme::UI_FONT_MEDIUM)
+                    .size(11)
+                    .color(colors::TEXT_MUTED)
+                    .width(Length::Fixed(TIME_COLUMN_W)),
+                text("Commit message")
+                    .font(theme::UI_FONT_MEDIUM)
+                    .size(11)
+                    .color(colors::TEXT_MUTED)
+                    .width(Length::Fill),
+            ]
+            .spacing(8),
+        )
+        .padding([8, 12])
+        .width(Length::Fill)
+        .style(glass::header_bar_style);
+
+        let row_divider = || {
+            container(space::Space::new().width(Length::Fill).height(1))
+                .width(Length::Fill)
+                .height(Length::Fixed(1.0))
+                .style(glass::hairline_style)
+        };
+
+        let mut list = column![].spacing(0).width(Length::Fill);
+        for (idx, item) in rows.iter().enumerate() {
+            if idx > 0 {
+                list = list.push(row_divider());
+            }
+            list = list.push(
+                container(
+                    row![
+                        text(&item.date)
+                            .font(theme::MONO_FONT)
+                            .size(12)
+                            .color(colors::TEXT_PRIMARY)
+                            .width(Length::Fixed(DATE_COLUMN_W)),
+                        text(format_commit_time(&item.iso_timestamp))
+                            .font(theme::MONO_FONT)
+                            .size(12)
+                            .color(colors::TEXT_MUTED)
+                            .width(Length::Fixed(TIME_COLUMN_W)),
+                        text(&item.message)
+                            .font(theme::MONO_FONT)
+                            .size(12)
+                            .color(colors::TEXT_PRIMARY)
+                            .width(Length::Fill)
+                            .wrapping(text::Wrapping::WordOrGlyph),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding([10, 12])
+                .width(Length::Fill),
+            );
+        }
+
+        let table_card = container(
+            column![
+                table_header,
+                row_divider(),
+                list,
+            ]
+            .spacing(0)
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .clip(true)
+        .style(glass::sub_card_style);
+
+        let mut preview_col = column![table_card].spacing(8).width(Length::Fill);
+        if let Some(caption) = truncated_caption {
+            preview_col = preview_col.push(text(caption).size(11).color(colors::TEXT_MUTED));
+        }
+        preview_col = preview_col.push(
+            text(format!(
+                "Nhấn 'Tạo {} commit (Local)' trên thanh công cụ để ghi vào repo cục bộ, hoặc '← Sửa nháp' để chỉnh lại trên biểu đồ.",
+                preview.total_commits
+            ))
+            .size(11)
+            .color(colors::TEXT_MUTED),
+        );
+        blocks.push(preview_col.into());
+    } else if !props.planned_entries_empty {
+        blocks.push(sub_card(
+            text(format!(
+                "Nhấn 'Xem trước {} commit →' trên thanh công cụ (hoặc 'Tải lại preview') để xem danh sách dry-run trước khi tạo.",
+                props.planned_commit_total
+            ))
+            .size(12)
+            .color(colors::TEXT_MUTED),
+        ));
+    } else {
+        blocks.push(sub_card(
+            text("Chưa có ô nháp hợp lệ cho năm đang chọn — hãy tô trên biểu đồ hoặc dùng Auto-fill ở Bước 3.")
+                .size(12)
+                .color(colors::TEXT_MUTED),
+        ));
+    }
+
+    blocks
+}
+
 pub fn step_commits<'a, Message: Clone + 'a>(
     props: StepCommitsProps<'a, Message>,
 ) -> Element<'a, Message> {
@@ -328,98 +539,6 @@ pub fn step_commits<'a, Message: Clone + 'a>(
 
     let mut blocks: Vec<Element<'a, Message>> = vec![header_row];
 
-    if props.schedule_expanded {
-        let schedule_validation = validate_schedule(
-            &props.schedule_start_text,
-            &props.schedule_end_text,
-            &props.schedule_templates_text,
-        );
-        let summary = schedule_summary_text(
-            props.saved_start_hour,
-            props.saved_end_hour,
-            props.saved_template_count,
-        );
-
-        let hours_row = row![
-            column![
-                text("Giờ bắt đầu (0–23)")
-                    .size(11)
-                    .color(colors::TEXT_MUTED),
-                text_input("9", &props.schedule_start_text)
-                    .on_input(props.on_schedule_start_input)
-                    .padding([7, 10])
-                    .size(12)
-                    .font(theme::MONO_FONT)
-                    .style(input_style),
-            ]
-            .spacing(4)
-            .width(Length::Fill),
-            column![
-                text("Giờ kết thúc (0–23)")
-                    .size(11)
-                    .color(colors::TEXT_MUTED),
-                text_input("22", &props.schedule_end_text)
-                    .on_input(props.on_schedule_end_input)
-                    .padding([7, 10])
-                    .size(12)
-                    .font(theme::MONO_FONT)
-                    .style(input_style),
-            ]
-            .spacing(4)
-            .width(Length::Fill),
-        ]
-        .spacing(10);
-
-        let templates_editor = column![
-            text("Mẫu commit message (mỗi dòng một mẫu, hỗ trợ {date})")
-                .size(11)
-                .color(colors::TEXT_MUTED),
-            text_editor(props.schedule_templates_editor)
-                .placeholder("chore: update activity log ({date})")
-                .on_action(props.on_schedule_templates_action)
-                .height(Length::Fixed(86.0))
-                .padding([6, 8])
-                .size(12)
-                .font(theme::MONO_FONT)
-                .style(text_editor_style),
-        ]
-        .spacing(4);
-
-        let mut schedule_block = column![
-            row![
-                text("Khung giờ Commit & Mẫu Message")
-                    .size(13)
-                    .color(colors::TEXT_PRIMARY)
-                    .width(Length::Fill),
-                text(summary)
-                    .font(theme::MONO_FONT)
-                    .size(11)
-                    .color(colors::TEXT_MUTED),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            hours_row,
-            templates_editor,
-        ]
-        .spacing(8);
-
-        if let Err(ref err) = schedule_validation {
-            schedule_block = schedule_block.push(banner(err.clone(), colors::DANGER));
-        }
-
-        let mut save_schedule_btn = button(text("Lưu khung giờ & message").size(12))
-            .padding([7, 13])
-            .style(glass::primary_button_style);
-        if props.config_loaded && !props.busy && schedule_validation.is_ok() {
-            save_schedule_btn = save_schedule_btn.on_press(props.on_save_schedule);
-        }
-        schedule_block = schedule_block.push(
-            row![space::horizontal(), save_schedule_btn].align_y(Alignment::Center),
-        );
-
-        blocks.push(sub_card(schedule_block));
-    }
-
     if let Some(warning) = repo_health_warning(props.repo_status, props.repo_ready, props.email_mismatch) {
         blocks.push(
             container(
@@ -517,7 +636,6 @@ pub fn step_commits<'a, Message: Clone + 'a>(
     }
 
     if let Some(preview) = props.preview {
-        let (rows, truncated_caption) = visible_preview_rows(preview);
         if preview.exceeds_safe_threshold {
             let confirm_box = container(
                 checkbox(props.confirmed_large_batch)
@@ -580,113 +698,6 @@ pub fn step_commits<'a, Message: Clone + 'a>(
             );
         }
 
-        let table_header = container(
-            row![
-                text("NGÀY")
-                    .font(theme::UI_FONT_MEDIUM)
-                    .size(11)
-                    .color(colors::TEXT_MUTED)
-                    .width(Length::Fixed(DATE_COLUMN_W)),
-                text("THỜI GIAN")
-                    .font(theme::UI_FONT_MEDIUM)
-                    .size(11)
-                    .color(colors::TEXT_MUTED)
-                    .width(Length::Fixed(TIME_COLUMN_W)),
-                text("COMMIT MESSAGE")
-                    .font(theme::UI_FONT_MEDIUM)
-                    .size(11)
-                    .color(colors::TEXT_MUTED)
-                    .width(Length::Fill),
-            ]
-            .spacing(8),
-        )
-        .padding([8, 12])
-        .width(Length::Fill)
-        .style(glass::header_bar_style);
-
-        let row_divider = || {
-            container(space::Space::new().width(Length::Fill).height(1))
-                .width(Length::Fill)
-                .height(Length::Fixed(1.0))
-                .style(glass::hairline_style)
-        };
-
-        let mut list = column![].spacing(0).width(Length::Fill);
-        for (idx, item) in rows.iter().enumerate() {
-            if idx > 0 {
-                list = list.push(row_divider());
-            }
-            list = list.push(
-                container(
-                    row![
-                        text(&item.date)
-                            .font(theme::MONO_FONT)
-                            .size(12)
-                            .color(colors::TEXT_PRIMARY)
-                            .width(Length::Fixed(DATE_COLUMN_W)),
-                        text(format_commit_time(&item.iso_timestamp))
-                            .font(theme::MONO_FONT)
-                            .size(12)
-                            .color(colors::TEXT_MUTED)
-                            .width(Length::Fixed(TIME_COLUMN_W)),
-                        text(&item.message)
-                            .font(theme::MONO_FONT)
-                            .size(12)
-                            .color(colors::TEXT_PRIMARY)
-                            .width(Length::Fill)
-                            .wrapping(text::Wrapping::WordOrGlyph),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .padding([10, 12])
-                .width(Length::Fill),
-            );
-        }
-
-        let table_card = container(
-            column![
-                table_header,
-                row_divider(),
-                scrollable(list)
-                    .height(Length::Fixed(190.0))
-                    .width(Length::Fill),
-            ]
-            .spacing(0)
-            .width(Length::Fill),
-        )
-        .width(Length::Fill)
-        .clip(true)
-        .style(glass::sub_card_style);
-
-        let mut preview_col = column![table_card].spacing(8).width(Length::Fill);
-        if let Some(caption) = truncated_caption {
-            preview_col = preview_col.push(text(caption).size(11).color(colors::TEXT_MUTED));
-        }
-        preview_col = preview_col.push(
-            text(format!(
-                "Nhấn 'Tạo {} commit (Local)' trên thanh công cụ để ghi vào repo cục bộ, hoặc '← Sửa nháp' để chỉnh lại trên biểu đồ.",
-                preview.total_commits
-            ))
-            .size(11)
-            .color(colors::TEXT_MUTED),
-        );
-        blocks.push(preview_col.into());
-    } else if !props.planned_entries_empty {
-        blocks.push(sub_card(
-            text(format!(
-                "Nhấn 'Xem trước {} commit →' trên thanh công cụ (hoặc 'Tải lại preview') để xem danh sách dry-run trước khi tạo.",
-                props.planned_commit_total
-            ))
-            .size(12)
-            .color(colors::TEXT_MUTED),
-        ));
-    } else if props.ahead_count == 0 {
-        blocks.push(sub_card(
-            text("Chưa có ô nháp hợp lệ cho năm đang chọn — hãy tô trên biểu đồ hoặc dùng Auto-fill ở Bước 3.")
-                .size(12)
-                .color(colors::TEXT_MUTED),
-        ));
     }
 
     if props.preview.is_none() && props.ahead_count > 0 {

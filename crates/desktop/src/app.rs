@@ -16,7 +16,8 @@ use git_canvas_core::draft::{
 use git_canvas_core::gh_cli::evaluate_email_match;
 use git_canvas_core::git::SAFE_BATCH_WARNING_THRESHOLD;
 use git_canvas_core::models::{
-    AuthMode, BatchRecord, ConfigAndStatusResponse, ContributionsResponse, DayContribution,
+    AuthMode, BatchRecord, CommitEntryInput, ConfigAndStatusResponse, ContributionsResponse,
+    DayContribution,
     EmailMatchStatus, ExecuteResponse, GitHubAccountStatus, GitHubRepoSummary, PickFolderResponse,
     PreviewResponse, PushRepoResponse, RepoStatus, ToolConfig, UndoResponse,
 };
@@ -34,16 +35,17 @@ use git_canvas_core::workflow::{
     TargetRepoMeta, WorkflowInput, WorkflowSession,
 };
 use iced::widget::{
-    button, column, container, image, opaque, operation, row, scrollable, space, text,
-    text_editor, Stack,
+    column, container, image, opaque, operation, responsive, row, scrollable, text, text_editor,
+    Stack,
 };
-use iced::{Alignment, Background, Border, Element, Length, Padding, Point, Size, Subscription, Task};
+use iced::{Alignment, Background, Element, Length, Padding, Point, Size, Subscription, Task};
 
 use crate::anim::AnimState;
 use crate::cell_fx::{CellFx, CellKey, FxKind, PaintOrigin};
-use crate::glass::{self, glass_panel};
+use crate::glass::{self, glass_panel, glass_panel_fit};
 use crate::pending::PendingPush;
 use crate::theme::{self, colors, radii};
+use crate::views::hero::{hero, HeroProps};
 use crate::views::autofill_modal::{
     autofill_modal_overlay, compute_autofill_preview_and_draft, default_modal_state,
     AutoFillModalProps, AutoFillModalState, AutoFillMode, AutoFillPlan,
@@ -64,17 +66,18 @@ use crate::views::sidebar::{
     authenticated_login, boot_status_line, icon_rail, repo_chip_label, sidebar, RepoChipTone,
     SidebarProps, StepGlyph, StepRow,
 };
-use crate::views::split_wrap_row;
-use crate::views::steps::step_commits::{step_commits, StepCommitsProps};
-use crate::views::steps::step_paint::{step_paint, StepPaintProps};
-use crate::views::steps::step_push::{can_push_now, passed_check_count, step_push, StepPushProps};
+use crate::views::steps::step_commits::{commits_detail, step_commits, StepCommitsProps};
+use crate::views::steps::step_paint::{draft_list, step_paint, StepPaintProps};
+use crate::views::steps::step_push::{
+    can_push_now, passed_check_count, push_detail, step_push, StepPushProps,
+};
 use crate::views::steps::step_repo::{
-    focus_target_id, step_repo, RepoPickOption, StepRepoProps,
+    focus_target_id, repo_detail, step_repo, RepoPickOption, StepRepoProps,
 };
 use crate::views::steps::Stagger;
-use crate::views::steps::step_sync::{step_sync, StepSyncProps, YearChoice};
+use crate::views::steps::step_sync::{step_sync, sync_detail, StepSyncProps, YearChoice};
 use crate::widgets::heatmap::{
-    find_cell_coords, heatmap_canvas, FxView, HeatmapCaches, HeatmapCanvas,
+    find_cell_coords, heatmap_canvas, heatmap_fitted_height, FxView, HeatmapCaches, HeatmapCanvas,
 };
 use crate::widgets::hold_button::HoldConfirmState;
 use crate::widgets::timeline::step_badge_display;
@@ -126,55 +129,12 @@ fn window_position(monitor: Size, size: Size) -> Point {
     Point::new((monitor.width - size.width) / 2.0, (free_height / 2.0).max(0.0))
 }
 
-const YEAR_COLUMN_WIDTH: f32 = 72.0;
-
-/// One button of the year list beside the heatmap.
+/// One year offered by the hero's year control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct YearEntry {
     option: YearOption,
     active: bool,
     enabled: bool,
-}
-
-/// The heatmap with the year list in a column to its right.
-fn heatmap_with_year_list<'a>(
-    heatmap: Element<'a, Message>,
-    years: &[YearEntry],
-) -> Element<'a, Message> {
-    // Fixed width: `Column::push` widens a `Shrink` column to `Fill` for `Fill` buttons,
-    // which would split the row 50/50 with the heatmap.
-    // Top padding aligns the 26px year pills with the heatmap cells below the month labels.
-    let mut year_list = column![]
-        .spacing(5)
-        .padding(Padding {
-            top: 18.0,
-            ..Padding::ZERO
-        })
-        .width(Length::Fixed(YEAR_COLUMN_WIDTH));
-    for entry in years {
-        let mut btn = button(
-            container(
-                text(entry.option.label())
-                    .font(theme::MONO_FONT_MEDIUM)
-                    .size(11),
-            )
-            .center(Length::Fill),
-        )
-        .padding([0, 8])
-        .width(Length::Fill)
-        .height(Length::Fixed(26.0))
-        .style(glass::year_button_style(entry.active));
-        if entry.enabled {
-            btn = btn.on_press(Message::SelectYear(YearChoice {
-                option: entry.option,
-            }));
-        }
-        year_list = year_list.push(btn);
-    }
-    row![container(heatmap).width(Length::Fill), year_list]
-        .spacing(12)
-        .padding([0, 16])
-        .into()
 }
 
 const CLEAR_DRAFT_HOLD_DURATION: Duration = Duration::from_millis(900);
@@ -528,6 +488,34 @@ fn window_focus_event(
     }
 }
 
+/// Panel padding around a vertical scrollable, whose gutter is part of the right padding.
+fn scrolling_panel_body(content: Element<'_, Message>) -> container::Container<'_, Message> {
+    let viewport = container(
+        scrollable(
+            container(content)
+                .padding(Padding {
+                    right: SCROLL_GUTTER,
+                    ..Padding::ZERO
+                })
+                .width(Length::Fill),
+        )
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .clip(true);
+
+    container(viewport)
+        .padding(Padding {
+            top: theme::space::PANEL_PAD,
+            right: theme::space::PANEL_PAD - SCROLL_GUTTER,
+            bottom: theme::space::PANEL_PAD,
+            left: theme::space::PANEL_PAD,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill)
+}
+
 impl App {
     pub fn boot(services: Arc<AppServices>) -> (Self, Task<Message>) {
         let today = chrono::Local::now().date_naive();
@@ -870,7 +858,7 @@ impl App {
         )
     }
 
-    /// Years offered in the heatmap card's year list, newest first. A selected year that
+    /// Years offered by the hero's year control, newest first. A selected year that
     /// has scrolled out of the list (app left open over New Year) is appended so the
     /// selection stays visible.
     fn year_entries(&self) -> Vec<YearEntry> {
@@ -1174,12 +1162,7 @@ impl App {
     /// Step 3 summary figures, taken from the draft cells that would really be committed.
     fn step_paint_props(&self) -> StepPaintProps<Message> {
         let lock = self.current_lock();
-        let planned_entries = visible_plan_from(
-            &self.draft_counts,
-            &self.effective_locked_dates(),
-            self.year_option,
-            self.today,
-        );
+        let planned_entries = self.planned_entries();
         let counts = planned_entries
             .iter()
             .map(|e| u32::try_from(e.count.max(0)).unwrap_or(u32::MAX));
@@ -2680,124 +2663,95 @@ impl App {
         Task::none()
     }
 
-    fn view_contributor_zone(&self, matched_sync_username: Option<&str>) -> Element<'_, Message> {
-        let mut legend = row![text("Ít").size(11).color(colors::TEXT_MUTED)]
-            .spacing(4)
-            .align_y(Alignment::Center);
-        for level_color in colors::HEATMAP_LEVELS {
-            legend = legend.push(
-                container(space::Space::new().width(11).height(11)).style(move |_| {
-                    container::Style {
-                        background: Some(iced::Background::Color(level_color)),
-                        border: Border {
-                            color: colors::BORDER,
-                            width: 1.0,
-                            radius: radii::CELL.into(),
-                        },
-                        snap: true,
-                        ..container::Style::default()
-                    }
-                }),
-            );
+    /// The heatmap as the canvas draws it, built anew for every layout pass.
+    fn heatmap_program(&self) -> HeatmapCanvas<'_, Message> {
+        HeatmapCanvas {
+            grid: &self.heatmap_grid,
+            grid_revision: self.grid_revision,
+            only_empty_cells: self.only_empty_cells,
+            busy: self.session.is_repo_busy(),
+            focus_active: self.heatmap_focus_active,
+            focused_date: self.focused_date.as_deref(),
+            caches: &self.heatmap_caches,
+            fx: Some(FxView {
+                fx: &self.cell_fx,
+                now: self.fx_now,
+            }),
+            pending_dates: &self.pending_dates,
+            on_paint: Box::new(Message::HeatmapPaint),
+            on_erase: Box::new(Message::HeatmapErase),
+            on_focus_date: Box::new(Message::HeatmapFocusDate),
+            on_blur: Box::new(|| Message::HeatmapBlur),
+            on_adjust_cell: Box::new(Message::HeatmapAdjustCell),
+            on_step_brush: Box::new(Message::StepBrushCount),
         }
-        legend = legend.push(text("Nhiều").size(11).color(colors::TEXT_MUTED));
+    }
 
-        let sync_badge = match matched_sync_username {
-            Some(user) => format!("@{} · {}", user, self.year_option.label()),
-            None => format!("Chưa đồng bộ · {}", self.year_option.label()),
+    /// Draft and local-commit counters shown beside the legend.
+    fn heatmap_badges<'a>(&self) -> Vec<Element<'a, Message>> {
+        let badge = |label: String, accent| -> Element<'a, Message> {
+            container(
+                text(label)
+                    .font(theme::MONO_FONT_MEDIUM)
+                    .size(11)
+                    .color(crate::glass::readable_accent_text(accent)),
+            )
+            .padding([2, 8])
+            .style(glass::pill_style(accent))
+            .into()
         };
-
-        let mut header_right = row![text(sync_badge)
-            .font(theme::MONO_FONT_MEDIUM)
-            .size(11)
-            .color(colors::TEXT_MUTED)
-            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)]
-        .spacing(10)
-        .align_y(Alignment::Center);
-        let has_matching_preview = self.preview.is_some() && self.preview_matches_inputs();
+        let mut badges = Vec::new();
         if self.heatmap_grid.total_planned > 0 {
             let draft_exceeds_safe = self.heatmap_grid.total_planned
                 > SAFE_BATCH_WARNING_THRESHOLD as u32
                 || self
                     .preview
                     .as_ref()
-                    .filter(|_| has_matching_preview)
+                    .filter(|_| self.preview_matches_inputs())
                     .is_some_and(|p| p.exceeds_safe_threshold);
-            let draft_accent = if draft_exceeds_safe {
+            let accent = if draft_exceeds_safe {
                 colors::WARNING
             } else {
                 colors::ACCENT_BLUE
             };
-            header_right = header_right.push(
-                container(
-                    text(format!("Nháp: {} commit", self.heatmap_grid.total_planned))
-                        .font(theme::MONO_FONT_MEDIUM)
-                        .size(11)
-                        .color(crate::glass::readable_accent_text(draft_accent)),
-                )
-                .padding([2, 8])
-                .style(glass::pill_style(draft_accent)),
-            );
+            badges.push(badge(
+                format!("Nháp: {} commit", self.heatmap_grid.total_planned),
+                accent,
+            ));
         }
         let pending_total = self
             .pending_push
             .pending_total_between(&self.heatmap_grid.range_start, &self.heatmap_grid.range_end);
         if pending_total > 0 {
-            header_right = header_right.push(
-                container(
-                    text(format!("Local: {pending_total} commit chờ push"))
-                        .font(theme::MONO_FONT_MEDIUM)
-                        .size(11)
-                        .color(crate::glass::readable_accent_text(colors::ACCENT_GREEN)),
-                )
-                .padding([2, 8])
-                .style(glass::pill_style(colors::ACCENT_GREEN)),
-            );
+            badges.push(badge(
+                format!("Local: {pending_total} commit chờ push"),
+                colors::ACCENT_GREEN,
+            ));
         }
-        let header_right = header_right.push(legend).wrap().vertical_spacing(6);
-        let header_row = split_wrap_row(
-            text("Contribution Heatmap")
-                .font(theme::UI_FONT_SEMIBOLD)
-                .size(16)
-                .color(colors::TEXT_PRIMARY),
-            header_right,
-            10.0,
-            6.0,
-        );
+        badges
+    }
 
-        let heatmap_view = heatmap_canvas(
-            HeatmapCanvas {
-                grid: &self.heatmap_grid,
-                grid_revision: self.grid_revision,
-                only_empty_cells: self.only_empty_cells,
-                busy: self.session.is_repo_busy(),
-                focus_active: self.heatmap_focus_active,
-                focused_date: self.focused_date.as_deref(),
-                caches: &self.heatmap_caches,
-                fx: Some(FxView {
-                    fx: &self.cell_fx,
-                    now: self.fx_now,
-                }),
-                pending_dates: &self.pending_dates,
-                on_paint: Box::new(Message::HeatmapPaint),
-                on_erase: Box::new(Message::HeatmapErase),
-                on_focus_date: Box::new(Message::HeatmapFocusDate),
-                on_blur: Box::new(|| Message::HeatmapBlur),
-                on_adjust_cell: Box::new(Message::HeatmapAdjustCell),
-                on_step_brush: Box::new(Message::StepBrushCount),
-            },
-            168.0,
-        );
-        let mut heatmap_view = Stack::new().width(Length::Fill).push(heatmap_view);
+    /// Headline, year control, heatmap, legend and the paint toolbar.
+    fn view_hero(&self) -> Element<'_, Message> {
+        let weeks = self.heatmap_grid.weeks.len();
+        let heatmap = responsive(move |size| {
+            heatmap_canvas(
+                self.heatmap_program(),
+                heatmap_fitted_height(size.width, weeks),
+            )
+        })
+        .height(Length::Shrink);
+        let mut heatmap = Stack::new().width(Length::Fill).push(heatmap);
         // The boot fetch is covered by the splash; later year loads get a local overlay.
         if self.boot_splash_dismissed && self.sync_loading {
-            heatmap_view = heatmap_view.push(heatmap_loading_overlay(
+            heatmap = heatmap.push(heatmap_loading_overlay(
                 self.anim.spinner_phase,
                 self.anim.reduced_motion,
                 self.year_option.label(),
             ));
         }
 
+        let has_matching_preview = self.preview.is_some() && self.preview_matches_inputs();
         let (level_counts, brush_level, exceeds_max) = self.toolbar_levels();
         let ahead = self.repo_status.as_ref().map_or(0, |s| s.ahead_count);
         let (preview_total, exceeds_safe_threshold, safe_threshold) = match self.preview.as_ref() {
@@ -2844,52 +2798,188 @@ impl App {
             on_select_step: Message::SelectStep,
         });
 
-        container(
-            column![
-                container(header_row).padding([12, 16]),
-                heatmap_with_year_list(heatmap_view.into(), &self.year_entries()),
-                toolbar,
-            ]
-            .spacing(6)
-            .width(Length::Fill),
+        let draft_cells = self
+            .heatmap_grid
+            .weeks
+            .iter()
+            .flatten()
+            .filter(|cell| cell.in_range && cell.planned_count > 0)
+            .count();
+        let entries = self.year_entries();
+        hero(HeroProps {
+            total: self
+                .matched_sync()
+                .map(|sync| u64::from(sync.total_contributions)),
+            year_label: self.year_option.label(),
+            draft_cells,
+            years: entries
+                .iter()
+                .map(|entry| YearChoice {
+                    option: entry.option,
+                })
+                .collect(),
+            selected_year: YearChoice {
+                option: self.year_option,
+            },
+            years_enabled: entries.iter().all(|entry| entry.enabled),
+            on_select_year: Message::SelectYear,
+            heatmap: heatmap.into(),
+            badges: self.heatmap_badges(),
+            toolbar,
+        })
+    }
+
+    fn step_sync_props(&self) -> StepSyncProps<'_, Message> {
+        StepSyncProps {
+            auth_mode: self.auth_mode,
+            username_input: self.effective_username(),
+            username_locked: self.gh_login().is_some(),
+            pat_input: &self.pat_input,
+            year_option: self.year_option,
+            current_year: self.today.year(),
+            sync_loading: self.sync_loading,
+            account_loading: self.account_loading,
+            config_loading: self.config_loading,
+            spinner_phase: self.anim.spinner_phase,
+            reduced_motion: self.anim.reduced_motion,
+            repo_label: &self.repo_label_cache,
+            account: self.account_status.as_ref(),
+            matched_sync: self.matched_sync(),
+            sync_error: self.sync_error.as_deref(),
+            on_set_auth_mode: Message::SetAuthMode,
+            on_refresh_gh: Message::RefreshGhAccount,
+            on_username_input: Message::SyncUsernameInput,
+            on_pat_input: Message::PatInput,
+            on_select_year: Message::SelectYear,
+            on_submit_fetch: Message::SubmitFetch,
+            on_select_step: Message::SelectStep,
+            stagger: Stagger::from_anim(&self.anim),
+        }
+    }
+
+    fn step_commits_props(&self) -> StepCommitsProps<'_, Message> {
+        let lock = self.current_lock();
+        let planned_entries = self.planned_entries();
+        let planned_commit_total: u32 = planned_entries
+            .iter()
+            .map(|e| u32::try_from(e.count.max(0)).unwrap_or(u32::MAX))
+            .fold(0u32, u32::saturating_add);
+        let (saved_start_hour, saved_end_hour, saved_templates) = self.saved_schedule_defaults();
+
+        StepCommitsProps {
+            config_loaded: self.config_loaded,
+            busy: self.session.is_repo_busy(),
+            status_unconfirmed: self.status_unconfirmed,
+            reloading_status: self.reloading_status,
+            repo_ready: self.repo_ready(),
+            email_mismatch: self.email_mismatch(),
+            lock_unverified: lock.lock_unverified,
+            planned_entries_empty: planned_entries.is_empty(),
+            planned_commit_total,
+            repo_status: self.repo_status.as_ref(),
+            preview: self.preview.as_ref(),
+            confirmed_large_batch: self.is_large_batch_confirmed_now(),
+            undo_hold: &self.undo_hold,
+            ahead_count: self.repo_status.as_ref().map_or(0, |s| s.ahead_count),
+            created_this_session: self.created_this_session(),
+            passed_checks: passed_check_count(self.repo_status.as_ref(), self.just_pushed),
+            can_push: can_push_now(self.repo_status.as_ref(), self.status_unconfirmed),
+            action_hold: &self.action_hold,
+            on_action_hold_start: Message::ActionHoldStart,
+            on_action_hold_cancel: Message::CancelAllHolds,
+            schedule_expanded: self.schedule_expanded,
+            saved_start_hour,
+            saved_end_hour,
+            saved_template_count: saved_templates.len(),
+            schedule_start_text: self.current_schedule_start(),
+            schedule_end_text: self.current_schedule_end(),
+            schedule_templates_text: self.current_schedule_templates(),
+            schedule_templates_editor: &self.schedule_templates_editor,
+            on_select_step: Message::SelectStep,
+            on_reload_status: Message::ReloadRepoStatus,
+            on_generate_preview: Message::GeneratePreview,
+            on_toggle_large_batch_confirm: Message::ToggleLargeBatchConfirm,
+            on_undo_hold_start: Message::UndoHoldStart,
+            on_undo_hold_cancel: Message::CancelAllHolds,
+            on_toggle_schedule: Message::ToggleScheduleSettings,
+            on_schedule_start_input: Message::ScheduleStartInput,
+            on_schedule_end_input: Message::ScheduleEndInput,
+            on_schedule_templates_action: Message::ScheduleTemplatesAction,
+            on_save_schedule: Message::SaveSchedule,
+            stagger: Stagger::from_anim(&self.anim),
+        }
+    }
+
+    /// The draft as it would be committed for the viewed year.
+    fn planned_entries(&self) -> Vec<CommitEntryInput> {
+        visible_plan_from(
+            &self.draft_counts,
+            &self.effective_locked_dates(),
+            self.year_option,
+            self.today,
         )
-        .width(Length::Fill)
-        .clip(true)
-        .style(glass::card_style)
-        .into()
+    }
+
+    /// The panel under the hero: the selected step's lists and tables. Controls stay in
+    /// the inspector.
+    fn view_detail_area(&self) -> Element<'_, Message> {
+        let stagger = Stagger::from_anim(&self.anim);
+        let (title, content) = match self.session.selected_step_id {
+            StepId::Sync => (
+                Some("Chi tiết đồng bộ".to_string()),
+                sync_detail(self.step_sync_props()),
+            ),
+            StepId::Repo => (
+                Some("Chi tiết repository".to_string()),
+                repo_detail(self.repo_status.as_ref()),
+            ),
+            StepId::Paint => {
+                let entries = self.planned_entries();
+                (
+                    Some(format!("Ô đang tô nháp · {} ngày", entries.len())),
+                    draft_list(entries),
+                )
+            }
+            StepId::Commits => {
+                let mut content = commits_detail(self.step_commits_props());
+                if self.stage_activity() == Some(ActivityKind::Preview) {
+                    content.insert(0, preview_skeleton());
+                }
+                (Some("Danh sách dry-run".to_string()), content)
+            }
+            // The checklist carries its own title.
+            StepId::Push => (
+                None,
+                push_detail(self.repo_status.as_ref(), self.just_pushed),
+            ),
+        };
+
+        let title = title.map(|title| {
+            text(title)
+                .font(theme::type_scale::HEADLINE.font)
+                .size(theme::type_scale::HEADLINE.size)
+                .color(colors::TEXT_PRIMARY.scale_alpha(stagger.alpha(0)))
+                .into()
+        });
+        let blocks = column(
+            title
+                .into_iter()
+                .chain(content)
+                .enumerate()
+                .map(|(block, content)| stagger.block(block, content)),
+        )
+        .spacing(10)
+        .width(Length::Fill);
+
+        scrolling_panel_body(blocks.into()).into()
     }
 
     fn view_stage_card(&self, computed_wf: &ComputedWorkflow) -> Element<'_, Message> {
         let step = self.session.selected_step_id;
-        let lock = self.current_lock();
         let stagger = Stagger::from_anim(&self.anim);
 
         let inner: Element<'_, Message> = match step {
-            StepId::Sync => step_sync(StepSyncProps {
-                auth_mode: self.auth_mode,
-                username_input: self.effective_username(),
-                username_locked: self.gh_login().is_some(),
-                pat_input: &self.pat_input,
-                year_option: self.year_option,
-                current_year: self.today.year(),
-                sync_loading: self.sync_loading,
-                account_loading: self.account_loading,
-                config_loading: self.config_loading,
-                spinner_phase: self.anim.spinner_phase,
-                reduced_motion: self.anim.reduced_motion,
-                repo_label: &self.repo_label_cache,
-                account: self.account_status.as_ref(),
-                matched_sync: lock.matched_sync,
-                sync_error: self.sync_error.as_deref(),
-                on_set_auth_mode: Message::SetAuthMode,
-                on_refresh_gh: Message::RefreshGhAccount,
-                on_username_input: Message::SyncUsernameInput,
-                on_pat_input: Message::PatInput,
-                on_select_year: Message::SelectYear,
-                on_submit_fetch: Message::SubmitFetch,
-                on_select_step: Message::SelectStep,
-                stagger,
-            }),
+            StepId::Sync => step_sync(self.step_sync_props()),
             StepId::Repo => {
                 let step2_done = computed_wf
                     .steps
@@ -2932,63 +3022,7 @@ impl App {
                 })
             }
             StepId::Paint => step_paint(self.step_paint_props()),
-            StepId::Commits => {
-                let planned_entries = visible_plan_from(
-                    &self.draft_counts,
-                    &self.effective_locked_dates(),
-                    self.year_option,
-                    self.today,
-                );
-                let planned_commit_total: u32 = planned_entries
-                    .iter()
-                    .map(|e| u32::try_from(e.count.max(0)).unwrap_or(u32::MAX))
-                    .fold(0u32, u32::saturating_add);
-                let (saved_start_hour, saved_end_hour, saved_templates) =
-                    self.saved_schedule_defaults();
-
-                step_commits(StepCommitsProps {
-                    config_loaded: self.config_loaded,
-                    busy: self.session.is_repo_busy(),
-                    status_unconfirmed: self.status_unconfirmed,
-                    reloading_status: self.reloading_status,
-                    repo_ready: self.repo_ready(),
-                    email_mismatch: self.email_mismatch(),
-                    lock_unverified: lock.lock_unverified,
-                    planned_entries_empty: planned_entries.is_empty(),
-                    planned_commit_total,
-                    repo_status: self.repo_status.as_ref(),
-                    preview: self.preview.as_ref(),
-                    confirmed_large_batch: self.is_large_batch_confirmed_now(),
-                    undo_hold: &self.undo_hold,
-                    ahead_count: self.repo_status.as_ref().map_or(0, |s| s.ahead_count),
-                    created_this_session: self.created_this_session(),
-                    passed_checks: passed_check_count(self.repo_status.as_ref(), self.just_pushed),
-                    can_push: can_push_now(self.repo_status.as_ref(), self.status_unconfirmed),
-                    action_hold: &self.action_hold,
-                    on_action_hold_start: Message::ActionHoldStart,
-                    on_action_hold_cancel: Message::CancelAllHolds,
-                    schedule_expanded: self.schedule_expanded,
-                    saved_start_hour,
-                    saved_end_hour,
-                    saved_template_count: saved_templates.len(),
-                    schedule_start_text: self.current_schedule_start(),
-                    schedule_end_text: self.current_schedule_end(),
-                    schedule_templates_text: self.current_schedule_templates(),
-                    schedule_templates_editor: &self.schedule_templates_editor,
-                    on_select_step: Message::SelectStep,
-                    on_reload_status: Message::ReloadRepoStatus,
-                    on_generate_preview: Message::GeneratePreview,
-                    on_toggle_large_batch_confirm: Message::ToggleLargeBatchConfirm,
-                    on_undo_hold_start: Message::UndoHoldStart,
-                    on_undo_hold_cancel: Message::CancelAllHolds,
-                    on_toggle_schedule: Message::ToggleScheduleSettings,
-                    on_schedule_start_input: Message::ScheduleStartInput,
-                    on_schedule_end_input: Message::ScheduleEndInput,
-                    on_schedule_templates_action: Message::ScheduleTemplatesAction,
-                    on_save_schedule: Message::SaveSchedule,
-                    stagger,
-                })
-            }
+            StepId::Commits => step_commits(self.step_commits_props()),
             StepId::Push => step_push(StepPushProps {
                 busy: self.session.is_repo_busy(),
                 status_unconfirmed: self.status_unconfirmed,
@@ -3008,51 +3042,21 @@ impl App {
 
         let active_stage = self.stage_activity();
         let inner: Element<'_, Message> = match active_stage {
-            Some(kind) => {
-                let mut with_strip = column![activity_status_strip(
+            Some(kind) => column![
+                activity_status_strip(
                     activity_label(kind),
                     self.anim.spinner_phase,
                     self.anim.reduced_motion,
-                )]
-                .spacing(10)
-                .width(Length::Fill);
-                if kind == ActivityKind::Preview {
-                    with_strip = with_strip.push(preview_skeleton());
-                }
-                with_strip.push(inner).into()
-            }
+                ),
+                inner,
+            ]
+            .spacing(10)
+            .width(Length::Fill)
+            .into(),
             None => inner,
         };
 
-        let stage_viewport = container(
-            container(
-                scrollable(
-                    container(inner)
-                        .padding(Padding {
-                            right: SCROLL_GUTTER,
-                            ..Padding::ZERO
-                        })
-                        .width(Length::Fill),
-                )
-                .width(Length::Fill),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .clip(true);
-
-        // The scrollbar gutter above is part of the right panel padding.
-        let stage_body = container(stage_viewport)
-            .padding(Padding {
-                top: theme::space::PANEL_PAD,
-                right: theme::space::PANEL_PAD - SCROLL_GUTTER,
-                bottom: theme::space::PANEL_PAD,
-                left: theme::space::PANEL_PAD,
-            })
-            .width(Length::Fill)
-            .height(Length::Fill);
+        let stage_body = scrolling_panel_body(inner);
 
         let mut card_stack = Stack::new()
             .width(Length::Fill)
@@ -3132,28 +3136,13 @@ impl App {
         })
     }
 
-    fn view_center_column(&self, matched_sync_username: Option<&str>) -> Element<'_, Message> {
-        let contributor_zone = self.view_contributor_zone(matched_sync_username);
-        container(
-            scrollable(
-                container(
-                    column![contributor_zone].width(Length::Fill),
-                )
-                .padding(Padding {
-                    right: SCROLL_GUTTER,
-                    ..Padding::ZERO
-                })
-                .width(Length::Fill),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .padding(Padding {
-            top: theme::space::PANEL_PAD,
-            right: theme::space::PANEL_PAD - SCROLL_GUTTER,
-            bottom: theme::space::PANEL_PAD,
-            left: theme::space::PANEL_PAD,
-        })
+    /// The hero panel over the detail panel.
+    fn view_center_column(&self) -> Element<'_, Message> {
+        column![
+            glass_panel_fit(self.view_hero()),
+            glass_panel(self.view_detail_area()),
+        ]
+        .spacing(theme::space::COLUMN_GAP)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
@@ -3318,7 +3307,6 @@ impl App {
         let is_git_repo = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
         let ahead_count = self.repo_status.as_ref().map_or(0, |s| s.ahead_count);
         let repo_chip_tone = self.repo_chip_tone();
-        let matched_sync_username = self.matched_sync().map(|s| s.username.as_str());
 
         let steps = self.step_rows();
         let sidebar_props = || SidebarProps {
@@ -3348,7 +3336,7 @@ impl App {
         let shell = three_column(
             glass_panel(sidebar(sidebar_props())),
             glass_panel(icon_rail(sidebar_props())),
-            glass_panel(self.view_center_column(matched_sync_username)),
+            self.view_center_column(),
             glass_panel(self.view_stage_card(&computed_wf)),
         );
 
@@ -5202,62 +5190,37 @@ pub mod tests {
         iced_tiny_skia::Renderer::new(theme::UI_FONT, iced::Pixels(16.0))
     }
 
-    fn year_row_with_placeholder_heatmap(app: &App) -> Element<'static, Message> {
-        let heatmap: Element<'static, Message> = container(space::Space::new())
-            .width(Length::Fill)
-            .height(Length::Fixed(168.0))
-            .into();
-        heatmap_with_year_list(heatmap, &app.year_entries())
-    }
-
     #[test]
-    fn year_column_leaves_the_heatmap_most_of_the_row() {
-        use iced_runtime::core::layout::Limits;
-        use iced_runtime::core::widget::Tree;
+    fn hero_heatmap_fills_the_row_at_both_window_widths() {
+        use crate::widgets::heatmap::{compute_heatmap_layout, LEFT_LABEL_WIDTH};
 
-        let (app, _) = App::boot(test_services());
-        let mut row = year_row_with_placeholder_heatmap(&app);
-        let renderer = headless_renderer();
-        let mut tree = Tree::new(row.as_widget());
-        let limits = Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 600.0));
-        let node = row.as_widget_mut().layout(&mut tree, &renderer, &limits);
-
-        let children = node.children();
-        assert_eq!(children.len(), 2, "heatmap and year column");
-        assert!(
-            children[0].size().width >= 700.0,
-            "heatmap got {}",
-            children[0].size().width
-        );
-        let buttons = children[1].children();
-        assert_eq!(buttons.len(), 6);
-        for button in buttons {
-            let width = button.size().width;
-            assert!(width > 0.0 && width <= 120.0, "year button width {width}");
+        // Center column less the panel padding, at 1360 and 1120 wide.
+        for width in [728.0, 676.0] {
+            let height = heatmap_fitted_height(width, 53);
+            let layout = compute_heatmap_layout(iced::Size::new(width, height), 53);
+            let grid_right = LEFT_LABEL_WIDTH + 53.0 * layout.pitch();
+            assert!(width - grid_right < 53.0, "{width}: grid ends at {grid_right}");
+            let grid_bottom = layout.origin_y + 7.0 * layout.pitch();
+            assert!(height - grid_bottom < 2.0, "{width}: {height} vs {grid_bottom}");
         }
     }
 
     #[test]
-    fn year_buttons_select_their_year_and_busy_ones_do_nothing() {
+    fn hero_year_segments_select_their_year_and_busy_ones_do_nothing() {
         use crate::views::guide_zone::overlay_harness;
 
         let (mut app, _) = App::boot(test_services());
-        let size = iced::Size::new(900.0, 600.0);
-        let area = overlay_harness::grid(800..900, 0..200);
+        let size = iced::Size::new(760.0, 836.0);
+        let area = overlay_harness::grid(400..760, 0..60);
 
-        let enabled = overlay_harness::click_each(
-            year_row_with_placeholder_heatmap(&app),
-            size,
-            area.clone(),
-        );
+        let enabled = overlay_harness::click_each(app.view_hero(), size, area.clone());
         assert!(
             enabled.iter().any(|m| matches!(m, Message::SelectYear(_))),
             "got {enabled:?}"
         );
 
         app.session.activity_start(ActivityKind::Preview);
-        let busy =
-            overlay_harness::click_each(year_row_with_placeholder_heatmap(&app), size, area);
+        let busy = overlay_harness::click_each(app.view_hero(), size, area);
         assert!(busy.is_empty(), "got {busy:?}");
     }
 
@@ -5668,6 +5631,122 @@ pub mod tests {
         });
         assert_eq!(app.repo_status.as_ref().map(|s| s.ahead_count), Some(5));
         assert_eq!(app.created_this_session(), None);
+    }
+
+    /// Every text of the whole window at the default size, with where it is laid out.
+    fn window_texts(app: &App) -> Vec<(iced::Rectangle, String)> {
+        use iced_runtime::core::layout::{Layout, Limits};
+        use iced_runtime::core::widget::{Operation, Tree};
+
+        #[derive(Default)]
+        struct Texts(Vec<(iced::Rectangle, String)>);
+
+        impl Operation<()> for Texts {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+                operate(self);
+            }
+
+            fn text(&mut self, _: Option<&iced::widget::Id>, bounds: iced::Rectangle, text: &str) {
+                self.0.push((bounds, text.to_string()));
+            }
+        }
+
+        theme::register_bundled_fonts_for_test();
+        let renderer = headless_renderer();
+        let mut view = app.view();
+        let mut tree = Tree::new(view.as_widget());
+        let limits = Limits::new(iced::Size::ZERO, DEFAULT_WINDOW_SIZE);
+        let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let mut texts = Texts::default();
+        view.as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+        texts.0
+    }
+
+    /// Horizontal extent of the center column at the default window size.
+    const CENTER_X: std::ops::Range<f32> = 256.0..1016.0;
+
+    /// Whether every occurrence of `label` sits in the center column, and there is one.
+    fn only_in_center(texts: &[(iced::Rectangle, String)], label: &str) -> bool {
+        let mut found = texts.iter().filter(|(_, text)| text == label).peekable();
+        found.peek().is_some() && found.all(|(bounds, _)| CENTER_X.contains(&bounds.x))
+    }
+
+    fn open_step(app: &mut App, step: StepId) -> Vec<(iced::Rectangle, String)> {
+        let _ = app.update(Message::SelectStep(step));
+        tick_frames(app, 45);
+        window_texts(app)
+    }
+
+    #[test]
+    fn hero_headline_shows_year_total() {
+        let mut app = synced_ready_app();
+        let year = app.year_option.label();
+        let day = days_ago(&app, 3);
+        let mut sync = sample_sync("octocat", &[]);
+        sync.total_contributions = 1234;
+        let _ = app.update(Message::SyncUsernameInput("octocat".to_string()));
+        let _ = app.update(Message::SyncCompleted(Ok(sync)));
+        let _ = app.update(Message::HeatmapPaint(day, PaintOrigin::Press));
+        assert!(app.matched_sync().is_some(), "sample sync must match");
+
+        let texts = window_texts(&app);
+        assert!(only_in_center(&texts, "1.234 contribution"), "{texts:?}");
+        let headline = texts
+            .iter()
+            .find(|(_, text)| text == "1.234 contribution")
+            .expect("headline");
+        assert!(headline.0.height >= 28.0, "headline height {}", headline.0.height);
+        let line = format!("trong năm {year} · 1 ô đang tô nháp");
+        assert!(only_in_center(&texts, &line), "{texts:?}");
+    }
+
+    #[test]
+    fn detail_area_holds_dry_run_table_on_commits_step() {
+        let mut app = synced_ready_app();
+        let day = days_ago(&app, 3);
+        let _ = app.update(Message::HeatmapPaint(day, PaintOrigin::Press));
+        let _ = app.update(Message::GeneratePreview);
+        let _ = app.update(Message::PreviewCompleted(Ok(sample_preview_with_commit())));
+        let message = sample_preview_with_commit().commits[0].message.clone();
+
+        let texts = open_step(&mut app, StepId::Commits);
+        for label in ["Ngày", "Thời gian", "Commit message", message.as_str()] {
+            assert!(only_in_center(&texts, label), "{label:?}: {texts:?}");
+        }
+        assert!(!only_in_center(&texts, "Bước 4 — Xem trước & kiểm tra"));
+
+        let _ = app.update(Message::ToggleScheduleSettings);
+        let texts = window_texts(&app);
+        assert!(only_in_center(&texts, "Lưu khung giờ & message"), "{texts:?}");
+    }
+
+    #[test]
+    fn detail_area_follows_the_selected_step() {
+        let mut app = synced_ready_app();
+        let day = days_ago(&app, 3);
+        let _ = app.update(Message::HeatmapPaint(day.clone(), PaintOrigin::Press));
+
+        let texts = open_step(&mut app, StepId::Paint);
+        assert!(only_in_center(&texts, &day), "draft list: {texts:?}");
+
+        let texts = open_step(&mut app, StepId::Push);
+        for label in ["Working tree sạch", "Đã gắn Remote Origin", "Commit chờ push"] {
+            assert!(only_in_center(&texts, label), "{label:?}: {texts:?}");
+        }
+
+        let texts = open_step(&mut app, StepId::Repo);
+        assert!(only_in_center(&texts, "Tổng commit"), "{texts:?}");
+
+        let _ = app.update(Message::SyncUsernameInput("octocat".to_string()));
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
+        let readout = format!(
+            "@octocat · {} contributions",
+            app.matched_sync().expect("matched").total_contributions
+        );
+        let texts = open_step(&mut app, StepId::Sync);
+        assert!(only_in_center(&texts, &readout), "{texts:?}");
+        assert!(!only_in_center(&texts, "Tiếp sang Bước 2 →"), "buttons stay right");
     }
 
     fn sync_for_year(username: &str, year: i32) -> ContributionsResponse {

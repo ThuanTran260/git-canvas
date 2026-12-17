@@ -3,7 +3,7 @@ use git_canvas_core::models::{
     AuthMode, ContributionsResponse, ContributionsSource, GitHubAccountStatus,
 };
 use git_canvas_core::workflow::StepId;
-use iced::widget::{button, column, pick_list, row, text, text_input};
+use iced::widget::{button, column, pick_list, row, space, text, text_input};
 use iced::{Alignment, Element, Length};
 
 use crate::glass;
@@ -61,6 +61,95 @@ fn source_label(source: ContributionsSource) -> &'static str {
         ContributionsSource::Graphql => "graphql",
         ContributionsSource::PublicHtml => "public-html",
     }
+}
+
+/// Step 1's detail area: the loading checklist and the fetched readout.
+pub fn sync_detail<'a, Message: Clone + 'a>(
+    props: StepSyncProps<'a, Message>,
+) -> Vec<Element<'a, Message>> {
+    let mut blocks = Vec::new();
+
+    if props.sync_loading {
+        let login = props
+            .account
+            .filter(|a| a.authenticated)
+            .and_then(|a| a.login.as_deref())
+            .or_else(|| {
+                let trimmed = props.username_input.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            });
+        let year_label = props.year_option.label();
+        let (steps, pct) = boot_sync_steps(
+            props.config_loading,
+            props.account_loading,
+            props.sync_loading,
+            login,
+            &year_label,
+            props.repo_label,
+        );
+        blocks.push(boot_sync_checklist_card(
+            pct,
+            steps,
+            props.spinner_phase,
+            props.reduced_motion,
+            false,
+            props.on_submit_fetch,
+        ));
+    }
+
+    if let Some(sync) = props.matched_sync {
+        let private_label = if sync.includes_private {
+            "Bao gồm private: Có"
+        } else {
+            "Bao gồm private: Không"
+        };
+        let estimate_label = if sync.is_estimated_count {
+            "Số liệu ước lượng (HTML)"
+        } else {
+            "Số liệu chính xác"
+        };
+
+        blocks.push(sub_card(
+            column![
+                row![
+                    text(format!(
+                        "@{} · {} contributions",
+                        sync.username, sync.total_contributions
+                    ))
+                    .size(13)
+                    .color(colors::TEXT_PRIMARY)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                    status_pill(source_label(sync.source), colors::ACCENT_BLUE),
+                    status_pill(
+                        estimate_label,
+                        if sync.is_estimated_count {
+                            colors::WARNING
+                        } else {
+                            colors::ACCENT_GREEN
+                        },
+                    ),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .wrap()
+                .vertical_spacing(6),
+                text(format!("Khoảng: {} · {private_label}", sync.year))
+                    .size(11)
+                    .color(colors::TEXT_MUTED)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(4),
+        ));
+    }
+
+    if blocks.is_empty() {
+        blocks.push(sub_card(
+            text("Chưa có dữ liệu đóng góp — hãy Fetch GitHub ở cột bên phải.")
+                .size(12)
+                .color(colors::TEXT_MUTED),
+        ));
+    }
+    blocks
 }
 
 pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> Element<'a, Message> {
@@ -184,34 +273,6 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
         query_row.into(),
     ];
 
-    if props.sync_loading {
-        let login = props
-            .account
-            .filter(|a| a.authenticated)
-            .and_then(|a| a.login.as_deref())
-            .or_else(|| {
-                let trimmed = props.username_input.trim();
-                (!trimmed.is_empty()).then_some(trimmed)
-            });
-        let year_label = props.year_option.label();
-        let (steps, pct) = boot_sync_steps(
-            props.config_loading,
-            props.account_loading,
-            props.sync_loading,
-            login,
-            &year_label,
-            props.repo_label,
-        );
-        blocks.push(boot_sync_checklist_card(
-            pct,
-            steps,
-            props.spinner_phase,
-            props.reduced_motion,
-            false,
-            props.on_submit_fetch.clone(),
-        ));
-    }
-
     if props.auth_mode == AuthMode::Pat {
         let mut pat_field = text_input("ghp_...", props.pat_input)
             .secure(true)
@@ -245,59 +306,16 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
         blocks.push(banner(err, colors::DANGER));
     }
 
-    if let Some(sync) = props.matched_sync {
-        let private_label = if sync.includes_private {
-            "Bao gồm private: Có"
-        } else {
-            "Bao gồm private: Không"
-        };
-        let estimate_label = if sync.is_estimated_count {
-            "Số liệu ước lượng (HTML)"
-        } else {
-            "Số liệu chính xác"
-        };
-
-        let readout = sub_card(
-            row![
-                column![
-                    row![
-                        text(format!(
-                            "@{} · {} contributions",
-                            sync.username, sync.total_contributions
-                        ))
-                        .size(13)
-                        .color(colors::TEXT_PRIMARY)
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                        status_pill(source_label(sync.source), colors::ACCENT_BLUE),
-                        status_pill(
-                            estimate_label,
-                            if sync.is_estimated_count {
-                                colors::WARNING
-                            } else {
-                                colors::ACCENT_GREEN
-                            },
-                        ),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center)
-                    .wrap()
-                    .vertical_spacing(6),
-                    text(format!("Khoảng: {} · {private_label}", sync.year))
-                        .size(11)
-                        .color(colors::TEXT_MUTED)
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                ]
-                .spacing(4)
-                .width(Length::Fill),
-                button(text("Tiếp sang Bước 2 →").size(12))
-                    .padding([7, 12])
-                    .style(glass::primary_button_style)
-                    .on_press((props.on_select_step)(StepId::Repo)),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
+    if props.matched_sync.is_some() {
+        let next_btn = button(text("Tiếp sang Bước 2 →").size(12))
+            .padding([7, 12])
+            .style(glass::primary_button_style)
+            .on_press((props.on_select_step)(StepId::Repo));
+        blocks.push(
+            row![space::horizontal(), next_btn]
+                .align_y(Alignment::Center)
+                .into(),
         );
-        blocks.push(readout);
     }
 
     column(

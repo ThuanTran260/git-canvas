@@ -1,0 +1,238 @@
+//! Center hero: the year's headline, the year segmented control and the heatmap.
+
+use iced::widget::{button, column, container, pick_list, row, space, text};
+use iced::{Alignment, Border, Element, Length, Padding};
+
+use crate::glass;
+use crate::theme::{radii, role, space as layout, type_scale, TextStyle};
+use crate::views::split_wrap_row;
+use crate::views::steps::step_sync::YearChoice;
+use crate::views::steps::{pick_list_menu_style, pick_list_style};
+
+/// Years shown as segments; older ones move to the overflow menu.
+pub const MAX_YEAR_SEGMENTS: usize = 4;
+
+pub struct HeroProps<'a, Message> {
+    /// Fetched contributions of the viewed year; `None` until it is synced.
+    pub total: Option<u64>,
+    pub year_label: String,
+    pub draft_cells: usize,
+    /// Newest first.
+    pub years: Vec<YearChoice>,
+    pub selected_year: YearChoice,
+    /// False while the repository is busy, when the year must not change.
+    pub years_enabled: bool,
+    pub on_select_year: fn(YearChoice) -> Message,
+    /// The grid with its month and weekday axes.
+    pub heatmap: Element<'a, Message>,
+    /// Draft and pending counters, left of the legend.
+    pub badges: Vec<Element<'a, Message>>,
+    /// Spans the panel's full width and brings its own padding.
+    pub toolbar: Element<'a, Message>,
+}
+
+/// Splits the years into the segments on show and the ones left for the overflow menu.
+pub fn year_segments(
+    years: &[YearChoice],
+    max_visible: usize,
+) -> (Vec<YearChoice>, Vec<YearChoice>) {
+    let (shown, overflow) = years.split_at(max_visible.min(years.len()));
+    (shown.to_vec(), overflow.to_vec())
+}
+
+/// `1234567` as `1.234.567`, the Vietnamese digit grouping.
+fn group_thousands(value: u64) -> String {
+    let digits = value.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push('.');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+fn headline_text(total: Option<u64>) -> String {
+    let total = total.map_or_else(|| "—".to_string(), group_thousands);
+    format!("{total} contribution")
+}
+
+fn styled<'a>(content: impl text::IntoFragment<'a>, style: TextStyle) -> iced::widget::Text<'a> {
+    text(content).size(style.size).font(style.font)
+}
+
+/// The year segmented control with its overflow menu.
+pub fn year_control<'a, Message: Clone + 'a>(
+    years: &[YearChoice],
+    selected: YearChoice,
+    enabled: bool,
+    on_select: fn(YearChoice) -> Message,
+) -> Element<'a, Message> {
+    let (shown, overflow) = year_segments(years, MAX_YEAR_SEGMENTS);
+    let segment = |label: String, active: bool| {
+        button(
+            container(styled(label, type_scale::CALLOUT))
+                .center_y(Length::Fill),
+        )
+        .padding([0, 10])
+        .height(Length::Fixed(layout::SEGMENT_H - 4.0))
+        .style(glass::segmented_button_style(active))
+    };
+
+    let mut segments = row![].spacing(2).align_y(Alignment::Center);
+    for year in shown {
+        let mut btn = segment(year.to_string(), year == selected);
+        if enabled {
+            btn = btn.on_press(on_select(year));
+        }
+        segments = segments.push(btn);
+    }
+    if !overflow.is_empty() {
+        let hidden_selection = overflow.contains(&selected).then_some(selected);
+        segments = segments.push(if enabled {
+            Element::from(
+                pick_list(overflow, hidden_selection, on_select)
+                    .placeholder("Khác")
+                    .padding([3, 8])
+                    .text_size(type_scale::CALLOUT.size)
+                    .font(type_scale::CALLOUT.font)
+                    .style(pick_list_style)
+                    .menu_style(pick_list_menu_style),
+            )
+        } else {
+            // A pick list cannot be disabled; an inert segment stands in while busy.
+            let label = hidden_selection.map_or_else(|| "Khác".to_string(), |y| y.to_string());
+            segment(label, hidden_selection.is_some()).into()
+        });
+    }
+
+    container(segments)
+        .padding(2)
+        .style(glass::segmented_track_style)
+        .into()
+}
+
+fn legend<'a, Message: 'a>() -> Element<'a, Message> {
+    let caption = |label: &'a str| {
+        styled(label, type_scale::CAPTION2).color(role::SECONDARY_LABEL)
+    };
+    let mut legend = row![caption("Ít")].spacing(4).align_y(Alignment::Center);
+    for level in role::HEAT {
+        legend = legend.push(
+            container(space::Space::new().width(11).height(11)).style(move |_| container::Style {
+                background: Some(iced::Background::Color(level)),
+                border: Border {
+                    color: role::SEPARATOR,
+                    width: 1.0,
+                    radius: radii::CELL.into(),
+                },
+                snap: true,
+                ..container::Style::default()
+            }),
+        );
+    }
+    legend.push(caption("Nhiều")).into()
+}
+
+pub fn hero<'a, Message: Clone + 'a>(props: HeroProps<'a, Message>) -> Element<'a, Message> {
+    let headline = column![
+        styled(headline_text(props.total), type_scale::TITLE).color(role::LABEL),
+        styled(
+            format!(
+                "trong năm {} · {} ô đang tô nháp",
+                props.year_label, props.draft_cells
+            ),
+            type_scale::BODY
+        )
+        .color(role::SECONDARY_LABEL),
+    ]
+    .spacing(2);
+    let years = year_control(
+        &props.years,
+        props.selected_year,
+        props.years_enabled,
+        props.on_select_year,
+    );
+
+    let mut badges = row![].spacing(8).align_y(Alignment::Center);
+    for badge in props.badges {
+        badges = badges.push(badge);
+    }
+
+    let body = column![
+        split_wrap_row(headline, years, 12.0, 8.0),
+        props.heatmap,
+        split_wrap_row(badges.wrap().vertical_spacing(6), legend(), 10.0, 6.0),
+    ]
+    .spacing(12)
+    .width(Length::Fill);
+
+    column![
+        container(body)
+            .padding(Padding {
+                bottom: 8.0,
+                ..Padding::new(layout::PANEL_PAD)
+            })
+            .width(Length::Fill),
+        props.toolbar,
+    ]
+    .width(Length::Fill)
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use git_canvas_core::calendar::YearOption;
+    use iced::{Point, Size};
+
+    use super::*;
+    use crate::views::guide_zone::overlay_harness;
+
+    fn years(count: i32) -> Vec<YearChoice> {
+        (0..count)
+            .map(|back| YearChoice {
+                option: YearOption::Specific(2026 - back),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn year_segments_overflow_after_four() {
+        let all = years(6);
+        let (shown, overflow) = year_segments(&all, MAX_YEAR_SEGMENTS);
+        assert_eq!((shown.len(), overflow.len()), (4, 2));
+        assert_eq!(shown, all[..4]);
+        assert_eq!(overflow, all[4..]);
+
+        let few = years(3);
+        assert_eq!(year_segments(&few, 4), (few.clone(), Vec::new()));
+    }
+
+    #[test]
+    fn headline_groups_thousands_and_dashes_when_unsynced() {
+        assert_eq!(headline_text(Some(0)), "0 contribution");
+        assert_eq!(headline_text(Some(999)), "999 contribution");
+        assert_eq!(headline_text(Some(1234)), "1.234 contribution");
+        assert_eq!(headline_text(Some(1_234_567)), "1.234.567 contribution");
+        assert_eq!(headline_text(None), "— contribution");
+    }
+
+    /// Years published by clicking across the control, in first-hit order.
+    fn clicked(enabled: bool) -> Vec<YearChoice> {
+        let all = years(6);
+        let control = year_control(&all, all[0], enabled, |year| year);
+        let points = (0..400u16)
+            .step_by(4)
+            .map(|x| Point::new(f32::from(x), layout::SEGMENT_H / 2.0));
+        let mut hits = overlay_harness::click_each(control, Size::new(400.0, 40.0), points);
+        hits.dedup();
+        hits
+    }
+
+    #[test]
+    fn year_segments_select_their_year_and_disabled_ones_do_nothing() {
+        assert_eq!(clicked(true), years(4));
+        assert_eq!(clicked(false), Vec::new());
+    }
+}

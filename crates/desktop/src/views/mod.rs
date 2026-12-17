@@ -1,6 +1,7 @@
 pub mod autofill_modal;
 pub mod backdrop;
 pub mod guide_zone;
+pub mod hero;
 pub mod loading;
 pub mod paint_toolbar;
 pub mod shell;

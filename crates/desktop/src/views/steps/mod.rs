@@ -2,8 +2,12 @@ use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree, Widget};
 use iced::advanced::{mouse, overlay, renderer, Clipboard, Renderer as _, Shell};
 use iced::overlay::menu;
-use iced::widget::{button, container, pick_list, text, text_editor, text_input};
-use iced::{Color, Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector};
+use iced::widget::{
+    button, column, container, pick_list, space, text, text_editor, text_input,
+};
+use iced::{
+    Color, Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector,
+};
 
 use crate::anim::{AnimState, STAGE_MAX_BLOCKS};
 use crate::glass;
@@ -310,13 +314,39 @@ pub(crate) fn sub_card<'a, Message: 'a>(
         .into()
 }
 
+/// Rows of a detail list on one inset surface, separated by hairlines.
+pub(crate) fn grouped_list<'a, Message: 'a>(
+    rows: impl IntoIterator<Item = Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let mut list = column![].width(Length::Fill);
+    for (index, content) in rows.into_iter().enumerate() {
+        if index > 0 {
+            list = list.push(
+                container(space::Space::new().width(Length::Fill).height(1))
+                    .width(Length::Fill)
+                    .style(glass::hairline_style),
+            );
+        }
+        list = list.push(
+            container(content)
+                // 10 px above and below a 16 px line keeps rows at the 36 px minimum.
+                .padding([10, 12])
+                .width(Length::Fill),
+        );
+    }
+    container(list)
+        .width(Length::Fill)
+        .style(glass::grouped_list_style)
+        .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::views::guide_zone::overlay_harness;
     use git_canvas_core::workflow::Direction;
-    use iced::widget::{column, row, space};
-    use iced::{Point, Size};
+    use iced::widget::{column, row};
+    use iced::Point;
 
     #[derive(Debug, Clone, PartialEq)]
     enum TestMsg {

@@ -8,7 +8,7 @@ use iced::widget::canvas;
 use iced::{keyboard, Color, Element, Length, Point, Rectangle, Size, Theme, Vector};
 
 use crate::cell_fx::{CellFx, CellKey, CellModifier, FxGeometry, FxShape, PaintOrigin};
-use crate::theme::{colors, inset_rect_for_stroke, MONO_FONT, UI_FONT};
+use crate::theme::{colors, inset_rect_for_stroke, type_scale, UI_FONT};
 use crate::widgets::wheel::wheel_notch;
 
 pub const LEFT_LABEL_WIDTH: f32 = 34.0;
@@ -56,6 +56,13 @@ pub fn compute_heatmap_layout(bounds_size: Size, week_count: usize) -> HeatmapLa
         cell_size,
         gap,
     }
+}
+
+/// Canvas height that holds the grid laid out at `width` with nothing left below it.
+pub fn heatmap_fitted_height(width: f32, week_count: usize) -> f32 {
+    // Any height beyond the largest cell lets the width alone decide the cell size.
+    let cell = compute_heatmap_layout(Size::new(width, 1000.0), week_count).cell_size;
+    TOP_LABEL_HEIGHT + 4.0 + 7.0 * cell + 6.0 * CELL_GAP
 }
 
 pub fn hit_test_cell(
@@ -677,8 +684,8 @@ fn draw_grid_layer(
             content: month.label.clone(),
             position: Point::new(x, 3.0),
             color: colors::TEXT_MUTED,
-            size: 11.0.into(),
-            font: MONO_FONT,
+            size: type_scale::CAPTION2.size.into(),
+            font: type_scale::CAPTION2.font,
             ..Default::default()
         });
     }
@@ -689,8 +696,8 @@ fn draw_grid_layer(
             content: label.to_string(),
             position: Point::new(2.0, y),
             color: colors::TEXT_MUTED,
-            size: 11.0.into(),
-            font: MONO_FONT,
+            size: type_scale::CAPTION2.size.into(),
+            font: type_scale::CAPTION2.font,
             align_y: iced::alignment::Vertical::Center,
             ..Default::default()
         });

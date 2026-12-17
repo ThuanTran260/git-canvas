@@ -196,6 +196,15 @@ pub fn column_panel_style(_theme: &Theme) -> container::Style {
 /// bottom edge, which a container border cannot draw per side. Both lines stop short of the
 /// rounded corners.
 pub fn glass_panel<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    panel(content.into(), Length::Fill)
+}
+
+/// [`glass_panel`] as tall as its content, for a panel stacked above another.
+pub fn glass_panel_fit<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    panel(content.into(), Length::Shrink)
+}
+
+fn panel<'a, M: 'a>(content: Element<'a, M>, height: Length) -> Element<'a, M> {
     fn line<'a, M: 'a>(color: Color) -> Element<'a, M> {
         container(space::Space::new().width(Length::Fill).height(1))
             .style(move |_| container::Style {
@@ -208,7 +217,7 @@ pub fn glass_panel<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a,
 
     let body = container(content)
         .width(Length::Fill)
-        .height(Length::Fill)
+        .height(height)
         .clip(true)
         .style(column_panel_style);
     let rim = column![
@@ -228,20 +237,18 @@ pub fn glass_panel<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a,
 
     Stack::new()
         .width(Length::Fill)
-        .height(Length::Fill)
+        .height(height)
         .push(body)
         .push(rim)
         .into()
 }
 
 /// Inset list of rows inside a panel.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn grouped_list_style(_theme: &Theme) -> container::Style {
     surface(solid(inset_mid()), edge(role::SEPARATOR, radii::GROUP))
 }
 
 /// Track behind a segmented control.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn segmented_track_style(_theme: &Theme) -> container::Style {
     surface(solid(inset_mid()), edge(role::SEPARATOR, radii::CONTROL))
 }
@@ -439,34 +446,6 @@ pub fn segmented_button_style(selected: bool) -> impl Fn(&Theme, button::Status)
         (true, button::Status::Disabled) => accent_button(button::Status::Active),
         (true, _) => accent_button(status),
         (false, _) => secondary_button_style(theme, status),
-    }
-}
-
-/// Year selector pill.
-pub fn year_button_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        if active {
-            return button_surface(
-                tinted_well(role::PRIMARY, 0.22, 0.22),
-                readable_accent_text(role::PRIMARY),
-                edge(role::PRIMARY, radii::CONTROL),
-            );
-        }
-        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        let (background, text_color, rim) = if hovered {
-            (
-                over_panel(role::SEPARATOR, role::SEPARATOR),
-                role::LABEL,
-                role::GLASS_HIGHLIGHT,
-            )
-        } else {
-            (
-                solid(inset_mid()),
-                role::SECONDARY_LABEL,
-                role::GLASS_EDGE,
-            )
-        };
-        button_surface(background, text_color, edge(rim, radii::CONTROL))
     }
 }
 
@@ -905,8 +884,6 @@ mod tests {
                 ("repo_card_open", repo_card_style(true)(&theme, status)),
                 ("repo_card_closed", repo_card_style(false)(&theme, status)),
                 ("segmented_selected", segmented_button_style(true)(&theme, status)),
-                ("year_active", year_button_style(true)(&theme, status)),
-                ("year_inactive", year_button_style(false)(&theme, status)),
                 ("guard_button_style", guard_button_style(&theme, status)),
             ] {
                 assert_zero_shadow(style.shadow, name);
@@ -1022,8 +999,6 @@ mod tests {
                 ("repo_card_open", repo_card_style(true)(&theme, status), 4.5),
                 ("repo_card_closed", repo_card_style(false)(&theme, status), 4.5),
                 ("segmented_selected", segmented_button_style(true)(&theme, status), accent_fill_floor(status)),
-                ("year_active", year_button_style(true)(&theme, status), 4.5),
-                ("year_inactive", year_button_style(false)(&theme, status), 3.0),
                 ("guard", guard_button_style(&theme, status), 4.5),
             ] {
                 let cr = min_contrast_over_background(btn.text_color, btn.background.unwrap(), card_top);
