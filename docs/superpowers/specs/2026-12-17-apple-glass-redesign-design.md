@@ -1,7 +1,7 @@
 # Design Doc: Apple-style Glass Redesign (low-RAM)
 
 **Date:** 2026-12-17
-**Status:** Draft — awaiting builder check and owner approval
+**Status:** Builder check done (2026-12-17); owner decisions 1a and 2a recorded; awaiting owner approval
 **Repo / base:** `E:\luyentaphe\portfolio\Tool`, branch `main` at `d6dcfc9` (Rust workspace; desktop app `crates/desktop`, iced 0.14, renderer `tiny-skia` only)
 **Preview:** `%TEMP%\gcf-design-shots\preview.html` (clickable HTML mock of the target look, no real blur). Reference screenshot of today's UI: `%TEMP%\gcf-design-shots\current-main.png`.
 
@@ -70,7 +70,7 @@ Derived from an Apple HIG–inspired token sheet, adapted for a dark Windows des
 | `glass_highlight` | `#FFFFFF` @ 0.22 | 1 px inner top highlight |
 | `inset_fill` | `#000000` @ 0.18–0.25 | Grouped lists, segmented control track, inputs |
 | `backdrop_base` | `#0F1D3A` | Window background base |
-| `backdrop_glows` | `#1F4E8C`, `#2C8A8F`, `#134A3A` | Large soft radial glows over the base (top-left blue, top-right teal, bottom green) |
+| `backdrop_glows` | `#1F4E8C`, `#2C8A8F`, `#134A3A` | Soft colour washes over the base (top-left blue, top-right teal, bottom green). iced 0.14 has **linear gradients only**, so the washes are approximated with 2–3 layered diagonal linear gradients (my call); no radial gradients, no bitmap |
 | `heat_0..heat_4` | `#FFFFFF`@0.07, `#0F5A37`, `#178A4A`, `#25B35C`, `#3EE07A` | Contribution levels (green stays reserved for data) |
 
 Contrast floor: `label` and `secondary_label` ≥ 4.5:1 against the composited panel colour over the darkest backdrop point; `tertiary_label` ≥ 3:1. `glass.rs` already has `contrast_ratio` / `composite_over` helpers for tests.
@@ -87,7 +87,7 @@ Contrast floor: `label` and `secondary_label` ≥ 4.5:1 against the composited p
 - 8 px grid with 4 px subdivisions. Window outer padding 12, column gap 12, panel padding 16, grouped-row height ≥ 36.
 - Controls: buttons 30 px high (min 28), segmented control 28, toggles 21×36, inputs 30. The 44 pt HIG touch target does **not** apply (desktop, mouse); heatmap cells are an explicit exception.
 - Radii: window content panels 14, grouped lists 11, controls 9, heatmap cells 3, pills fully round.
-- Elevation: panels `shadow 0 12 30 @ black 0.25`; primary button `0 4 14 @ primary 0.35`; modals/drawer one step stronger. No other shadows.
+- Elevation (my call, after builder check): the three column panels and everything inside them use **no blurred shadow** (tiny-skia draws shadows as CPU SDF work on every redraw; `glass.rs` keeps `Shadow::default()` for non-floating surfaces). Their depth comes from the translucent fill, the 1 px top highlight, the 1 px edge, and a 1 px darker bottom edge. Only floating overlays (drawer, modal, toast, boot pill, menus) keep a shadow, within the existing budget `blur_radius <= 16`. The primary button gets no glow; it stands out by colour alone.
 
 ### 4.4 Principles (Do / Don't)
 
@@ -121,10 +121,26 @@ Contrast floor: `label` and `secondary_label` ≥ 4.5:1 against the composited p
 - **Center (hero):** headline = total contributions for the year (title 28/700) with a secondary line (year, draft cell count); year **segmented control** at the top right (current year + previous years; overflow years in a small menu); month and weekday axes; the heatmap grid filling the width; legend at bottom right. Pending/awaiting markers, paint origin and all cell effects stay as they are.
 - **Inspector:** content of the selected step. For Paint it holds what `paint_toolbar` holds today (brush swatches, count, "Chỉ tô ô trống", Auto-fill, draft stats). For every step the primary action lives at the **bottom of the inspector** in a fixed action row (secondary left, primary right). The existing 0-px-travel state machine of the paint toolbar CTA (spec 2026-12-15 §2.1: states A, B, C, D, D2, Idle, fixed width) moves into this action row unchanged in behaviour.
 - The stats row shown under the heatmap in the HTML preview is **not** part of this design (my call: it competes with the heatmap and repeats sidebar data).
+- **Center detail area (owner decision):** below the hero panel the center column holds a second glass panel, the **detail area** of the selected step, filling the remaining height and scrolling internally. It shows the step's long content: Step 4's dry-run preview table (up to 250 rows + truncation note) and schedule/template editor, the draft cell list on the Paint step, the 2×2 safety checklist on Push, sync details on Step 1, repo details on Step 2. The inspector then holds only the step's controls (brush, toggles, inputs, short help) and the action row. Rule: anything that is a list or table goes to the detail area; anything you set or press goes to the inspector.
+- **Painting from another step (owner decision):** the heatmap stays paintable on every step. The first paint or erase stroke made while another step is selected switches `selected_step_id` to the Paint step (same slide transition as a step click), so the brush is visible in the inspector. The stroke itself still applies, and it still invalidates a frozen preview exactly as today. Keyboard painting follows the same rule.
+
+### 5.0 Inspector action row per step (my call, after builder check)
+
+The row is at most two buttons: secondary on the left, primary on the right (fixed 196 px, as in spec 2026-12-15 §2.1). Buttons move; their messages, guards and hold behaviour do not change.
+
+| Step | Secondary (left) | Primary (right) |
+|---|---|---|
+| Đồng bộ GitHub | — | `Tải lại biểu đồ` (existing fetch message) |
+| Repo đích | — | the repo step's existing main action (bind / init / save, whichever it shows today) |
+| Tô biểu đồ, Tạo commit | the draft state machine's secondary slot (`Xóa draft` hold or `← Sửa nháp`) | the draft state machine's primary slot (states A, B, C, D, Idle from spec 2026-12-15 §2.1, unchanged) |
+| Push lên GitHub | — | `Giữ để Push` hold (moved from the step body; state D2's status pill is dropped because the hold itself is now in the row) |
+
+`Giữ để Undo` stays inside the Commits step body, away from the primary, as a separate danger hold. Every push entry point still goes through `action_hold` + `can_push_now(...)`.
 
 ### 5.1 Window sizes
 
 - Default window becomes **1360×860**; minimum **1120×720** (today 1120×740 / 960×680). My call: three columns need the width; at 1120 the center still gets ~700 px (heatmap cells ≥ 10 px).
+- Clamp rule (my call, after builder check): at boot the default size is clamped to 90% of the monitor work area, and the minimum is lowered to the work area when the screen is smaller (e.g. 1366×768 laptops, 1920×1080 at 150%). The owner's own screen is 1920×1080 at 100% (work area 1920×1032), so the defaults apply there unchanged. "No scroll at default size" is an acceptance criterion for work areas ≥ 1360×860 only.
 - Below **1280 px** window width the sidebar collapses to a **64 px icon rail** (step dots with tooltips, account avatar, repo status dot); the inspector keeps 300–320 px.
 - Target: no main-layout scroll at the default size for any step; at minimum size only the inspector may scroll.
 
@@ -143,6 +159,10 @@ Contrast floor: `label` and `secondary_label` ≥ 4.5:1 against the composited p
 ### 5.3 Overlays
 
 The Guide drawer, Auto-fill modal, toasts and boot splash keep their behaviour and `opaque(...)` isolation. They get the stronger glass elevation. The drawer slides over the inspector side (right) instead of from the header area; its open/close motion and Reduced Motion behaviour stay.
+
+### 5.4 Glass fills
+
+My call, after builder check: the three column panels use **true alpha fills** (translucent gradient over the backdrop), because a backdrop that changes colour across the window cannot be pre-composited into one opaque colour. Nested surfaces inside a panel (grouped lists, inputs, segmented track, buttons) keep the existing opaque 2-stop fast path, pre-composited over the panel's own mid colour. The `glass.rs` tests that require opaque fills are narrowed to those nested surfaces; contrast tests check text against the composited colour at the darkest and lightest backdrop points.
 
 ## 6. Constraints
 
