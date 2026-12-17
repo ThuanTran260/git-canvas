@@ -6,6 +6,7 @@ use git_canvas_core::workflow::StepId;
 use iced::widget::{button, column, pick_list, row, text, text_input};
 use iced::{Alignment, Element, Length};
 
+use crate::glass;
 use crate::theme::{self, colors};
 use crate::views::loading::{boot_sync_checklist_card, boot_sync_steps};
 use crate::views::split_wrap_row;
@@ -91,7 +92,7 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
     };
     let mut refresh_btn = button(text(refresh_label).size(12))
         .padding([6, 11])
-        .style(theme::secondary_button_style);
+        .style(glass::secondary_button_style);
     if !(props.sync_loading || props.account_loading) {
         refresh_btn = refresh_btn.on_press(props.on_refresh_gh);
     }
@@ -163,7 +164,7 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
             .size(12),
     )
     .padding([8, 14])
-    .style(theme::primary_button_style);
+    .style(glass::primary_button_style);
     if can_submit {
         fetch_btn = fetch_btn.on_press(props.on_submit_fetch.clone());
     }
@@ -290,7 +291,7 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
                 .width(Length::Fill),
                 button(text("Tiếp sang Bước 2 →").size(12))
                     .padding([7, 12])
-                    .style(theme::primary_button_style)
+                    .style(glass::primary_button_style)
                     .on_press((props.on_select_step)(StepId::Repo)),
             ]
             .spacing(10)

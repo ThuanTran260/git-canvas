@@ -3,12 +3,12 @@ use git_canvas_core::git::unsafe_repo_config_message;
 use git_canvas_core::models::{PlannedCommit, PreviewResponse, RepoStatus};
 use git_canvas_core::workflow::StepId;
 use iced::widget::{
-    button, checkbox, column, container, row, scrollable, space, svg, text, text_editor,
-    text_input,
+    button, checkbox, column, container, row, scrollable, space, text, text_editor, text_input,
 };
-use iced::{Alignment, Background, Border, Element, Length};
+use iced::{Alignment, Border, Element, Length};
 
-use crate::icons;
+use crate::glass;
+use crate::icons::{self, IconKind};
 use crate::theme::{self, colors, radii, tokens};
 use crate::views::split_wrap_row;
 use crate::views::steps::{
@@ -221,12 +221,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
     let stagger = props.stagger;
     let mut reload_preview_btn = button(
         row![
-            svg(icons::refresh_handle())
-                .width(14)
-                .height(14)
-                .style(|_, _| svg::Style {
-                    color: Some(colors::TEXT_MUTED),
-                }),
+            icons::icon(IconKind::Refresh, 14.0, colors::TEXT_MUTED),
             text("Tải lại preview")
                 .font(theme::UI_FONT_MEDIUM)
                 .size(11),
@@ -237,36 +232,26 @@ pub fn step_commits<'a, Message: Clone + 'a>(
     )
     .height(Length::Fixed(28.0))
     .padding([0, 12])
-    .style(theme::secondary_button_style);
+    .style(glass::secondary_button_style);
     if gating.can_preview {
         reload_preview_btn = reload_preview_btn.on_press(props.on_generate_preview);
     }
 
     let schedule_chevron = if props.schedule_expanded {
-        icons::chevron_up_handle()
+        IconKind::ChevronUp
     } else {
-        icons::chevron_down_handle()
+        IconKind::ChevronDown
     };
     let schedule_toggle_btn = button(
         row![
-            svg(icons::schedule_handle())
-                .width(14)
-                .height(14)
-                .style(|_, _| svg::Style {
-                    color: Some(colors::TEXT_MUTED),
-                }),
+            icons::icon(IconKind::Schedule, 14.0, colors::TEXT_MUTED),
             text(format!(
                 "Khung giờ & mẫu ({}:00–{}:00)",
                 props.saved_start_hour, props.saved_end_hour
             ))
             .font(theme::UI_FONT_MEDIUM)
             .size(11),
-            svg(schedule_chevron)
-                .width(14)
-                .height(14)
-                .style(|_, _| svg::Style {
-                    color: Some(colors::TEXT_MUTED),
-                }),
+            icons::icon(schedule_chevron, 14.0, colors::TEXT_MUTED),
         ]
         .spacing(6)
         .height(Length::Fill)
@@ -274,16 +259,13 @@ pub fn step_commits<'a, Message: Clone + 'a>(
     )
     .height(Length::Fixed(28.0))
     .padding([0, 12])
-    .style(theme::secondary_button_style)
+    .style(glass::secondary_button_style)
     .on_press(props.on_toggle_schedule);
 
     let header_divider = container(space::Space::new().width(1).height(18))
         .width(Length::Fixed(1.0))
         .height(Length::Fixed(18.0))
-        .style(|_| container::Style {
-            background: Some(Background::Color(colors::BORDER)),
-            ..container::Style::default()
-        });
+        .style(glass::hairline_style);
 
     let undo_btn = hold_confirm_button(
         HoldConfirmButton::new(
@@ -296,7 +278,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
         .tone(HoldTone::Danger)
         .height(28.0)
         .ghost(true)
-        .icon(Some(icons::undo_handle()))
+        .icon(Some(IconKind::Undo))
         .disabled(!gating.can_undo),
         Length::Shrink,
     );
@@ -423,7 +405,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
 
         let mut save_schedule_btn = button(text("Lưu khung giờ & message").size(12))
             .padding([7, 13])
-            .style(theme::primary_button_style);
+            .style(glass::primary_button_style);
         if props.config_loaded && !props.busy && schedule_validation.is_ok() {
             save_schedule_btn = save_schedule_btn.on_press(props.on_save_schedule);
         }
@@ -445,7 +427,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                         .wrapping(text::Wrapping::WordOrGlyph),
                     button(text("Mở Bước 2 →").size(11))
                         .padding([4, 10])
-                        .style(theme::secondary_button_style)
+                        .style(glass::secondary_button_style)
                         .on_press((props.on_select_step)(StepId::Repo)),
                 ]
                 .spacing(8)
@@ -453,16 +435,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
             )
             .padding([8, 10])
             .width(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(Background::Color(colors::WARNING.scale_alpha(0.10))),
-                border: Border {
-                    color: colors::WARNING.scale_alpha(tokens::BANNER_BORDER_ALPHA),
-                    width: 1.0,
-                    radius: 6.0.into(),
-                },
-                snap: true,
-                ..container::Style::default()
-            })
+            .style(glass::banner_style(colors::WARNING))
             .into(),
         );
     }
@@ -472,7 +445,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
             reload_status_button_state(props.busy, props.reloading_status);
         let mut reload_btn = button(text(reload_label).size(11))
             .padding([5, 10])
-            .style(theme::secondary_button_style);
+            .style(glass::secondary_button_style);
         if reload_enabled {
             reload_btn = reload_btn.on_press(props.on_reload_status);
         }
@@ -491,16 +464,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
             )
             .padding([8, 10])
             .width(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(Background::Color(colors::WARNING.scale_alpha(0.12))),
-                border: Border {
-                    color: colors::WARNING.scale_alpha(tokens::BANNER_BORDER_ALPHA),
-                    width: 1.0,
-                    radius: 6.0.into(),
-                },
-                snap: true,
-                ..container::Style::default()
-            })
+            .style(glass::banner_style(colors::WARNING))
             .into(),
         );
     }
@@ -562,27 +526,23 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                     .on_toggle(props.on_toggle_large_batch_confirm),
             )
             .padding([6, 12])
-            .style(|_| container::Style {
-                background: Some(Background::Color(colors::BG_CANVAS)),
-                border: Border {
-                    color: colors::WARNING.scale_alpha(tokens::BANNER_BORDER_ALPHA),
-                    width: 1.0,
-                    radius: radii::CONTROL.into(),
-                },
-                snap: true,
-                ..container::Style::default()
+            .style(|theme| {
+                let s = glass::sub_card_style(theme);
+                container::Style {
+                    border: Border {
+                        color: colors::WARNING.scale_alpha(tokens::BANNER_BORDER_ALPHA),
+                        width: 1.0,
+                        radius: radii::CONTROL.into(),
+                    },
+                    ..s
+                }
             });
 
             blocks.push(
                 container(
                     row![
                         row![
-                            svg(icons::warning_triangle_handle())
-                                .width(20)
-                                .height(20)
-                                .style(|_, _| svg::Style {
-                                    color: Some(colors::WARNING),
-                                }),
+                            icons::icon(IconKind::WarningTriangle, 20.0, colors::WARNING),
                             column![
                                 text(format!(
                                     "Đợt tạo lớn ({} commits) vượt ngưỡng an toàn {}",
@@ -613,16 +573,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                 )
                 .padding([8, 12])
                 .width(Length::Fill)
-                .style(|_| container::Style {
-                    background: Some(Background::Color(colors::WARNING.scale_alpha(0.10))),
-                    border: Border {
-                        color: colors::WARNING.scale_alpha(tokens::BANNER_BORDER_ALPHA),
-                        width: 1.0,
-                        radius: radii::CONTROL.into(),
-                    },
-                    snap: true,
-                    ..container::Style::default()
-                })
+                .style(glass::banner_style(colors::WARNING))
                 .into(),
             );
         }
@@ -649,19 +600,13 @@ pub fn step_commits<'a, Message: Clone + 'a>(
         )
         .padding([8, 12])
         .width(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(colors::BG_SURFACE)),
-            ..container::Style::default()
-        });
+        .style(glass::header_bar_style);
 
         let row_divider = || {
             container(space::Space::new().width(Length::Fill).height(1))
                 .width(Length::Fill)
                 .height(Length::Fixed(1.0))
-                .style(|_| container::Style {
-                    background: Some(Background::Color(colors::BORDER)),
-                    ..container::Style::default()
-                })
+                .style(glass::hairline_style)
         };
 
         let mut list = column![].spacing(0).width(Length::Fill);
@@ -710,16 +655,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
         )
         .width(Length::Fill)
         .clip(true)
-        .style(|_| container::Style {
-            background: Some(Background::Color(colors::BG_CANVAS)),
-            border: Border {
-                color: colors::BORDER,
-                width: 1.0,
-                radius: radii::CONTROL.into(),
-            },
-            snap: true,
-            ..container::Style::default()
-        });
+        .style(glass::sub_card_style);
 
         let mut preview_col = column![table_card].spacing(8).width(Length::Fill);
         if let Some(caption) = truncated_caption {
@@ -776,16 +712,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                 )
                 .padding([8, 10])
                 .width(Length::Fill)
-                .style(|_| container::Style {
-                    background: Some(Background::Color(colors::BG_SURFACE)),
-                    border: Border {
-                        color: colors::BORDER,
-                        width: 1.0,
-                        radius: 6.0.into(),
-                    },
-                    snap: true,
-                    ..container::Style::default()
-                }),
+                .style(glass::elevated_panel_style),
             ]
             .spacing(6),
         ));

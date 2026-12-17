@@ -25,6 +25,7 @@ use crate::app::tests::{
 };
 use crate::app::{App, Message};
 use crate::cell_fx::PaintOrigin;
+use crate::glass;
 use crate::theme::{self, colors};
 use crate::views::autofill_modal::{
     autofill_modal_overlay, AutoFillModalProps, AutoFillModalState, AutoFillMode,
@@ -41,15 +42,13 @@ use crate::widgets::timeline::progress_timeline;
 use crate::widgets::toast::ToastKind;
 
 const DEFAULT_VIEWPORT: Size = Size::new(1360.0, 900.0);
+const COMPACT_DEFAULT_VIEWPORT: Size = Size::new(1120.0, 740.0);
 const MIN_VIEWPORT: Size = Size::new(960.0, 680.0);
 const BOUNDS_EPSILON: f32 = 0.5;
 
 fn headless_renderer(font_size: f32) -> iced::Renderer {
     theme::register_bundled_fonts_for_test();
-    iced_renderer::fallback::Renderer::Secondary(iced_tiny_skia::Renderer::new(
-        theme::UI_FONT,
-        iced::Pixels(font_size),
-    ))
+    iced_tiny_skia::Renderer::new(theme::UI_FONT, iced::Pixels(font_size))
 }
 
 #[derive(Debug, Default)]
@@ -831,7 +830,7 @@ fn layout_bounds_pass_across_all_states_and_viewports() {
 
     let mut all_violations = Vec::new();
     for (name, app) in &states {
-        for size in [DEFAULT_VIEWPORT, MIN_VIEWPORT] {
+        for size in [DEFAULT_VIEWPORT, COMPACT_DEFAULT_VIEWPORT, MIN_VIEWPORT] {
             let (_node, op, mut violations) = measure_and_audit(app.view(), size, name);
             all_violations.append(&mut violations);
 
@@ -1628,6 +1627,313 @@ fn export_round_snapshots_when_enabled() {
             640,
             600,
             render_element_rgba(modal_elem, 640, 600, colors::BG_CANVAS),
+        );
+    }
+}
+
+#[test]
+fn r4_liquid_glass_surfaces_render_gradients_specular_rims_and_shadow_budget() {
+    use iced::widget::{button, container, space, text};
+
+    let theme = theme::dark_theme();
+
+    // Non-floating surfaces have zero shadow; floating overlays stay <= 16.0 blur_radius.
+    assert_eq!(glass::card_style(&theme).shadow.color.a, 0.0);
+    assert_eq!(glass::sub_card_style(&theme).shadow.color.a, 0.0);
+    assert_eq!(glass::elevated_panel_style(&theme).shadow.color.a, 0.0);
+    assert_eq!(glass::header_bar_style(&theme).shadow.color.a, 0.0);
+    assert!(glass::modal_card_style(&theme).shadow.blur_radius <= 16.0);
+    assert!(glass::drawer_panel_style(1.0)(&theme).shadow.blur_radius <= 16.0);
+    assert!(glass::toast_card_style(&theme).shadow.blur_radius <= 16.0);
+    assert!(glass::boot_pill_style(&theme).shadow.blur_radius <= 16.0);
+    assert!(glass::pick_list_menu_style(&theme).shadow.blur_radius <= 16.0);
+
+    // Render a Liquid Glass card at (10..210, 10..110) on BG_CANVAS and verify top sheen > mid body
+    // and crisp 1px specular rim on top/bottom/left/right.
+    let card: Element<'_, ()> = container(
+        container(space::Space::new())
+            .width(Length::Fixed(200.0))
+            .height(Length::Fixed(100.0))
+            .style(glass::card_style),
+    )
+    .padding(10)
+    .into();
+    let card_rgba = render_element_rgba(card, 220, 120, colors::BG_CANVAS);
+    let bg_canvas_rgb = [13u8, 17, 23];
+
+    // Specular rim at (110, 10), (110, 109), (10, 60), (209, 60)
+    for (rx, ry) in [(110, 10), (110, 109), (10, 60), (209, 60)] {
+        let rim = pixel_rgb(&card_rgba, 220, rx, ry);
+        assert_ne!(rim, bg_canvas_rgb, "missing glass rim at ({rx},{ry})");
+    }
+
+    // Top specular band (y = 12) must be strictly brighter than mid-card body (y = 75).
+    let top_band = pixel_rgb(&card_rgba, 220, 110, 12);
+    let mid_body = pixel_rgb(&card_rgba, 220, 110, 75);
+    let lum = |rgb: [u8; 3]| -> u16 { u16::from(rgb[0]) + u16::from(rgb[1]) + u16::from(rgb[2]) };
+    assert!(
+        lum(top_band) > lum(mid_body),
+        "expected Liquid Glass top specular reflection ({top_band:?}) brighter than mid body ({mid_body:?})"
+    );
+
+    // Primary and secondary glass buttons also render vertical top-lit gradients cleanly.
+    let buttons_elem: Element<'_, ()> = iced::widget::row![
+        button(text("Primary").size(12))
+            .width(Length::Fixed(110.0))
+            .height(Length::Fixed(34.0))
+            .style(glass::primary_button_style),
+        button(text("Secondary").size(12))
+            .width(Length::Fixed(110.0))
+            .height(Length::Fixed(34.0))
+            .style(glass::secondary_button_style),
+    ]
+    .spacing(12)
+    .padding(10)
+    .into();
+    let btn_rgba = render_element_rgba(buttons_elem, 260, 60, colors::BG_CANVAS);
+    let pri_top = pixel_rgb(&btn_rgba, 260, 65, 12);
+    let pri_bot = pixel_rgb(&btn_rgba, 260, 65, 41);
+    assert!(
+        pri_top[1] > pri_bot[1],
+        "expected primary tinted green glass top ({pri_top:?}) > bottom ({pri_bot:?})"
+    );
+
+    // Full app render at 1120x740 with drawer and autofill modal renders cleanly without panic.
+    let mut app_drawer = configure_synced_app("ThuanTran260", &[], 1);
+    let _ = app_drawer.update(Message::ToggleDrawer(DrawerTab::Guide));
+    tick_frames(&mut app_drawer, 45);
+    let drawer_rgba = render_element_rgba(app_drawer.view(), 1120, 740, colors::BG_CANVAS);
+    assert_eq!(drawer_rgba.len(), 1120 * 740 * 4);
+}
+
+#[test]
+fn r5_tiny_skia_damage_and_frame_budget() {
+    use iced::advanced::Renderer as _;
+
+    let size = COMPACT_DEFAULT_VIEWPORT;
+    let phys = iced::Size::new(size.width as u32, size.height as u32);
+    let app_theme = theme::dark_theme();
+    let style = iced_runtime::core::renderer::Style {
+        text_color: colors::TEXT_PRIMARY,
+    };
+
+    // 1. Unchanged frame damage on main canvas.
+    let app_idle = configure_synced_app("ThuanTran260", &[], 1);
+    let mut renderer = headless_renderer(13.0);
+    let mut ui1 = UserInterface::build(app_idle.view(), size, Cache::new(), &mut renderer);
+    ui1.draw(
+        &mut renderer,
+        &app_theme,
+        &style,
+        iced::mouse::Cursor::Unavailable,
+    );
+    let prev_layers = renderer.layers().to_vec();
+    let cache = ui1.into_cache();
+
+    renderer.reset(Rectangle::with_size(size));
+    let mut ui2 = UserInterface::build(app_idle.view(), size, cache, &mut renderer);
+    ui2.draw(
+        &mut renderer,
+        &app_theme,
+        &style,
+        iced::mouse::Cursor::Unavailable,
+    );
+    let next_layers = renderer.layers().to_vec();
+
+    let unchanged_damage = iced_tiny_skia::graphics::damage::diff(
+        &prev_layers,
+        &next_layers,
+        |layer| vec![layer.bounds],
+        iced_tiny_skia::Layer::damage,
+    );
+    let grouped_unchanged = iced_tiny_skia::graphics::damage::group(
+        unchanged_damage.clone(),
+        Rectangle::with_size(size),
+    );
+    drop(ui2);
+
+    // Measure empty-screen screenshot() allocation + BGRA->RGBA overhead.
+    let blank_elem = || -> Element<'static, ()> {
+        iced::widget::container(iced::widget::space::Space::new())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    };
+    let mut blank_r = headless_renderer(13.0);
+    let mut blank_ui = UserInterface::build(blank_elem(), size, Cache::new(), &mut blank_r);
+    blank_ui.draw(
+        &mut blank_r,
+        &app_theme,
+        &style,
+        iced::mouse::Cursor::Unavailable,
+    );
+    let _ = blank_r.screenshot(phys, 1.0, colors::BG_CANVAS);
+    let mut blank_cache = blank_ui.into_cache();
+    let blank_start = Instant::now();
+    for _ in 0..10 {
+        blank_r.reset(Rectangle::with_size(size));
+        let mut ui = UserInterface::build(blank_elem(), size, blank_cache, &mut blank_r);
+        ui.draw(
+            &mut blank_r,
+            &app_theme,
+            &style,
+            iced::mouse::Cursor::Unavailable,
+        );
+        let _ = blank_r.screenshot(phys, 1.0, colors::BG_CANVAS);
+        blank_cache = ui.into_cache();
+    }
+    let blank_screenshot_ms = blank_start.elapsed().as_secs_f64() * 1000.0 / 10.0;
+
+    // Helper closure-macro to avoid lifetime issues with Element<'_, Message>.
+    macro_rules! bench_app_frames {
+        ($app:expr, $frames:expr, $on_frame:expr) => {{
+            let mut r = headless_renderer(13.0);
+            let mut ui_cache = Cache::new();
+            // Warmup frame (glyph + static caches).
+            let mut warmup_ui = UserInterface::build($app.view(), size, ui_cache, &mut r);
+            warmup_ui.draw(
+                &mut r,
+                &app_theme,
+                &style,
+                iced::mouse::Cursor::Unavailable,
+            );
+            let _ = r.screenshot(phys, 1.0, colors::BG_CANVAS);
+            let mut prev = r.layers().to_vec();
+            ui_cache = warmup_ui.into_cache();
+
+            let mut total_ui_secs = 0.0_f64;
+            let mut total_full_secs = 0.0_f64;
+            let mut total_damage_area = 0.0_f32;
+            let mut last_grouped = Vec::new();
+            for i in 0..$frames {
+                ($on_frame)(&mut $app, i);
+                let frame_start = Instant::now();
+                r.reset(Rectangle::with_size(size));
+                let mut ui = UserInterface::build($app.view(), size, ui_cache, &mut r);
+                ui.draw(
+                    &mut r,
+                    &app_theme,
+                    &style,
+                    iced::mouse::Cursor::Unavailable,
+                );
+                let cur = r.layers().to_vec();
+                let dmg = iced_tiny_skia::graphics::damage::diff(
+                    &prev,
+                    &cur,
+                    |layer| vec![layer.bounds],
+                    iced_tiny_skia::Layer::damage,
+                );
+                let grouped = iced_tiny_skia::graphics::damage::group(
+                    dmg,
+                    Rectangle::with_size(size),
+                );
+                total_ui_secs += frame_start.elapsed().as_secs_f64();
+                total_damage_area += grouped.iter().map(|rc| rc.width * rc.height).sum::<f32>();
+                last_grouped = grouped;
+                prev = cur;
+                let _rgba = r.screenshot(phys, 1.0, colors::BG_CANVAS);
+                total_full_secs += frame_start.elapsed().as_secs_f64();
+                ui_cache = ui.into_cache();
+            }
+            let ui_ms = total_ui_secs * 1000.0 / ($frames as f64);
+            let full_ms = total_full_secs * 1000.0 / ($frames as f64);
+            let scene_ms = (full_ms - blank_screenshot_ms).max(0.0);
+            let avg_dmg_area = total_damage_area / ($frames as f32);
+            (ui_ms, scene_ms, full_ms, avg_dmg_area, last_grouped)
+        }};
+    }
+
+    // 2. Drawer open benchmark (10 frames).
+    let mut app_drawer = configure_synced_app("ThuanTran260", &[], 1);
+    let _ = app_drawer.update(Message::ToggleDrawer(DrawerTab::Guide));
+    tick_frames(&mut app_drawer, 45);
+    let (drawer_ui_ms, drawer_scene_ms, drawer_full_ms, drawer_dmg_area, _) =
+        bench_app_frames!(app_drawer, 10, |_, _| {});
+
+    // 3. AutoFill modal open benchmark (10 frames).
+    let mut app_modal = configure_synced_app("ThuanTran260", &[], 1);
+    let _ = app_modal.update(Message::SelectStep(StepId::Paint));
+    let _ = app_modal.update(Message::OpenAutoFillModal);
+    tick_frames(&mut app_modal, 45);
+    let (modal_ui_ms, modal_scene_ms, modal_full_ms, modal_dmg_area, _) =
+        bench_app_frames!(app_modal, 10, |_, _| {});
+
+    // 4. Single-cell HeatmapPaint FX benchmark (10 frames @ 16ms).
+    let mut app_paint = configure_synced_app("ThuanTran260", &[], 1);
+    let _ = app_paint.update(Message::SelectStep(StepId::Paint));
+    tick_frames(&mut app_paint, 45);
+    assert!(
+        !app_paint.needs_animation_frames(),
+        "SelectStep transition must settle before paint_fx bench"
+    );
+    let _ = app_paint.update(Message::SetBrushCount(4));
+    let target_day = days_ago(&app_paint, 3);
+    let _ = app_paint.update(Message::HeatmapPaint(target_day, PaintOrigin::Press));
+    let paint_t0 = Instant::now();
+    let _ = app_paint.update(Message::AnimationTick(paint_t0));
+    assert!(
+        app_paint.needs_animation_frames(),
+        "single-cell HeatmapPaint must trigger live cell_fx animation"
+    );
+    let (paint_ui_ms, paint_scene_ms, paint_full_ms, paint_dmg_area, paint_grouped) =
+        bench_app_frames!(app_paint, 10, |a: &mut App, i| {
+            let _ = a.update(Message::AnimationTick(
+                paint_t0 + Duration::from_millis((i as u64 + 1) * 16),
+            ));
+        });
+
+    eprintln!(
+        "[r5] unchanged_raw={} unchanged_grouped={} blank_screenshot={blank_screenshot_ms:.2}ms/frame drawer=(ui={drawer_ui_ms:.2}ms scene={drawer_scene_ms:.2}ms full={drawer_full_ms:.2}ms dmg={drawer_dmg_area:.0}px2) modal=(ui={modal_ui_ms:.2}ms scene={modal_scene_ms:.2}ms full={modal_full_ms:.2}ms dmg={modal_dmg_area:.0}px2) paint_fx=(ui={paint_ui_ms:.2}ms scene={paint_scene_ms:.2}ms full={paint_full_ms:.2}ms dmg={paint_dmg_area:.0}px2)",
+        unchanged_damage.len(),
+        grouped_unchanged.len(),
+    );
+
+    assert!(
+        unchanged_damage.is_empty(),
+        "unchanged frame must produce empty damage, got {} raw regions: {unchanged_damage:?}",
+        unchanged_damage.len()
+    );
+    assert!(
+        grouped_unchanged.is_empty(),
+        "unchanged frame must produce empty grouped damage"
+    );
+    assert_eq!(
+        drawer_dmg_area, 0.0,
+        "settled drawer frame must produce zero damage, got {drawer_dmg_area:.0}px2"
+    );
+    assert_eq!(
+        modal_dmg_area, 0.0,
+        "settled modal frame must produce zero damage, got {modal_dmg_area:.0}px2"
+    );
+    assert!(
+        paint_dmg_area < 40_000.0,
+        "single-cell paint_fx damage {paint_dmg_area:.0}px2 exceeded 40000px2 budget; grouped={paint_grouped:?}"
+    );
+
+    if !cfg!(debug_assertions) {
+        assert!(
+            drawer_ui_ms < 5.0,
+            "drawer release ui_ms {drawer_ui_ms:.2}ms exceeded 5ms budget"
+        );
+        assert!(
+            modal_ui_ms < 5.0,
+            "modal release ui_ms {modal_ui_ms:.2}ms exceeded 5ms budget"
+        );
+        assert!(
+            paint_ui_ms < 5.0,
+            "paint_fx release ui_ms {paint_ui_ms:.2}ms exceeded 5ms budget"
+        );
+        assert!(
+            drawer_scene_ms < 45.0,
+            "drawer dual-layer full-viewport release scene_ms {drawer_scene_ms:.2}ms exceeded 45ms budget"
+        );
+        assert!(
+            modal_scene_ms < 45.0,
+            "modal dual-layer full-viewport release scene_ms {modal_scene_ms:.2}ms exceeded 45ms budget"
+        );
+        assert!(
+            paint_scene_ms < 25.0,
+            "paint_fx release scene_ms {paint_scene_ms:.2}ms exceeded 25ms budget"
         );
     }
 }

@@ -1,11 +1,12 @@
 use git_canvas_core::draft::is_batch_pushed;
 use git_canvas_core::models::{PushRepoResponse, RepoStatus};
 use git_canvas_core::workflow::StepId;
-use iced::widget::{button, column, container, row, space, svg, text};
-use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
+use iced::widget::{button, column, container, row, space, text};
+use iced::{Alignment, Element, Length, Theme};
 
-use crate::icons;
-use crate::theme::{self, colors, radii, tokens};
+use crate::glass;
+use crate::icons::{self, IconKind};
+use crate::theme::{self, colors};
 use crate::views::steps::step_commits::reload_status_button_state;
 use crate::views::steps::{status_pill, sub_card, Stagger};
 use crate::widgets::hold_button::{hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone};
@@ -159,24 +160,15 @@ pub fn push_hold_button<'a, Message: Clone + 'a>(
         HoldConfirmButton::new(state, "Giữ để Push", "Đang xác nhận Push…", on_start, on_cancel)
             .tone(HoldTone::Primary)
             .height(34.0)
-            .icon(Some(icons::cloud_upload_handle()))
+            .icon(Some(IconKind::CloudUpload))
             .disabled(disabled),
         Length::Shrink,
     )
 }
 
 /// Green card used for "Push hoàn tất" and the Step 4 commits-waiting banner.
-pub fn success_card_style(_: &Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(Color::from_rgba8(0x23, 0x86, 0x36, 0.14))),
-        border: Border {
-            color: colors::ACCENT_GREEN.scale_alpha(tokens::BANNER_BORDER_ALPHA),
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        snap: true,
-        ..container::Style::default()
-    }
+pub fn success_card_style(theme: &Theme) -> container::Style {
+    glass::success_card_style(theme)
 }
 
 pub fn can_push_repo(status: Option<&RepoStatus>) -> bool {
@@ -219,21 +211,9 @@ fn check_row<'a, Message: 'a>(item: &PushCheckItem) -> Element<'a, Message> {
     };
 
     let icon_el: Element<'a, Message> = if item.state == PushCheckState::Ok {
-        svg(icons::check_handle())
-            .width(14)
-            .height(14)
-            .style(move |_, _| svg::Style {
-                color: Some(accent),
-            })
-            .into()
+        icons::icon(IconKind::Check, 14.0, accent)
     } else {
-        svg(icons::alert_handle())
-            .width(14)
-            .height(14)
-            .style(move |_, _| svg::Style {
-                color: Some(accent),
-            })
-            .into()
+        icons::icon(IconKind::Alert, 14.0, accent)
     };
 
     row![
@@ -267,16 +247,7 @@ fn check_card<'a, Message: 'a>(item: &PushCheckItem) -> Element<'a, Message> {
     container(check_row(item))
         .padding([10, 12])
         .width(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(colors::BG_SURFACE)),
-            border: Border {
-                color: colors::BORDER,
-                width: 1.0,
-                radius: radii::CONTROL.into(),
-            },
-            snap: true,
-            ..container::Style::default()
-        })
+        .style(glass::elevated_panel_style)
         .into()
 }
 
@@ -363,10 +334,7 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
         container(space::Space::new().width(Length::Fill).height(1))
             .width(Length::Fill)
             .height(Length::Fixed(1.0))
-            .style(|_| container::Style {
-                background: Some(Background::Color(colors::BORDER)),
-                ..container::Style::default()
-            }),
+            .style(glass::hairline_style),
     ]
     .spacing(6);
     let mut checklist_col = column![checklist_header].spacing(8);
@@ -390,7 +358,7 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
                         .wrapping(text::Wrapping::WordOrGlyph),
                     button(text("Tới Bước 2 →").size(11))
                         .padding([5, 10])
-                        .style(theme::secondary_button_style)
+                        .style(glass::secondary_button_style)
                         .on_press((props.on_select_step)(StepId::Repo)),
                 ]
                 .spacing(8)
@@ -398,16 +366,7 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
             )
             .padding([8, 10])
             .width(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(Background::Color(colors::WARNING.scale_alpha(0.10))),
-                border: Border {
-                    color: colors::WARNING.scale_alpha(tokens::BANNER_BORDER_ALPHA),
-                    width: 1.0,
-                    radius: 6.0.into(),
-                },
-                snap: true,
-                ..container::Style::default()
-            })
+            .style(glass::banner_style(colors::WARNING))
             .into(),
         );
     }
@@ -417,7 +376,7 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
             reload_status_button_state(props.busy, props.reloading_status);
         let mut reload_btn = button(text(reload_label).size(11))
             .padding([5, 10])
-            .style(theme::secondary_button_style);
+            .style(glass::secondary_button_style);
         if reload_enabled {
             reload_btn = reload_btn.on_press(props.on_reload_status);
         }
@@ -450,12 +409,7 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
         blocks.push(
             container(
                 row![
-                    svg(icons::check_handle())
-                        .width(16)
-                        .height(16)
-                        .style(|_, _| svg::Style {
-                            color: Some(colors::ACCENT_GREEN),
-                        }),
+                    icons::icon(IconKind::Check, 16.0, colors::ACCENT_GREEN),
                     column![
                         text("Push hoàn tất")
                             .size(13)
@@ -473,7 +427,7 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
                     .width(Length::Fill),
                     button(text("Làm mới biểu đồ").size(12))
                         .padding([6, 12])
-                        .style(theme::primary_button_style)
+                        .style(glass::primary_button_style)
                         .on_press(props.on_refetch_after_push),
                 ]
                 .spacing(10)

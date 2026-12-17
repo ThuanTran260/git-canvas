@@ -1,8 +1,9 @@
 use std::time::{Duration, Instant};
 
 use iced::widget::{button, column, container, opaque, row, space, text};
-use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Theme, Vector};
+use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 
+use crate::glass;
 use crate::theme::{colors, UI_FONT};
 
 pub const DEFAULT_TOAST_LIFETIME: Duration = Duration::from_millis(3500);
@@ -176,21 +177,7 @@ pub fn toast_stack<'a, Message: Clone + 'a>(
         .padding([10, 12])
         .width(Length::Fill)
         .max_width(360.0)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(colors::BG_SURFACE)),
-            text_color: Some(colors::TEXT_PRIMARY),
-            border: Border {
-                color: colors::BORDER,
-                width: 1.0,
-                radius: 8.0.into(),
-            },
-            shadow: Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
-                offset: Vector::new(0.0, 4.0),
-                blur_radius: 12.0,
-            },
-            snap: true,
-        });
+        .style(glass::toast_card_style);
 
         // Only the card blocks the pointer; the area around it stays click-through.
         list = list.push(opaque(card));

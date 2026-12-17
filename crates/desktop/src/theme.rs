@@ -51,6 +51,7 @@ pub mod colors {
     pub const TEXT_MUTED: Color = color!(0x8b949e);
     pub const ACCENT_GREEN: Color = color!(0x39d353);
     pub const ACCENT_GREEN_DIM: Color = color!(0x238636);
+    #[allow(dead_code)]
     pub const PRIMARY_HOVER: Color = color!(0x2ea043);
     pub const ACCENT_BLUE: Color = color!(0x58a6ff);
     pub const WARNING: Color = color!(0xd29922);
@@ -124,6 +125,7 @@ pub fn dark_theme() -> Theme {
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn card_style(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(colors::BG_SURFACE)),
@@ -138,6 +140,7 @@ pub fn card_style(_theme: &Theme) -> container::Style {
     }
 }
 
+#[allow(dead_code)]
 pub fn primary_button_style(_theme: &Theme, status: button::Status) -> button::Style {
     let base = button::Style {
         background: Some(Background::Color(colors::ACCENT_GREEN_DIM)),
@@ -174,6 +177,7 @@ pub fn primary_button_style(_theme: &Theme, status: button::Status) -> button::S
     }
 }
 
+#[allow(dead_code)]
 pub fn secondary_button_style(_theme: &Theme, status: button::Status) -> button::Style {
     let base = button::Style {
         background: Some(Background::Color(colors::BG_ELEVATED)),
@@ -396,14 +400,124 @@ mod tests {
     #[test]
     fn bundled_fonts_have_valid_ttf_headers_and_register_cleanly() {
         assert_eq!(BUNDLED_FONTS.len(), 5);
+        let mut total_bytes = 0usize;
         for bytes in BUNDLED_FONTS {
-            assert!(bytes.len() > 100_000, "unexpected small font asset");
+            assert!(
+                bytes.len() > 10_000 && bytes.len() < 150_000,
+                "unexpected subsetted font asset size: {} bytes",
+                bytes.len()
+            );
             assert_eq!(&bytes[..4], &[0x00, 0x01, 0x00, 0x00]);
+            total_bytes += bytes.len();
         }
+        assert!(
+            total_bytes < 400_000,
+            "total bundled font size {total_bytes} exceeded 400,000 byte budget"
+        );
         register_bundled_fonts_for_test();
         assert_eq!(UI_FONT_MEDIUM.weight, Weight::Medium);
         assert_eq!(UI_FONT_SEMIBOLD.weight, Weight::Semibold);
         assert_eq!(MONO_FONT_MEDIUM.weight, Weight::Medium);
+    }
+
+    #[test]
+    fn bundled_fonts_cover_ascii_vietnamese_and_ui_symbols() {
+        use iced_tiny_skia::graphics::text::cosmic_text::{
+            self, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Weight as CosmicWeight,
+        };
+
+        // Build a strictly isolated FontSystem containing ONLY the 5 bundled fonts so no
+        // OS system font fallback can hide a missing glyph.
+        let mut db = cosmic_text::fontdb::Database::new();
+        for bytes in BUNDLED_FONTS {
+            db.load_font_data(bytes.to_vec());
+        }
+        assert_eq!(
+            db.faces().count(),
+            BUNDLED_FONTS.len(),
+            "isolated db must contain only the 5 bundled font faces"
+        );
+        let mut system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+
+        let inter_weights: Vec<u16> = system
+            .db()
+            .faces()
+            .filter(|face| {
+                face.families
+                    .iter()
+                    .any(|(name, _)| name == "Inter")
+            })
+            .map(|face| face.weight.0)
+            .collect();
+        assert!(inter_weights.contains(&400), "missing Inter Regular: {inter_weights:?}");
+        assert!(inter_weights.contains(&500), "missing Inter Medium: {inter_weights:?}");
+        assert!(inter_weights.contains(&600), "missing Inter SemiBold: {inter_weights:?}");
+
+        let mono_weights: Vec<u16> = system
+            .db()
+            .faces()
+            .filter(|face| {
+                face.families
+                    .iter()
+                    .any(|(name, _)| name == "JetBrains Mono")
+            })
+            .map(|face| face.weight.0)
+            .collect();
+        assert!(mono_weights.contains(&400), "missing JetBrains Mono Regular: {mono_weights:?}");
+        assert!(
+            mono_weights.iter().any(|&w| w > 400),
+            "missing JetBrains Mono Medium: {mono_weights:?}"
+        );
+
+        let ascii: String = (0x21u8..=0x7Eu8).map(char::from).collect();
+        let vn_nfc = "Tiếng Việt: Ăă Ââ Đđ Êê Ôô Ơơ Ưư àáảãạ ằắẳẵặ ầấẩẫậ èéẻẽẹ ềếểễệ ìíỉĩị òóỏõọ ồốổỗộ ờớởỡợ ùúủũụ ừứửữự ỳýỷỹỵ ₫";
+        let vn_nfd = "Tie\u{0302}\u{0301}ng Vie\u{0323}\u{0302}t: A\u{0306}a\u{0306} A\u{0302}a\u{0302} Đđ E\u{0302}e\u{0302} O\u{0302}o\u{0302} O\u{031B}o\u{031B} U\u{031B}u\u{031B} a\u{0300}a\u{0301}a\u{0309}a\u{0303}a\u{0323} o\u{031B}\u{0300}o\u{031B}\u{0301}u\u{031B}\u{0309}u\u{031B}\u{0303}y\u{0323}";
+        let ui_symbols = "°±·×–—…←↑→↓↗✓";
+
+        let samples = [
+            ("ascii", ascii.as_str()),
+            ("vn_nfc", vn_nfc),
+            ("vn_nfd", vn_nfd),
+            ("ui_symbols", ui_symbols),
+        ];
+
+        let variants = [
+            ("Inter", CosmicWeight::NORMAL),
+            ("Inter", CosmicWeight::MEDIUM),
+            ("Inter", CosmicWeight::SEMIBOLD),
+            ("JetBrains Mono", CosmicWeight::NORMAL),
+            ("JetBrains Mono", CosmicWeight::MEDIUM),
+        ];
+
+        for (family, weight) in variants {
+            for (label, text) in samples {
+                let mut buffer = Buffer::new(&mut system, Metrics::new(14.0, 20.0));
+                buffer.set_text(
+                    &mut system,
+                    text,
+                    &Attrs::new().family(Family::Name(family)).weight(weight),
+                    Shaping::Advanced,
+                    None,
+                );
+                buffer.shape_until_scroll(&mut system, false);
+
+                let mut glyph_count = 0usize;
+                for run in buffer.layout_runs() {
+                    for glyph in run.glyphs {
+                        glyph_count += 1;
+                        assert_ne!(
+                            glyph.glyph_id, 0,
+                            "missing glyph (.notdef) for {family} ({weight:?}) in {label} at byte {:?}",
+                            text.get(glyph.start..glyph.end)
+                        );
+                    }
+                }
+                assert!(
+                    glyph_count > 0,
+                    "expected shaped glyphs for {family} ({weight:?}) in {label}"
+                );
+            }
+        }
     }
 
     #[test]

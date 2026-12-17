@@ -4,16 +4,17 @@ use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree, Widget};
 use iced::advanced::{mouse, overlay, renderer, Clipboard, Renderer as _, Shell};
 use iced::widget::{
-    button, column, container, mouse_area, opaque, row, scrollable, space, svg, text, toggler,
+    button, column, container, mouse_area, opaque, row, scrollable, space, text, toggler,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Event, Length, Padding, Rectangle, Renderer,
-    Shadow, Size, Theme, Vector,
+    Size, Theme, Vector,
 };
 
 use crate::anim::AnimState;
-use crate::icons;
-use crate::theme::{self, colors, tokens};
+use crate::glass;
+use crate::icons::{self, IconKind};
+use crate::theme::{self, colors};
 use crate::views::slim_header::HEADER_HEIGHT_PX;
 use crate::views::target_repo_card::{target_repo_card, TargetRepoCardProps};
 
@@ -148,10 +149,7 @@ pub fn drawer_overlay_below_header<'a, Message: Clone + 'a>(
 
     let left_border = container(space().width(Length::Fixed(1.0)).height(Length::Fill))
         .height(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(colors::BORDER)),
-            ..container::Style::default()
-        });
+        .style(glass::hairline_style);
     let panel_body = container(column![drawer_header(&props), content_slot].spacing(12))
         .padding(14)
         .width(Length::Fill)
@@ -159,15 +157,7 @@ pub fn drawer_overlay_below_header<'a, Message: Clone + 'a>(
     let drawer_inner = container(row![left_border, panel_body])
         .width(Length::Fixed(DRAWER_WIDTH_PX))
         .height(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(colors::BG_CANVAS)),
-            shadow: Shadow {
-                color: Color::from_rgba8(0, 0, 0, 0.55 * progress),
-                offset: Vector::new(-4.0, 0.0),
-                blur_radius: 20.0 * progress,
-            },
-            ..container::Style::default()
-        });
+        .style(glass::drawer_panel_style(progress));
 
     let clipped_slot = Element::new(PanelSlot {
         panel: drawer_inner.into(),
@@ -214,31 +204,27 @@ fn drawer_header<'a, Message: Clone + 'a>(
         .spacing(2),
     )
     .padding(2)
-    .style(|_| container::Style {
-        background: Some(Background::Color(colors::BG_SURFACE)),
-        border: Border {
-            color: colors::BORDER,
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..container::Style::default()
+    .style(|theme| {
+        let s = glass::sub_card_style(theme);
+        container::Style {
+            border: Border {
+                radius: 8.0.into(),
+                ..s.border
+            },
+            ..s
+        }
     });
 
     let close = button(
         row![
-            svg(icons::close_handle())
-                .width(12)
-                .height(12)
-                .style(|_, _| svg::Style {
-                    color: Some(colors::TEXT_MUTED),
-                }),
+            icons::icon(IconKind::Close, 12.0, colors::TEXT_MUTED),
             text("Đóng").size(12),
         ]
         .spacing(5)
         .align_y(Alignment::Center),
     )
     .padding([5, 10])
-    .style(theme::secondary_button_style)
+    .style(glass::secondary_button_style)
     .on_press(props.on_close.clone());
 
     row![tabs, space::horizontal(), close]
@@ -254,20 +240,31 @@ fn drawer_tab_button<'a, Message: Clone + 'a>(
     let selected = props.active_tab == tab;
     button(text(label).size(12))
         .padding([5, 12])
-        .style(move |_, status| {
+        .style(move |theme, status| {
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: selected.then_some(Background::Color(colors::BG_ELEVATED)),
-                text_color: if selected || hovered {
-                    colors::TEXT_PRIMARY
-                } else {
-                    colors::TEXT_MUTED
-                },
-                border: Border {
-                    radius: 6.0.into(),
-                    ..Border::default()
-                },
-                ..button::Style::default()
+            if selected {
+                let s = glass::elevated_panel_style(theme);
+                button::Style {
+                    background: s.background,
+                    text_color: colors::TEXT_PRIMARY,
+                    border: s.border,
+                    snap: true,
+                    ..button::Style::default()
+                }
+            } else {
+                button::Style {
+                    background: None,
+                    text_color: if hovered {
+                        colors::TEXT_PRIMARY
+                    } else {
+                        colors::TEXT_MUTED
+                    },
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Border::default()
+                    },
+                    ..button::Style::default()
+                }
             }
         })
         .on_press((props.on_select_tab)(tab))
@@ -347,10 +344,7 @@ fn step_stepper<'a, Message: 'a>(selected: StepId) -> Element<'a, Message> {
             rail = rail.push(
                 container(space().width(Length::Fixed(1.0)).height(Length::Fill))
                     .height(Length::Fill)
-                    .style(|_| container::Style {
-                        background: Some(Background::Color(colors::BORDER)),
-                        ..container::Style::default()
-                    }),
+                    .style(glass::hairline_style),
             );
         }
 
@@ -384,7 +378,7 @@ fn step_stepper<'a, Message: 'a>(selected: StepId) -> Element<'a, Message> {
     container(list)
         .padding(14)
         .width(Length::Fill)
-        .style(theme::card_style)
+        .style(glass::card_style)
         .into()
 }
 
@@ -420,16 +414,7 @@ fn next_tip_box<'a, Message: 'a>(tip: &'a str) -> Element<'a, Message> {
     )
     .padding([8, 10])
     .width(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(Background::Color(colors::ACCENT_BLUE.scale_alpha(0.08))),
-        border: Border {
-            color: colors::ACCENT_BLUE.scale_alpha(tokens::BANNER_BORDER_ALPHA),
-            width: 1.0,
-            radius: 6.0.into(),
-        },
-        snap: true,
-        ..container::Style::default()
-    })
+    .style(glass::banner_style(colors::ACCENT_BLUE))
     .into()
 }
 
@@ -441,14 +426,15 @@ fn keycap<'a, Message: 'a>(label: &'a str) -> Element<'a, Message> {
             .color(colors::TEXT_PRIMARY),
     )
     .padding([1, 6])
-    .style(|_| container::Style {
-        background: Some(Background::Color(colors::BG_ELEVATED)),
-        border: Border {
-            color: colors::BORDER,
-            width: 1.0,
-            radius: 4.0.into(),
-        },
-        ..container::Style::default()
+    .style(|theme| {
+        let s = glass::elevated_panel_style(theme);
+        container::Style {
+            border: Border {
+                radius: 4.0.into(),
+                ..s.border
+            },
+            ..s
+        }
     })
     .into()
 }
@@ -475,7 +461,7 @@ fn shortcuts_card<'a, Message: 'a>() -> Element<'a, Message> {
     container(list)
         .padding(14)
         .width(Length::Fill)
-        .style(theme::card_style)
+        .style(glass::card_style)
         .into()
 }
 
@@ -494,12 +480,7 @@ fn reduced_motion_row<'a, Message: Clone + 'a>(
 
     container(
         row![
-            svg(icons::reduced_motion_handle())
-                .width(16)
-                .height(16)
-                .style(|_, _| svg::Style {
-                    color: Some(colors::TEXT_MUTED),
-                }),
+            icons::icon(IconKind::ReducedMotion, 16.0, colors::TEXT_MUTED),
             labels,
             toggler(enabled)
                 .size(18)
@@ -510,7 +491,7 @@ fn reduced_motion_row<'a, Message: Clone + 'a>(
     )
     .padding([10, 12])
     .width(Length::Fill)
-    .style(theme::card_style)
+    .style(glass::card_style)
     .into()
 }
 
@@ -745,10 +726,7 @@ pub(crate) mod overlay_harness {
     }
 
     fn renderer() -> iced::Renderer {
-        iced_renderer::fallback::Renderer::Secondary(iced_tiny_skia::Renderer::new(
-            crate::theme::UI_FONT,
-            iced::Pixels(16.0),
-        ))
+        iced_tiny_skia::Renderer::new(crate::theme::UI_FONT, iced::Pixels(16.0))
     }
 
     fn dispatch<Message>(

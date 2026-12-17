@@ -7,7 +7,8 @@ edition = "2021"
 
 [dependencies]
 git-canvas-core = { path = "../core" }
-iced = { version = "0.14", features = ["advanced", "tokio", "canvas", "svg", "image", "wgpu", "tiny-skia"] }
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "canvas", "crisp", "advanced", "image-without-codecs"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 tokio = { version = "1", features = ["sync", "time", "rt-multi-thread"] }
 rfd = "0.15"
 open = { version = "5", features = ["shellexecute-on-windows"] }
@@ -16,10 +17,12 @@ dirs = "6"
 chrono = { version = "0.4", features = ["clock"] }
 fastrand = "2"
 
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dependencies]
+iced = { version = "0.14", default-features = false, features = ["x11", "wayland"] }
+
 [dev-dependencies]
 # Headless widget tests; Cargo.lock keeps these on the versions iced uses.
 iced_runtime = "0.14"
-iced_renderer = "0.14"
 iced_tiny_skia = "0.14"
 
 [target.'cfg(windows)'.build-dependencies]

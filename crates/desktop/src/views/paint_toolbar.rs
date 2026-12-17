@@ -1,12 +1,13 @@
 use iced::widget::{
-    button, checkbox, column, container, mouse_area, opaque, row, slider, space, stack, svg, text,
+    button, checkbox, column, container, mouse_area, opaque, row, slider, space, stack, text,
 };
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
 use git_canvas_core::draft::MAX_PLANNED_COUNT;
 use git_canvas_core::workflow::StepId;
 
-use crate::icons;
+use crate::glass;
+use crate::icons::{self, IconKind};
 use crate::theme::{self, colors, radii, tokens};
 use crate::views::split_wrap_row_with_divider;
 use crate::widgets::hold_button::{
@@ -265,12 +266,7 @@ fn next_cta<'a, Message: Clone + 'a>(
         .wrapping(text::Wrapping::None);
     let inner: Element<'a, Message> = if with_check {
         row![
-            svg(icons::check_handle())
-                .width(14)
-                .height(14)
-                .style(|_, _| svg::Style {
-                    color: Some(Color::WHITE),
-                }),
+            icons::icon(IconKind::Check, 14.0, Color::WHITE),
             label_text,
         ]
         .spacing(6)
@@ -284,59 +280,18 @@ fn next_cta<'a, Message: Clone + 'a>(
         .padding([0, 12])
         .width(Length::Shrink)
         .height(Length::Fixed(32.0))
-        .style(theme::primary_button_style);
+        .style(glass::primary_button_style);
     if !busy {
         btn = btn.on_press(on_press);
     }
     btn.into()
 }
 
-fn guard_button_style(_theme: &iced::Theme, status: button::Status) -> button::Style {
-    let base = button::Style {
-        background: Some(Background::Color(colors::BG_ELEVATED)),
-        text_color: colors::WARNING,
-        border: Border {
-            color: colors::WARNING.scale_alpha(tokens::PILL_BORDER_ALPHA),
-            width: 1.0,
-            radius: radii::CONTROL.into(),
-        },
-        snap: true,
-        ..button::Style::default()
-    };
-    match status {
-        button::Status::Active => base,
-        button::Status::Hovered => button::Style {
-            background: Some(Background::Color(colors::WARNING.scale_alpha(0.14))),
-            border: Border {
-                color: colors::WARNING,
-                ..base.border
-            },
-            ..base
-        },
-        button::Status::Pressed => button::Style {
-            background: Some(Background::Color(colors::WARNING.scale_alpha(0.22))),
-            ..base
-        },
-        button::Status::Disabled => button::Style {
-            background: Some(Background::Color(colors::BG_ELEVATED)),
-            text_color: colors::WARNING.scale_alpha(0.80),
-            border: Border {
-                color: colors::WARNING.scale_alpha(tokens::PILL_BORDER_ALPHA),
-                ..base.border
-            },
-            ..base
-        },
-    }
-}
-
 fn action_divider<'a, Message: 'a>() -> Element<'a, Message> {
     container(space::Space::new().width(1).height(20))
         .width(Length::Fixed(1.0))
         .height(Length::Fixed(20.0))
-        .style(|_| container::Style {
-            background: Some(Background::Color(colors::BORDER)),
-            ..container::Style::default()
-        })
+        .style(glass::hairline_style)
         .into()
 }
 
@@ -371,7 +326,7 @@ fn back_to_edit_button<'a, Message: Clone + 'a>(
     )
     .padding([0, 12])
     .height(Length::Fixed(32.0))
-    .style(theme::secondary_button_style);
+    .style(glass::secondary_button_style);
     if !busy {
         btn = btn.on_press(on_press);
     }
@@ -400,16 +355,9 @@ pub fn paint_toolbar<'a, Message: Clone + 'a>(
         }
         swatches = swatches.push(btn);
     }
-    let swatch_tray = container(swatches).padding(3).style(|_| container::Style {
-        background: Some(Background::Color(colors::BG_CANVAS)),
-        border: Border {
-            color: colors::BORDER,
-            width: 1.0,
-            radius: radii::CONTROL.into(),
-        },
-        snap: true,
-        ..container::Style::default()
-    });
+    let swatch_tray = container(swatches)
+        .padding(3)
+        .style(glass::sub_card_style);
 
     let on_set_brush = props.on_set_brush;
     let on_step_brush = props.on_step_brush;
@@ -452,16 +400,7 @@ pub fn paint_toolbar<'a, Message: Clone + 'a>(
             .height(Length::Fixed(24.0))
             .align_y(Alignment::Center)
     }
-    .style(|_| container::Style {
-        background: Some(Background::Color(colors::BG_CANVAS)),
-        border: Border {
-            color: colors::BORDER,
-            width: 1.0,
-            radius: radii::CONTROL.into(),
-        },
-        snap: true,
-        ..container::Style::default()
-    });
+    .style(glass::sub_card_style);
     let caption = text(brush_caption(props.brush_count, props.level_counts))
         .font(theme::UI_FONT)
         .size(12)
@@ -506,7 +445,7 @@ pub fn paint_toolbar<'a, Message: Clone + 'a>(
     )
     .padding([0, 12])
     .height(Length::Fixed(30.0))
-    .style(theme::secondary_button_style);
+    .style(glass::secondary_button_style);
     if !props.busy {
         autofill_btn = autofill_btn.on_press(props.on_open_autofill);
     }
@@ -567,7 +506,7 @@ pub fn paint_toolbar<'a, Message: Clone + 'a>(
             .padding([0, 12])
             .width(Length::Shrink)
             .height(Length::Fixed(32.0))
-            .style(guard_button_style);
+            .style(glass::guard_button_style);
             if !props.busy {
                 if let Some(step) = target_step {
                     guard_btn = guard_btn.on_press((props.on_select_step)(step));
@@ -592,7 +531,11 @@ pub fn paint_toolbar<'a, Message: Clone + 'a>(
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
         .style(|_| container::Style {
-            background: Some(Background::Color(colors::BG_ELEVATED)),
+            background: Some(glass::vertical_gradient_bg(&[
+                (0.0, Color::from_rgba8(0x27, 0x32, 0x42, 0.94)),
+                (0.45, Color::from_rgba8(0x1d, 0x25, 0x31, 0.95)),
+                (1.0, Color::from_rgba8(0x17, 0x1d, 0x27, 0.96)),
+            ])),
             border: Border {
                 color: colors::ACCENT_BLUE.scale_alpha(tokens::PILL_BORDER_ALPHA),
                 width: 1.0,
@@ -613,10 +556,7 @@ pub fn paint_toolbar<'a, Message: Clone + 'a>(
     let hairline = container(space::Space::new().width(Length::Fill).height(1))
         .width(Length::Fill)
         .height(Length::Fixed(1.0))
-        .style(|_| container::Style {
-            background: Some(Background::Color(colors::BORDER)),
-            ..container::Style::default()
-        });
+        .style(glass::hairline_style);
 
     let left_group = row![brush_controls, only_empty_toggle, autofill_btn]
         .spacing(12)
@@ -995,9 +935,8 @@ mod tests {
             layout_node.bounds().height
         );
 
-        let mut renderer: iced::Renderer = iced_renderer::fallback::Renderer::Secondary(
-            iced_tiny_skia::Renderer::new(theme::UI_FONT, iced::Pixels(13.0)),
-        );
+        let mut renderer: iced::Renderer =
+            iced_tiny_skia::Renderer::new(theme::UI_FONT, iced::Pixels(13.0));
         let dark = crate::theme::dark_theme();
         for action in [
             NextAction::Hint,

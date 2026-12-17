@@ -41,8 +41,9 @@ use iced::{Alignment, Background, Border, Element, Length, Padding, Subscription
 
 use crate::anim::AnimState;
 use crate::cell_fx::{CellFx, CellKey, FxKind, PaintOrigin};
+use crate::glass;
 use crate::pending::PendingPush;
-use crate::theme::{self, colors, radii, tokens};
+use crate::theme::{self, colors, radii};
 use crate::views::autofill_modal::{
     autofill_modal_overlay, compute_autofill_preview_and_draft, default_modal_state,
     AutoFillModalProps, AutoFillModalState, AutoFillMode, AutoFillPlan,
@@ -86,43 +87,6 @@ struct YearEntry {
     enabled: bool,
 }
 
-fn year_button_style(active: bool) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        if active {
-            button::Style {
-                background: Some(Background::Color(colors::BG_ELEVATED)),
-                text_color: colors::ACCENT_BLUE,
-                border: Border {
-                    color: colors::ACCENT_BLUE,
-                    width: 1.0,
-                    radius: radii::CONTROL.into(),
-                },
-                ..button::Style::default()
-            }
-        } else {
-            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: Some(Background::Color(if hovered {
-                    colors::BG_ELEVATED
-                } else {
-                    colors::BG_CANVAS
-                })),
-                text_color: if hovered {
-                    colors::TEXT_PRIMARY
-                } else {
-                    colors::TEXT_MUTED
-                },
-                border: Border {
-                    color: colors::BORDER,
-                    width: 1.0,
-                    radius: radii::CONTROL.into(),
-                },
-                ..button::Style::default()
-            }
-        }
-    }
-}
-
 /// The heatmap with the year list in a column to its right.
 fn heatmap_with_year_list<'a>(
     heatmap: Element<'a, Message>,
@@ -150,7 +114,7 @@ fn heatmap_with_year_list<'a>(
         .padding([0, 8])
         .width(Length::Fill)
         .height(Length::Fixed(26.0))
-        .style(year_button_style(entry.active));
+        .style(glass::year_button_style(entry.active));
         if entry.enabled {
             btn = btn.on_press(Message::SelectYear(YearChoice {
                 option: entry.option,
@@ -171,6 +135,89 @@ const ACTION_HOLD_DURATION: Duration = Duration::from_millis(1100);
 /// lines up with the header row.
 const MAIN_PADDING_Y: f32 = 12.0;
 const MAIN_PADDING_X: f32 = 18.0;
+
+const AVATAR_MAX_DIM: u32 = 36;
+const MAX_AVATAR_DECODE_DIM: u32 = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedAvatar {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+fn avatar_decode_limits() -> ::image::Limits {
+    let mut limits = ::image::Limits::default();
+    limits.max_image_width = Some(MAX_AVATAR_DECODE_DIM);
+    limits.max_image_height = Some(MAX_AVATAR_DECODE_DIM);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits
+}
+
+fn open_avatar_reader(bytes: &[u8]) -> Result<::image::ImageReader<std::io::Cursor<&[u8]>>, String> {
+    let mut reader = ::image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|err| format!("Không thể đọc định dạng avatar: {err}"))?;
+    reader.limits(avatar_decode_limits());
+    Ok(reader)
+}
+
+fn decode_and_downscale_avatar(bytes: &[u8]) -> Result<DecodedAvatar, String> {
+    if bytes.is_empty() {
+        return Err("Avatar payload is empty.".to_string());
+    }
+
+    let header_reader = open_avatar_reader(bytes)?;
+    let (w, h) = header_reader
+        .into_dimensions()
+        .map_err(|err| format!("Không thể đọc kích thước avatar: {err}"))?;
+    if w == 0 || h == 0 {
+        return Err("Avatar image has zero dimensions.".to_string());
+    }
+    if w > MAX_AVATAR_DECODE_DIM || h > MAX_AVATAR_DECODE_DIM {
+        return Err(format!(
+            "Avatar dimensions ({w}x{h}) exceed maximum ({MAX_AVATAR_DECODE_DIM}px)."
+        ));
+    }
+    // Guard extreme aspect ratios before resize_to_fill upscales the shorter side to 36px.
+    if w.max(h) > AVATAR_MAX_DIM {
+        let min_dim = w.min(h);
+        let scaled_max = (u64::from(w.max(h)) * u64::from(AVATAR_MAX_DIM)) / u64::from(min_dim);
+        if scaled_max > u64::from(MAX_AVATAR_DECODE_DIM) {
+            return Err(format!(
+                "Avatar aspect ratio ({w}x{h}) is too extreme to downscale safely."
+            ));
+        }
+    }
+
+    let decode_reader = open_avatar_reader(bytes)?;
+    let img = decode_reader
+        .decode()
+        .map_err(|err| format!("Không thể giải mã avatar: {err}"))?;
+    let (dw, dh) = (img.width(), img.height());
+    if dw == 0 || dh == 0 || dw > MAX_AVATAR_DECODE_DIM || dh > MAX_AVATAR_DECODE_DIM {
+        return Err("Avatar image has invalid decoded dimensions.".to_string());
+    }
+    let resized = if dw.max(dh) > AVATAR_MAX_DIM {
+        img.resize_to_fill(
+            AVATAR_MAX_DIM,
+            AVATAR_MAX_DIM,
+            ::image::imageops::FilterType::Triangle,
+        )
+    } else {
+        img
+    };
+    let rgba = resized.into_rgba8();
+    let (rw, rh) = rgba.dimensions();
+    if rw == 0 || rh == 0 {
+        return Err("Decoded avatar has zero dimensions.".to_string());
+    }
+    Ok(DecodedAvatar {
+        width: rw,
+        height: rh,
+        rgba: rgba.into_raw(),
+    })
+}
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -208,7 +255,7 @@ pub enum Message {
     SetAuthMode(AuthMode),
     RefreshGhAccount,
     AccountStatusLoaded(GitHubAccountStatus),
-    AvatarBytesLoaded(String, Result<Vec<u8>, String>),
+    AvatarDecoded(String, Result<DecodedAvatar, String>),
     SyncUsernameInput(String),
     PatInput(String),
     SelectYear(YearChoice),
@@ -1269,8 +1316,11 @@ impl App {
             || self.is_boot_pending()
             || self.session.running_activity().is_some()
             || self.is_any_holding()
-            || self.toasts.has_expiring()
             || !self.cell_fx.is_empty()
+    }
+
+    pub fn needs_toast_expiry_ticks(&self) -> bool {
+        self.toasts.has_expiring()
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -1279,6 +1329,8 @@ impl App {
         subs.push(iced::window::close_requests().map(Message::CloseRequested));
         if self.needs_animation_frames() {
             subs.push(iced::window::frames().map(Message::AnimationTick));
+        } else if self.needs_toast_expiry_ticks() {
+            subs.push(iced::time::every(Duration::from_millis(250)).map(Message::AnimationTick));
         }
         if self.is_any_holding() || self.active_drawer.is_some() || self.autofill_modal.open {
             subs.push(iced::event::listen_with(active_overlay_or_hold_event));
@@ -1558,9 +1610,9 @@ impl App {
                         } else {
                             self.draft_counts = plan.next_draft;
                             self.invalidate_preview();
-                            self.rebuild_heatmap_grid();
                             self.autofill_modal.open = false;
                             self.autofill_modal.validation_error = None;
+                            self.rebuild_heatmap_grid();
                             self.toasts.push(
                                 ToastKind::Success,
                                 "Đã áp dụng Auto-fill lên biểu đồ nháp.",
@@ -1647,10 +1699,18 @@ impl App {
                         let client = self.services.http_client.clone();
                         tasks.push(Task::perform(
                             async move {
-                                let res = fetch_avatar_bytes(&client, &url_owned).await;
+                                let res = match fetch_avatar_bytes(&client, &url_owned).await {
+                                    Ok(bytes) => tokio::task::spawn_blocking(move || {
+                                        decode_and_downscale_avatar(&bytes)
+                                    })
+                                    .await
+                                    .map_err(|err| format!("Avatar decode task failed: {err}"))
+                                    .and_then(|inner| inner),
+                                    Err(err) => Err(err),
+                                };
                                 (url_owned, res)
                             },
-                            |(url, res)| Message::AvatarBytesLoaded(url, res),
+                            |(url, res)| Message::AvatarDecoded(url, res),
                         ));
                     }
                 }
@@ -1680,11 +1740,15 @@ impl App {
                     return Task::batch(tasks);
                 }
             }
-            Message::AvatarBytesLoaded(url, Ok(bytes)) => {
+            Message::AvatarDecoded(url, Ok(avatar)) => {
                 self.avatar_url_loaded = Some(url);
-                self.avatar_handle = Some(image::Handle::from_bytes(bytes));
+                self.avatar_handle = Some(image::Handle::from_rgba(
+                    avatar.width,
+                    avatar.height,
+                    avatar.rgba,
+                ));
             }
-            Message::AvatarBytesLoaded(_, Err(_)) => {}
+            Message::AvatarDecoded(_, Err(_)) => {}
             Message::SyncUsernameInput(val) => {
                 self.heatmap_focus_active = false;
                 self.identity_touched = true;
@@ -2579,19 +2643,10 @@ impl App {
                     text(format!("Nháp: {} commit", self.heatmap_grid.total_planned))
                         .font(theme::MONO_FONT_MEDIUM)
                         .size(11)
-                        .color(draft_accent),
+                        .color(crate::glass::readable_accent_text(draft_accent)),
                 )
                 .padding([2, 8])
-                .style(move |_| container::Style {
-                    background: Some(iced::Background::Color(draft_accent.scale_alpha(0.15))),
-                    border: Border {
-                        color: draft_accent.scale_alpha(tokens::PILL_BORDER_ALPHA),
-                        width: 1.0,
-                        radius: radii::PILL.into(),
-                    },
-                    snap: true,
-                    ..container::Style::default()
-                }),
+                .style(glass::pill_style(draft_accent)),
             );
         }
         let pending_total = self
@@ -2603,21 +2658,10 @@ impl App {
                     text(format!("Local: {pending_total} commit chờ push"))
                         .font(theme::MONO_FONT_MEDIUM)
                         .size(11)
-                        .color(colors::ACCENT_GREEN),
+                        .color(crate::glass::readable_accent_text(colors::ACCENT_GREEN)),
                 )
                 .padding([2, 8])
-                .style(|_| container::Style {
-                    background: Some(iced::Background::Color(
-                        colors::ACCENT_GREEN.scale_alpha(0.14),
-                    )),
-                    border: Border {
-                        color: colors::ACCENT_GREEN.scale_alpha(tokens::PILL_BORDER_ALPHA),
-                        width: 1.0,
-                        radius: radii::PILL.into(),
-                    },
-                    snap: true,
-                    ..container::Style::default()
-                }),
+                .style(glass::pill_style(colors::ACCENT_GREEN)),
             );
         }
         let header_right = header_right.push(legend).wrap().vertical_spacing(6);
@@ -2721,7 +2765,7 @@ impl App {
         )
         .width(Length::Fill)
         .clip(true)
-        .style(theme::card_style)
+        .style(glass::card_style)
         .into()
     }
 
@@ -2942,7 +2986,7 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill)
             .clip(true)
-            .style(theme::card_style)
+            .style(glass::card_style)
             .into()
     }
 
@@ -2965,7 +3009,7 @@ impl App {
         ))
         .padding([14, 18])
         .width(Length::Fill)
-        .style(theme::card_style);
+        .style(glass::card_style);
         let stage_card = self.view_stage_card(&computed_wf);
 
         column![contributor_zone, timeline_card, stage_card]
@@ -3055,7 +3099,7 @@ impl App {
         )
         .width(Length::Fill)
         .clip(true)
-        .style(theme::card_style);
+        .style(glass::card_style);
 
         let mut boot_session = WorkflowSession::new(StepId::Sync);
         boot_session.activity_start(ActivityKind::Sync);
@@ -3092,7 +3136,7 @@ impl App {
         ))
         .padding([14, 18])
         .width(Length::Fill)
-        .style(theme::card_style);
+        .style(glass::card_style);
 
         let repo_label = repo_chip_label(target_meta, is_git_repo);
         let login = authenticated_login(self.account_status.as_ref()).or_else(|| {
@@ -3131,7 +3175,7 @@ impl App {
         .padding([14, 18])
         .width(Length::Fill)
         .height(Length::Shrink)
-        .style(theme::card_style);
+        .style(glass::card_style);
 
         let main_col = container(
             scrollable(
@@ -3571,6 +3615,7 @@ pub mod tests {
             .push(ToastKind::Error, "push failed".to_string(), Instant::now());
         assert!(app.toasts.has_active());
         assert!(!app.needs_animation_frames());
+        assert!(!app.needs_toast_expiry_ticks());
     }
 
     #[test]
@@ -3592,13 +3637,69 @@ pub mod tests {
         let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(1150)));
         assert!(!app.action_hold.is_holding());
         assert!(app.toasts.has_active());
-        assert!(app.needs_animation_frames());
+        assert!(app.needs_toast_expiry_ticks() && !app.needs_animation_frames());
 
         // Advance past 3.5s toast lifetime and 1s glow
         let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(5000)));
         assert!(!app.toasts.has_active());
         assert!(!app.anim.is_active());
+        assert!(!app.needs_toast_expiry_ticks());
         assert!(!app.needs_animation_frames());
+    }
+
+    #[test]
+    fn avatar_decode_downscales_oversized_preserves_small_and_rejects_invalid() {
+        let big_rgba = vec![0x44u8; 100 * 80 * 4];
+        let big_png = encode_rgba_png(100, 80, &big_rgba);
+        let decoded_big = decode_and_downscale_avatar(&big_png).expect("downscale oversized avatar");
+        assert_eq!(decoded_big.width, AVATAR_MAX_DIM);
+        assert_eq!(decoded_big.height, AVATAR_MAX_DIM);
+        assert_eq!(decoded_big.rgba.len(), (AVATAR_MAX_DIM * AVATAR_MAX_DIM * 4) as usize);
+
+        let small_rgba = vec![0x55u8; 24 * 18 * 4];
+        let small_png = encode_rgba_png(24, 18, &small_rgba);
+        let decoded_small = decode_and_downscale_avatar(&small_png).expect("preserve small avatar");
+        assert_eq!(decoded_small.width, 24);
+        assert_eq!(decoded_small.height, 18);
+        assert_eq!(decoded_small.rgba.len(), 24 * 18 * 4);
+
+        let wide_rgba = vec![0x66u8; 200 * 50 * 4];
+        let wide_png = encode_rgba_png(200, 50, &wide_rgba);
+        let decoded_wide = decode_and_downscale_avatar(&wide_png).expect("downscale 200x50 avatar");
+        assert_eq!(decoded_wide.width, AVATAR_MAX_DIM);
+        assert_eq!(decoded_wide.height, AVATAR_MAX_DIM);
+
+        let huge_png = encode_rgba_png(5000, 1, &vec![0x77u8; 5000 * 4]);
+        assert!(
+            decode_and_downscale_avatar(&huge_png).is_err(),
+            "dimensions above MAX_AVATAR_DECODE_DIM must be rejected"
+        );
+        let extreme_strip_png = encode_rgba_png(4096, 1, &vec![0x88u8; 4096 * 4]);
+        assert!(
+            decode_and_downscale_avatar(&extreme_strip_png).is_err(),
+            "extreme aspect ratio strip must be rejected before resize_to_fill"
+        );
+
+        assert!(decode_and_downscale_avatar(&[]).is_err());
+        assert!(decode_and_downscale_avatar(b"not-an-image").is_err());
+
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::AvatarDecoded(
+            "https://avatars.githubusercontent.com/u/1".to_string(),
+            Err("bad payload".to_string()),
+        ));
+        assert!(app.avatar_handle.is_none());
+        assert!(app.avatar_url_loaded.is_none());
+
+        let _ = app.update(Message::AvatarDecoded(
+            "https://avatars.githubusercontent.com/u/1".to_string(),
+            Ok(decoded_big),
+        ));
+        assert!(app.avatar_handle.is_some());
+        assert_eq!(
+            app.avatar_url_loaded.as_deref(),
+            Some("https://avatars.githubusercontent.com/u/1")
+        );
     }
 
     #[test]
@@ -3828,6 +3929,10 @@ pub mod tests {
         let _ = app.update(Message::ApplyAutoFill);
         assert!(!app.autofill_modal.open);
         assert!(app.heatmap_grid.total_planned > 0);
+        assert!(
+            app.autofill_preview_cache.is_none(),
+            "closing modal via ApplyAutoFill must drop autofill_preview_cache"
+        );
     }
 
     #[test]
@@ -4920,10 +5025,7 @@ pub mod tests {
     }
 
     fn headless_renderer() -> iced::Renderer {
-        iced_renderer::fallback::Renderer::Secondary(iced_tiny_skia::Renderer::new(
-            theme::UI_FONT,
-            iced::Pixels(16.0),
-        ))
+        iced_tiny_skia::Renderer::new(theme::UI_FONT, iced::Pixels(16.0))
     }
 
     fn year_row_with_placeholder_heatmap(app: &App) -> Element<'static, Message> {
@@ -5707,9 +5809,8 @@ pub mod tests {
         let width: u32 = 1360;
         let height: u32 = 900;
         let size = iced::Size::new(width as f32, height as f32);
-        let mut renderer: iced::Renderer = iced_renderer::fallback::Renderer::Secondary(
-            iced_tiny_skia::Renderer::new(theme::UI_FONT, iced::Pixels(13.0)),
-        );
+        let mut renderer: iced::Renderer =
+            iced_tiny_skia::Renderer::new(theme::UI_FONT, iced::Pixels(13.0));
         let app_theme = theme::dark_theme();
         let mut ui = UserInterface::build(app.view(), size, Cache::new(), &mut renderer);
         ui.draw(

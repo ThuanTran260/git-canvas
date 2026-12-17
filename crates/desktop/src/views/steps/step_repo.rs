@@ -10,6 +10,7 @@ use git_canvas_core::workflow::{RepoFocusTarget, StepId};
 use iced::widget::{button, column, pick_list, row, space, text, text_input};
 use iced::{Alignment, Element, Length};
 
+use crate::glass;
 use crate::theme::{self, colors};
 use crate::views::split_wrap_row;
 use crate::views::steps::{
@@ -149,7 +150,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
             .size(12),
         )
         .padding([6, 12])
-        .style(theme::secondary_button_style);
+        .style(glass::secondary_button_style);
         if !props.config_loading {
             retry_btn = retry_btn.on_press(props.on_retry_config);
         }
@@ -174,21 +175,21 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
 
     let mut pick_btn = button(text("Chọn thư mục…").size(12))
         .padding([6, 11])
-        .style(theme::secondary_button_style);
+        .style(glass::secondary_button_style);
     if props.config_loaded && !props.busy {
         pick_btn = pick_btn.on_press(props.on_pick_folder);
     }
 
     let mut bind_btn = button(text("Gắn Repo này").size(12))
         .padding([6, 11])
-        .style(theme::secondary_button_style);
+        .style(glass::secondary_button_style);
     if can_modify_repo_path {
         bind_btn = bind_btn.on_press(props.on_bind_repo);
     }
 
     let mut init_btn = button(text("Khởi tạo Repo mới").size(12))
         .padding([6, 11])
-        .style(theme::primary_button_style);
+        .style(glass::primary_button_style);
     if can_modify_repo_path {
         init_btn = init_btn.on_press(props.on_init_repo);
     }
@@ -256,7 +257,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
 
     let mut save_author_btn = button(text("Lưu Author Local").size(12))
         .padding([6, 12])
-        .style(theme::primary_button_style);
+        .style(glass::primary_button_style);
     if !author_disabled {
         save_author_btn = save_author_btn.on_press(props.on_save_author);
     }
@@ -269,7 +270,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
             author_actions = author_actions.push(
                 button(text("Dùng GitHub noreply").size(12))
                     .padding([6, 11])
-                    .style(theme::secondary_button_style)
+                    .style(glass::secondary_button_style)
                     .on_press((props.on_use_noreply)(noreply)),
             );
         }
@@ -352,7 +353,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
 
         let mut save_origin_btn = button(text("Lưu Origin").size(12))
             .padding([6, 12])
-            .style(theme::primary_button_style);
+            .style(glass::primary_button_style);
         if !origin_disabled {
             save_origin_btn = save_origin_btn.on_press(props.on_save_origin);
         }
@@ -365,7 +366,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
             origin_actions = origin_actions.push(
                 button(text("Hủy").size(12))
                     .padding([6, 11])
-                    .style(theme::secondary_button_style)
+                    .style(glass::secondary_button_style)
                     .on_press(props.on_cancel_edit_origin),
             );
         }
@@ -391,7 +392,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
         };
         let mut refresh_repos_btn = button(text(refresh_repos_label).size(12))
             .padding([6, 11])
-            .style(theme::secondary_button_style);
+            .style(glass::secondary_button_style);
         if !props.repos_loading {
             refresh_repos_btn = refresh_repos_btn.on_press(props.on_refresh_repos);
         }
@@ -452,7 +453,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
                     .wrapping(text::Wrapping::WordOrGlyph),
                 button(text("Đổi Origin").size(12))
                     .padding([6, 11])
-                    .style(theme::secondary_button_style)
+                    .style(glass::secondary_button_style)
                     .on_press(props.on_start_edit_origin),
             ]
             .spacing(8)
@@ -471,7 +472,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
                 space::horizontal(),
                 button(text("Tiếp sang Bước 3: Tô biểu đồ →").size(12))
                     .padding([7, 13])
-                    .style(theme::primary_button_style)
+                    .style(glass::primary_button_style)
                     .on_press((props.on_select_step)(StepId::Paint)),
             ]
             .align_y(Alignment::Center)

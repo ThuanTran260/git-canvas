@@ -5,16 +5,17 @@
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use iced::widget::{
-    button, canvas, center, column, container, opaque, row, space, svg, text, Stack,
+    button, canvas, center, column, container, opaque, row, space, text, Stack,
 };
 use iced::{
     mouse, Alignment, Background, Border, Color, Element, Length, Padding, Point, Radians,
-    Rectangle, Renderer, Shadow, Size, Theme, Vector,
+    Rectangle, Renderer, Size, Theme,
 };
 
 use crate::anim;
-use crate::icons;
-use crate::theme::{self, colors, radii, tokens};
+use crate::glass;
+use crate::icons::{self, IconKind};
+use crate::theme::{self, colors, radii};
 use crate::views::split_wrap_row;
 
 const SKELETON_WIDTHS: [u16; 4] = [92, 78, 85, 64];
@@ -301,13 +302,11 @@ fn phase_row<'a, Message: 'a>(
     let fade = |c: Color| c.scale_alpha(alpha);
     let (indicator, label_color): (Element<'a, Message>, Color) = match phase.state {
         PhaseState::Done => (
-            svg(icons::check_handle())
-                .width(PHASE_ICON_PX)
-                .height(PHASE_ICON_PX)
-                .style(move |_, _| svg::Style {
-                    color: Some(colors::ACCENT_GREEN.scale_alpha(alpha)),
-                })
-                .into(),
+            icons::icon(
+                IconKind::Check,
+                PHASE_ICON_PX,
+                colors::ACCENT_GREEN.scale_alpha(alpha),
+            ),
             colors::TEXT_MUTED,
         ),
         PhaseState::Active => (
@@ -361,12 +360,7 @@ pub fn boot_splash_overlay<'a, Message: Clone + 'a>(
             2.6,
             fade(colors::ACCENT_BLUE),
         ))
-        .push(center(
-            svg(icons::brand_handle())
-                .width(BOOT_BRAND_PX)
-                .height(BOOT_BRAND_PX)
-                .opacity(alpha),
-        ));
+        .push(center(icons::brand_icon(BOOT_BRAND_PX)));
 
     let rows = phases.into_iter().fold(column![].spacing(8), |rows, phase| {
         rows.push(phase_row(phase, spinner_phase, reduced_motion, alpha))
@@ -509,20 +503,7 @@ pub fn boot_heatmap_overlay<'a, Message: Clone + 'a>(
         .align_y(Alignment::Center),
     )
     .padding([8, 16])
-    .style(|_| container::Style {
-        background: Some(Background::Color(colors::BG_ELEVATED)),
-        border: Border {
-            color: colors::BORDER,
-            width: 1.0,
-            radius: radii::PILL.into(),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba8(0, 0, 0, 0.55),
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 14.0,
-        },
-        ..container::Style::default()
-    });
+    .style(glass::boot_pill_style);
 
     let layered = Stack::new()
         .width(Length::Fill)
@@ -543,15 +524,7 @@ pub fn boot_year_skeletons<'a, Message: 'a>(count: usize) -> Element<'a, Message
             container(space::Space::new())
                 .width(Length::Fill)
                 .height(Length::Fixed(26.0))
-                .style(|_| container::Style {
-                    background: Some(Background::Color(colors::BG_ELEVATED)),
-                    border: Border {
-                        color: colors::BORDER,
-                        width: 1.0,
-                        radius: radii::CONTROL.into(),
-                    },
-                    ..container::Style::default()
-                }),
+                .style(glass::sub_card_style),
         );
     }
     col.into()
@@ -565,23 +538,12 @@ pub fn boot_toolbar_skeleton<'a, Message: 'a>(
     let swatch_skeleton = container(space::Space::new())
         .width(Length::Fixed(132.0))
         .height(Length::Fixed(26.0))
-        .style(|_| container::Style {
-            background: Some(Background::Color(colors::BG_ELEVATED)),
-            border: Border {
-                color: colors::BORDER,
-                width: 1.0,
-                radius: radii::CONTROL.into(),
-            },
-            ..container::Style::default()
-        });
+        .style(glass::sub_card_style);
 
     let divider = container(space::Space::new().width(1).height(20))
         .width(Length::Fixed(1.0))
         .height(Length::Fixed(20.0))
-        .style(|_| container::Style {
-            background: Some(Background::Color(colors::BORDER)),
-            ..container::Style::default()
-        });
+        .style(glass::hairline_style);
 
     let sync_btn = container(
         row![
@@ -600,16 +562,7 @@ pub fn boot_toolbar_skeleton<'a, Message: 'a>(
     .height(Length::Fixed(32.0))
     .align_x(Alignment::Center)
     .align_y(Alignment::Center)
-    .style(|_| container::Style {
-        background: Some(Background::Color(colors::BG_ELEVATED)),
-        border: Border {
-            color: colors::BORDER,
-            width: 1.0,
-            radius: radii::CONTROL.into(),
-        },
-        snap: true,
-        ..container::Style::default()
-    });
+    .style(glass::elevated_panel_style);
 
     let left_group = row![
         text("Cọ:").size(12).color(colors::TEXT_MUTED),
@@ -634,10 +587,7 @@ pub fn boot_toolbar_skeleton<'a, Message: 'a>(
             container(space::Space::new().width(Length::Fill).height(1))
                 .width(Length::Fill)
                 .height(Length::Fixed(1.0))
-                .style(|_| container::Style {
-                    background: Some(Background::Color(colors::BORDER)),
-                    ..container::Style::default()
-                }),
+                .style(glass::hairline_style),
             container(row_content)
                 .padding(Padding {
                     top: 9.5,
@@ -673,25 +623,11 @@ pub fn boot_sync_checklist_card<'a, Message: Clone + 'a>(
             .color(colors::ACCENT_BLUE),
     )
     .padding([2, 8])
-    .style(|_| container::Style {
-        background: Some(Background::Color(colors::ACCENT_BLUE.scale_alpha(0.15))),
-        border: Border {
-            color: colors::ACCENT_BLUE.scale_alpha(tokens::PILL_BORDER_ALPHA),
-            width: 1.0,
-            radius: radii::PILL.into(),
-        },
-        snap: true,
-        ..container::Style::default()
-    });
+    .style(glass::pill_style(colors::ACCENT_BLUE));
 
     let mut retry_btn = button(
         row![
-            svg(icons::refresh_handle())
-                .width(13)
-                .height(13)
-                .style(|_, _| svg::Style {
-                    color: Some(colors::TEXT_MUTED),
-                }),
+            icons::icon(IconKind::Refresh, 13.0, colors::TEXT_MUTED),
             text("Thử lại kết nối")
                 .font(theme::UI_FONT_MEDIUM)
                 .size(11),
@@ -702,7 +638,7 @@ pub fn boot_sync_checklist_card<'a, Message: Clone + 'a>(
     )
     .height(Length::Fixed(28.0))
     .padding([0, 12])
-    .style(theme::secondary_button_style);
+    .style(glass::secondary_button_style);
     if can_retry {
         retry_btn = retry_btn.on_press(on_retry);
     }
@@ -769,13 +705,7 @@ pub fn boot_sync_checklist_card<'a, Message: Clone + 'a>(
             Color,
         ) = match step.state {
             BootStepState::Done => (
-                svg(icons::check_handle())
-                    .width(14)
-                    .height(14)
-                    .style(|_, _| svg::Style {
-                        color: Some(colors::ACCENT_GREEN),
-                    })
-                    .into(),
+                icons::icon(IconKind::Check, 14.0, colors::ACCENT_GREEN),
                 colors::TEXT_PRIMARY,
                 theme::UI_FONT,
                 colors::ACCENT_GREEN,
@@ -793,13 +723,7 @@ pub fn boot_sync_checklist_card<'a, Message: Clone + 'a>(
                 colors::ACCENT_BLUE,
             ),
             BootStepState::Pending => (
-                svg(icons::schedule_handle())
-                    .width(14)
-                    .height(14)
-                    .style(|_, _| svg::Style {
-                        color: Some(colors::TEXT_MUTED),
-                    })
-                    .into(),
+                icons::icon(IconKind::Schedule, 14.0, colors::TEXT_MUTED),
                 colors::TEXT_MUTED,
                 theme::UI_FONT,
                 colors::TEXT_MUTED,
@@ -825,16 +749,7 @@ pub fn boot_sync_checklist_card<'a, Message: Clone + 'a>(
         )
         .padding([8, 12])
         .width(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(colors::BG_SURFACE)),
-            border: Border {
-                color: colors::BORDER,
-                width: 1.0,
-                radius: radii::CONTROL.into(),
-            },
-            snap: true,
-            ..container::Style::default()
-        });
+        .style(glass::elevated_panel_style);
 
         rows = rows.push(row_card);
     }
@@ -842,15 +757,7 @@ pub fn boot_sync_checklist_card<'a, Message: Clone + 'a>(
     let checklist_box = container(rows)
         .padding(12)
         .width(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(colors::BG_CANVAS)),
-            border: Border {
-                color: colors::BORDER,
-                width: 1.0,
-                radius: radii::CONTROL.into(),
-            },
-            ..container::Style::default()
-        });
+        .style(glass::sub_card_style);
 
     column![header, progress_bar, checklist_box]
         .spacing(10)
@@ -875,15 +782,7 @@ pub fn heatmap_loading_overlay<'a, Message: Clone + 'a>(
         .align_y(Alignment::Center),
     )
     .padding([8, 14])
-    .style(|_| container::Style {
-        background: Some(Background::Color(colors::BG_SURFACE)),
-        border: Border {
-            color: colors::BORDER,
-            width: 1.0,
-            radius: 999.0.into(),
-        },
-        ..container::Style::default()
-    });
+    .style(glass::boot_pill_style);
 
     let scrim = container(center(pill))
         .width(Length::Fill)
@@ -917,15 +816,15 @@ pub fn activity_status_strip<'a, Message: Clone + 'a>(
     )
     .padding([6, 12])
     .width(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(Background::Color(colors::ACCENT_BLUE.scale_alpha(0.08))),
-        border: Border {
-            color: colors::ACCENT_BLUE.scale_alpha(tokens::BANNER_BORDER_ALPHA),
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        snap: true,
-        ..container::Style::default()
+    .style(|theme| {
+        let s = glass::banner_style(colors::ACCENT_BLUE)(theme);
+        container::Style {
+            border: Border {
+                radius: 8.0.into(),
+                ..s.border
+            },
+            ..s
+        }
     })
     .into()
 }

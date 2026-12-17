@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{Datelike, Duration, NaiveDate};
@@ -6,14 +7,15 @@ use git_canvas_core::calendar::{get_range_for_year, YearOption};
 use git_canvas_core::models::DayContribution;
 use iced::widget::{
     button, canvas, center, checkbox, column, container, mouse_area, opaque, row, slider, space,
-    svg, text, text_input, Stack,
+    text, text_input, Stack,
 };
 use iced::{
     mouse, Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer,
-    Shadow, Size, Theme, Vector,
+    Size, Theme,
 };
 
-use crate::icons;
+use crate::glass;
+use crate::icons::{self, IconKind};
 use crate::theme::{self, colors, radii};
 use crate::views::steps::{banner, input_style};
 
@@ -558,52 +560,77 @@ struct MiniHeatmapPreview {
     grid: [[u8; PREVIEW_ROWS]; PREVIEW_COLS],
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct MiniHeatmapKey {
+    grid: [[u8; PREVIEW_ROWS]; PREVIEW_COLS],
+    width_bits: u32,
+    height_bits: u32,
+}
+
+#[derive(Default)]
+struct MiniHeatmapCacheState {
+    cache: canvas::Cache,
+    last_key: RefCell<Option<MiniHeatmapKey>>,
+}
+
 impl<Message> canvas::Program<Message> for MiniHeatmapPreview {
-    type State = ();
+    type State = MiniHeatmapCacheState;
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let step = PREVIEW_CELL_PX + PREVIEW_GAP_PX;
-        let cell_size = Size::new(PREVIEW_CELL_PX, PREVIEW_CELL_PX);
-
-        for (c, col) in self.grid.iter().enumerate() {
-            for (r, &level) in col.iter().enumerate() {
-                let x = c as f32 * step;
-                let y = r as f32 * step;
-                let rect = Rectangle::new(Point::new(x, y), cell_size);
-                let fill_path = canvas::Path::rounded_rectangle(
-                    rect.position(),
-                    rect.size(),
-                    radii::CELL.into(),
-                );
-                let fill = colors::HEATMAP_LEVELS[usize::from(level.min(4))];
-                frame.fill(&fill_path, fill);
-                if level == 0 {
-                    let (stroke_pos, stroke_size, stroke_radius) =
-                        theme::inset_rect_for_stroke(rect, radii::CELL, 1.0);
-                    let stroke_path = canvas::Path::rounded_rectangle(
-                        stroke_pos,
-                        stroke_size,
-                        stroke_radius.into(),
-                    );
-                    frame.stroke(
-                        &stroke_path,
-                        canvas::Stroke::default()
-                            .with_color(colors::BORDER.scale_alpha(0.40))
-                            .with_width(1.0),
-                    );
-                }
+        let key = MiniHeatmapKey {
+            grid: self.grid,
+            width_bits: bounds.width.to_bits(),
+            height_bits: bounds.height.to_bits(),
+        };
+        {
+            let mut last = state.last_key.borrow_mut();
+            if last.as_ref() != Some(&key) {
+                state.cache.clear();
+                *last = Some(key);
             }
         }
 
-        vec![frame.into_geometry()]
+        vec![state.cache.draw(renderer, bounds.size(), |frame| {
+            let step = PREVIEW_CELL_PX + PREVIEW_GAP_PX;
+            let cell_size = Size::new(PREVIEW_CELL_PX, PREVIEW_CELL_PX);
+
+            for (c, col) in self.grid.iter().enumerate() {
+                for (r, &level) in col.iter().enumerate() {
+                    let x = c as f32 * step;
+                    let y = r as f32 * step;
+                    let rect = Rectangle::new(Point::new(x, y), cell_size);
+                    let fill_path = canvas::Path::rounded_rectangle(
+                        rect.position(),
+                        rect.size(),
+                        radii::CELL.into(),
+                    );
+                    let fill = colors::HEATMAP_LEVELS[usize::from(level.min(4))];
+                    frame.fill(&fill_path, fill);
+                    if level == 0 {
+                        let (stroke_pos, stroke_size, stroke_radius) =
+                            theme::inset_rect_for_stroke(rect, radii::CELL, 1.0);
+                        let stroke_path = canvas::Path::rounded_rectangle(
+                            stroke_pos,
+                            stroke_size,
+                            stroke_radius.into(),
+                        );
+                        frame.stroke(
+                            &stroke_path,
+                            canvas::Stroke::default()
+                                .with_color(colors::BORDER.scale_alpha(0.40))
+                                .with_width(1.0),
+                        );
+                    }
+                }
+            }
+        })]
     }
 }
 
@@ -630,18 +657,9 @@ fn mode_tab_button<'a, Message: Clone + 'a>(
     .width(Length::Fill)
     .height(Length::Fixed(30.0))
     .padding([0, 8])
-    .style(move |_theme, status| {
+    .style(move |theme, status| {
         if active {
-            button::Style {
-                background: Some(Background::Color(colors::BG_ELEVATED)),
-                text_color: colors::ACCENT_BLUE,
-                border: Border {
-                    color: colors::ACCENT_BLUE,
-                    width: 1.0,
-                    radius: radii::CONTROL.into(),
-                },
-                ..button::Style::default()
-            }
+            glass::segmented_button_style(true)(theme, status)
         } else {
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
             button::Style {
@@ -679,15 +697,8 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
     .on_press(props.on_close.clone());
 
     let close_btn = button(
-        container(
-            svg(icons::close_handle())
-                .width(14)
-                .height(14)
-                .style(|_, _| svg::Style {
-                    color: Some(colors::TEXT_MUTED),
-                }),
-        )
-        .width(Length::Fill)
+        container(icons::icon(IconKind::Close, 14.0, colors::TEXT_MUTED))
+            .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center),
@@ -695,17 +706,12 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
     .width(Length::Fixed(28.0))
     .height(Length::Fixed(28.0))
     .padding(0)
-    .style(theme::secondary_button_style)
+    .style(glass::secondary_button_style)
     .on_press(props.on_close.clone());
 
     let header = row![
         row![
-            svg(icons::magic_wand_handle())
-                .width(16)
-                .height(16)
-                .style(|_, _| svg::Style {
-                    color: Some(colors::ACCENT_BLUE),
-                }),
+            icons::icon(IconKind::MagicWand, 16.0, colors::ACCENT_BLUE),
             text("Auto-fill biểu đồ đóng góp")
                 .font(theme::UI_FONT_SEMIBOLD)
                 .size(15)
@@ -734,16 +740,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
     )
     .padding(3)
     .width(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(Background::Color(colors::BG_CANVAS)),
-        border: Border {
-            color: colors::BORDER,
-            width: 1.0,
-            radius: radii::CONTROL.into(),
-        },
-        snap: true,
-        ..container::Style::default()
-    });
+    .style(glass::sub_card_style);
 
     let (preview_grid, projected_added) = match props.preview_plan {
         Some(plan) => (plan.preview_grid, plan.projected_added_commits),
@@ -781,16 +778,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
     )
     .padding(12)
     .width(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(Background::Color(colors::BG_CANVAS)),
-        border: Border {
-            color: colors::BORDER,
-            width: 1.0,
-            radius: radii::CONTROL.into(),
-        },
-        snap: true,
-        ..container::Style::default()
-    });
+    .style(glass::sub_card_style);
 
     let density_val = props
         .state
@@ -846,16 +834,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
     )
     .padding(12)
     .width(Length::FillPortion(1))
-    .style(|_| container::Style {
-        background: Some(Background::Color(colors::BG_CANVAS)),
-        border: Border {
-            color: colors::BORDER,
-            width: 1.0,
-            radius: radii::CONTROL.into(),
-        },
-        snap: true,
-        ..container::Style::default()
-    });
+    .style(glass::sub_card_style);
 
     let right_card = container(
         column![
@@ -890,16 +869,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
     )
     .padding(12)
     .width(Length::FillPortion(1))
-    .style(|_| container::Style {
-        background: Some(Background::Color(colors::BG_CANVAS)),
-        border: Border {
-            color: colors::BORDER,
-            width: 1.0,
-            radius: radii::CONTROL.into(),
-        },
-        snap: true,
-        ..container::Style::default()
-    });
+    .style(glass::sub_card_style);
 
     let cards_row = row![left_card, right_card].spacing(10).width(Length::Fill);
 
@@ -932,17 +902,12 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
     )
     .height(Length::Fixed(32.0))
     .padding([0, 14])
-    .style(theme::secondary_button_style)
+    .style(glass::secondary_button_style)
     .on_press(props.on_close);
 
     let mut apply_btn = button(
         row![
-            svg(icons::check_handle())
-                .width(14)
-                .height(14)
-                .style(|_, _| svg::Style {
-                    color: Some(Color::WHITE),
-                }),
+            icons::icon(IconKind::Check, 14.0, Color::WHITE),
             text("Áp dụng vào nháp")
                 .font(theme::UI_FONT_SEMIBOLD)
                 .size(12),
@@ -953,7 +918,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
     )
     .height(Length::Fixed(32.0))
     .padding([0, 14])
-    .style(theme::primary_button_style);
+    .style(glass::primary_button_style);
     if !props.busy {
         apply_btn = apply_btn.on_press(props.on_apply);
     }
@@ -993,21 +958,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
         container(body)
             .padding(18)
             .width(Length::Fixed(MODAL_WIDTH_PX))
-            .style(|_| container::Style {
-                background: Some(Background::Color(colors::BG_SURFACE)),
-                text_color: Some(colors::TEXT_PRIMARY),
-                border: Border {
-                    color: colors::BORDER,
-                    width: 1.0,
-                    radius: radii::CARD.into(),
-                },
-                snap: true,
-                shadow: Shadow {
-                    color: Color::from_rgba8(0, 0, 0, 0.65),
-                    offset: Vector::new(0.0, 12.0),
-                    blur_radius: 28.0,
-                },
-            }),
+            .style(glass::modal_card_style),
     )
     .on_press(props.on_absorb_click);
 

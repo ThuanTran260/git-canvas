@@ -3,13 +3,14 @@ use git_canvas_core::workflow::{StepId, TargetRepoMeta};
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree, Widget};
 use iced::advanced::{mouse, overlay, renderer, Clipboard, Shell};
-use iced::widget::{button, column, container, image, row, space, svg, text};
+use iced::widget::{button, column, container, image, row, space, text};
 use iced::{
     Alignment, Background, Border, Color, Element, Event, Length, Padding, Point, Rectangle,
     Renderer, Size, Theme, Vector,
 };
 
-use crate::icons;
+use crate::glass;
+use crate::icons::{self, IconKind};
 use crate::theme::{self, colors, radii, spacing, tokens};
 use crate::views::guide_zone::DrawerTab;
 use crate::views::loading;
@@ -67,30 +68,9 @@ pub struct SlimHeaderProps<'a, Message> {
 }
 
 /// Chip look shared by the Repo and Guide buttons: 28 px tall, pill radius. An open chip gets a
-/// blue border and a faint blue fill; a closed chip uses the elevated surface and subtle border.
-fn chip_style(open: bool, status: button::Status) -> button::Style {
-    let (background, border_color) = if open {
-        (colors::ACCENT_BLUE.scale_alpha(0.12), colors::ACCENT_BLUE)
-    } else {
-        match status {
-            button::Status::Hovered => (colors::BORDER, colors::BORDER),
-            button::Status::Pressed => (colors::BG_SURFACE, colors::BORDER),
-            button::Status::Active | button::Status::Disabled => {
-                (colors::BG_ELEVATED, colors::BORDER)
-            }
-        }
-    };
-    button::Style {
-        background: Some(Background::Color(background)),
-        text_color: colors::TEXT_PRIMARY,
-        border: Border {
-            color: border_color,
-            width: 1.0,
-            radius: CHIP_RADIUS_PX.into(),
-        },
-        snap: true,
-        ..button::Style::default()
-    }
+/// blue border and a faint blue fill; a closed chip uses the elevated Liquid Glass surface and specular rim.
+fn chip_style(theme: &Theme, open: bool, status: button::Status) -> button::Style {
+    glass::chip_button_style(open)(theme, status)
 }
 
 fn static_chip_container<'a, Message: 'a>(
@@ -104,16 +84,15 @@ fn static_chip_container<'a, Message: 'a>(
             Padding::from([0, 10])
         })
         .align_y(Alignment::Center)
-        .style(|_| container::Style {
-            background: Some(Background::Color(colors::BG_ELEVATED)),
-            text_color: Some(colors::TEXT_PRIMARY),
-            border: Border {
-                color: colors::BORDER,
-                width: 1.0,
-                radius: CHIP_RADIUS_PX.into(),
-            },
-            snap: true,
-            ..container::Style::default()
+        .style(|theme| {
+            let s = glass::elevated_panel_style(theme);
+            container::Style {
+                border: Border {
+                    radius: CHIP_RADIUS_PX.into(),
+                    ..s.border
+                },
+                ..s
+            }
         });
     if allow_wrap {
         base.into()
@@ -162,16 +141,7 @@ fn pill_container<'a, Message: 'a>(
     let base = container(content)
         .padding(padding)
         .align_y(Alignment::Center)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(bg)),
-            border: Border {
-                color: border_color,
-                width: 1.0,
-                radius: radii::PILL.into(),
-            },
-            snap: true,
-            ..container::Style::default()
-        });
+        .style(glass::tinted_pill_style(bg, border_color));
     if allow_wrap {
         base.into()
     } else {
@@ -356,12 +326,7 @@ pub fn slim_header<'a, Message: Clone + 'a>(
 
     let leading_icons: Element<'a, Message> = row![
         repo_dot,
-        svg(icons::folder_handle())
-            .width(14)
-            .height(14)
-            .style(|_, _| svg::Style {
-                color: Some(colors::TEXT_MUTED),
-            }),
+        icons::icon(IconKind::Folder, 14.0, colors::TEXT_MUTED),
     ]
     .spacing(6)
     .align_y(Alignment::Center)
@@ -413,12 +378,7 @@ pub fn slim_header<'a, Message: Clone + 'a>(
     });
 
     let guide_content = row![
-        svg(icons::help_handle())
-            .width(14)
-            .height(14)
-            .style(|_, _| svg::Style {
-                color: Some(colors::TEXT_MUTED),
-            }),
+        icons::icon(IconKind::Help, 14.0, colors::TEXT_MUTED),
         text(format!("Hướng dẫn · {}/5", props.selected_step_id.as_u8()))
             .font(theme::UI_FONT_MEDIUM)
             .size(11)
@@ -433,7 +393,7 @@ pub fn slim_header<'a, Message: Clone + 'a>(
         if props.interactive_chips {
             let mut repo_btn = button(repo_content)
                 .padding(if long_repo_label { [4, 10] } else { [0, 10] })
-                .style(move |_, status| chip_style(repo_open, status))
+                .style(move |theme, status| chip_style(theme, repo_open, status))
                 .on_press((props.on_toggle_drawer)(DrawerTab::Repo));
             if !long_repo_label {
                 repo_btn = repo_btn.height(Length::Fixed(CHIP_HEIGHT_PX));
@@ -443,7 +403,7 @@ pub fn slim_header<'a, Message: Clone + 'a>(
                 button(guide_content)
                     .padding([0, 10])
                     .height(Length::Fixed(CHIP_HEIGHT_PX))
-                    .style(move |_, status| chip_style(guide_open, status))
+                    .style(move |theme, status| chip_style(theme, guide_open, status))
                     .on_press((props.on_toggle_drawer)(DrawerTab::Guide))
                     .into(),
             )
@@ -463,15 +423,12 @@ pub fn slim_header<'a, Message: Clone + 'a>(
     let divider: Element<'a, Message> = container(space::Space::new().width(1).height(16))
         .width(Length::Fixed(1.0))
         .height(Length::Fixed(16.0))
-        .style(|_| container::Style {
-            background: Some(Background::Color(colors::BORDER)),
-            ..container::Style::default()
-        })
+        .style(glass::hairline_style)
         .into();
 
     let left_group = row![
         row![
-            svg(icons::brand_handle()).width(22).height(22),
+            icons::brand_icon(22.0),
             text("Contribution Filler")
                 .font(theme::UI_FONT_SEMIBOLD)
                 .size(15)
@@ -501,10 +458,7 @@ pub fn slim_header<'a, Message: Clone + 'a>(
     let bottom_hairline = container(space::Space::new().width(Length::Fill).height(1))
         .width(Length::Fill)
         .height(Length::Fixed(1.0))
-        .style(|_| container::Style {
-            background: Some(Background::Color(colors::BORDER)),
-            ..container::Style::default()
-        });
+        .style(glass::hairline_style);
 
     container(
         column![header_row, bottom_hairline]
@@ -512,10 +466,7 @@ pub fn slim_header<'a, Message: Clone + 'a>(
             .width(Length::Fill),
     )
     .width(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(Background::Color(colors::BG_SURFACE)),
-        ..container::Style::default()
-    })
+    .style(glass::header_bar_style)
     .into()
 }
 

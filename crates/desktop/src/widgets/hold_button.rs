@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::time::{Duration, Instant};
 
@@ -6,14 +7,14 @@ use iced::advanced::widget::{Operation, Tree, Widget};
 use iced::advanced::{mouse as adv_mouse, overlay, renderer, Clipboard, Shell};
 use iced::alignment::{Horizontal, Vertical};
 use iced::mouse;
-use iced::widget::{canvas, container, row, svg, text};
+use iced::widget::{canvas, container, row, text};
 use iced::{
     Alignment, Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, Vector,
 };
 
-use crate::theme::{
-    colors, inset_rect_for_stroke, radii, tokens, UI_FONT, UI_FONT_MEDIUM, UI_FONT_SEMIBOLD,
-};
+use crate::glass;
+use crate::icons::{self, IconKind};
+use crate::theme::{colors, radii, tokens, UI_FONT, UI_FONT_MEDIUM, UI_FONT_SEMIBOLD};
 
 #[derive(Debug, Clone)]
 pub struct HoldConfirmState {
@@ -92,7 +93,7 @@ pub struct HoldConfirmButton<Message> {
     pub tone: HoldTone,
     pub height: f32,
     pub ghost: bool,
-    pub icon: Option<svg::Handle>,
+    pub icon: Option<IconKind>,
     pub draw_label: bool,
     pub on_start: Message,
     pub on_cancel: Message,
@@ -142,7 +143,7 @@ impl<Message> HoldConfirmButton<Message> {
         self
     }
 
-    pub fn icon(mut self, icon: Option<svg::Handle>) -> Self {
+    pub fn icon(mut self, icon: Option<IconKind>) -> Self {
         self.icon = icon;
         self
     }
@@ -294,7 +295,7 @@ impl<Message> HoldConfirmButton<Message> {
 }
 
 fn make_overlay<'a, Message: 'a>(
-    icon: Option<svg::Handle>,
+    icon: Option<IconKind>,
     icon_size: f32,
     caption: String,
     font_size: f32,
@@ -310,13 +311,8 @@ fn make_overlay<'a, Message: 'a>(
         .into();
 
     let content: Element<'a, Message> = match icon {
-        Some(icon_handle) => row![
-            svg(icon_handle)
-                .width(Length::Fixed(icon_size))
-                .height(Length::Fixed(icon_size))
-                .style(move |_theme, _status| svg::Style {
-                    color: Some(text_color),
-                }),
+        Some(icon_kind) => row![
+            icons::icon(icon_kind, icon_size, text_color),
             label,
         ]
         .spacing(6)
@@ -553,7 +549,7 @@ pub fn hold_confirm_button<'a, Message: Clone + 'a>(
         .into();
 
     let active_overlay = make_overlay(
-        icon_handle.clone(),
+        icon_handle,
         icon_size,
         active_caption,
         font_size,
@@ -673,10 +669,63 @@ fn rounded_progress_path(inner_rect: Rectangle, fill_w: f32, radius: f32) -> can
     })
 }
 
+#[derive(PartialEq, Eq)]
+struct HoldDrawKey {
+    hovered: bool,
+    disabled: bool,
+    ghost: bool,
+    tone: HoldTone,
+    pressing: bool,
+    progress_bits: u32,
+    draw_label: bool,
+    label: String,
+    holding_label: String,
+    width_bits: u32,
+    height_bits: u32,
+}
+
+impl HoldDrawKey {
+    fn from_button<M>(btn: &HoldConfirmButton<M>, hovered: bool, bounds: Size) -> Self {
+        Self {
+            hovered,
+            disabled: btn.disabled,
+            ghost: btn.ghost,
+            tone: btn.tone,
+            pressing: btn.pressing,
+            progress_bits: if btn.pressing { btn.progress.to_bits() } else { 0 },
+            draw_label: btn.draw_label,
+            label: btn.label.clone(),
+            holding_label: btn.holding_label.clone(),
+            width_bits: bounds.width.to_bits(),
+            height_bits: bounds.height.to_bits(),
+        }
+    }
+
+    fn matches<M>(&self, btn: &HoldConfirmButton<M>, hovered: bool, bounds: Size) -> bool {
+        self.hovered == hovered
+            && self.disabled == btn.disabled
+            && self.ghost == btn.ghost
+            && self.tone == btn.tone
+            && self.pressing == btn.pressing
+            && self.progress_bits == if btn.pressing { btn.progress.to_bits() } else { 0 }
+            && self.draw_label == btn.draw_label
+            && self.width_bits == bounds.width.to_bits()
+            && self.height_bits == bounds.height.to_bits()
+            && self.label == btn.label
+            && self.holding_label == btn.holding_label
+    }
+}
+
+#[derive(Default)]
+pub struct HoldCanvasState {
+    pressing: bool,
+    cache: canvas::Cache,
+    last_key: RefCell<Option<HoldDrawKey>>,
+}
+
 impl<Message: Clone> canvas::Program<Message> for HoldConfirmButton<Message> {
-    /// Whether a press on this button is still awaiting its release. `pressing`
-    /// only reflects it after a view rebuild, which can come after the release.
-    type State = bool;
+    /// Holds local press tracking plus cached canvas geometry for zero idle redraw damage.
+    type State = HoldCanvasState;
 
     fn update(
         &self,
@@ -688,28 +737,28 @@ impl<Message: Clone> canvas::Program<Message> for HoldConfirmButton<Message> {
         match event {
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if !self.disabled && cursor.is_over(bounds) {
-                    *state = true;
+                    state.pressing = true;
                     Some(canvas::Action::publish(self.on_start.clone()).and_capture())
                 } else {
                     None
                 }
             }
             canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                if std::mem::take(state) || self.pressing {
+                if std::mem::take(&mut state.pressing) || self.pressing {
                     Some(canvas::Action::publish(self.on_cancel.clone()).and_capture())
                 } else {
                     None
                 }
             }
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                if !cursor.is_over(bounds) && (std::mem::take(state) || self.pressing) {
+                if !cursor.is_over(bounds) && (std::mem::take(&mut state.pressing) || self.pressing) {
                     Some(canvas::Action::publish(self.on_cancel.clone()))
                 } else {
                     None
                 }
             }
             canvas::Event::Mouse(mouse::Event::CursorLeft) => {
-                if std::mem::take(state) || self.pressing {
+                if std::mem::take(&mut state.pressing) || self.pressing {
                     Some(canvas::Action::publish(self.on_cancel.clone()))
                 } else {
                     None
@@ -721,72 +770,76 @@ impl<Message: Clone> canvas::Program<Message> for HoldConfirmButton<Message> {
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &iced::Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
         let hovered = !self.disabled && cursor.is_over(bounds);
-        let (bg_color, border_color, fill_color, text_color) = self.palette(hovered);
-
-        let radius = radii::CONTROL;
-        let full_rect = Rectangle::new(Point::ORIGIN, bounds.size());
-        let outer = canvas::Path::rounded_rectangle(Point::ORIGIN, bounds.size(), radius.into());
-        if bg_color.a > 0.0 {
-            frame.fill(&outer, bg_color);
-        }
-
-        let clamped = self.progress.clamp(0.0, 1.0);
-        if self.pressing && clamped > 0.0 {
-            let inner_rect = Rectangle::new(
-                Point::new(1.0, 1.0),
-                Size::new(
-                    (bounds.width - 2.0).max(0.0),
-                    (bounds.height - 2.0).max(0.0),
-                ),
-            );
-            if inner_rect.width > 0.0 && inner_rect.height > 0.0 {
-                let fill_w = (inner_rect.width * clamped).max(1.0).min(inner_rect.width);
-                let inner_radius = (radius - 1.0).max(0.0);
-                let fill_path = rounded_progress_path(inner_rect, fill_w, inner_radius);
-                frame.fill(&fill_path, fill_color);
+        {
+            let mut last = state.last_key.borrow_mut();
+            if !last.as_ref().is_some_and(|k| k.matches(self, hovered, bounds.size())) {
+                state.cache.clear();
+                *last = Some(HoldDrawKey::from_button(self, hovered, bounds.size()));
             }
         }
 
-        let (border_pos, border_size, border_radius) =
-            inset_rect_for_stroke(full_rect, radius, 1.0);
-        let border_path =
-            canvas::Path::rounded_rectangle(border_pos, border_size, border_radius.into());
-        frame.stroke(
-            &border_path,
-            canvas::Stroke::default()
-                .with_color(border_color)
-                .with_width(1.0),
-        );
+        vec![state.cache.draw(renderer, bounds.size(), |frame| {
+            let (bg_color, border_color, fill_color, text_color) = self.palette(hovered);
 
-        if self.draw_label {
-            let caption = if self.pressing {
-                self.holding_label.clone()
+            let radius = radii::CONTROL;
+            let clamped = self.progress.clamp(0.0, 1.0);
+            let progress_fill = if self.pressing && clamped > 0.0 {
+                let inner_rect = Rectangle::new(
+                    Point::new(1.0, 1.0),
+                    Size::new(
+                        (bounds.width - 2.0).max(0.0),
+                        (bounds.height - 2.0).max(0.0),
+                    ),
+                );
+                if inner_rect.width > 0.0 && inner_rect.height > 0.0 {
+                    let fill_w = (inner_rect.width * clamped).max(1.0).min(inner_rect.width);
+                    let inner_radius = (radius - 1.0).max(0.0);
+                    Some((rounded_progress_path(inner_rect, fill_w, inner_radius), fill_color))
+                } else {
+                    None
+                }
             } else {
-                self.label.clone()
+                None
             };
-            let (font_size, font, _) = self.label_style();
 
-            frame.fill_text(canvas::Text {
-                content: caption,
-                position: frame.center(),
-                color: text_color,
-                size: font_size.into(),
-                font,
-                align_x: iced::widget::text::Alignment::Center,
-                align_y: iced::alignment::Vertical::Center,
-                ..Default::default()
-            });
-        }
+            glass::paint_hold_glass_frame(
+                frame,
+                bounds.size(),
+                radius,
+                self.ghost,
+                self.disabled,
+                bg_color,
+                border_color,
+                progress_fill,
+            );
 
-        vec![frame.into_geometry()]
+            if self.draw_label {
+                let caption = if self.pressing {
+                    self.holding_label.clone()
+                } else {
+                    self.label.clone()
+                };
+                let (font_size, font, _) = self.label_style();
+
+                frame.fill_text(canvas::Text {
+                    content: caption,
+                    position: frame.center(),
+                    color: text_color,
+                    size: font_size.into(),
+                    font,
+                    align_x: iced::widget::text::Alignment::Center,
+                    align_y: iced::alignment::Vertical::Center,
+                    ..Default::default()
+                });
+            }
+        })]
     }
 
     fn mouse_interaction(
@@ -827,13 +880,13 @@ mod tests {
 
     /// Feeds events to one idle widget instance, as iced does for a single event batch.
     fn publish_batch(events: &[(mouse::Event, mouse::Cursor)]) -> Vec<TestMsg> {
-        publish(&idle_button(), &mut false, events)
+        publish(&idle_button(), &mut HoldCanvasState::default(), events)
     }
 
     /// Feeds events to `button`, keeping `state` across view rebuilds.
     fn publish(
         button: &HoldConfirmButton<TestMsg>,
-        state: &mut bool,
+        state: &mut HoldCanvasState,
         events: &[(mouse::Event, mouse::Cursor)],
     ) -> Vec<TestMsg> {
         let bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, button.height));
@@ -877,7 +930,7 @@ mod tests {
 
     #[test]
     fn release_after_completion_cancels_once() {
-        let mut state = false;
+        let mut state = HoldCanvasState::default();
         let pressed = publish(&idle_button(), &mut state, &[(PRESS, inside())]);
         assert_eq!(pressed, vec![TestMsg::Start]);
 
@@ -893,7 +946,11 @@ mod tests {
     #[test]
     fn press_while_disabled_starts_nothing() {
         let button = idle_button().disabled(true);
-        let messages = publish(&button, &mut false, &[(PRESS, inside()), (RELEASE, inside())]);
+        let messages = publish(
+            &button,
+            &mut HoldCanvasState::default(),
+            &[(PRESS, inside()), (RELEASE, inside())],
+        );
         assert!(messages.is_empty(), "got {messages:?}");
     }
 
@@ -961,7 +1018,7 @@ mod tests {
         let btn = idle_button()
             .height(28.0)
             .ghost(true)
-            .icon(Some(crate::icons::undo_handle()));
+            .icon(Some(IconKind::Undo));
         assert_eq!(btn.height, 28.0);
         assert!(btn.ghost);
         assert!(btn.icon.is_some());
@@ -982,15 +1039,14 @@ mod tests {
     fn icon_overlay_renders_and_preserves_canvas_press_events() {
         crate::theme::register_bundled_fonts_for_test();
         let viewport = Size::new(200.0, 60.0);
-        let mut renderer: iced::Renderer = iced_renderer::fallback::Renderer::Secondary(
-            iced_tiny_skia::Renderer::new(UI_FONT, iced::Pixels(13.0)),
-        );
+        let mut renderer: iced::Renderer =
+            iced_tiny_skia::Renderer::new(UI_FONT, iced::Pixels(13.0));
         let mut cache = iced_runtime::user_interface::Cache::new();
         let theme = crate::theme::dark_theme();
         let button = idle_button()
             .height(28.0)
             .ghost(true)
-            .icon(Some(crate::icons::undo_handle()));
+            .icon(Some(IconKind::Undo));
         let element = hold_confirm_button(button, Length::Fixed(140.0));
         let mut ui = iced_runtime::UserInterface::build(element, viewport, cache, &mut renderer);
 
@@ -1023,9 +1079,8 @@ mod tests {
     fn shrink_width_uses_max_label_and_holding_label_with_and_without_icon() {
         crate::theme::register_bundled_fonts_for_test();
         let viewport = Size::new(600.0, 80.0);
-        let mut renderer: iced::Renderer = iced_renderer::fallback::Renderer::Secondary(
-            iced_tiny_skia::Renderer::new(UI_FONT, iced::Pixels(13.0)),
-        );
+        let mut renderer: iced::Renderer =
+            iced_tiny_skia::Renderer::new(UI_FONT, iced::Pixels(13.0));
 
         for with_icon in [false, true] {
             let mut widths = Vec::new();
@@ -1044,7 +1099,7 @@ mod tests {
                 )
                 .height(28.0);
                 if with_icon {
-                    btn = btn.icon(Some(crate::icons::undo_handle()));
+                    btn = btn.icon(Some(IconKind::Undo));
                 }
                 let element = hold_confirm_button(btn, Length::Shrink);
                 let bounds = crate::views::guide_zone::overlay_harness::layout(element, viewport)
@@ -1060,7 +1115,7 @@ mod tests {
                 )
                 .height(28.0);
                 if with_icon {
-                    state_btn = state_btn.icon(Some(crate::icons::undo_handle()));
+                    state_btn = state_btn.icon(Some(IconKind::Undo));
                 }
                 let cache = iced_runtime::user_interface::Cache::new();
                 let mut ui = iced_runtime::UserInterface::build(
@@ -1158,9 +1213,8 @@ mod tests {
                 .height(36.0);
             let element = container(hold_confirm_button(btn, Length::Fixed(200.0))).padding(10);
 
-            let mut renderer: iced::Renderer = iced_renderer::fallback::Renderer::Secondary(
-                iced_tiny_skia::Renderer::new(UI_FONT, iced::Pixels(13.0)),
-            );
+            let mut renderer: iced::Renderer =
+                iced_tiny_skia::Renderer::new(UI_FONT, iced::Pixels(13.0));
             let mut ui = iced_runtime::UserInterface::build(
                 element,
                 viewport,

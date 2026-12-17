@@ -1,14 +1,16 @@
+use std::cell::RefCell;
 use std::f32::consts::TAU;
 
 use git_canvas_core::workflow::{
     activity_label, connector_visual, node_visual, ActivityKind, ConnectorVisual, NodeVisual,
     StepId, WorkflowSession, WorkflowStep,
 };
-use iced::widget::{button, canvas, column, container, row, svg, text, Stack};
-use iced::{Alignment, Background, Border, Color, Element, Length, Point, Radians, Rectangle, Theme};
+use iced::widget::{button, canvas, column, container, row, text, Stack};
+use iced::{Alignment, Background, Border, Color, Element, Length, Point, Radians, Rectangle, Size, Theme};
 
 use crate::anim::{self, AnimState};
-use crate::icons;
+use crate::glass;
+use crate::icons::{self, IconKind};
 use crate::theme::{colors, radii, tokens, MONO_FONT_MEDIUM, UI_FONT, UI_FONT_SEMIBOLD};
 
 const NODE_DIAMETER: f32 = 36.0;
@@ -47,133 +49,196 @@ struct TimelineRail {
     step_count: usize,
 }
 
+#[derive(PartialEq, Eq)]
+struct TimelineRailKey {
+    connectors: Vec<ConnectorVisual>,
+    running_indices: Vec<usize>,
+    ring_pos_bits: u32,
+    ring_color: [u8; 4],
+    spinner_phase_bits: u32,
+    shimmer_phase_bits: u32,
+    reduced_motion: bool,
+    step_count: usize,
+    width_bits: u32,
+    height_bits: u32,
+}
+
+impl TimelineRailKey {
+    fn from_rail(rail: &TimelineRail, bounds: Size) -> Self {
+        let has_running = !rail.running_indices.is_empty() && !rail.reduced_motion;
+        let has_flowing =
+            rail.connectors.contains(&ConnectorVisual::Flowing) && !rail.reduced_motion;
+        Self {
+            connectors: rail.connectors.clone(),
+            running_indices: rail.running_indices.clone(),
+            ring_pos_bits: rail.ring_pos.to_bits(),
+            ring_color: rail.ring_color.into_rgba8(),
+            spinner_phase_bits: if has_running { rail.spinner_phase.to_bits() } else { 0 },
+            shimmer_phase_bits: if has_flowing { rail.shimmer_phase.to_bits() } else { 0 },
+            reduced_motion: rail.reduced_motion,
+            step_count: rail.step_count,
+            width_bits: bounds.width.to_bits(),
+            height_bits: bounds.height.to_bits(),
+        }
+    }
+
+    fn matches(&self, rail: &TimelineRail, bounds: Size) -> bool {
+        let has_running = !rail.running_indices.is_empty() && !rail.reduced_motion;
+        let has_flowing =
+            rail.connectors.contains(&ConnectorVisual::Flowing) && !rail.reduced_motion;
+        self.reduced_motion == rail.reduced_motion
+            && self.step_count == rail.step_count
+            && self.ring_pos_bits == rail.ring_pos.to_bits()
+            && self.ring_color == rail.ring_color.into_rgba8()
+            && self.spinner_phase_bits == if has_running { rail.spinner_phase.to_bits() } else { 0 }
+            && self.shimmer_phase_bits == if has_flowing { rail.shimmer_phase.to_bits() } else { 0 }
+            && self.width_bits == bounds.width.to_bits()
+            && self.height_bits == bounds.height.to_bits()
+            && self.connectors == rail.connectors
+            && self.running_indices == rail.running_indices
+    }
+}
+
+#[derive(Default)]
+struct TimelineRailState {
+    cache: canvas::Cache,
+    last_key: RefCell<Option<TimelineRailKey>>,
+}
+
 impl<Message> canvas::Program<Message> for TimelineRail {
-    type State = ();
+    type State = TimelineRailState;
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &iced::Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let w = bounds.width;
-        let cy = RAIL_CENTER_Y;
+        {
+            let mut last = state.last_key.borrow_mut();
+            if !last.as_ref().is_some_and(|k| k.matches(self, bounds.size())) {
+                state.cache.clear();
+                *last = Some(TimelineRailKey::from_rail(self, bounds.size()));
+            }
+        }
 
-        for (idx, kind) in self.connectors.iter().enumerate() {
-            let Some((x1, x2)) = connector_span(w, self.step_count, idx) else {
-                continue;
-            };
+        vec![state.cache.draw(renderer, bounds.size(), |frame| {
+            let w = bounds.width;
+            let cy = RAIL_CENTER_Y;
 
-            match kind {
-                ConnectorVisual::Empty => {
-                    let line = canvas::Path::line(Point::new(x1, cy), Point::new(x2, cy));
-                    frame.stroke(
-                        &line,
-                        canvas::Stroke::default()
-                            .with_color(colors::BORDER)
-                            .with_width(2.0)
-                            .with_line_cap(canvas::LineCap::Round),
-                    );
-                }
-                ConnectorVisual::Filled => {
-                    let line = canvas::Path::line(Point::new(x1, cy), Point::new(x2, cy));
-                    frame.stroke(
-                        &line,
-                        canvas::Stroke::default()
-                            .with_color(colors::ACCENT_GREEN)
-                            .with_width(2.0)
-                            .with_line_cap(canvas::LineCap::Round),
-                    );
-                }
-                ConnectorVisual::Flowing => {
-                    if self.reduced_motion {
+            for (idx, kind) in self.connectors.iter().enumerate() {
+                let Some((x1, x2)) = connector_span(w, self.step_count, idx) else {
+                    continue;
+                };
+
+                match kind {
+                    ConnectorVisual::Empty => {
                         let line = canvas::Path::line(Point::new(x1, cy), Point::new(x2, cy));
                         frame.stroke(
                             &line,
                             canvas::Stroke::default()
-                                .with_color(colors::ACCENT_BLUE)
-                                .with_width(2.5)
-                                .with_line_cap(canvas::LineCap::Round),
-                        );
-                    } else {
-                        let base = canvas::Path::line(Point::new(x1, cy), Point::new(x2, cy));
-                        frame.stroke(
-                            &base,
-                            canvas::Stroke::default()
-                                .with_color(colors::ACCENT_BLUE.scale_alpha(0.28))
+                                .with_color(colors::BORDER)
                                 .with_width(2.0)
                                 .with_line_cap(canvas::LineCap::Round),
                         );
+                    }
+                    ConnectorVisual::Filled => {
+                        let line = canvas::Path::line(Point::new(x1, cy), Point::new(x2, cy));
+                        frame.stroke(
+                            &line,
+                            canvas::Stroke::default()
+                                .with_color(colors::ACCENT_GREEN)
+                                .with_width(2.0)
+                                .with_line_cap(canvas::LineCap::Round),
+                        );
+                    }
+                    ConnectorVisual::Flowing => {
+                        if self.reduced_motion {
+                            let line = canvas::Path::line(Point::new(x1, cy), Point::new(x2, cy));
+                            frame.stroke(
+                                &line,
+                                canvas::Stroke::default()
+                                    .with_color(colors::ACCENT_BLUE)
+                                    .with_width(2.5)
+                                    .with_line_cap(canvas::LineCap::Round),
+                            );
+                        } else {
+                            let base = canvas::Path::line(Point::new(x1, cy), Point::new(x2, cy));
+                            frame.stroke(
+                                &base,
+                                canvas::Stroke::default()
+                                    .with_color(colors::ACCENT_BLUE.scale_alpha(0.28))
+                                    .with_width(2.0)
+                                    .with_line_cap(canvas::LineCap::Round),
+                            );
 
-                        let span = (x2 - x1).max(0.0);
-                        if span > 0.0 {
-                            let (raw_sx1, raw_sx2) =
-                                flowing_shimmer_segment(x1, x2, self.shimmer_phase);
-                            let sx1 = raw_sx1.max(x1);
-                            let sx2 = raw_sx2.min(x2);
-                            if sx2 > sx1 {
-                                let shimmer =
-                                    canvas::Path::line(Point::new(sx1, cy), Point::new(sx2, cy));
-                                frame.stroke(
-                                    &shimmer,
-                                    canvas::Stroke::default()
-                                        .with_color(colors::ACCENT_BLUE)
-                                        .with_width(3.0)
-                                        .with_line_cap(canvas::LineCap::Round),
-                                );
+                            let span = (x2 - x1).max(0.0);
+                            if span > 0.0 {
+                                let (raw_sx1, raw_sx2) =
+                                    flowing_shimmer_segment(x1, x2, self.shimmer_phase);
+                                let sx1 = raw_sx1.max(x1);
+                                let sx2 = raw_sx2.min(x2);
+                                if sx2 > sx1 {
+                                    let shimmer =
+                                        canvas::Path::line(Point::new(sx1, cy), Point::new(sx2, cy));
+                                    frame.stroke(
+                                        &shimmer,
+                                        canvas::Stroke::default()
+                                            .with_color(colors::ACCENT_BLUE)
+                                            .with_width(3.0)
+                                            .with_line_cap(canvas::LineCap::Round),
+                                    );
+                                }
                             }
                         }
                     }
                 }
             }
-        }
 
-        // Animated active ring accent tracked by anim.ring_pos with soft double-halo
-        let clamped_ring = self
-            .ring_pos
-            .clamp(0.0, self.step_count.saturating_sub(1) as f32);
-        let ring_center = Point::new(column_center_x(w, self.step_count, clamped_ring), cy);
-        let outer_halo = canvas::Path::circle(ring_center, NODE_DIAMETER * 0.5 + 5.5);
-        frame.stroke(
-            &outer_halo,
-            canvas::Stroke::default()
-                .with_color(self.ring_color.scale_alpha(0.22))
-                .with_width(3.5),
-        );
-        let active_ring = canvas::Path::circle(ring_center, NODE_DIAMETER * 0.5 + 3.0);
-        frame.stroke(
-            &active_ring,
-            canvas::Stroke::default()
-                .with_color(self.ring_color.scale_alpha(0.88))
-                .with_width(2.0),
-        );
-
-        // Spinner arcs for Running step nodes
-        for &idx in &self.running_indices {
-            let center = Point::new(column_center_x(w, self.step_count, idx as f32), cy);
-            let arc_radius = NODE_DIAMETER * 0.5 + 3.0;
-            let start = self.spinner_phase * TAU - std::f32::consts::FRAC_PI_2;
-            let arc = canvas::Path::new(|p| {
-                p.arc(canvas::path::Arc {
-                    center,
-                    radius: arc_radius,
-                    start_angle: Radians(start),
-                    end_angle: Radians(start + TAU * 0.65),
-                });
-            });
+            // Animated active ring accent tracked by anim.ring_pos with soft double-halo
+            let clamped_ring = self
+                .ring_pos
+                .clamp(0.0, self.step_count.saturating_sub(1) as f32);
+            let ring_center = Point::new(column_center_x(w, self.step_count, clamped_ring), cy);
+            let outer_halo = canvas::Path::circle(ring_center, NODE_DIAMETER * 0.5 + 5.5);
             frame.stroke(
-                &arc,
+                &outer_halo,
                 canvas::Stroke::default()
-                    .with_color(colors::ACCENT_BLUE)
-                    .with_width(2.4)
-                    .with_line_cap(canvas::LineCap::Round),
+                    .with_color(self.ring_color.scale_alpha(0.22))
+                    .with_width(3.5),
             );
-        }
+            let active_ring = canvas::Path::circle(ring_center, NODE_DIAMETER * 0.5 + 3.0);
+            frame.stroke(
+                &active_ring,
+                canvas::Stroke::default()
+                    .with_color(self.ring_color.scale_alpha(0.88))
+                    .with_width(2.0),
+            );
 
-        vec![frame.into_geometry()]
+            // Spinner arcs for Running step nodes
+            for &idx in &self.running_indices {
+                let center = Point::new(column_center_x(w, self.step_count, idx as f32), cy);
+                let arc_radius = NODE_DIAMETER * 0.5 + 3.0;
+                let start = self.spinner_phase * TAU - std::f32::consts::FRAC_PI_2;
+                let arc = canvas::Path::new(|p| {
+                    p.arc(canvas::path::Arc {
+                        center,
+                        radius: arc_radius,
+                        start_angle: Radians(start),
+                        end_angle: Radians(start + TAU * 0.65),
+                    });
+                });
+                frame.stroke(
+                    &arc,
+                    canvas::Stroke::default()
+                        .with_color(colors::ACCENT_BLUE)
+                        .with_width(2.4)
+                        .with_line_cap(canvas::LineCap::Round),
+                );
+            }
+        })]
     }
 }
 
@@ -240,13 +305,7 @@ fn node_circle_view<'a, Message: 'a>(
                         colors::ACCENT_GREEN
                     },
                     if selected { 2.0 } else { 1.0 },
-                    svg(icons::check_handle())
-                        .width(16)
-                        .height(16)
-                        .style(|_, _| svg::Style {
-                            color: Some(Color::WHITE),
-                        })
-                        .into(),
+                    icons::icon(IconKind::Check, 16.0, Color::WHITE),
                 ),
                 NodeVisual::Running => (
                     colors::BG_ELEVATED,
@@ -262,13 +321,7 @@ fn node_circle_view<'a, Message: 'a>(
                     Color::from_rgb8(0x2d, 0x16, 0x19),
                     colors::DANGER,
                     2.0,
-                    svg(icons::alert_handle())
-                        .width(16)
-                        .height(16)
-                        .style(|_, _| svg::Style {
-                            color: Some(colors::DANGER),
-                        })
-                        .into(),
+                    icons::icon(IconKind::Alert, 16.0, colors::DANGER),
                 ),
                 NodeVisual::Current => (
                     colors::BG_ELEVATED,
@@ -307,7 +360,11 @@ fn node_circle_view<'a, Message: 'a>(
         .center_x(NODE_DIAMETER)
         .center_y(NODE_DIAMETER)
         .style(move |_| container::Style {
-            background: Some(Background::Color(bg)),
+            background: Some(glass::vertical_gradient_bg(&[
+                (0.0, glass::blend_color(bg, Color::WHITE, 0.08)),
+                (0.48, bg),
+                (1.0, glass::blend_color(bg, Color::BLACK, 0.12)),
+            ])),
             border: Border {
                 color: border_color,
                 width: border_width,
@@ -402,7 +459,11 @@ pub fn progress_timeline<'a, Message: Clone + 'a>(
                 )
                 .padding([2, 10])
                 .style(move |_| container::Style {
-                    background: Some(Background::Color(badge_bg)),
+                    background: Some(glass::vertical_gradient_bg(&[
+                        (0.0, glass::blend_color(badge_bg, Color::WHITE, 0.05)),
+                        (0.50, badge_bg),
+                        (1.0, glass::blend_color(badge_bg, Color::BLACK, 0.08)),
+                    ])),
                     border: Border {
                         color: badge_border,
                         width: 1.0,
@@ -459,14 +520,11 @@ pub fn progress_timeline<'a, Message: Clone + 'a>(
         root = root.push(
             container(
                 row![
-                    svg(icons::step_icon_handle(icons::StepIconKind::from_step(
-                        git_canvas_core::workflow::activity_step(kind)
-                    )))
-                    .width(13)
-                    .height(13)
-                    .style(|_, _| svg::Style {
-                        color: Some(colors::ACCENT_BLUE),
-                    }),
+                    icons::icon(
+                        IconKind::from_step(git_canvas_core::workflow::activity_step(kind)),
+                        13.0,
+                        colors::ACCENT_BLUE,
+                    ),
                     text(activity_label(kind))
                         .font(UI_FONT)
                         .size(12)
@@ -553,9 +611,8 @@ mod tests {
     #[test]
     fn timeline_rail_draws_flowing_shimmer_and_reduced_motion_without_chevrons() {
         crate::theme::register_bundled_fonts_for_test();
-        let mut renderer: iced::Renderer = iced_renderer::fallback::Renderer::Secondary(
-            iced_tiny_skia::Renderer::new(UI_FONT, iced::Pixels(13.0)),
-        );
+        let mut renderer: iced::Renderer =
+            iced_tiny_skia::Renderer::new(UI_FONT, iced::Pixels(13.0));
         let theme = crate::theme::dark_theme();
         let bounds = Rectangle::new(Point::ORIGIN, iced::Size::new(900.0, RAIL_HEIGHT));
 
@@ -575,9 +632,10 @@ mod tests {
                 reduced_motion,
                 step_count: 5,
             };
+            let state = TimelineRailState::default();
             let geoms = <TimelineRail as canvas::Program<()>>::draw(
                 &rail,
-                &(),
+                &state,
                 &renderer,
                 &theme,
                 bounds,

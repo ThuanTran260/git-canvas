@@ -560,19 +560,22 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
             cell_px: layout.cell_size,
         };
 
-        let grid_geometry = match live {
-            Some(view) => {
-                let mut frame = canvas::Frame::new(renderer, bounds.size());
-                draw_grid_layer(&mut frame, self.grid, self.pending_dates, layout, |cell| {
-                    view.fx.modifier(view.now, cell, geo)
-                });
-                frame.into_geometry()
-            }
-            None => self.caches.grid_cache.draw(renderer, bounds.size(), |frame| {
+        let affected_cells = live.and_then(|view| view.fx.modified_cells(view.now, self.grid.weeks.len()));
+        let full_grid_live = live.is_some() && affected_cells.is_none();
+
+        let grid_geometry = if full_grid_live {
+            let view = live.expect("live checked");
+            let mut frame = canvas::Frame::new(renderer, bounds.size());
+            draw_grid_layer(&mut frame, self.grid, self.pending_dates, layout, |cell| {
+                view.fx.modifier(view.now, cell, geo)
+            });
+            frame.into_geometry()
+        } else {
+            self.caches.grid_cache.draw(renderer, bounds.size(), |frame| {
                 draw_grid_layer(frame, self.grid, self.pending_dates, layout, |_| {
                     CellModifier::IDENTITY
                 });
-            }),
+            })
         };
 
         let overlay_geometry =
@@ -591,6 +594,41 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
         let mut layers = vec![grid_geometry, overlay_geometry];
         if let Some(view) = live {
             let mut frame = canvas::Frame::new(renderer, bounds.size());
+            if let Some(cells) = affected_cells {
+                for (week_idx, day_idx) in cells {
+                    let Some(cell) = self
+                        .grid
+                        .weeks
+                        .get(week_idx)
+                        .and_then(|w| w.get(day_idx))
+                    else {
+                        continue;
+                    };
+                    if !cell.in_range {
+                        continue;
+                    }
+                    let m = view.fx.modifier(view.now, (week_idx, day_idx), geo);
+                    if m == CellModifier::IDENTITY {
+                        continue;
+                    }
+                    let top_left = layout.cell_top_left(week_idx, day_idx);
+                    if m.scale < 1.0 || m.alpha < 1.0 || m.fill.is_some() {
+                        frame.fill_rectangle(
+                            Point::new(top_left.x - 0.5, top_left.y - 0.5),
+                            Size::new(layout.cell_size + 1.0, layout.cell_size + 1.0),
+                            colors::BG_SURFACE,
+                        );
+                    }
+                    draw_in_range_cell(
+                        &mut frame,
+                        top_left,
+                        layout.cell_size,
+                        cell,
+                        self.pending_dates.contains(&cell.date),
+                        m,
+                    );
+                }
+            }
             for shape in view.fx.shapes(view.now, geo) {
                 draw_fx_shape(&mut frame, shape, layout);
             }
@@ -685,50 +723,67 @@ fn draw_grid_layer(
             }
 
             let m = modifier((week_idx, day_idx));
-            if m.alpha <= 0.0 {
-                continue;
-            }
-            let base = colors::HEATMAP_LEVELS[cell.display_level.min(4) as usize];
-            let (fill_color, rect) = apply_modifier(base, Rectangle::new(top_left, cell_size), m);
-            let side = rect.width;
-            let cell_radius = CELL_RADIUS * m.scale.min(1.0);
-            let rect_path =
-                canvas::Path::rounded_rectangle(rect.position(), rect.size(), cell_radius.into());
-            frame.fill(&rect_path, fill_color);
+            draw_in_range_cell(
+                frame,
+                top_left,
+                layout.cell_size,
+                cell,
+                pending_dates.contains(&cell.date),
+                m,
+            );
+        }
+    }
+}
 
-            let (stroke_pos, stroke_size, stroke_radius) =
-                inset_rect_for_stroke(rect, cell_radius, 1.0);
-            let stroke_path =
-                canvas::Path::rounded_rectangle(stroke_pos, stroke_size, stroke_radius.into());
+fn draw_in_range_cell(
+    frame: &mut canvas::Frame,
+    top_left: Point,
+    cell_size_px: f32,
+    cell: &CalendarCell,
+    is_pending: bool,
+    m: CellModifier,
+) {
+    if m.alpha <= 0.0 {
+        return;
+    }
+    let cell_size = Size::new(cell_size_px, cell_size_px);
+    let base = colors::HEATMAP_LEVELS[cell.display_level.min(4) as usize];
+    let (fill_color, rect) = apply_modifier(base, Rectangle::new(top_left, cell_size), m);
+    let side = rect.width;
+    let cell_radius = CELL_RADIUS * m.scale.min(1.0);
+    let rect_path = canvas::Path::rounded_rectangle(rect.position(), rect.size(), cell_radius.into());
+    frame.fill(&rect_path, fill_color);
 
-            let marker_at = Point::new(rect.x + side - MARKER_INSET, rect.y + MARKER_INSET);
-            match cell_marker(cell, pending_dates.contains(&cell.date)) {
-                CellMarker::Draft => {
-                    frame.stroke(
-                        &stroke_path,
-                        canvas::Stroke::default()
-                            .with_color(colors::ACCENT_BLUE.scale_alpha(0.8 * m.alpha))
-                            .with_width(1.0),
-                    );
-                    let dot = canvas::Path::circle(marker_at, 1.6);
-                    frame.fill(&dot, colors::ACCENT_BLUE.scale_alpha(m.alpha));
-                }
-                CellMarker::Pending => {
-                    let stroke = canvas::Stroke::default()
-                        .with_color(colors::ACCENT_GREEN.scale_alpha(m.alpha))
-                        .with_width(1.0);
-                    frame.stroke(&stroke_path, stroke);
-                    frame.stroke(&canvas::Path::circle(marker_at, 1.8), stroke);
-                }
-                CellMarker::None => {
-                    frame.stroke(
-                        &stroke_path,
-                        canvas::Stroke::default()
-                            .with_color(colors::BORDER.scale_alpha(0.45 * m.alpha))
-                            .with_width(1.0),
-                    );
-                }
-            }
+    let (stroke_pos, stroke_size, stroke_radius) = inset_rect_for_stroke(rect, cell_radius, 1.0);
+    let stroke_path =
+        canvas::Path::rounded_rectangle(stroke_pos, stroke_size, stroke_radius.into());
+
+    let marker_at = Point::new(rect.x + side - MARKER_INSET, rect.y + MARKER_INSET);
+    match cell_marker(cell, is_pending) {
+        CellMarker::Draft => {
+            frame.stroke(
+                &stroke_path,
+                canvas::Stroke::default()
+                    .with_color(colors::ACCENT_BLUE.scale_alpha(0.8 * m.alpha))
+                    .with_width(1.0),
+            );
+            let dot = canvas::Path::circle(marker_at, 1.6);
+            frame.fill(&dot, colors::ACCENT_BLUE.scale_alpha(m.alpha));
+        }
+        CellMarker::Pending => {
+            let stroke = canvas::Stroke::default()
+                .with_color(colors::ACCENT_GREEN.scale_alpha(m.alpha))
+                .with_width(1.0);
+            frame.stroke(&stroke_path, stroke);
+            frame.stroke(&canvas::Path::circle(marker_at, 1.8), stroke);
+        }
+        CellMarker::None => {
+            frame.stroke(
+                &stroke_path,
+                canvas::Stroke::default()
+                    .with_color(colors::BORDER.scale_alpha(0.45 * m.alpha))
+                    .with_width(1.0),
+            );
         }
     }
 }

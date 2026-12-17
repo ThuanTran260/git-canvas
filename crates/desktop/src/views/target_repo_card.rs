@@ -1,12 +1,15 @@
+use std::cell::Cell;
+
 use git_canvas_core::gh_cli::evaluate_email_match;
 use git_canvas_core::models::{EmailMatchStatus, GitHubAccountStatus, RepoStatus};
 use git_canvas_core::services::is_allowed_external_url;
 use git_canvas_core::workflow::{RepoFocusTarget, RepoVisibility, TargetRepoMeta};
-use iced::widget::{button, canvas, column, container, row, space, svg, text};
-use iced::{Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Size, Theme};
+use iced::widget::{button, canvas, column, container, row, space, text};
+use iced::{Alignment, Border, Color, Element, Length, Point, Rectangle, Size, Theme};
 
 use crate::anim::{self, AnimState};
-use crate::icons;
+use crate::glass;
+use crate::icons::{self, IconKind};
 use crate::theme::{self, colors, tokens};
 
 pub fn safe_github_open_url(meta: &TargetRepoMeta) -> Option<&str> {
@@ -49,16 +52,7 @@ fn pill<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     container(text(label.into()).size(11).color(text_color))
         .padding([2, 8])
-        .style(move |_| container::Style {
-            background: Some(Background::Color(bg_color)),
-            border: Border {
-                color: border_color,
-                width: 1.0,
-                radius: 999.0.into(),
-            },
-            snap: true,
-            ..container::Style::default()
-        })
+        .style(glass::tinted_pill_style(bg_color, border_color))
         .into()
 }
 
@@ -77,51 +71,85 @@ struct TransferRailProgram {
     reduced_motion: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TransferRailKey {
+    is_pushing: bool,
+    shimmer_bits: u32,
+    glow_bits: u32,
+    reduced_motion: bool,
+    width_bits: u32,
+    height_bits: u32,
+}
+
+#[derive(Default)]
+struct TransferRailCacheState {
+    cache: canvas::Cache,
+    last_key: Cell<Option<TransferRailKey>>,
+}
+
 impl<Message> canvas::Program<Message> for TransferRailProgram {
-    type State = ();
+    type State = TransferRailCacheState;
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &iced::Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        if bounds.width <= 0.0 || bounds.height <= 0.0 {
-            return vec![frame.into_geometry()];
-        }
-
-        let track_h = 3.0_f32.min(bounds.height);
-        let track_y = (bounds.height - track_h) * 0.5;
-        let track_size = Size::new(bounds.width, track_h);
-        let radius = (track_h * 0.5).into();
-        let track_path = canvas::Path::rounded_rectangle(Point::new(0.0, track_y), track_size, radius);
-
-        if self.is_pushing {
-            if self.reduced_motion {
-                frame.fill(&track_path, colors::ACCENT_BLUE.scale_alpha(0.75));
-            } else {
-                frame.fill(&track_path, colors::ACCENT_BLUE.scale_alpha(0.24));
-                let (x, pill_w) = transfer_shimmer_pill(bounds.width, self.shimmer_phase);
-                let clip_rect = Rectangle::new(Point::new(0.0, track_y), track_size);
-                frame.with_clip(clip_rect, |clipped| {
-                    let pill = canvas::Path::rounded_rectangle(
-                        Point::new(x, track_y),
-                        Size::new(pill_w, track_h),
-                        radius,
-                    );
-                    clipped.fill(&pill, colors::ACCENT_BLUE);
-                });
-            }
-        } else if self.glow > 0.05 {
-            frame.fill(&track_path, colors::ACCENT_GREEN.scale_alpha(0.45 + 0.55 * self.glow));
+        let shimmer_bits = if self.is_pushing && !self.reduced_motion {
+            self.shimmer_phase.to_bits()
         } else {
-            frame.fill(&track_path, colors::BORDER);
+            0
+        };
+        let key = TransferRailKey {
+            is_pushing: self.is_pushing,
+            shimmer_bits,
+            glow_bits: self.glow.to_bits(),
+            reduced_motion: self.reduced_motion,
+            width_bits: bounds.width.to_bits(),
+            height_bits: bounds.height.to_bits(),
+        };
+        if state.last_key.get() != Some(key) {
+            state.cache.clear();
+            state.last_key.set(Some(key));
         }
 
-        vec![frame.into_geometry()]
+        vec![state.cache.draw(renderer, bounds.size(), |frame| {
+            if bounds.width <= 0.0 || bounds.height <= 0.0 {
+                return;
+            }
+
+            let track_h = 3.0_f32.min(bounds.height);
+            let track_y = (bounds.height - track_h) * 0.5;
+            let track_size = Size::new(bounds.width, track_h);
+            let radius = (track_h * 0.5).into();
+            let track_path =
+                canvas::Path::rounded_rectangle(Point::new(0.0, track_y), track_size, radius);
+
+            if self.is_pushing {
+                if self.reduced_motion {
+                    frame.fill(&track_path, colors::ACCENT_BLUE.scale_alpha(0.75));
+                } else {
+                    frame.fill(&track_path, colors::ACCENT_BLUE.scale_alpha(0.24));
+                    let (x, pill_w) = transfer_shimmer_pill(bounds.width, self.shimmer_phase);
+                    let clip_rect = Rectangle::new(Point::new(0.0, track_y), track_size);
+                    frame.with_clip(clip_rect, |clipped| {
+                        let pill = canvas::Path::rounded_rectangle(
+                            Point::new(x, track_y),
+                            Size::new(pill_w, track_h),
+                            radius,
+                        );
+                        clipped.fill(&pill, colors::ACCENT_BLUE);
+                    });
+                }
+            } else if self.glow > 0.05 {
+                frame.fill(&track_path, colors::ACCENT_GREEN.scale_alpha(0.45 + 0.55 * self.glow));
+            } else {
+                frame.fill(&track_path, colors::BORDER);
+            }
+        })]
     }
 }
 
@@ -170,6 +198,14 @@ fn transfer_indicator<'a, Message: 'a>(
         colors::BG_CANVAS
     };
 
+    let github_icon_color = if glow > 0.05 {
+        colors::ACCENT_GREEN
+    } else if has_remote {
+        colors::TEXT_PRIMARY
+    } else {
+        colors::TEXT_MUTED
+    };
+
     container(
         row![
             text("Local")
@@ -177,18 +213,7 @@ fn transfer_indicator<'a, Message: 'a>(
                 .size(11)
                 .color(colors::TEXT_PRIMARY),
             rail,
-            svg(icons::github_handle())
-                .width(12)
-                .height(12)
-                .style(move |_, _| svg::Style {
-                    color: Some(if glow > 0.05 {
-                        colors::ACCENT_GREEN
-                    } else if has_remote {
-                        colors::TEXT_PRIMARY
-                    } else {
-                        colors::TEXT_MUTED
-                    }),
-                }),
+            icons::icon(IconKind::GitHub, 12.0, github_icon_color),
             text(target_label)
                 .font(theme::MONO_FONT_MEDIUM)
                 .size(11)
@@ -205,15 +230,25 @@ fn transfer_indicator<'a, Message: 'a>(
     )
     .padding([6, 10])
     .width(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(bg_color)),
-        border: Border {
-            color: border_color,
-            width: 1.0,
-            radius: 6.0.into(),
-        },
-        snap: true,
-        ..container::Style::default()
+    .style(move |theme| {
+        if glow > 0.05 {
+            container::Style {
+                background: Some(glass::vertical_gradient_bg(&[
+                    (0.0, glass::blend_color(bg_color, Color::WHITE, 0.06)),
+                    (0.50, bg_color),
+                    (1.0, glass::blend_color(bg_color, Color::BLACK, 0.06)),
+                ])),
+                border: Border {
+                    color: border_color,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                snap: true,
+                ..container::Style::default()
+            }
+        } else {
+            glass::sub_card_style(theme)
+        }
     })
     .into()
 }
@@ -257,14 +292,14 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
                     .color(colors::TEXT_MUTED),
                 button(text("Chọn ở Bước 2 →").size(12))
                     .padding([6, 11])
-                    .style(theme::primary_button_style)
+                    .style(glass::primary_button_style)
                     .on_press(focus_repo_msg),
             ]
             .spacing(8),
         )
         .padding(14)
         .width(Length::Fill)
-        .style(theme::card_style)
+        .style(glass::card_style)
         .into();
     };
 
@@ -313,12 +348,7 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
     );
 
     let local_path_row = row![
-        svg(icons::folder_handle())
-            .width(15)
-            .height(15)
-            .style(|_, _| svg::Style {
-                color: Some(colors::ACCENT_BLUE),
-            }),
+        icons::icon(IconKind::Folder, 15.0, colors::ACCENT_BLUE),
         path_details,
     ]
     .spacing(8)
@@ -345,7 +375,7 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
         let mut remote_actions = row![
             button(text("Đổi").size(11))
                 .padding([4, 8])
-                .style(theme::secondary_button_style)
+                .style(glass::secondary_button_style)
                 .on_press((props.on_focus_repo)(RepoFocusTarget::Origin)),
         ]
         .spacing(6)
@@ -355,7 +385,7 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
             remote_actions = remote_actions.push(
                 button(text("Mở trên GitHub ↗").size(11))
                     .padding([4, 9])
-                    .style(theme::secondary_button_style)
+                    .style(glass::secondary_button_style)
                     .on_press((props.on_open_external_url)(web_url.to_string())),
             );
         }
@@ -389,7 +419,7 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
                 .width(Length::Fill),
             button(text("Gắn Origin").size(11))
                 .padding([4, 9])
-                .style(theme::primary_button_style)
+                .style(glass::primary_button_style)
                 .on_press((props.on_focus_repo)(RepoFocusTarget::Origin)),
         ]
         .spacing(8)
@@ -471,16 +501,7 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
         )
         .padding([8, 10])
         .width(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(colors::WARNING.scale_alpha(0.10))),
-            border: Border {
-                color: colors::WARNING.scale_alpha(tokens::BANNER_BORDER_ALPHA),
-                width: 1.0,
-                radius: 6.0.into(),
-            },
-            snap: true,
-            ..container::Style::default()
-        });
+        .style(glass::banner_style(colors::WARNING));
         content = content.push(reminder);
     }
 
@@ -494,7 +515,7 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
         .padding(14)
         .width(Length::Fill)
         .style(move |theme| {
-            let mut style = theme::card_style(theme);
+            let mut style = glass::card_style(theme);
             if glow > 0.05 {
                 style.border.color = Color {
                     a: 0.45 + 0.55 * glow,
@@ -608,9 +629,8 @@ mod tests {
     #[test]
     fn transfer_rail_and_card_draw_cleanly_for_idle_push_glow_and_reduced_motion() {
         crate::theme::register_bundled_fonts_for_test();
-        let mut renderer: iced::Renderer = iced_renderer::fallback::Renderer::Secondary(
-            iced_tiny_skia::Renderer::new(theme::UI_FONT, iced::Pixels(13.0)),
-        );
+        let mut renderer: iced::Renderer =
+            iced_tiny_skia::Renderer::new(theme::UI_FONT, iced::Pixels(13.0));
         let theme = crate::theme::dark_theme();
         let bounds = Rectangle::new(Point::ORIGIN, Size::new(140.0, 10.0));
 
@@ -642,9 +662,10 @@ mod tests {
         ];
 
         for prog in programs {
+            let state = TransferRailCacheState::default();
             let geoms = <TransferRailProgram as canvas::Program<()>>::draw(
                 &prog,
-                &(),
+                &state,
                 &renderer,
                 &theme,
                 bounds,

@@ -580,6 +580,67 @@ impl CellFx {
         out
     }
 
+    /// Returns all `(week_idx, day_idx)` cells whose appearance can differ from
+    /// `CellModifier::IDENTITY` at `now`, or `None` if a full-grid effect
+    /// (`Cascade` or `Celebration`) is currently active.
+    pub fn modified_cells(&self, now: Instant, weeks: usize) -> Option<Vec<CellKey>> {
+        if weeks == 0 {
+            return Some(Vec::new());
+        }
+        let mut cells = Vec::new();
+        for entry in &self.entries {
+            let t = entry.elapsed_ms(now);
+            if t >= entry.duration_ms() {
+                continue;
+            }
+            match &entry.body {
+                Body::Cascade { .. } | Body::Celebration(_) => return None,
+                Body::Paint(p) => {
+                    if p.origin == PaintOrigin::Drag {
+                        if !p.cancelled && p.cell.0 < weeks && p.cell.1 <= LAST_DAY_IDX {
+                            cells.push(p.cell);
+                        }
+                    } else {
+                        let r = WAVE_MAX_DIST.ceil() as usize;
+                        let min_w = p.cell.0.saturating_sub(r);
+                        let max_w = (p.cell.0 + r).min(weeks - 1);
+                        let min_d = p.cell.1.saturating_sub(r);
+                        let max_d = (p.cell.1 + r).min(LAST_DAY_IDX);
+                        for w in min_w..=max_w {
+                            for d in min_d..=max_d {
+                                let dw = w as f32 - p.cell.0 as f32;
+                                let dd = d as f32 - p.cell.1 as f32;
+                                if dw.hypot(dd) <= WAVE_MAX_DIST {
+                                    cells.push((w, d));
+                                }
+                            }
+                        }
+                    }
+                }
+                Body::Erase(e) => {
+                    if !e.cancelled && e.cell.0 < weeks && e.cell.1 <= LAST_DAY_IDX {
+                        cells.push(e.cell);
+                    }
+                }
+                Body::Adjust(a) => {
+                    if !a.cancelled && a.cell.0 < weeks && a.cell.1 <= LAST_DAY_IDX {
+                        cells.push(a.cell);
+                    }
+                }
+                Body::ClearAll(erases) => {
+                    for e in erases {
+                        if !e.cancelled && e.cell.0 < weeks && e.cell.1 <= LAST_DAY_IDX {
+                            cells.push(e.cell);
+                        }
+                    }
+                }
+            }
+        }
+        cells.sort_unstable();
+        cells.dedup();
+        Some(cells)
+    }
+
     fn erase_fx(&mut self, cell: CellKey, old: u8) -> EraseFx {
         EraseFx {
             cell,
@@ -1075,5 +1136,41 @@ mod tests {
         let now = t0 + ms(150);
         assert_eq!(fx.shapes(now, GEO), fx.shapes(now, GEO));
         assert_eq!(count_particles(&fx.shapes(now, GEO)), 9);
+    }
+
+    #[test]
+    fn modified_cells_localizes_paint_drag_erase_adjust_and_falls_back_for_full_grid() {
+        let t0 = Instant::now();
+
+        let mut drag = CellFx::new(1);
+        drag.spawn_paint(t0, (10, 3), 0, 2, PaintOrigin::Drag);
+        assert_eq!(drag.modified_cells(t0 + ms(30), 53), Some(vec![(10, 3)]));
+
+        let mut press = CellFx::new(1);
+        press.spawn_paint(t0, (10, 3), 0, 2, PaintOrigin::Press);
+        let cells = press
+            .modified_cells(t0 + ms(30), 53)
+            .expect("press should be localized");
+        assert!(cells.contains(&(10, 3)));
+        assert!(cells.contains(&(11, 3)));
+        assert!(cells.contains(&(13, 3)));
+        assert!(!cells.contains(&(20, 3)));
+        assert!(cells.len() < 40);
+
+        let mut erase = CellFx::new(1);
+        erase.spawn_erase(t0, (8, 2), 3, 0);
+        assert_eq!(erase.modified_cells(t0 + ms(50), 53), Some(vec![(8, 2)]));
+
+        let mut adjust = CellFx::new(1);
+        adjust.spawn_adjust(t0, (8, 2), 1, 2, 1);
+        assert_eq!(adjust.modified_cells(t0 + ms(50), 53), Some(vec![(8, 2)]));
+
+        let mut cascade = CellFx::new(1);
+        cascade.spawn_cascade(t0, 53);
+        assert_eq!(cascade.modified_cells(t0 + ms(50), 53), None);
+
+        let mut celeb = CellFx::new(1);
+        celeb.spawn_celebration(t0, vec![((5, 1), 3)]);
+        assert_eq!(celeb.modified_cells(t0 + ms(50), 53), None);
     }
 }
