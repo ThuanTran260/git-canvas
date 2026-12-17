@@ -433,8 +433,6 @@ fn normalize_repo_path_str(p: &str) -> String {
     }
 }
 
-const STEP_TRAILING_MAX_CHARS: usize = 12;
-
 fn step_label(step: StepId) -> &'static str {
     match step {
         StepId::Sync => "Đồng bộ GitHub",
@@ -443,15 +441,6 @@ fn step_label(step: StepId) -> &'static str {
         StepId::Commits => "Tạo commit",
         StepId::Push => "Push lên GitHub",
     }
-}
-
-/// `text` cut to `max_chars`, with an ellipsis, so it cannot squeeze a row's label.
-fn elide(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-    format!("{kept}…")
 }
 
 fn same_repo_path(a: &str, b: &str) -> bool {
@@ -3096,11 +3085,6 @@ impl App {
         let workflow = self.compute_workflow();
         let running = self.session.running_activity();
         let warning_step = self.warning_step();
-        // The account row already names this login.
-        let shown_login = authenticated_login(self.account_status.as_ref())
-            .filter(|_| self.auth_mode == AuthMode::Gh)
-            .map(|login| format!("@{login}"));
-
         StepId::all().map(|id| {
             let step = &workflow.steps[id.index()];
             let visual = node_visual(step, running, self.session.failed_step_id);
@@ -3117,15 +3101,16 @@ impl App {
             };
             let trailing = if failed {
                 Some("Lỗi".to_string())
+            } else if id == StepId::Sync {
+                // Its badge is the username, which the account row shows in full.
+                None
             } else {
                 step_badge_display(step, visual, warning)
                     .map(|(badge, ..)| badge)
                     .filter(|badge| {
-                        let repeats_done =
-                            glyph == StepGlyph::Done && matches!(badge.as_str(), "OK" | "✓");
-                        !repeats_done && shown_login.as_ref() != Some(badge)
+                        // "OK" and "✓" say nothing the done mark does not.
+                        !(glyph == StepGlyph::Done && matches!(badge.as_str(), "OK" | "✓"))
                     })
-                    .map(|badge| elide(&badge, STEP_TRAILING_MAX_CHARS))
             };
             StepRow {
                 id,
@@ -3312,6 +3297,7 @@ impl App {
         let sidebar_props = || SidebarProps {
             auth_mode: self.auth_mode,
             account: self.account_status.as_ref(),
+            synced_user: self.matched_sync().map(|sync| sync.username.as_str()),
             avatar_handle: self.avatar_handle.as_ref(),
             target_meta: target_meta.clone(),
             is_git_repo,
@@ -5263,6 +5249,15 @@ pub mod tests {
         assert_eq!(rows[3].glyph, StepGlyph::Warning);
         assert_eq!(rows[3].trailing.as_deref(), Some("Cảnh báo"));
         assert_eq!(rows[4].glyph, StepGlyph::Number(5));
+    }
+
+    #[test]
+    fn step_rows_leave_the_username_to_the_account_row() {
+        let mut app = synced_ready_app();
+        assert_eq!(app.auth_mode, AuthMode::Public);
+        assert!(app.matched_sync().is_some());
+        let _ = app.update(Message::SelectStep(StepId::Paint));
+        assert_eq!(app.step_rows()[0].trailing, None);
     }
 
     #[test]

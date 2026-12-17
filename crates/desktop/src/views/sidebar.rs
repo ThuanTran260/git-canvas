@@ -85,6 +85,8 @@ pub fn syncing_auth_label(account: Option<&GitHubAccountStatus>) -> String {
 pub struct SidebarProps<'a, M> {
     pub auth_mode: AuthMode,
     pub account: Option<&'a GitHubAccountStatus>,
+    /// Username of the contributions on screen, once a sync has matched.
+    pub synced_user: Option<&'a str>,
     pub avatar_handle: Option<&'a image::Handle>,
     pub target_meta: TargetRepoMeta,
     pub is_git_repo: bool,
@@ -226,16 +228,7 @@ fn avatar<'a, M: 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
             role::GLASS_EDGE,
         );
     }
-    let (letter, color) = match p.auth_mode {
-        AuthMode::Gh => (
-            login
-                .and_then(|l| l.chars().next())
-                .map_or_else(|| "?".to_string(), |c| c.to_uppercase().collect()),
-            role::SUCCESS,
-        ),
-        AuthMode::Public => ("P".to_string(), role::PRIMARY),
-        AuthMode::Pat => ("P".to_string(), role::WARNING),
-    };
+    let (letter, color) = avatar_letter(p.auth_mode, login);
     circle(
         AVATAR_SIZE,
         styled(letter, type_scale::CALLOUT, color).into(),
@@ -244,15 +237,51 @@ fn avatar<'a, M: 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
     )
 }
 
-/// `(name, detail)` of the account row.
-fn account_lines<M>(p: &SidebarProps<'_, M>) -> (String, Option<&'static str>) {
-    match p.auth_mode {
-        AuthMode::Gh => match authenticated_login(p.account) {
-            Some(login) => (format!("@{login}"), Some("GitHub CLI")),
-            None => ("GitHub CLI".to_string(), None),
+/// Stand-in mark and its colour when there is no account image.
+fn avatar_letter(auth_mode: AuthMode, login: Option<&str>) -> (String, Color) {
+    match auth_mode {
+        AuthMode::Gh => match login.and_then(|l| l.chars().next()) {
+            Some(initial) => (initial.to_uppercase().collect(), role::SUCCESS),
+            None => ("?".to_string(), role::SECONDARY_LABEL),
         },
-        AuthMode::Public => ("Public".to_string(), None),
-        AuthMode::Pat => ("PAT (RAM)".to_string(), None),
+        AuthMode::Public => ("P".to_string(), role::PRIMARY),
+        AuthMode::Pat => ("P".to_string(), role::WARNING),
+    }
+}
+
+/// Rail tooltip of the avatar.
+fn account_tip<M>(p: &SidebarProps<'_, M>) -> String {
+    let (name, detail) = account_lines(p);
+    match detail {
+        Some(detail) => format!("{name} · {detail}"),
+        None => name,
+    }
+}
+
+/// Rail tooltip of one step dot.
+fn rail_step_tip<M>(p: &SidebarProps<'_, M>, step: &StepRow) -> String {
+    let tip = step_tip(step);
+    match p.synced_user {
+        Some(user) if step.id == StepId::Sync => format!("{tip} · @{user}"),
+        _ => tip,
+    }
+}
+
+/// `(name, detail)` of the account row: the username with its source below, or the
+/// source alone. A synced username other than the gh login takes the name line.
+fn account_lines<M>(p: &SidebarProps<'_, M>) -> (String, Option<&'static str>) {
+    let (source, login) = match p.auth_mode {
+        AuthMode::Gh => ("GitHub CLI", authenticated_login(p.account)),
+        AuthMode::Public => ("Public", None),
+        AuthMode::Pat => ("PAT (RAM)", None),
+    };
+    // GitHub logins ignore case.
+    let other = p
+        .synced_user
+        .filter(|user| !login.is_some_and(|login| login.eq_ignore_ascii_case(user)));
+    match other.or(login) {
+        Some(user) => (format!("@{user}"), Some(source)),
+        None => (source.to_string(), None),
     }
 }
 
@@ -276,16 +305,17 @@ fn account_row<'a, M: 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
         ]
     } else {
         let (name, detail) = account_lines(p);
-        let name_color = if p.auth_mode == AuthMode::Pat {
-            role::WARNING
-        } else {
-            role::LABEL
+        // The amber PAT cue follows the line that says "PAT (RAM)".
+        let (name_color, detail_color) = match (p.auth_mode, detail) {
+            (AuthMode::Pat, None) => (role::WARNING, role::SECONDARY_LABEL),
+            (AuthMode::Pat, Some(_)) => (role::LABEL, role::WARNING),
+            _ => (role::LABEL, role::SECONDARY_LABEL),
         };
         let mut lines = column![styled(name, type_scale::CALLOUT, name_color)
             .width(Length::Fill)
             .wrapping(text::Wrapping::WordOrGlyph)];
         if let Some(detail) = detail {
-            lines = lines.push(styled(detail, type_scale::CAPTION, role::SECONDARY_LABEL));
+            lines = lines.push(styled(detail, type_scale::CAPTION, detail_color));
         }
         row![avatar(p), lines.width(Length::Fill)]
     };
@@ -476,12 +506,7 @@ fn rail_account<'a, M: 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
             .center_y(Length::Fixed(AVATAR_SIZE));
         return with_tip(spinning, syncing_auth_label(p.account));
     }
-    let (name, detail) = account_lines(p);
-    let tip = match detail {
-        Some(detail) => format!("{name} · {detail}"),
-        None => name,
-    };
-    with_tip(avatar(p), tip)
+    with_tip(avatar(p), account_tip(p))
 }
 
 pub fn icon_rail<'a, M: Clone + 'a>(p: SidebarProps<'a, M>) -> Element<'a, M> {
@@ -495,7 +520,7 @@ pub fn icon_rail<'a, M: Clone + 'a>(p: SidebarProps<'a, M>) -> Element<'a, M> {
     for step in &p.steps {
         rail = rail.push(rail_button(
             glyph(step.glyph),
-            step_tip(step),
+            rail_step_tip(&p, step),
             step.id == p.selected_step_id,
             p.select(step.id),
         ));
@@ -613,6 +638,7 @@ mod tests {
         SidebarProps {
             auth_mode: AuthMode::Gh,
             account: None,
+            synced_user: None,
             avatar_handle: None,
             target_meta: meta(remote),
             is_git_repo: true,
@@ -861,6 +887,72 @@ mod tests {
             "owner/repo · main · ↑2"
         );
         assert_eq!(repo_tip("Chưa có repo", None, 0), "Chưa có repo");
+    }
+
+    fn lines(auth_mode: AuthMode, login: Option<&str>, synced: Option<&str>) -> (String, String) {
+        let gh = login.map(account);
+        let p = SidebarProps {
+            auth_mode,
+            account: gh.as_ref(),
+            synced_user: synced,
+            ..props("o/r", 0)
+        };
+        let (name, detail) = account_lines(&p);
+        (name, detail.unwrap_or_default().to_string())
+    }
+
+    #[test]
+    fn account_row_names_the_synced_user_when_it_is_not_the_gh_login() {
+        let pair = |name: &str, detail: &str| (name.to_string(), detail.to_string());
+        assert_eq!(
+            lines(AuthMode::Public, Some("me"), Some("octocat")),
+            pair("@octocat", "Public")
+        );
+        assert_eq!(
+            lines(AuthMode::Pat, None, Some("octocat")),
+            pair("@octocat", "PAT (RAM)")
+        );
+        assert_eq!(
+            lines(AuthMode::Gh, None, Some("octocat")),
+            pair("@octocat", "GitHub CLI")
+        );
+        // GitHub logins ignore case, so this is the signed-in account.
+        assert_eq!(
+            lines(AuthMode::Gh, Some("Me"), Some("me")),
+            pair("@Me", "GitHub CLI")
+        );
+        assert_eq!(lines(AuthMode::Public, None, None), pair("Public", ""));
+    }
+
+    #[test]
+    fn rail_tooltips_carry_the_full_username() {
+        let user = "very-long-public-contributor-handle-39c";
+        let p = SidebarProps {
+            auth_mode: AuthMode::Public,
+            synced_user: Some(user),
+            ..props("o/r", 0)
+        };
+        assert_eq!(account_tip(&p), format!("@{user} · Public"));
+
+        let mut sync_row = rows()[0].clone();
+        sync_row.trailing = None;
+        assert_eq!(
+            rail_step_tip(&p, &sync_row),
+            format!("Đồng bộ GitHub · @{user}")
+        );
+        assert_eq!(rail_step_tip(&p, &rows()[2]), "Tô biểu đồ · +12");
+    }
+
+    #[test]
+    fn signed_out_avatar_is_neutral() {
+        assert_eq!(
+            avatar_letter(AuthMode::Gh, None),
+            ("?".to_string(), role::SECONDARY_LABEL)
+        );
+        assert_eq!(
+            avatar_letter(AuthMode::Gh, Some("octocat")),
+            ("O".to_string(), role::SUCCESS)
+        );
     }
 
     #[test]

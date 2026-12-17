@@ -824,6 +824,32 @@ fn assert_stage_controls_clear_scrollbar_gutter(
 }
 
 #[test]
+fn public_mode_long_username_keeps_the_sync_label_on_one_line() {
+    let user = "very-long-public-contributor-handle-39c";
+    let mut app = synced_ready_app();
+    app.sync_username_input = user.to_string();
+    app.sync_result = Some(sample_sync(user, &[]));
+    app.rebuild_heatmap_grid_for_test();
+    assert_eq!(app.auth_mode, AuthMode::Public);
+
+    let (_, op, _) = measure_and_audit(app.view(), DEFAULT_VIEWPORT, "public_long_user");
+    let in_sidebar = |text: &str| {
+        op.texts
+            .iter()
+            .find(|(bounds, t)| t == text && bounds.x < shell::SIDEBAR_W)
+            .map(|(bounds, _)| *bounds)
+            .unwrap_or_else(|| panic!("sidebar is missing {text:?}"))
+    };
+    let label = in_sidebar("Đồng bộ GitHub");
+    assert!(label.height < 20.0, "label wrapped: {label:?}");
+    let name = in_sidebar(&format!("@{user}"));
+    assert!(
+        name.x + name.width <= shell::SIDEBAR_W + 12.0,
+        "username leaves the sidebar: {name:?}"
+    );
+}
+
+#[test]
 fn layout_bounds_pass_across_all_states_and_viewports() {
     let states = build_audit_states();
     assert_eq!(states.len(), 23);
