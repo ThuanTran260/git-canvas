@@ -131,7 +131,7 @@ pub fn next_action_label(action: &NextAction) -> String {
         NextAction::ExecuteReady(count) => format!("Tạo {count} commit (Local)"),
         NextAction::ExecuteBlocked { blocker, .. } => match blocker {
             ExecuteBlocker::NeedLargeBatchConfirm { threshold, .. } => {
-                format!("Xác nhận >{threshold} trước")
+                format!("Xác nhận >{threshold} commit trước")
             }
             ExecuteBlocker::NeedReloadStatus => "Cần tải lại trạng thái".to_string(),
             ExecuteBlocker::NeedRepoSetup => "Kiểm tra Repo (Bước 2)".to_string(),
@@ -723,7 +723,7 @@ mod tests {
                 },
                 has_preview: true,
             }),
-            "Xác nhận >500 trước"
+            "Xác nhận >500 commit trước"
         );
         assert_eq!(
             next_action_label(&NextAction::ExecuteBlocked {
