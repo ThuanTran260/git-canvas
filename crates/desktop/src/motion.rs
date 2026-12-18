@@ -1,0 +1,567 @@
+//! Motion core: critically damped springs, the selection-bar shape and the
+//! shared wave field. Pure: time is passed in, nothing is drawn or read from a clock.
+#![allow(dead_code)] // Nothing calls the motion core until Task 3 (moving glass surface) wires it in; Task 3 removes this.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use iced::{Point, Size};
+
+/// Stiffness of the one spring that carries the selection bar (critically damped, no overshoot).
+pub const SELECTION_STIFFNESS: f32 = 380.0;
+/// Seconds a wave lives; it reaches the farthest corner before this.
+pub const WAVE_SECS: f32 = 0.95;
+/// Width of the ring in px (the Gaussian scale in `WaveField::hit`).
+pub const WAVE_WIDTH: f32 = 52.0;
+/// Most waves alive at once.
+pub const MAX_WAVES: usize = 6;
+/// Most full-window waves that may start inside any one second (WCAG 2.3.1).
+pub const FULL_WAVES_PER_SEC: usize = 3;
+
+/// A spring at or above this strength is a full-window wave.
+const FULL_STRENGTH: f32 = 0.3;
+/// How far a small wave travels, in px.
+const SMALL_REACH: f32 = 180.0;
+/// Extra px past the farthest corner so a full wave's ring clears it.
+const FULL_REACH_MARGIN: f32 = 110.0;
+/// The span over which at most `FULL_WAVES_PER_SEC` full waves may start.
+const FULL_WINDOW: Duration = Duration::from_secs(1);
+/// Longest single spring step; beyond it the spring has long since come to rest.
+const MAX_STEP_SECS: f32 = 60.0;
+/// A spring this close to its target (px) and this slow (px/s) counts as settled.
+const SETTLE_DISTANCE: f32 = 0.01;
+const SETTLE_SPEED: f32 = 0.1;
+/// Selection-bar stretch: at most this many px at any speed, and the speed scale for it (px/s).
+const BAR_MAX_STRETCH: f32 = 10.0;
+const BAR_STRETCH_SPEED: f32 = 500.0;
+/// Share of the stretch by which each side narrows when drawn.
+const BAR_INSET_SHARE: f32 = 0.22;
+
+/// A critically damped spring with an exact solution, so frame rate does not change the path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Spring {
+    pub value: f32,
+    pub velocity: f32,
+    pub target: f32,
+    stiffness: f32,
+}
+
+impl Spring {
+    /// At rest on `value`. `stiffness` is k with unit mass; damping is the critical `2 * sqrt(k)`.
+    pub fn new(value: f32, stiffness: f32) -> Self {
+        Self {
+            value,
+            velocity: 0.0,
+            target: value,
+            stiffness: if stiffness.is_finite() { stiffness.max(1.0) } else { SELECTION_STIFFNESS },
+        }
+    }
+
+    /// Aims at a new target; value and velocity stay as they are, so motion is never cut.
+    pub fn set_target(&mut self, target: f32) {
+        self.target = target;
+    }
+
+    /// Jumps to the target and stops (reduced motion).
+    pub fn snap(&mut self) {
+        self.value = self.target;
+        self.velocity = 0.0;
+    }
+
+    /// Advances by `dt` seconds with the exact critically damped solution. A `dt` that is not
+    /// positive and finite is ignored; a very long one is capped, and the spring is then at rest.
+    pub fn step(&mut self, dt: f32) {
+        if !(dt.is_finite() && dt > 0.0) {
+            return;
+        }
+        let dt = dt.min(MAX_STEP_SECS);
+        let omega = self.stiffness.sqrt();
+        let offset = self.value - self.target;
+        let carried = self.velocity + omega * offset;
+        let decay = (-omega * dt).exp();
+        self.value = self.target + (offset + carried * dt) * decay;
+        self.velocity = (self.velocity - omega * carried * dt) * decay;
+        if self.is_settled() {
+            self.snap();
+        }
+    }
+
+    pub fn is_settled(&self) -> bool {
+        (self.value - self.target).abs() < SETTLE_DISTANCE && self.velocity.abs() < SETTLE_SPEED
+    }
+}
+
+/// The selection bar as drawn: its extent along the list and how far each side narrows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarShape {
+    pub start: f32,
+    pub length: f32,
+    pub inset: f32,
+}
+
+/// The bar's shape at `velocity` px/s: it stretches with speed, half to each end, and is then
+/// clipped to `min..max` so it never leaves the list. `inset` is how far each side narrows
+/// when drawn.
+pub fn bar_shape(start: f32, length: f32, velocity: f32, min: f32, max: f32) -> BarShape {
+    let speed = if velocity.is_nan() { 0.0 } else { velocity.abs() };
+    let stretch = BAR_MAX_STRETCH * (1.0 - (-speed / BAR_STRETCH_SPEED).exp());
+    let from = (start - stretch / 2.0).max(min);
+    let to = (start + length + stretch / 2.0).min(max);
+    BarShape {
+        start: from,
+        length: (to - from).max(0.0),
+        inset: BAR_INSET_SHARE * stretch,
+    }
+}
+
+/// One wave as the shader and the widgets see it at a moment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Wave {
+    pub origin: Point,
+    /// Distance of the ring from the origin, px.
+    pub front: f32,
+    pub amplitude: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Spawned {
+    origin: Point,
+    born: Instant,
+    strength: f32,
+    reach: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WaveField {
+    live: Vec<Spawned>,
+    recent_full: VecDeque<Instant>,
+    reduced_motion: bool,
+}
+
+impl Spawned {
+    /// Age as a share of the wave's life; 0 before it was born, 1 or more once it is over.
+    fn progress(&self, now: Instant) -> f32 {
+        now.saturating_duration_since(self.born).as_secs_f32() / WAVE_SECS
+    }
+
+    fn at(&self, now: Instant) -> Option<Wave> {
+        let t = self.progress(now);
+        if t >= 1.0 {
+            return None;
+        }
+        let left = 1.0 - t;
+        Some(Wave {
+            origin: self.origin,
+            front: self.reach * (1.0 - left.powf(1.7)),
+            amplitude: self.strength * (9.0 * t).min(1.0) * left.powf(0.4),
+        })
+    }
+}
+
+impl WaveField {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Starts a wave of `strength` (`0.0..=1.0`) at `origin`; `false` when refused: reduced
+    /// motion, input that is not a finite point, size and strength, or a fourth full wave
+    /// (strength 0.3 or more) inside one second. When six are alive the oldest is dropped.
+    pub fn spawn(&mut self, now: Instant, origin: Point, strength: f32, window: Size) -> bool {
+        let sane = origin.x.is_finite()
+            && origin.y.is_finite()
+            && strength.is_finite()
+            && strength > 0.0
+            && window.width.is_finite()
+            && window.height.is_finite();
+        if self.reduced_motion || !sane {
+            return false;
+        }
+        let strength = strength.min(1.0);
+        let full = strength >= FULL_STRENGTH;
+        if full {
+            self.forget_old_full(now);
+            if self.recent_full.len() >= FULL_WAVES_PER_SEC {
+                return false;
+            }
+            self.recent_full.push_back(now);
+        }
+        let reach = if full {
+            let (dx, dy) = (
+                origin.x.max(window.width - origin.x),
+                origin.y.max(window.height - origin.y),
+            );
+            dx.hypot(dy) + FULL_REACH_MARGIN
+        } else {
+            SMALL_REACH
+        };
+        if self.live.len() >= MAX_WAVES {
+            self.live.remove(0);
+        }
+        self.live.push(Spawned { origin, born: now, strength, reach });
+        true
+    }
+
+    /// The waves alive at `now`, oldest first; at most `MAX_WAVES`.
+    pub fn waves(&self, now: Instant) -> impl Iterator<Item = Wave> + '_ {
+        self.live.iter().filter_map(move |w| w.at(now))
+    }
+
+    /// How strongly the waves touch `at` right now, `0.0..=1.0`.
+    pub fn hit(&self, now: Instant, at: Point) -> f32 {
+        let sum: f32 = self
+            .waves(now)
+            .map(|w| {
+                let off = (w.origin.distance(at) - w.front) / WAVE_WIDTH;
+                w.amplitude * (-off * off).exp()
+            })
+            .sum();
+        sum.clamp(0.0, 1.0)
+    }
+
+    /// Drops finished waves and old rate-limit entries.
+    pub fn prune(&mut self, now: Instant) {
+        self.live.retain(|w| w.progress(now) < 1.0);
+        self.forget_old_full(now);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.live.is_empty()
+    }
+
+    /// Removes every wave. The one-second rate limit keeps counting, so clearing cannot be
+    /// used to start more than three full waves in a second.
+    pub fn clear(&mut self) {
+        self.live.clear();
+    }
+
+    /// With reduced motion on, waves are cleared and none start.
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+        if reduced {
+            self.clear();
+        }
+    }
+
+    fn forget_old_full(&mut self, now: Instant) {
+        while let Some(born) = self.recent_full.front() {
+            if now.saturating_duration_since(*born) >= FULL_WINDOW {
+                self.recent_full.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Steps a spring from rest over `dist` px at `hz` and returns (path, value after `secs`).
+    fn run(dist: f32, hz: f32, secs: f32) -> (Vec<f32>, f32) {
+        let mut s = Spring::new(0.0, SELECTION_STIFFNESS);
+        s.set_target(dist);
+        let dt = 1.0 / hz;
+        let n = (secs * hz).round() as usize;
+        let mut path = Vec::with_capacity(n);
+        for _ in 0..n {
+            s.step(dt);
+            path.push(s.value);
+        }
+        (path, s.value)
+    }
+
+    /// First time (ms, 1 ms steps) the spring is within `tol` px of the target and stays there.
+    fn settle_ms(dist: f32, tol: f32) -> u32 {
+        let mut s = Spring::new(0.0, SELECTION_STIFFNESS);
+        s.set_target(dist);
+        let mut last_outside = 0;
+        for ms in 1..=3000 {
+            s.step(0.001);
+            if (s.value - dist).abs() > tol {
+                last_outside = ms;
+            }
+        }
+        last_outside + 1
+    }
+
+    #[test]
+    fn spring_over_160px_settles_within_450ms_and_never_passes_the_target() {
+        for hz in [60.0, 200.0] {
+            let (path, end) = run(160.0, hz, 0.45);
+            assert!((end - 160.0).abs() <= 0.5, "{hz} Hz ended at {end}");
+            assert!(path.iter().all(|v| *v <= 160.0 + 1e-3), "{hz} Hz overshot");
+            assert!(
+                path.windows(2).all(|w| w[1] >= w[0] - 1e-3),
+                "{hz} Hz went backwards"
+            );
+        }
+        let ms = settle_ms(160.0, 0.5);
+        eprintln!(
+            "settle within 0.5 px: 160 px = {ms} ms, 20 px = {} ms, 600 px = {} ms",
+            settle_ms(20.0, 0.5),
+            settle_ms(600.0, 0.5)
+        );
+        assert!(ms <= 450, "settled after {ms} ms");
+    }
+
+    #[test]
+    fn spring_path_does_not_depend_on_frame_rate() {
+        // 60 Hz and 200 Hz frames both land on every 50 ms mark.
+        for secs in [0.05, 0.1, 0.25, 0.5] {
+            let (_, a) = run(160.0, 60.0, secs);
+            let (_, b) = run(160.0, 200.0, secs);
+            assert!((a - b).abs() < 0.1, "at {secs}s: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn retargeting_in_flight_keeps_value_and_velocity() {
+        let mut s = Spring::new(0.0, SELECTION_STIFFNESS);
+        s.set_target(100.0);
+        s.step(0.08);
+        let (v0, x0) = (s.velocity, s.value);
+        assert!(v0 > 100.0 && x0 > 10.0 && x0 < 100.0, "x={x0} v={v0}");
+        s.set_target(-40.0);
+        assert_eq!((s.value, s.velocity), (x0, v0));
+        // One tiny step moves by about v * dt, so there is no jump or stop.
+        s.step(0.001);
+        assert!((s.value - (x0 + v0 * 0.001)).abs() < 0.2, "x={}", s.value);
+        assert!(s.velocity > 0.0 && s.velocity < v0, "carried on, braking");
+        for _ in 0..600 {
+            s.step(1.0 / 60.0);
+        }
+        assert!(s.is_settled() && s.value == -40.0);
+    }
+
+    #[test]
+    fn a_huge_dt_does_not_blow_up() {
+        for dt in [5.0, 1.0e6, f32::MAX] {
+            let mut s = Spring::new(10.0, SELECTION_STIFFNESS);
+            s.set_target(300.0);
+            s.velocity = 4000.0;
+            s.step(dt);
+            assert!(s.value.is_finite() && s.velocity.is_finite(), "dt {dt}");
+            assert_eq!(s.value, 300.0, "dt {dt}");
+            assert!(s.is_settled());
+        }
+        let mut s = Spring::new(10.0, SELECTION_STIFFNESS);
+        s.set_target(20.0);
+        for dt in [f32::NAN, f32::INFINITY, -1.0, 0.0] {
+            s.step(dt);
+            assert_eq!((s.value, s.velocity), (10.0, 0.0), "dt {dt}");
+        }
+    }
+
+    #[test]
+    fn snap_jumps_to_the_target_and_stops() {
+        let mut s = Spring::new(0.0, SELECTION_STIFFNESS);
+        s.set_target(50.0);
+        s.step(0.05);
+        assert!(!s.is_settled());
+        s.snap();
+        assert_eq!((s.value, s.velocity), (50.0, 0.0));
+        assert!(s.is_settled());
+    }
+
+    #[test]
+    fn bar_never_exceeds_46px_for_a_36px_bar_and_stays_inside_its_limits() {
+        let mut longest = 0.0_f32;
+        for v in [0.0, 1.0, 100.0, 500.0, 2000.0, 1.0e5, 1.0e9, -1.0e9, -300.0, f32::MAX] {
+            for start in [0.0, 10.0, 100.0, 164.0, 200.0] {
+                let b = bar_shape(start, 36.0, v, 0.0, 200.0);
+                longest = longest.max(b.length);
+                assert!(b.length <= 46.0, "v {v}: {}", b.length);
+                assert!(b.start >= 0.0 && b.start + b.length <= 200.0, "v {v} start {start}: {b:?}");
+                assert!(b.inset >= 0.0 && b.inset <= 0.22 * 10.0 + 1e-6);
+            }
+        }
+        eprintln!("longest 36 px bar: {longest} px");
+    }
+
+    #[test]
+    fn bar_stretch_follows_speed_split_evenly_with_a_small_inset() {
+        let rest = bar_shape(100.0, 36.0, 0.0, 0.0, 400.0);
+        assert_eq!(rest, BarShape { start: 100.0, length: 36.0, inset: 0.0 });
+        let v = 500.0;
+        let stretch = 10.0 * (1.0 - (-1.0_f32).exp());
+        let b = bar_shape(100.0, 36.0, v, 0.0, 400.0);
+        assert!((b.length - (36.0 + stretch)).abs() < 1e-4);
+        assert!((b.start - (100.0 - stretch / 2.0)).abs() < 1e-4);
+        assert!((b.inset - 0.22 * stretch).abs() < 1e-4);
+        // Direction does not matter.
+        assert_eq!(bar_shape(100.0, 36.0, -v, 0.0, 400.0), b);
+    }
+
+    #[test]
+    fn bar_is_clipped_to_the_list_edges() {
+        let top = bar_shape(0.0, 36.0, 5000.0, 0.0, 400.0);
+        assert_eq!(top.start, 0.0);
+        let bottom = bar_shape(364.0, 36.0, 5000.0, 0.0, 400.0);
+        assert!((bottom.start + bottom.length - 400.0).abs() < 1e-4);
+        // An empty or inverted range never yields a negative length.
+        assert!(bar_shape(10.0, 36.0, 0.0, 50.0, 20.0).length >= 0.0);
+    }
+
+    fn base() -> Instant {
+        Instant::now()
+    }
+
+    fn at(t0: Instant, ms: u64) -> Instant {
+        t0 + Duration::from_millis(ms)
+    }
+
+    const WINDOW: Size = Size { width: 1360.0, height: 860.0 };
+
+    #[test]
+    fn the_front_covers_every_corner_before_the_wave_ends() {
+        let t0 = base();
+        let corners = [
+            Point::new(0.0, 0.0),
+            Point::new(WINDOW.width, 0.0),
+            Point::new(0.0, WINDOW.height),
+            Point::new(WINDOW.width, WINDOW.height),
+        ];
+        for (i, origin) in corners.iter().enumerate() {
+            let far = corners[3 - i];
+            let mut field = WaveField::new();
+            assert!(field.spawn(t0, *origin, 1.0, WINDOW));
+            let mut peak = 0.0_f32;
+            let mut reached_ms = None;
+            for ms in 0..(WAVE_SECS * 1000.0) as u64 {
+                let now = at(t0, ms);
+                let w = field.waves(now).next().expect("alive");
+                if reached_ms.is_none() && w.front >= far.distance(*origin) {
+                    reached_ms = Some(ms);
+                }
+                peak = peak.max(field.hit(now, far));
+            }
+            let ms = reached_ms.unwrap_or_else(|| panic!("corner {i} never covered"));
+            eprintln!("origin corner {i}: far corner covered at {ms} ms, peak hit there {peak:.2}");
+            assert!(ms < 950);
+            assert!(peak > 0.3, "corner {i}: peak {peak}");
+        }
+    }
+
+    #[test]
+    fn front_and_amplitude_follow_the_curves() {
+        let t0 = base();
+        let mut field = WaveField::new();
+        let origin = Point::new(0.0, 0.0);
+        assert!(field.spawn(t0, origin, 0.5, WINDOW));
+        let reach = (WINDOW.width * WINDOW.width + WINDOW.height * WINDOW.height).sqrt() + 110.0;
+        let w = field.waves(at(t0, 475)).next().unwrap();
+        let t = 0.5_f32;
+        assert!((w.front - reach * (1.0 - (1.0 - t).powf(1.7))).abs() < 0.5, "front {}", w.front);
+        assert!((w.amplitude - 0.5 * (1.0 - t).powf(0.4)).abs() < 1e-3, "amp {}", w.amplitude);
+        // Quick fade-in, no pop at the start.
+        let early = field.waves(at(t0, 20)).next().unwrap();
+        assert!(early.amplitude < 0.5 * 0.25);
+        assert_eq!(field.waves(at(t0, 0)).next().unwrap().amplitude, 0.0);
+        // Gone once it has run its course.
+        assert_eq!(field.waves(at(t0, 951)).count(), 0);
+    }
+
+    #[test]
+    fn a_small_wave_reaches_180px() {
+        let t0 = base();
+        let mut field = WaveField::new();
+        assert!(field.spawn(t0, Point::new(600.0, 400.0), 0.15, WINDOW));
+        let w = field.waves(at(t0, 949)).next().unwrap();
+        assert!((w.front - 180.0).abs() < 1.0, "front {}", w.front);
+    }
+
+    #[test]
+    fn a_fourth_full_wave_inside_one_second_is_refused_then_accepted() {
+        let t0 = base();
+        let mut field = WaveField::new();
+        let o = Point::new(100.0, 100.0);
+        assert!(field.spawn(at(t0, 0), o, 1.0, WINDOW));
+        assert!(field.spawn(at(t0, 100), o, 0.55, WINDOW));
+        assert!(field.spawn(at(t0, 200), o, 0.3, WINDOW));
+        assert!(!field.spawn(at(t0, 300), o, 1.0, WINDOW), "fourth refused");
+        assert!(!field.spawn(at(t0, 999), o, 0.35, WINDOW), "still inside the second");
+        assert_eq!(field.waves(at(t0, 300)).count(), 3, "a refusal adds nothing");
+        // Quiet waves are not limited by it.
+        assert!(field.spawn(at(t0, 400), o, 0.15, WINDOW));
+        // One second after the first full wave there is room again.
+        assert!(field.spawn(at(t0, 1010), o, 1.0, WINDOW));
+        assert!(!field.spawn(at(t0, 1020), o, 1.0, WINDOW), "second and third are still inside");
+    }
+
+    #[test]
+    fn fifty_small_spawns_leave_at_most_six_waves() {
+        let t0 = base();
+        let mut field = WaveField::new();
+        for i in 0..50 {
+            assert!(field.spawn(at(t0, i * 10), Point::new(i as f32 * 20.0, 300.0), 0.15, WINDOW));
+            assert!(field.waves(at(t0, i * 10)).count() <= MAX_WAVES);
+        }
+        assert_eq!(field.waves(at(t0, 500)).count(), MAX_WAVES);
+        // The newest survive.
+        assert!(field.waves(at(t0, 500)).any(|w| w.origin.x == 49.0 * 20.0));
+    }
+
+    #[test]
+    fn hit_is_zero_without_waves_and_never_above_one() {
+        let t0 = base();
+        let mut field = WaveField::new();
+        assert_eq!(field.hit(t0, Point::new(10.0, 10.0)), 0.0);
+        for i in 0..8 {
+            field.spawn(at(t0, i * 5), Point::new(300.0, 300.0), 1.0, WINDOW);
+        }
+        let mut max = 0.0_f32;
+        for ms in (0..960).step_by(10) {
+            for x in (0..1360).step_by(40) {
+                let h = field.hit(at(t0, ms), Point::new(x as f32, 300.0));
+                assert!((0.0..=1.0).contains(&h), "hit {h}");
+                max = max.max(h);
+            }
+        }
+        assert!(max > 0.3, "waves can be felt");
+        assert_eq!(field.hit(at(t0, 2000), Point::new(300.0, 300.0)), 0.0);
+    }
+
+    #[test]
+    fn prune_and_clear_empty_the_field() {
+        let t0 = base();
+        let mut field = WaveField::new();
+        assert!(field.is_empty());
+        field.spawn(t0, Point::new(1.0, 1.0), 0.35, WINDOW);
+        assert!(!field.is_empty());
+        field.prune(at(t0, 500));
+        assert!(!field.is_empty());
+        field.prune(at(t0, 960));
+        assert!(field.is_empty());
+        field.spawn(at(t0, 1000), Point::new(1.0, 1.0), 0.35, WINDOW);
+        field.clear();
+        assert!(field.is_empty());
+    }
+
+    #[test]
+    fn reduced_motion_clears_and_refuses() {
+        let t0 = base();
+        let mut field = WaveField::new();
+        assert!(field.spawn(t0, Point::new(5.0, 5.0), 1.0, WINDOW));
+        field.set_reduced_motion(true);
+        assert!(field.is_empty());
+        assert!(!field.spawn(at(t0, 10), Point::new(5.0, 5.0), 1.0, WINDOW));
+        assert!(!field.spawn(at(t0, 20), Point::new(5.0, 5.0), 0.15, WINDOW));
+        assert!(field.is_empty());
+        assert_eq!(field.hit(at(t0, 30), Point::new(5.0, 5.0)), 0.0);
+        field.set_reduced_motion(false);
+        assert!(field.spawn(at(t0, 40), Point::new(5.0, 5.0), 0.15, WINDOW));
+    }
+
+    #[test]
+    fn nonsense_input_is_refused_instead_of_poisoning_the_field() {
+        let t0 = base();
+        let mut field = WaveField::new();
+        assert!(!field.spawn(t0, Point::new(f32::NAN, 0.0), 1.0, WINDOW));
+        assert!(!field.spawn(t0, Point::new(0.0, 0.0), f32::NAN, WINDOW));
+        assert!(!field.spawn(t0, Point::new(0.0, 0.0), 0.0, WINDOW));
+        assert!(!field.spawn(t0, Point::new(0.0, 0.0), 1.0, Size::new(f32::NAN, 100.0)));
+        assert!(field.is_empty());
+    }
+}

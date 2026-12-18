@@ -17,6 +17,7 @@ mod app;
 mod cell_fx;
 mod glass;
 mod icons;
+mod motion;
 mod pending;
 mod theme;
 #[cfg(test)]
