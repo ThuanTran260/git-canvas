@@ -58,8 +58,11 @@ impl Spring {
     }
 
     /// Aims at a new target; value and velocity stay as they are, so motion is never cut.
+    /// A target that is not finite is ignored.
     pub fn set_target(&mut self, target: f32) {
-        self.target = target;
+        if target.is_finite() {
+            self.target = target;
+        }
     }
 
     /// Jumps to the target and stops (reduced motion).
@@ -144,6 +147,11 @@ impl Spawned {
         now.saturating_duration_since(self.born).as_secs_f32() / WAVE_SECS
     }
 
+    /// Strength of the wave right now; a wave that is over counts as 0.
+    fn current_amplitude(&self, now: Instant) -> f32 {
+        self.at(now).map_or(0.0, |wave| wave.amplitude)
+    }
+
     fn at(&self, now: Instant) -> Option<Wave> {
         let t = self.progress(now);
         if t >= 1.0 {
@@ -164,8 +172,10 @@ impl WaveField {
     }
 
     /// Starts a wave of `strength` (`0.0..=1.0`) at `origin`; `false` when refused: reduced
-    /// motion, input that is not a finite point, size and strength, or a fourth full wave
-    /// (strength 0.3 or more) inside one second. When six are alive the oldest is dropped.
+    /// motion, input that is not a finite point, size and strength, a fourth full wave
+    /// (strength 0.3 or more) inside one second, or a wave weaker than all six already alive.
+    /// When six are alive the one with the lowest amplitude right now is dropped (the oldest
+    /// of equals); a new wave counts with its strength, the amplitude it ramps up to.
     pub fn spawn(&mut self, now: Instant, origin: Point, strength: f32, window: Size) -> bool {
         let sane = origin.x.is_finite()
             && origin.y.is_finite()
@@ -183,6 +193,23 @@ impl WaveField {
             if self.recent_full.len() >= FULL_WAVES_PER_SEC {
                 return false;
             }
+        }
+        // Decide who makes room before anything is recorded, so a refusal costs nothing.
+        let replaced = if self.live.len() >= MAX_WAVES {
+            let (weakest, amplitude) = self
+                .live
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (i, w.current_amplitude(now)))
+                .fold((0, f32::INFINITY), |best, next| if next.1 < best.1 { next } else { best });
+            if strength < amplitude {
+                return false;
+            }
+            Some(weakest)
+        } else {
+            None
+        };
+        if full {
             self.recent_full.push_back(now);
         }
         let reach = if full {
@@ -194,8 +221,8 @@ impl WaveField {
         } else {
             SMALL_REACH
         };
-        if self.live.len() >= MAX_WAVES {
-            self.live.remove(0);
+        if let Some(weakest) = replaced {
+            self.live.remove(weakest);
         }
         self.live.push(Spawned { origin, born: now, strength, reach });
         true
@@ -208,6 +235,9 @@ impl WaveField {
 
     /// How strongly the waves touch `at` right now, `0.0..=1.0`.
     pub fn hit(&self, now: Instant, at: Point) -> f32 {
+        if !(at.x.is_finite() && at.y.is_finite()) {
+            return 0.0;
+        }
         let sum: f32 = self
             .waves(now)
             .map(|w| {
@@ -552,6 +582,96 @@ mod tests {
         assert_eq!(field.hit(at(t0, 30), Point::new(5.0, 5.0)), 0.0);
         field.set_reduced_motion(false);
         assert!(field.spawn(at(t0, 40), Point::new(5.0, 5.0), 0.15, WINDOW));
+    }
+
+    #[test]
+    fn a_non_finite_target_is_ignored() {
+        let mut s = Spring::new(10.0, SELECTION_STIFFNESS);
+        s.set_target(50.0);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            s.set_target(bad);
+            assert_eq!(s.target, 50.0, "target {bad} must be ignored");
+        }
+        s.step(1.0 / 60.0);
+        assert!(s.value.is_finite() && s.velocity.is_finite());
+        // A spring that never had a finite target keeps resting where it is.
+        let mut rest = Spring::new(3.0, SELECTION_STIFFNESS);
+        rest.set_target(f32::NAN);
+        rest.step(0.5);
+        assert_eq!((rest.value, rest.velocity, rest.target), (3.0, 0.0, 3.0));
+    }
+
+    #[test]
+    fn hit_is_zero_for_a_point_that_is_not_finite() {
+        let t0 = base();
+        let mut field = WaveField::new();
+        assert!(field.spawn(t0, Point::new(300.0, 300.0), 1.0, WINDOW));
+        let now = at(t0, 300);
+        assert!(field.hit(now, Point::new(300.0, 500.0)).is_finite());
+        for bad in [
+            Point::new(f32::NAN, 10.0),
+            Point::new(10.0, f32::NAN),
+            Point::new(f32::INFINITY, 10.0),
+            Point::new(10.0, f32::NEG_INFINITY),
+        ] {
+            assert_eq!(field.hit(now, bad), 0.0, "{bad:?}");
+        }
+    }
+
+    /// Six quiet waves; the second one is by far the weakest. Returns the field and the x of
+    /// each origin, oldest first.
+    fn six_waves_with_one_weak(t0: Instant) -> (WaveField, [f32; 6]) {
+        let mut field = WaveField::new();
+        let strengths = [0.25, 0.04, 0.2, 0.22, 0.24, 0.21];
+        let xs = [100.0, 200.0, 300.0, 400.0, 500.0, 600.0];
+        for (i, (strength, x)) in strengths.iter().zip(xs).enumerate() {
+            assert!(field.spawn(at(t0, i as u64 * 20), Point::new(x, 300.0), *strength, WINDOW));
+        }
+        (field, xs)
+    }
+
+    fn origins(field: &WaveField, now: Instant) -> Vec<f32> {
+        field.waves(now).map(|w| w.origin.x).collect()
+    }
+
+    #[test]
+    fn a_seventh_wave_replaces_the_weakest_not_the_oldest() {
+        let t0 = base();
+        let (mut field, xs) = six_waves_with_one_weak(t0);
+        let now = at(t0, 300);
+        assert_eq!(field.waves(now).count(), MAX_WAVES);
+        assert!(field.spawn(now, Point::new(900.0, 300.0), 0.2, WINDOW));
+        let alive = origins(&field, now);
+        assert_eq!(alive.len(), MAX_WAVES);
+        assert!(alive.contains(&xs[0]), "the oldest, still strong, survives: {alive:?}");
+        assert!(!alive.contains(&xs[1]), "the weakest is replaced: {alive:?}");
+        assert_eq!(alive.last(), Some(&900.0), "the newest comes last");
+    }
+
+    #[test]
+    fn a_new_wave_that_is_itself_the_weakest_is_refused() {
+        let t0 = base();
+        let (mut field, _) = six_waves_with_one_weak(t0);
+        let now = at(t0, 300);
+        let before = origins(&field, now);
+        assert!(!field.spawn(now, Point::new(900.0, 300.0), 0.01, WINDOW));
+        assert_eq!(origins(&field, now), before, "a refusal changes nothing");
+        // Equal to the weakest is not weaker: it takes the place of the older one.
+        assert!(field.spawn(now, Point::new(950.0, 300.0), 0.2, WINDOW));
+    }
+
+    #[test]
+    fn a_finished_wave_still_in_the_list_is_replaced_first() {
+        let t0 = base();
+        let mut field = WaveField::new();
+        for i in 0..MAX_WAVES as u64 {
+            assert!(field.spawn(at(t0, i * 10), Point::new(i as f32 * 50.0, 300.0), 0.25, WINDOW));
+        }
+        // Everything alive so far is over by now, but nobody pruned it.
+        let later = at(t0, 5000);
+        assert_eq!(field.waves(later).count(), 0);
+        assert!(field.spawn(later, Point::new(700.0, 300.0), 0.05, WINDOW));
+        assert_eq!(origins(&field, later), vec![700.0]);
     }
 
     #[test]
