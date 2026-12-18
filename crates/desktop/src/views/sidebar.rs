@@ -10,6 +10,7 @@ use crate::icons::{self, IconKind};
 use crate::theme::{radii, role, space as layout_space, type_scale, TextStyle};
 use crate::views::guide_zone::DrawerTab;
 use crate::views::loading;
+use crate::widgets::selection_bar::{selection_list, Axis};
 
 const APP_NAME: &str = "Contribution Filler";
 const SIDE_PAD: f32 = 10.0;
@@ -332,7 +333,6 @@ fn source_row<'a, M: Clone + 'a>(
     label: &'static str,
     label_color: Color,
     trailing: Option<(String, Color)>,
-    selected: bool,
     on_press: Option<M>,
 ) -> Element<'a, M> {
     let mut content = row![
@@ -349,13 +349,18 @@ fn source_row<'a, M: Clone + 'a>(
     button(content)
         .width(Length::Fill)
         .padding([(layout_space::ROW_MIN_H - GLYPH_SIZE) / 2.0, 8.0])
-        .style(glass::source_row_style(selected))
+        .style(glass::source_row_style)
         .on_press_maybe(on_press)
         .into()
 }
 
+/// Index of the step row the bar rests on.
+fn step_selection<M>(p: &SidebarProps<'_, M>) -> Option<usize> {
+    p.steps.iter().position(|step| step.id == p.selected_step_id)
+}
+
 fn step_list<'a, M: Clone + 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
-    let mut list = column![].spacing(2);
+    let mut rows = Vec::new();
     for step in &p.steps {
         let selected = step.id == p.selected_step_id;
         let (label_color, trailing_color) = match step.glyph {
@@ -363,26 +368,44 @@ fn step_list<'a, M: Clone + 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
             StepGlyph::Number(_) if !selected => (role::SECONDARY_LABEL, role::SECONDARY_LABEL),
             _ => (role::LABEL, role::SECONDARY_LABEL),
         };
-        list = list.push(source_row(
+        rows.push(source_row(
             glyph(step.glyph),
             step.label,
             label_color,
             step.trailing.clone().map(|t| (t, trailing_color)),
-            selected,
             p.select(step.id),
         ));
     }
-    list = list.push(source_row(
+    // The guide row has its own bar: the drawer can be open while a step is selected.
+    let guide = source_row(
         container(icons::icon(IconKind::Help, 14.0, role::SECONDARY_LABEL))
             .center_x(Length::Fixed(GLYPH_SIZE))
             .into(),
         "Hướng dẫn",
         role::LABEL,
         Some((p.guide_progress(), role::SECONDARY_LABEL)),
-        p.drawer_open(DrawerTab::Guide),
         p.toggle(DrawerTab::Guide),
-    ));
-    list.into()
+    );
+    column![
+        selection_list(
+            rows,
+            step_selection(p),
+            Axis::Vertical,
+            2.0,
+            p.reduced_motion,
+            glass::source_row_bar(),
+        ),
+        selection_list(
+            vec![guide],
+            p.drawer_open(DrawerTab::Guide).then_some(0),
+            Axis::Vertical,
+            2.0,
+            p.reduced_motion,
+            glass::source_row_bar(),
+        ),
+    ]
+    .spacing(2)
+    .into()
 }
 
 fn ahead_pill<'a, M: 'a>(label: String) -> Element<'a, M> {
@@ -486,7 +509,6 @@ fn with_tip<'a, M: 'a>(content: impl Into<Element<'a, M>>, tip: String) -> Eleme
 fn rail_button<'a, M: Clone + 'a>(
     mark: Element<'a, M>,
     tip: String,
-    selected: bool,
     on_press: Option<M>,
 ) -> Element<'a, M> {
     with_tip(
@@ -494,7 +516,7 @@ fn rail_button<'a, M: Clone + 'a>(
             .width(Length::Fixed(RAIL_BUTTON_W))
             .height(Length::Fixed(RAIL_BUTTON_H))
             .padding(0)
-            .style(glass::source_row_style(selected))
+            .style(glass::source_row_style)
             .on_press_maybe(on_press),
         tip,
     )
@@ -518,30 +540,38 @@ pub fn icon_rail<'a, M: Clone + 'a>(p: SidebarProps<'a, M>) -> Element<'a, M> {
     ]
     .spacing(6)
     .align_x(Alignment::Center);
-    for step in &p.steps {
-        rail = rail.push(rail_button(
-            glyph(step.glyph),
-            rail_step_tip(&p, step),
-            step.id == p.selected_step_id,
-            p.select(step.id),
-        ));
-    }
-    rail = rail.push(rail_button(
-        icons::icon(IconKind::Help, 14.0, role::SECONDARY_LABEL),
-        format!("Hướng dẫn · {}", p.guide_progress()),
-        p.drawer_open(DrawerTab::Guide),
-        p.toggle(DrawerTab::Guide),
+    // One bar per group: a step, the guide drawer and the repo drawer can each be marked at once.
+    let bar = |items: Vec<Element<'a, M>>, selected: Option<usize>| {
+        selection_list(items, selected, Axis::Vertical, 6.0, p.reduced_motion, glass::source_row_bar())
+    };
+    let steps = p
+        .steps
+        .iter()
+        .map(|step| {
+            rail_button(glyph(step.glyph), rail_step_tip(&p, step), p.select(step.id))
+        })
+        .collect();
+    rail = rail.push(bar(steps, step_selection(&p)));
+    rail = rail.push(bar(
+        vec![rail_button(
+            icons::icon(IconKind::Help, 14.0, role::SECONDARY_LABEL),
+            format!("Hướng dẫn · {}", p.guide_progress()),
+            p.toggle(DrawerTab::Guide),
+        )],
+        p.drawer_open(DrawerTab::Guide).then_some(0),
     ));
     rail = rail.push(space().height(Length::Fill));
-    rail = rail.push(rail_button(
-        dot(STATUS_DOT_SIZE + 2.0, status_dot_color(p.repo_chip_tone)),
-        repo_tip(
-            &repo_chip_label(&p.target_meta, p.is_git_repo),
-            p.branch,
-            p.ahead_count,
-        ),
-        p.drawer_open(DrawerTab::Repo),
-        p.toggle(DrawerTab::Repo),
+    rail = rail.push(bar(
+        vec![rail_button(
+            dot(STATUS_DOT_SIZE + 2.0, status_dot_color(p.repo_chip_tone)),
+            repo_tip(
+                &repo_chip_label(&p.target_meta, p.is_git_repo),
+                p.branch,
+                p.ahead_count,
+            ),
+            p.toggle(DrawerTab::Repo),
+        )],
+        p.drawer_open(DrawerTab::Repo).then_some(0),
     ));
 
     rail.padding([layout_space::PANEL_PAD, 0.0])
@@ -656,6 +686,23 @@ mod tests {
             on_select_step: Msg::Step,
             steps: rows(),
         }
+    }
+
+    #[test]
+    fn the_bar_rests_on_the_selected_step_and_on_the_open_drawer() {
+        let mut p = props("owner/repo", 0);
+        assert_eq!(step_selection(&p), Some(2), "Paint is the third row");
+        for (index, id) in [StepId::Sync, StepId::Repo, StepId::Paint, StepId::Commits, StepId::Push]
+            .into_iter()
+            .enumerate()
+        {
+            p.selected_step_id = id;
+            assert_eq!(step_selection(&p), Some(index));
+        }
+        // The guide and repo drawers have their own bars, so a step stays marked beside them.
+        p.active_drawer = Some(DrawerTab::Guide);
+        assert!(p.drawer_open(DrawerTab::Guide) && !p.drawer_open(DrawerTab::Repo));
+        assert_eq!(step_selection(&p), Some(4));
     }
 
     #[derive(Default)]

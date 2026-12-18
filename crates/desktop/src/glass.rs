@@ -10,6 +10,7 @@ use iced::{
 };
 
 use crate::theme::{inset_rect_for_stroke, radii, role, tokens};
+use crate::widgets::selection_bar::BarPaint;
 
 /// Builds a vertical top-to-bottom (`Radians::PI`) linear gradient background.
 ///
@@ -459,21 +460,97 @@ pub fn secondary_button_style(_theme: &Theme, status: button::Status) -> button:
     button_surface(background, text_color, edge(rim, radii::CONTROL))
 }
 
-/// Row of the sidebar source list and button of the icon rail; the selected one is tinted blue.
-pub fn source_row_style(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+/// Row of the sidebar source list and button of the icon rail. The selected one has no fill
+/// of its own: the sliding bar under the list (`source_row_bar`) is its blue tint.
+pub fn source_row_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let tint = match status {
+        button::Status::Hovered => Some(role::SEPARATOR),
+        button::Status::Pressed => Some(role::GLASS_EDGE),
+        button::Status::Active | button::Status::Disabled => None,
+    };
+    button::Style {
+        background: tint.map(|tint| over_panel(tint, tint)),
+        text_color: role::LABEL,
+        border: control_shape(),
+        snap: true,
+        shadow: Shadow::default(),
+    }
+}
+
+/// The selection bar of the sidebar and the icon rail: the tinted blue the selected row had.
+pub fn source_row_bar() -> BarPaint {
+    let tint = role::PRIMARY.scale_alpha(0.28);
+    BarPaint {
+        background: over_panel(tint, tint),
+        hover: over_panel(tint, tint),
+        border: control_shape(),
+    }
+}
+
+/// The selection bar of the segmented controls: the solid accent the selected segment had,
+/// darker under the pointer so the white label never loses contrast.
+pub fn segment_bar() -> BarPaint {
+    BarPaint {
+        background: solid(role::PRIMARY),
+        hover: solid(role::PRIMARY_FILL_HOVER),
+        border: control_shape(),
+    }
+}
+
+/// The selection bar of the drawer tabs: the raised panel the selected tab had.
+pub fn drawer_tab_bar() -> BarPaint {
+    let raised = elevated_panel_style(&Theme::Dark);
+    let background = raised.background.unwrap_or_else(|| solid(Color::TRANSPARENT));
+    BarPaint {
+        background,
+        hover: background,
+        border: raised.border,
+    }
+}
+
+/// A segment in a list with a sliding bar (`segment_bar`). The bar is the selected fill, so a
+/// segment has none; an unselected one shows only a rim under the pointer. Every label is
+/// white, which keeps its contrast whether the bar rests under it or is passing by.
+pub fn bar_segment_style(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
-        let tint = match (selected, status) {
-            (true, _) => Some(role::PRIMARY.scale_alpha(0.28)),
-            (false, button::Status::Hovered) => Some(role::SEPARATOR),
-            (false, button::Status::Pressed) => Some(role::GLASS_EDGE),
-            (false, button::Status::Active | button::Status::Disabled) => None,
+        let text_color = match status {
+            // An inactive control is exempt from the contrast floor (WCAG 1.4.3).
+            button::Status::Disabled if !selected => role::SECONDARY_LABEL,
+            _ => Color::WHITE,
+        };
+        let border = match status {
+            button::Status::Hovered | button::Status::Pressed if !selected => {
+                edge(role::GLASS_HIGHLIGHT, radii::CONTROL)
+            }
+            _ => control_shape(),
         };
         button::Style {
-            background: tint.map(|tint| over_panel(tint, tint)),
-            text_color: role::LABEL,
-            border: control_shape(),
+            background: None,
+            text_color,
+            border,
             snap: true,
             shadow: Shadow::default(),
+        }
+    }
+}
+
+/// The year pick list as a segment of a list with a sliding bar: transparent, white label.
+pub fn bar_pick_list_style(
+    selected: bool,
+) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style {
+    move |_theme, status| {
+        let lit = !selected
+            && matches!(status, pick_list::Status::Hovered | pick_list::Status::Opened { .. });
+        pick_list::Style {
+            text_color: Color::WHITE,
+            placeholder_color: Color::WHITE,
+            handle_color: Color::WHITE,
+            background: Background::Color(Color::TRANSPARENT),
+            border: if lit {
+                edge(role::GLASS_HIGHLIGHT, radii::CONTROL)
+            } else {
+                control_shape()
+            },
         }
     }
 }
@@ -917,6 +994,111 @@ mod tests {
         }
     }
 
+
+    /// Each place keeps the selected colour it had before the bar, and its corner radius.
+    #[test]
+    fn bars_keep_the_selected_colours_and_the_control_radius() {
+        let tint = role::PRIMARY.scale_alpha(0.28);
+        assert_eq!(source_row_bar().background, over_panel(tint, tint));
+        assert_eq!(segment_bar().background, solid(role::PRIMARY));
+        assert_eq!(segment_bar().hover, solid(role::PRIMARY_FILL_HOVER));
+        let raised = elevated_panel_style(&Theme::Dark);
+        assert_eq!(Some(drawer_tab_bar().background), raised.background);
+        assert_eq!(drawer_tab_bar().border, raised.border);
+        for bar in [source_row_bar(), segment_bar(), drawer_tab_bar()] {
+            assert_eq!(bar.border.radius, radii::CONTROL.into());
+        }
+    }
+
+    #[test]
+    fn rows_and_segments_in_a_bar_list_have_no_selected_fill_of_their_own() {
+        let theme = Theme::Dark;
+        for status in [
+            button::Status::Active,
+            button::Status::Hovered,
+            button::Status::Pressed,
+            button::Status::Disabled,
+        ] {
+            for selected in [true, false] {
+                assert!(
+                    bar_segment_style(selected)(&theme, status).background.is_none(),
+                    "segment selected={selected} {status:?}"
+                );
+            }
+            let row = source_row_style(&theme, status);
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            assert_eq!(row.background.is_some(), hovered, "{status:?}");
+            assert_safe_border_radius(bar_segment_style(false)(&theme, status).border, "segment");
+        }
+    }
+
+    /// Brightest backdrop the bar and its labels can meet: `base` composited under each stop.
+    fn stops_over(bg: Background, base: Color) -> Vec<Color> {
+        match bg {
+            Background::Color(c) => vec![composite_over(c, base)],
+            Background::Gradient(Gradient::Linear(linear)) => linear
+                .stops
+                .iter()
+                .flatten()
+                .map(|stop| composite_over(stop.color, base))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn labels_hold_their_floors_under_the_bar_and_while_it_passes() {
+        let canvas = role::BACKDROP_BASE;
+        let track = segmented_track_style(&Theme::Dark).background.expect("track");
+        let hover_rest = ACCENT_FILL_FLOOR;
+        // Segments: white on the bar in every state, white on the bare track.
+        for (bar, name) in [(segment_bar().background, "rest"), (segment_bar().hover, "hover")] {
+            let cr = min_contrast_over_background(Color::WHITE, bar, canvas);
+            assert!(cr >= hover_rest, "segment label on the bar ({name}): {cr:.2}");
+        }
+        for base in stops_over(track, panel_mid()) {
+            assert!(contrast_ratio(Color::WHITE, base) >= 4.5, "segment label on the track");
+        }
+        // The unselected segment draws no fill over the bar, so those two are all there is;
+        // the pick list is transparent too.
+        let theme = Theme::Dark;
+        for status in [
+            pick_list::Status::Active,
+            pick_list::Status::Hovered,
+            pick_list::Status::Opened { is_hovered: false },
+        ] {
+            for selected in [true, false] {
+                let style = bar_pick_list_style(selected)(&theme, status);
+                assert_eq!(style.background, Background::Color(Color::TRANSPARENT));
+                assert_eq!((style.text_color, style.placeholder_color), (Color::WHITE, Color::WHITE));
+            }
+        }
+        // Sidebar and rail rows: label over the tint, resting or hovered.
+        for bar in [source_row_bar().background, source_row_bar().hover] {
+            let cr = min_contrast_over_background(role::LABEL, bar, canvas);
+            assert!(cr >= 4.5, "row label on the bar: {cr:.2}");
+        }
+        // Drawer tabs: both labels over the raised bar on the tab track.
+        let tabs = sub_card_style(&Theme::Dark).background.expect("tab track");
+        for base in stops_over(tabs, canvas) {
+            for bar in stops_over(drawer_tab_bar().background, base) {
+                for (label, name) in [(role::LABEL, "selected"), (role::SECONDARY_LABEL, "passing")] {
+                    let cr = contrast_ratio(label, bar);
+                    assert!(cr >= 4.5, "drawer tab label ({name}) on the bar: {cr:.2}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inactive_segments_dim_their_label_but_active_ones_stay_white() {
+        let theme = Theme::Dark;
+        assert_eq!(bar_segment_style(true)(&theme, button::Status::Disabled).text_color, Color::WHITE);
+        assert_eq!(bar_segment_style(false)(&theme, button::Status::Disabled).text_color, role::SECONDARY_LABEL);
+        for status in [button::Status::Active, button::Status::Hovered, button::Status::Pressed] {
+            assert_eq!(bar_segment_style(false)(&theme, status).text_color, Color::WHITE);
+        }
+    }
+
     #[test]
     fn non_floating_surfaces_have_zero_shadow_and_safe_border_radii() {
         let theme = Theme::Dark;
@@ -946,7 +1128,6 @@ mod tests {
             for (name, style) in [
                 ("primary_button_style", primary_button_style(&theme, status)),
                 ("secondary_button_style", secondary_button_style(&theme, status)),
-                ("source_row_selected", source_row_style(true)(&theme, status)),
                 ("repo_card_open", repo_card_style(true)(&theme, status)),
                 ("repo_card_closed", repo_card_style(false)(&theme, status)),
                 ("segmented_selected", segmented_button_style(true)(&theme, status)),
@@ -1138,7 +1319,6 @@ mod tests {
         ] {
             for (name, btn, min_ratio) in [
                 ("secondary", secondary_button_style(&theme, status), if status == button::Status::Disabled { 3.0 } else { 4.5 }),
-                ("source_row_selected", source_row_style(true)(&theme, status), 4.5),
                 ("repo_card_open", repo_card_style(true)(&theme, status), 4.5),
                 ("repo_card_closed", repo_card_style(false)(&theme, status), 4.5),
                 ("segmented_selected", segmented_button_style(true)(&theme, status), accent_fill_floor(status)),

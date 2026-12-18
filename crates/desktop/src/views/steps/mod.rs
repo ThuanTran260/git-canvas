@@ -3,7 +3,7 @@ use iced::advanced::widget::{Operation, Tree, Widget};
 use iced::advanced::{mouse, overlay, renderer, Clipboard, Renderer as _, Shell};
 use iced::overlay::menu;
 use iced::widget::{
-    button, column, container, pick_list, space, text, text_editor, text_input,
+    column, container, pick_list, space, text, text_editor, text_input,
 };
 use iced::{
     Color, Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector,
@@ -266,12 +266,6 @@ pub(crate) fn pick_list_menu_style(theme: &Theme) -> menu::Style {
     glass::pick_list_menu_style(theme)
 }
 
-pub(crate) fn segmented_button_style(
-    selected: bool,
-) -> impl Fn(&Theme, button::Status) -> button::Style {
-    glass::segmented_button_style(selected)
-}
-
 pub(crate) fn banner<'a, Message: 'a>(
     message: impl Into<String>,
     accent: Color,
@@ -345,7 +339,7 @@ mod tests {
     use super::*;
     use crate::views::guide_zone::overlay_harness;
     use git_canvas_core::workflow::Direction;
-    use iced::widget::{column, row};
+    use iced::widget::{button, column, row};
     use iced::Point;
 
     #[derive(Debug, Clone, PartialEq)]

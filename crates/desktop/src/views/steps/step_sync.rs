@@ -11,8 +11,9 @@ use crate::theme::{self, role};
 use crate::views::inspector::ACTION_H;
 use crate::views::loading::{boot_sync_checklist_card, boot_sync_steps};
 use crate::views::split_wrap_row;
+use crate::widgets::selection_bar::{selection_list, Axis};
 use crate::views::steps::{
-    banner, input_style, pick_list_menu_style, pick_list_style, segmented_button_style,
+    banner, input_style, pick_list_menu_style, pick_list_style,
     status_pill, sub_card, Stagger,
 };
 
@@ -185,6 +186,13 @@ pub fn sync_primary<'a, Message: Clone + 'a>(
     fetch_btn.into()
 }
 
+/// Index of the source segment the selection bar rests on.
+fn source_selection(mode: AuthMode) -> Option<usize> {
+    [AuthMode::Gh, AuthMode::Public, AuthMode::Pat]
+        .iter()
+        .position(|candidate| *candidate == mode)
+}
+
 /// Step 1's inspector body: the source, the account and the year to read.
 pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> Element<'a, Message> {
     let can_submit = can_submit(&props);
@@ -194,20 +202,30 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
         (AuthMode::Pat, "PAT (RAM)"),
     ];
 
-    let mut mode_row = row![text("Nguồn:").size(12).color(role::SECONDARY_LABEL)]
-        .spacing(6)
-        .align_y(Alignment::Center);
-
+    let mut mode_buttons: Vec<Element<'a, Message>> = Vec::new();
     for (mode, label) in modes {
         let active = props.auth_mode == mode;
         let mut btn = button(text(label).size(12))
             .padding([6, 11])
-            .style(segmented_button_style(active));
+            .style(glass::bar_segment_style(active));
         if !props.sync_loading {
             btn = btn.on_press((props.on_set_auth_mode)(mode));
         }
-        mode_row = mode_row.push(btn);
+        mode_buttons.push(btn.into());
     }
+    let mode_track = container(selection_list(
+        mode_buttons,
+        source_selection(props.auth_mode),
+        Axis::Horizontal,
+        2.0,
+        props.reduced_motion,
+        glass::segment_bar(),
+    ))
+    .padding(2)
+    .style(glass::segmented_track_style);
+    let mode_row = row![text("Nguồn:").size(12).color(role::SECONDARY_LABEL), mode_track]
+        .spacing(6)
+        .align_y(Alignment::Center);
 
     let refresh_label = if props.account_loading {
         "Đang kiểm tra gh…"

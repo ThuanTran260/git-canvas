@@ -9,7 +9,8 @@ use crate::glass;
 use crate::theme::{radii, role, space as layout, type_scale, TextStyle};
 use crate::views::split_wrap_row;
 use crate::views::steps::step_sync::YearChoice;
-use crate::views::steps::{pick_list_menu_style, pick_list_style};
+use crate::views::steps::pick_list_menu_style;
+use crate::widgets::selection_bar::{Axis, SelectionList};
 
 /// Years shown as segments; older ones move to the overflow menu.
 pub const MAX_YEAR_SEGMENTS: usize = 4;
@@ -28,6 +29,7 @@ pub struct HeroProps<'a, Message> {
     /// False while the repository is busy, when the year must not change.
     pub years_enabled: bool,
     pub on_select_year: fn(YearChoice) -> Message,
+    pub reduced_motion: bool,
     /// The grid with its month and weekday axes.
     pub heatmap: Element<'a, Message>,
     /// Draft and pending counters, left of the legend.
@@ -74,11 +76,22 @@ fn styled<'a>(content: impl text::IntoFragment<'a>, style: TextStyle) -> iced::w
     text(content).size(style.size).font(style.font)
 }
 
-/// The year segmented control with its overflow menu.
+/// Which item of the year control the selection bar rests on: a year on show, or the pick
+/// list ("Khác") when it holds the selection. `None` when the year is in neither.
+pub fn year_selection(years: &[YearChoice], selected: YearChoice) -> Option<usize> {
+    let (shown, overflow) = year_segments(years, MAX_YEAR_SEGMENTS);
+    shown
+        .iter()
+        .position(|year| *year == selected)
+        .or_else(|| overflow.contains(&selected).then_some(shown.len()))
+}
+
+/// The year segmented control with its overflow menu and one sliding selection bar.
 pub fn year_control<'a, Message: Clone + 'a>(
     years: &[YearChoice],
     selected: YearChoice,
     enabled: bool,
+    reduced_motion: bool,
     on_select: fn(YearChoice) -> Message,
 ) -> Element<'a, Message> {
     let (shown, overflow) = year_segments(years, MAX_YEAR_SEGMENTS);
@@ -89,27 +102,27 @@ pub fn year_control<'a, Message: Clone + 'a>(
         )
         .padding([0, 10])
         .height(Length::Fixed(layout::SEGMENT_H - 4.0))
-        .style(glass::segmented_button_style(active))
+        .style(glass::bar_segment_style(active))
     };
 
-    let mut segments = row![].spacing(2).align_y(Alignment::Center);
+    let mut items: Vec<Element<'a, Message>> = Vec::new();
     for year in shown {
         let mut btn = segment(year.to_string(), year == selected);
         if enabled {
             btn = btn.on_press(on_select(year));
         }
-        segments = segments.push(btn);
+        items.push(btn.into());
     }
     if !overflow.is_empty() {
         let hidden_selection = overflow.contains(&selected).then_some(selected);
-        segments = segments.push(if enabled {
+        items.push(if enabled {
             Element::from(
                 pick_list(overflow, hidden_selection, on_select)
                     .placeholder("Khác")
                     .padding([3, 8])
                     .text_size(type_scale::CALLOUT.size)
                     .font(type_scale::CALLOUT.font)
-                    .style(pick_list_style)
+                    .style(glass::bar_pick_list_style(hidden_selection.is_some()))
                     .menu_style(pick_list_menu_style),
             )
         } else {
@@ -118,6 +131,16 @@ pub fn year_control<'a, Message: Clone + 'a>(
             segment(label, hidden_selection.is_some()).into()
         });
     }
+
+    let segments = SelectionList::new(
+        items,
+        year_selection(years, selected),
+        Axis::Horizontal,
+        2.0,
+        reduced_motion,
+        glass::segment_bar(),
+    )
+    .align(Alignment::Center);
 
     container(segments)
         .padding(2)
@@ -163,6 +186,7 @@ pub fn hero<'a, Message: Clone + 'a>(props: HeroProps<'a, Message>) -> Element<'
         &props.years,
         props.selected_year,
         props.years_enabled,
+        props.reduced_motion,
         props.on_select_year,
     );
 
@@ -232,10 +256,27 @@ mod tests {
         assert!(!trailing.contains("Last year"));
     }
 
+    #[test]
+    fn the_bar_rests_on_a_year_on_show_or_on_the_pick_list_that_holds_the_selection() {
+        let all = years(6);
+        for (index, year) in all.iter().take(4).enumerate() {
+            assert_eq!(year_selection(&all, *year), Some(index));
+        }
+        // The two older years live in the pick list, which is the item after the four.
+        assert_eq!(year_selection(&all, all[4]), Some(4));
+        assert_eq!(year_selection(&all, all[5]), Some(4));
+        let unknown = YearChoice { option: YearOption::Specific(1999) };
+        assert_eq!(year_selection(&all, unknown), None);
+        // Without overflow there is no pick list to hold anything.
+        let few = years(3);
+        assert_eq!(year_selection(&few, all[4]), None);
+        assert_eq!(year_selection(&few, few[2]), Some(2));
+    }
+
     /// Years published by clicking across the control, in first-hit order.
     fn clicked(enabled: bool) -> Vec<YearChoice> {
         let all = years(6);
-        let control = year_control(&all, all[0], enabled, |year| year);
+        let control = year_control(&all, all[0], enabled, true, |year| year);
         let points = (0..400u16)
             .step_by(4)
             .map(|x| Point::new(f32::from(x), layout::SEGMENT_H / 2.0));

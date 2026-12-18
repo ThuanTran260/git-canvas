@@ -2813,6 +2813,7 @@ impl App {
             },
             years_enabled: entries.iter().all(|entry| entry.enabled),
             on_select_year: Message::SelectYear,
+            reduced_motion: self.anim.reduced_motion,
             heatmap: heatmap.into(),
             badges: self.heatmap_badges(),
         })

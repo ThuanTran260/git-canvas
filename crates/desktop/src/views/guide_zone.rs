@@ -14,7 +14,8 @@ use iced::{
 use crate::anim::AnimState;
 use crate::glass;
 use crate::icons::{self, IconKind};
-use crate::theme::{self, role};
+use crate::theme::{self, radii, role};
+use crate::widgets::selection_bar::{selection_list, Axis};
 use crate::views::target_repo_card::{target_repo_card, TargetRepoCardProps};
 
 pub const DRAWER_WIDTH_PX: f32 = 360.0;
@@ -175,13 +176,17 @@ pub fn drawer_overlay<'a, Message: Clone + 'a>(
 fn drawer_header<'a, Message: Clone + 'a>(
     props: &DrawerOverlayProps<'a, Message>,
 ) -> Element<'a, Message> {
-    let tabs = container(
-        row![
+    let tabs = container(selection_list(
+        vec![
             drawer_tab_button("Repo đích", DrawerTab::Repo, props),
             drawer_tab_button("Hướng dẫn", DrawerTab::Guide, props),
-        ]
-        .spacing(2),
-    )
+        ],
+        tab_selection(props.active_tab),
+        Axis::Horizontal,
+        2.0,
+        props.anim.reduced_motion,
+        glass::drawer_tab_bar(),
+    ))
     .padding(2)
     .style(|theme| {
         let s = glass::sub_card_style(theme);
@@ -211,6 +216,13 @@ fn drawer_header<'a, Message: Clone + 'a>(
         .into()
 }
 
+/// Index of the tab the selection bar rests on.
+fn tab_selection(active: DrawerTab) -> Option<usize> {
+    [DrawerTab::Repo, DrawerTab::Guide]
+        .iter()
+        .position(|tab| *tab == active)
+}
+
 fn drawer_tab_button<'a, Message: Clone + 'a>(
     label: &'a str,
     tab: DrawerTab,
@@ -219,14 +231,17 @@ fn drawer_tab_button<'a, Message: Clone + 'a>(
     let selected = props.active_tab == tab;
     button(text(label).size(12))
         .padding([5, 12])
-        .style(move |theme, status| {
+        .style(move |_theme, status| {
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
             if selected {
-                let s = glass::elevated_panel_style(theme);
+                // The sliding bar under the tabs is the raised fill.
                 button::Style {
-                    background: s.background,
+                    background: None,
                     text_color: role::LABEL,
-                    border: s.border,
+                    border: Border {
+                        radius: radii::CONTROL.into(),
+                        ..Border::default()
+                    },
                     snap: true,
                     ..button::Style::default()
                 }
