@@ -48,7 +48,6 @@ use crate::views::autofill_modal::{
     autofill_modal_overlay, compute_autofill_preview_and_draft, default_modal_state,
     AutoFillModalProps, AutoFillModalState, AutoFillMode, AutoFillPlan,
 };
-use crate::views::backdrop::window_backdrop;
 use crate::views::guide_zone::{drawer_overlay, DrawerOverlayProps, DrawerTab};
 use crate::views::hero::{hero, HeroProps};
 use crate::views::inspector::{action_row, inspector, scrolling_body};
@@ -58,7 +57,7 @@ use crate::views::loading::{
     top_shimmer_bar,
 };
 use crate::views::paint_toolbar::{
-    draft_action_slots, resolve_next_action, step_brush_count, BrushProps, DraftActionProps,
+    draft_action_row, resolve_next_action, step_brush_count, BrushProps, DraftActionProps,
     NextAction, NextActionInput, MAX_BRUSH_COUNT, MIN_BRUSH_COUNT,
 };
 use crate::views::shell::three_column;
@@ -247,6 +246,8 @@ pub enum Message {
     SelectDrawerTab(DrawerTab),
     CloseDrawer,
     WindowFocused,
+    WindowOpened(iced::window::Id),
+    WindowRescaled(f32),
     CloseRequested(iced::window::Id),
     /// The logical size of the monitor the window opened on.
     MonitorMeasured(Option<Size>),
@@ -341,6 +342,8 @@ pub struct App {
     pub session: WorkflowSession,
     pub anim: AnimState,
     pub today: NaiveDate,
+    /// Display scale of the window, at which the glass panels are rendered.
+    pub window_scale: f32,
     pub year_option: YearOption,
     pub auth_mode: AuthMode,
     pub sync_username_input: String,
@@ -474,13 +477,19 @@ fn active_overlay_or_hold_event(
     }
 }
 
-fn window_focus_event(
+fn window_event(
     event: iced::Event,
     _status: iced::event::Status,
-    _window: iced::window::Id,
+    window: iced::window::Id,
 ) -> Option<Message> {
     match event {
         iced::Event::Window(iced::window::Event::Focused) => Some(Message::WindowFocused),
+        iced::Event::Window(iced::window::Event::Opened { .. }) => {
+            Some(Message::WindowOpened(window))
+        }
+        iced::Event::Window(iced::window::Event::Rescaled(scale)) => {
+            Some(Message::WindowRescaled(scale))
+        }
         _ => None,
     }
 }
@@ -532,6 +541,7 @@ impl App {
             session: WorkflowSession::default(),
             anim: AnimState::for_boot(),
             today,
+            window_scale: 1.0,
             year_option,
             auth_mode: AuthMode::Gh,
             sync_username_input: String::new(),
@@ -1412,7 +1422,7 @@ impl App {
 
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = Vec::with_capacity(4);
-        subs.push(iced::event::listen_with(window_focus_event));
+        subs.push(iced::event::listen_with(window_event));
         subs.push(iced::window::close_requests().map(Message::CloseRequested));
         if self.needs_animation_frames() {
             subs.push(iced::window::frames().map(Message::AnimationTick));
@@ -1486,6 +1496,10 @@ impl App {
                 self.heatmap_focus_active = false;
                 self.close_drawer();
             }
+            Message::WindowOpened(id) => {
+                return iced::window::scale_factor(id).map(Message::WindowRescaled);
+            }
+            Message::WindowRescaled(scale) => self.window_scale = scale,
             Message::WindowFocused => {
                 self.apply_today(chrono::Local::now().date_naive());
             }
@@ -3018,7 +3032,7 @@ impl App {
         let (secondary, primary) = match self.session.selected_step_id {
             StepId::Sync => (None, sync_primary(self.step_sync_props())),
             StepId::Repo => (None, repo_primary(self.step_repo_props())),
-            StepId::Paint | StepId::Commits => draft_action_slots(DraftActionProps {
+            StepId::Paint | StepId::Commits => return draft_action_row(DraftActionProps {
                 next_action: self.next_action(),
                 selected_step: self.session.selected_step_id,
                 busy,
@@ -3383,6 +3397,7 @@ impl App {
             glass_panel(icon_rail(sidebar_props())),
             self.view_center_column(),
             glass_panel(self.view_inspector()),
+            self.window_scale,
         );
 
         let mut content_stack = Stack::new()
@@ -3419,7 +3434,6 @@ impl App {
         let mut root = Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
-            .push(window_backdrop())
             .push(workspace);
         if self.autofill_modal.open {
             root = root.push(autofill_modal_overlay(AutoFillModalProps {
@@ -5197,15 +5211,15 @@ pub mod tests {
     }
 
     #[test]
-    fn window_focus_event_maps_to_message() {
+    fn window_event_maps_to_message() {
         let id = iced::window::Id::unique();
-        let focused = window_focus_event(
+        let focused = window_event(
             iced::Event::Window(iced::window::Event::Focused),
             iced::event::Status::Ignored,
             id,
         );
         assert!(matches!(focused, Some(Message::WindowFocused)));
-        assert!(window_focus_event(
+        assert!(window_event(
             iced::Event::Window(iced::window::Event::Unfocused),
             iced::event::Status::Ignored,
             id,
@@ -6725,5 +6739,205 @@ pub mod tests {
             app.anim.spinner_phase = 0.35;
             render_app_to_png(&app, &out_dir.join("step5_push_active.png"));
         }
+    }
+
+    const SCREEN: iced::Size<u32> = iced::Size {
+        width: 1920,
+        height: 1009,
+    };
+
+    /// Records the app's current view, as the window does before presenting it.
+    fn record(
+        app: &App,
+        size: iced::Size,
+        cache: iced_runtime::user_interface::Cache,
+        renderer: &mut iced::Renderer,
+    ) -> iced_runtime::user_interface::Cache {
+        use iced_runtime::user_interface::UserInterface;
+
+        let mut ui = UserInterface::build(app.view(), size, cache, renderer);
+        ui.draw(
+            renderer,
+            &theme::dark_theme(),
+            &iced_runtime::core::renderer::Style {
+                text_color: role::LABEL,
+            },
+            iced::mouse::Cursor::Unavailable,
+        );
+        ui.into_cache()
+    }
+
+    fn headless() -> iced::Renderer {
+        theme::register_bundled_fonts_for_test();
+        iced_tiny_skia::Renderer::new(theme::UI_FONT, iced::Pixels(13.0))
+    }
+
+    /// The vendored renderer draws a small damaged region into its own tile. Whatever the
+    /// region cuts through, the result must be the same as redrawing the whole window.
+    #[test]
+    fn partial_redraw_matches_a_full_redraw() {
+        use iced_tiny_skia::graphics::Viewport;
+
+        let mut plain = settled_boot_app();
+        let _ = plain.update(Message::SelectStep(StepId::Paint));
+        tick_frames(&mut plain, 60);
+        let mut drawer = settled_boot_app();
+        let _ = drawer.update(Message::ToggleDrawer(DrawerTab::Guide));
+        tick_frames(&mut drawer, 60);
+        let mut modal = settled_boot_app();
+        let _ = modal.update(Message::OpenAutoFillModal);
+        modal
+            .toasts
+            .push(ToastKind::Success, "Đã đồng bộ", Instant::now());
+
+        for (name, app) in [("plain", &plain), ("drawer", &drawer), ("modal", &modal)] {
+            for scale in [1.0_f32, 1.25] {
+                let physical = iced::Size::new(1360_u32, 860_u32);
+                let viewport = Viewport::with_physical_size(physical, scale);
+                let mut renderer = headless();
+                let _ = record(app, viewport.logical_size(), Default::default(), &mut renderer);
+
+                let mut mask = tiny_skia::Mask::new(physical.width, physical.height).unwrap();
+                let mut full = tiny_skia::Pixmap::new(physical.width, physical.height).unwrap();
+                let mut partial = full.clone();
+                let window = iced::Rectangle::with_size(viewport.logical_size());
+                renderer.draw(&mut full.as_mut(), &mut mask, &viewport, &[window], role::BACKDROP_BASE);
+
+                // Regions of uneven size that together cover the window.
+                let (columns, rows) = (5_u8, 4_u8);
+                let tile = iced::Size::new(
+                    window.width / f32::from(columns),
+                    window.height / f32::from(rows),
+                );
+                let regions: Vec<iced::Rectangle> = (0..rows)
+                    .flat_map(|row| {
+                        (0..columns).map(move |column| iced::Rectangle {
+                            x: f32::from(column) * tile.width,
+                            y: f32::from(row) * tile.height,
+                            width: tile.width,
+                            height: tile.height,
+                        })
+                    })
+                    .collect();
+                // One at a time: together they would count as a full redraw.
+                for region in regions {
+                    renderer.draw(&mut partial.as_mut(), &mut mask, &viewport, &[region], role::BACKDROP_BASE);
+                }
+
+                let worst = full
+                    .data()
+                    .iter()
+                    .zip(partial.data())
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap_or_default();
+                let differing = full
+                    .data()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(partial.data().as_chunks::<4>().0)
+                    .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 2))
+                    .count();
+                // At 1:1 the results match. A fractional scale leaves invisible rounding
+                // differences on antialiased edges, where a shifted glyph would be obvious.
+                let allowed = if scale == 1.0 { 2 } else { 24 };
+                let first = full
+                    .data()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(partial.data().as_chunks::<4>().0)
+                    .position(|(a, b)| a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > allowed))
+                    .map(|i| (i % physical.width as usize, i / physical.width as usize));
+                assert!(
+                    worst <= allowed,
+                    "{name} @ {scale}: {differing} pixels differ, by up to {worst}, from {first:?}"
+                );
+            }
+        }
+    }
+
+    /// Cost of real animations, with the damage the window would compute for each frame.
+    /// `cargo test --release -p git-canvas-desktop frame_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn frame_cost() {
+        use iced_tiny_skia::graphics::{damage, Viewport};
+
+        let size = iced::Size::new(SCREEN.width as f32, SCREEN.height as f32);
+        let viewport = Viewport::with_physical_size(SCREEN, 1.0);
+        let mut pixels = tiny_skia::Pixmap::new(SCREEN.width, SCREEN.height).unwrap();
+        let mut mask = tiny_skia::Mask::new(SCREEN.width, SCREEN.height).unwrap();
+        let window = iced::Rectangle::with_size(size);
+
+        let mut run = |name: &str, app: &mut App, start: &dyn Fn(&mut App)| {
+            let mut renderer = headless();
+            let mut cache = record(app, size, Default::default(), &mut renderer);
+            renderer.draw(&mut pixels.as_mut(), &mut mask, &viewport, &[window], role::BACKDROP_BASE);
+            start(app);
+            let (mut times, mut recorded) = (Vec::new(), 0.0);
+            while times.len() < 60 {
+                tick_frames(app, 1);
+                let previous = renderer.layers().to_vec();
+                let begin = std::time::Instant::now();
+                cache = record(app, size, cache, &mut renderer);
+                recorded += begin.elapsed().as_secs_f64() * 1e3;
+                let regions = damage::group(
+                    damage::diff(
+                        &previous,
+                        renderer.layers(),
+                        |layer| vec![layer.bounds],
+                        iced_tiny_skia::Layer::damage,
+                    ),
+                    window,
+                );
+                renderer.draw(&mut pixels.as_mut(), &mut mask, &viewport, &regions, role::BACKDROP_BASE);
+                times.push(begin.elapsed().as_secs_f64() * 1e3);
+                if !app.needs_animation_frames() {
+                    break;
+                }
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{name:<18} {:>3} frames  median {:5.2} ms  worst {:5.2} ms  (layout {:5.2} ms)",
+                times.len(),
+                times[times.len() / 2],
+                times[times.len() - 1],
+                recorded / times.len() as f64,
+            );
+        };
+
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::SelectStep(StepId::Paint));
+        tick_frames(&mut app, 60);
+        run("step change", &mut app, &|app| {
+            let _ = app.update(Message::SelectStep(StepId::Repo));
+        });
+        run("drawer open", &mut app, &|app| {
+            let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
+        });
+        run("drawer close", &mut app, &|app| {
+            let _ = app.update(Message::CloseDrawer);
+        });
+        let (mut booting, _) = App::boot(test_services());
+        run("loading", &mut booting, &|_| {});
+        let mut open = settled_boot_app();
+        let _ = open.update(Message::ToggleDrawer(DrawerTab::Guide));
+        tick_frames(&mut open, 60);
+        for (name, app) in [("full frame", &app), ("full, drawer open", &open)] {
+            let mut renderer = headless();
+            let _ = record(app, size, Default::default(), &mut renderer);
+            renderer.draw(&mut pixels.as_mut(), &mut mask, &viewport, &[window], role::BACKDROP_BASE);
+            let begin = std::time::Instant::now();
+            for _ in 0..20 {
+                renderer.draw(&mut pixels.as_mut(), &mut mask, &viewport, &[window], role::BACKDROP_BASE);
+            }
+            println!("{name:<18} {:5.2} ms", begin.elapsed().as_secs_f64() * 50.0);
+        }
+        let begin = std::time::Instant::now();
+        let mut renderer = headless();
+        let _ = record(&app, size, Default::default(), &mut renderer);
+        println!("first frame record {:5.2} ms", begin.elapsed().as_secs_f64() * 1e3);
     }
 }

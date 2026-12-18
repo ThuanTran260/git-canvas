@@ -2,10 +2,10 @@ use iced::gradient::Linear;
 use iced::overlay::menu;
 use iced::widget::canvas;
 use iced::widget::{
-    button, column, container, pick_list, scrollable, space, text_editor, text_input, Stack,
+    button, container, pick_list, scrollable, text_editor, text_input,
 };
 use iced::{
-    Background, Border, Color, Element, Gradient, Length, Padding, Point, Radians, Rectangle,
+    Background, Border, Color, Element, Gradient, Length, Point, Radians, Rectangle,
     Shadow, Size, Theme,
 };
 
@@ -81,6 +81,16 @@ fn inset_mid() -> Color {
 /// Opaque two-stop fill for a surface nested in a panel.
 fn over_panel(top: Color, bottom: Color) -> Background {
     vertical_opaque_gradient_over(panel_mid(), &[(0.0, top), (1.0, bottom)])
+}
+
+/// Two-stop fill that lets the glass under it show through.
+fn clear(top: Color, bottom: Color) -> Background {
+    vertical_gradient_bg(&[(0.0, top), (1.0, bottom)])
+}
+
+/// Recessed well that lets the glass under it show through.
+fn well() -> Background {
+    solid(role::INSET_FILL)
 }
 
 /// Opaque two-stop fill matching a panel that sits directly on the backdrop.
@@ -188,20 +198,8 @@ fn min_contrast_over_background(text_color: Color, bg: Background, backdrop: Col
     }
 }
 
-/// Column panel: true-alpha glass over the window backdrop, depth from fill and edge.
-pub fn column_panel_style(_theme: &Theme) -> container::Style {
-    surface(
-        vertical_gradient_bg(&[
-            (0.0, role::GLASS_FILL_TOP),
-            (1.0, role::GLASS_FILL_BOTTOM),
-        ]),
-        edge(role::GLASS_EDGE, radii::PANEL),
-    )
-}
-
-/// A column panel: [`column_panel_style`] plus a 1 px inner top highlight and a 1 px darker
-/// bottom edge, which a container border cannot draw per side. Both lines stop short of the
-/// rounded corners.
+/// Content of a glass panel. The glass itself belongs to the window scene
+/// (`views::glass_scene`), which finds the panel by its layout bounds.
 pub fn glass_panel<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element<'a, M> {
     panel(content.into(), Length::Fill)
 }
@@ -212,52 +210,21 @@ pub fn glass_panel_fit<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> Element
 }
 
 fn panel<'a, M: 'a>(content: Element<'a, M>, height: Length) -> Element<'a, M> {
-    fn line<'a, M: 'a>(color: Color) -> Element<'a, M> {
-        container(space::Space::new().width(Length::Fill).height(1))
-            .style(move |_| container::Style {
-                background: Some(Background::Color(color)),
-                snap: true,
-                ..container::Style::default()
-            })
-            .into()
-    }
-
-    let body = container(content)
+    container(content)
         .width(Length::Fill)
         .height(height)
         .clip(true)
-        .style(column_panel_style);
-    let rim = column![
-        line(role::GLASS_HIGHLIGHT),
-        space::Space::new().height(Length::Fill),
-        line(role::GLASS_SHADE),
-    ]
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .padding(Padding {
-        // Just inside the 1 px border.
-        top: 1.0,
-        right: radii::PANEL,
-        bottom: 0.0,
-        left: radii::PANEL,
-    });
-
-    Stack::new()
-        .width(Length::Fill)
-        .height(height)
-        .push(body)
-        .push(rim)
         .into()
 }
 
 /// Inset list of rows inside a panel.
 pub fn grouped_list_style(_theme: &Theme) -> container::Style {
-    surface(solid(inset_mid()), edge(role::SEPARATOR, radii::GROUP))
+    surface(well(), edge(role::SEPARATOR, radii::GROUP))
 }
 
 /// Track behind a segmented control.
 pub fn segmented_track_style(_theme: &Theme) -> container::Style {
-    surface(solid(inset_mid()), edge(role::SEPARATOR, radii::CONTROL))
+    surface(well(), edge(role::SEPARATOR, radii::CONTROL))
 }
 
 /// The elevation shared by everything that floats over the columns.
@@ -285,7 +252,7 @@ pub fn card_style(_theme: &Theme) -> container::Style {
 /// Recessed sub-card for card-in-card hierarchy.
 pub fn sub_card_style(_theme: &Theme) -> container::Style {
     surface(
-        over_panel(role::INSET_FILL, role::INSET_FILL.scale_alpha(0.8)),
+        clear(role::INSET_FILL, role::INSET_FILL.scale_alpha(0.8)),
         edge(role::SEPARATOR, radii::CONTROL),
     )
 }
@@ -293,7 +260,7 @@ pub fn sub_card_style(_theme: &Theme) -> container::Style {
 /// Shallow tray/well (`swatch_tray`, `count_box`, `mode_tabs`, `keycap`).
 pub fn elevated_panel_style(_theme: &Theme) -> container::Style {
     surface(
-        over_panel(
+        clear(
             role::INSET_FILL.scale_alpha(0.3),
             role::INSET_FILL.scale_alpha(0.6),
         ),
@@ -303,7 +270,7 @@ pub fn elevated_panel_style(_theme: &Theme) -> container::Style {
 
 /// Table header bar surface.
 pub fn header_bar_style(_theme: &Theme) -> container::Style {
-    surface(over_backdrop(), Border::default())
+    surface(clear(role::SEPARATOR, role::SEPARATOR.scale_alpha(0.5)), Border::default())
 }
 
 /// Translucent glass hairline divider.
@@ -330,6 +297,8 @@ pub fn drawer_panel_style(progress: f32) -> impl Fn(&Theme) -> container::Style 
                 color: base.shadow.color.scale_alpha(p),
                 ..base.shadow
             },
+            // Flat: a full-height gradient would be repainted on every frame of the slide.
+            background: Some(solid(role::SURFACE_SOLID)),
             ..base
         }
     }
@@ -464,22 +433,22 @@ pub fn primary_button_style(_theme: &Theme, status: button::Status) -> button::S
 pub fn secondary_button_style(_theme: &Theme, status: button::Status) -> button::Style {
     let (background, text_color, rim) = match status {
         button::Status::Active => (
-            over_panel(role::SEPARATOR, role::SEPARATOR.scale_alpha(0.5)),
+            clear(role::SEPARATOR, role::SEPARATOR.scale_alpha(0.5)),
             role::LABEL,
             role::GLASS_EDGE,
         ),
         button::Status::Hovered => (
-            over_panel(role::GLASS_EDGE, role::SEPARATOR),
+            clear(role::GLASS_EDGE, role::SEPARATOR),
             role::LABEL,
             role::GLASS_HIGHLIGHT,
         ),
         button::Status::Pressed => (
-            over_panel(role::SEPARATOR.scale_alpha(0.25), role::SEPARATOR),
+            clear(role::SEPARATOR.scale_alpha(0.25), role::SEPARATOR),
             role::LABEL,
             role::GLASS_HIGHLIGHT,
         ),
         button::Status::Disabled => (
-            over_panel(
+            clear(
                 role::SEPARATOR.scale_alpha(0.25),
                 role::SEPARATOR.scale_alpha(0.25),
             ),
@@ -654,9 +623,9 @@ fn field_border(focused: bool, hovered: bool, disabled: bool) -> Border {
 
 fn field_background(disabled: bool) -> Background {
     if disabled {
-        solid(panel_mid())
+        solid(role::INSET_FILL.scale_alpha(0.5))
     } else {
-        solid(inset_mid())
+        well()
     }
 }
 
@@ -710,9 +679,9 @@ pub fn pick_list_style(_theme: &Theme, status: pick_list::Status) -> pick_list::
         placeholder_color: role::SECONDARY_LABEL,
         handle_color: role::SECONDARY_LABEL,
         background: if opened || hovered {
-            over_panel(role::GLASS_EDGE, role::SEPARATOR)
+            clear(role::GLASS_EDGE, role::SEPARATOR)
         } else {
-            over_panel(role::SEPARATOR, role::SEPARATOR.scale_alpha(0.5))
+            clear(role::SEPARATOR, role::SEPARATOR.scale_alpha(0.5))
         },
         border: field_border(opened, hovered, false),
     }
@@ -907,78 +876,6 @@ mod tests {
     }
 
     #[test]
-    fn glass_panel_draws_a_top_highlight_and_bottom_shade_inside_the_corners() {
-        use iced_runtime::core::layout::Limits;
-        use iced_runtime::core::renderer::Headless as _;
-        use iced_runtime::core::widget::Tree;
-        use iced_runtime::user_interface::{Cache, UserInterface};
-
-        const W: u32 = 100;
-        const H: u32 = 60;
-        let size = Size::new(W as f32, H as f32);
-        let panel = || glass_panel::<()>(space::Space::new());
-        let mut renderer: iced::Renderer =
-            iced_tiny_skia::Renderer::new(crate::theme::UI_FONT, iced::Pixels(13.0));
-
-        let mut element = panel();
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &Limits::new(Size::ZERO, size),
-        );
-        // [body, rim] and, in the rim, [top line, gap, bottom line].
-        let rim = node.children()[1].children();
-        let line = |y| {
-            Rectangle::new(
-                Point::new(radii::PANEL, y),
-                Size::new(size.width - 2.0 * radii::PANEL, 1.0),
-            )
-        };
-        assert_eq!(rim[0].bounds(), line(1.0));
-        assert_eq!(rim[2].bounds(), line(size.height - 1.0));
-
-        let mut ui = UserInterface::build(panel(), size, Cache::new(), &mut renderer);
-        ui.draw(
-            &mut renderer,
-            &crate::theme::dark_theme(),
-            &iced_runtime::core::renderer::Style {
-                text_color: role::LABEL,
-            },
-            iced::mouse::Cursor::Unavailable,
-        );
-        let rgba = renderer.screenshot(iced::Size::new(W, H), 1.0, role::BACKDROP_BASE);
-        let brightness = |x: u32, y: u32| {
-            let i = ((y * W + x) * 4) as usize;
-            rgba[i..i + 3].iter().map(|&c| u32::from(c)).sum::<u32>()
-        };
-        let middle = W / 2;
-        assert!(
-            brightness(middle, 1) > brightness(middle, 3) + 60,
-            "no highlight under the top edge"
-        );
-        // The side border is the bare `GLASS_EDGE`; the bottom row is that, shaded.
-        assert!(
-            brightness(middle, H - 1) + 20 < brightness(0, H / 2),
-            "bottom edge is not darker than the side edge"
-        );
-    }
-
-    #[test]
-    fn column_panel_is_translucent_and_shadowless() {
-        let s = column_panel_style(&Theme::Dark);
-        assert_eq!(s.shadow, Shadow::default());
-        assert_eq!(s.border.radius, radii::PANEL.into());
-        assert_eq!(s.border.width, 1.0);
-        assert_eq!(s.border.color, role::GLASS_EDGE);
-        let Some(Background::Gradient(Gradient::Linear(linear))) = s.background else {
-            panic!("column panel: expected linear gradient background");
-        };
-        let stops: Vec<_> = linear.stops.into_iter().flatten().map(|s| s.color).collect();
-        assert_eq!(stops, [role::GLASS_FILL_TOP, role::GLASS_FILL_BOTTOM]);
-    }
-
-    #[test]
     fn floating_shadow_stays_in_budget() {
         let theme = Theme::Dark;
         let floating = floating_panel_style(&theme);
@@ -1125,36 +1022,16 @@ mod tests {
     /// Small destructive text (`Xóa draft`, `Giữ để Undo`, a config error) is set in
     /// the readable tint, not in `role::DANGER` itself.
     #[test]
-    fn danger_text_meets_aa_on_the_inspector_panel_and_sub_card() {
+    fn danger_text_meets_aa_on_a_sub_card() {
         let theme = Theme::Dark;
         let canvas = role::BACKDROP_BASE;
         let text = readable_accent_text(role::DANGER);
         assert_ne!(text, role::DANGER, "the raw danger red is below AA as small text");
 
-        let panel = column_panel_style(&theme).background.expect("bg");
-        for (name, background) in [
-            ("inspector panel", panel),
-            ("sub card", sub_card_style(&theme).background.expect("bg")),
-        ] {
-            let ratio = min_contrast_over_background(text, background, canvas);
-            assert!(ratio >= 4.5, "{name}: danger text contrast {ratio:.2} < 4.5");
-        }
-
-        // A hovered ghost danger button tints the panel with the danger wash. The panel
-        // fades from its top stop to its bottom one; the title and help text fill the
-        // first tenth, so no control sits at the very top edge.
-        let Background::Gradient(Gradient::Linear(linear)) = panel else {
-            panic!("panel: expected linear gradient background");
-        };
-        let [Some(top), Some(bottom), ..] = linear.stops else {
-            panic!("panel: expected a two-stop gradient");
-        };
-        for t in [0.1, 0.5, 1.0] {
-            let fill = blend_color(top.color, bottom.color, t);
-            let hovered = composite_over(role::DANGER.scale_alpha(0.10), composite_over(fill, canvas));
-            let ratio = contrast_ratio(text, hovered);
-            assert!(ratio >= 4.5, "hovered danger button at {t}: contrast {ratio:.2} < 4.5");
-        }
+        let sub_card = sub_card_style(&theme).background.expect("bg");
+        let ratio = min_contrast_over_background(text, sub_card, canvas);
+        assert!(ratio >= 4.5, "sub card: danger text contrast {ratio:.2} < 4.5");
+        // The panels themselves are covered by the tests of `views::glass_scene`.
     }
 
     /// White on solid `role::PRIMARY` matches the owner-approved preview and macOS but
@@ -1295,7 +1172,7 @@ mod tests {
     }
 
     #[test]
-    fn glass_gradients_use_opaque_two_stop_fast_path() {
+    fn glass_gradients_have_two_stops_and_only_nested_surfaces_are_see_through() {
         let theme = Theme::Dark;
         for (name, bg) in [
             ("card_style", card_style(&theme).background.expect("bg")),
@@ -1368,8 +1245,19 @@ mod tests {
             );
             assert_eq!(stops[0].offset, 0.0, "{name}: first stop offset must be 0.0");
             assert_eq!(stops[1].offset, 1.0, "{name}: second stop offset must be 1.0");
-            assert_eq!(stops[0].color.a, 1.0, "{name}: first stop must be opaque");
-            assert_eq!(stops[1].color.a, 1.0, "{name}: second stop must be opaque");
+            // Wells and clear controls show the glass they sit on; the rest is opaque.
+            let see_through = matches!(
+                name,
+                "header_bar_style"
+                    | "sub_card_style"
+                    | "grouped_list_style"
+                    | "segmented_track_style"
+                    | "elevated_panel_style"
+                    | "secondary_button_style(Active)"
+            );
+            for stop in &stops {
+                assert_eq!(stop.color.a < 1.0, see_through, "{name}: alpha {}", stop.color.a);
+            }
         }
     }
 }

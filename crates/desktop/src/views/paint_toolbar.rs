@@ -9,7 +9,7 @@ use git_canvas_core::workflow::StepId;
 use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::theme::{self, role, type_scale};
-use crate::views::inspector::ACTION_H;
+use crate::views::inspector::{action_row, ACTION_H};
 use crate::widgets::hold_button::{
     hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone,
 };
@@ -426,7 +426,7 @@ pub fn brush_controls<'a, Message: Clone + 'a>(props: BrushProps<Message>) -> El
 }
 
 /// The draft state machine's action row slots: `(secondary, primary)`.
-pub fn draft_action_slots<'a, Message: Clone + 'a>(
+fn draft_action_slots<'a, Message: Clone + 'a>(
     props: DraftActionProps<'a, Message>,
 ) -> (Option<Element<'a, Message>>, Element<'a, Message>) {
     let label = next_action_label(&props.next_action);
@@ -496,11 +496,25 @@ pub fn draft_action_slots<'a, Message: Clone + 'a>(
     }
 }
 
+/// The pinned row of the Paint and Commits steps. The hint is no button, so it spans the
+/// row instead of squeezing into the primary slot on the right.
+pub fn draft_action_row<'a, Message: Clone + 'a>(
+    props: DraftActionProps<'a, Message>,
+) -> Element<'a, Message> {
+    let is_hint = matches!(props.next_action, NextAction::Hint);
+    let (secondary, primary) = draft_action_slots(props);
+    if is_hint {
+        primary
+    } else {
+        action_row(secondary, primary)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::views::guide_zone::overlay_harness;
-    use crate::views::inspector::{action_row, inspector, PRIMARY_W};
+    use crate::views::inspector::{inspector, PRIMARY_W};
     use crate::views::shell::INSPECTOR_MIN_W;
     use iced::Size;
 
@@ -531,7 +545,7 @@ mod tests {
         next_action: NextAction,
         selected_step: StepId,
     ) -> Element<'_, TestMsg> {
-        let (secondary, primary) = draft_action_slots(DraftActionProps {
+        draft_action_row(DraftActionProps {
             next_action,
             selected_step,
             busy: false,
@@ -543,8 +557,7 @@ mod tests {
             on_execute_commits: TestMsg::Execute,
             on_go_to_push: TestMsg::GoToPush,
             on_select_step: TestMsg::SelectStep,
-        });
-        action_row(secondary, primary)
+        })
     }
 
     fn brush<'a>(busy: bool) -> Element<'a, TestMsg> {
@@ -885,6 +898,14 @@ mod tests {
                     Size::new(width, 200.0),
                 );
                 assert_eq!(node.bounds().height, ACTION_H, "{action:?} at {width}");
+                if action == NextAction::Hint {
+                    // One centred line across the whole row, not a wrapped one at its right.
+                    let line = node.children()[0].bounds();
+                    assert!(line.height < 20.0, "the hint wraps at {width}: {line:?}");
+                    let (left, right) = (line.x, width - line.x - line.width);
+                    assert!((left - right).abs() <= 1.0, "off centre: {left} / {right}");
+                    continue;
+                }
                 let primary = node.children()[1].bounds();
                 assert_eq!(primary.width, PRIMARY_W, "{action:?} at {width}");
                 assert_eq!(primary.x + primary.width, width, "{action:?} at {width}");

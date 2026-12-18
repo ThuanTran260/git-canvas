@@ -1,11 +1,12 @@
 //! Three-column window shell: sidebar (or icon rail) / center / inspector.
 
 use iced::advanced::layout::{self, Layout};
-use iced::advanced::widget::{Operation, Tree, Widget};
-use iced::advanced::{mouse, overlay, renderer, Clipboard, Shell};
+use iced::advanced::widget::{tree, Operation, Tree, Widget};
+use iced::advanced::{mouse, overlay, renderer, Clipboard, Renderer as _, Shell};
 use iced::{Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, Vector};
 
 use crate::theme::space;
+use crate::views::glass_scene::SceneCache;
 
 pub const SIDEBAR_W: f32 = 232.0;
 pub const RAIL_W: f32 = 64.0;
@@ -42,24 +43,51 @@ fn inspector_width(window_width: f32, side_width: f32) -> f32 {
     }
 }
 
-/// Fills the window with three columns, choosing `rail` over `sidebar` from its own width.
+/// Fills the window with three glass columns over the wallpaper, choosing `rail` over
+/// `sidebar` from its own width. Every direct child of `center` gets its own panel.
+///
+/// `scale` is the display scale the glass is rendered at.
 pub fn three_column<'a, M: 'a>(
     sidebar: Element<'a, M>,
     rail: Element<'a, M>,
     center: Element<'a, M>,
     inspector: Element<'a, M>,
+    scale: f32,
 ) -> Element<'a, M> {
     Element::new(ThreeColumn {
         children: [sidebar, rail, center, inspector],
+        scale,
     })
+}
+
+/// The glass panels of a laid out shell: both side columns and each child of the center.
+fn panel_bounds(layout: Layout<'_>) -> Vec<Rectangle> {
+    let columns: Vec<Layout<'_>> = layout.children().collect();
+    let [side, center, inspector] = columns[..] else {
+        return Vec::new();
+    };
+    [side.bounds()]
+        .into_iter()
+        .chain(center.children().map(|panel| panel.bounds()))
+        .chain([inspector.bounds()])
+        .collect()
 }
 
 struct ThreeColumn<'a, M> {
     /// `[sidebar, rail, center, inspector]`; the layout node has one child per live slot.
     children: [Element<'a, M>; 4],
+    scale: f32,
 }
 
 impl<M> Widget<M, Theme, Renderer> for ThreeColumn<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<SceneCache>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(SceneCache::default())
+    }
+
     fn children(&self) -> Vec<Tree> {
         self.children.iter().map(Tree::new).collect()
     }
@@ -125,18 +153,29 @@ impl<M> Widget<M, Theme, Renderer> for ThreeColumn<'_, M> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        let hidden = hidden_slot(layout.bounds().width);
-        self.children
-            .iter()
-            .zip(&tree.children)
-            .enumerate()
-            .filter(|(slot, _)| *slot != hidden)
-            .zip(layout.children())
-            .for_each(|((_, (child, state)), layout)| {
-                child
-                    .as_widget()
-                    .draw(state, renderer, theme, style, layout, cursor, viewport);
-            });
+        let bounds = layout.bounds();
+        tree.state.downcast_ref::<SceneCache>().draw(
+            renderer,
+            bounds,
+            self.scale,
+            panel_bounds(layout),
+        );
+
+        let hidden = hidden_slot(bounds.width);
+        // A layer of its own: the scene image would otherwise cover the content.
+        renderer.with_layer(bounds, |renderer| {
+            self.children
+                .iter()
+                .zip(&tree.children)
+                .enumerate()
+                .filter(|(slot, _)| *slot != hidden)
+                .zip(layout.children())
+                .for_each(|((_, (child, state)), layout)| {
+                    child
+                        .as_widget()
+                        .draw(state, renderer, theme, style, layout, cursor, viewport);
+                });
+        });
     }
 
     fn operate(
@@ -241,13 +280,13 @@ impl<M> Widget<M, Theme, Renderer> for ThreeColumn<'_, M> {
 
 #[cfg(test)]
 mod tests {
-    use iced::widget::{button, space};
+    use iced::widget::{button, container, space as gap};
 
     use super::*;
     use crate::views::guide_zone::overlay_harness;
 
     fn filler<'a>(message: u8) -> Element<'a, u8> {
-        button(space())
+        button(gap())
             .width(Length::Fill)
             .height(Length::Fill)
             .on_press(message)
@@ -255,7 +294,7 @@ mod tests {
     }
 
     fn columns<'a>() -> Element<'a, u8> {
-        three_column(filler(0), filler(1), filler(2), filler(3))
+        three_column(filler(0), filler(1), filler(2), filler(3), 1.0)
     }
 
     fn layout_three_column(size: Size) -> layout::Node {
@@ -294,6 +333,22 @@ mod tests {
                 Rectangle::new(Point::new(1028.0, 12.0), Size::new(320.0, 836.0)),
             ]
         );
+    }
+
+    #[test]
+    fn each_center_child_gets_its_own_glass_panel() {
+        let center = iced::widget::column![
+            container(gap()).width(Length::Fill).height(200),
+            container(gap()).width(Length::Fill).height(Length::Fill),
+        ]
+        .spacing(space::COLUMN_GAP);
+        let shell = three_column(filler(0), filler(1), center.into(), filler(3), 1.0);
+        let node = overlay_harness::layout(shell, Size::new(1360.0, 860.0));
+        let heights: Vec<f32> = panel_bounds(Layout::new(&node))
+            .iter()
+            .map(|panel| panel.height)
+            .collect();
+        assert_eq!(heights, [836.0, 200.0, 624.0, 836.0]);
     }
 
     #[test]

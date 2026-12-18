@@ -24,6 +24,7 @@ iced = { version = "0.14", default-features = false, features = ["x11", "wayland
 # Headless widget tests; Cargo.lock keeps these on the versions iced uses.
 iced_runtime = "0.14"
 iced_tiny_skia = "0.14"
+tiny-skia = "0.11"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

@@ -30,9 +30,9 @@ use crate::views::autofill_modal::{
     autofill_modal_overlay, AutoFillModalProps, AutoFillModalState, AutoFillMode,
 };
 use crate::views::guide_zone::{DrawerTab, DRAWER_WIDTH_PX};
-use crate::views::inspector::{action_row, ACTION_H};
+use crate::views::inspector::ACTION_H;
 use crate::views::paint_toolbar::{
-    brush_controls, draft_action_slots, BrushProps, DraftActionProps, NextAction,
+    brush_controls, draft_action_row, BrushProps, DraftActionProps, NextAction,
 };
 use crate::widgets::heatmap::{
     compute_heatmap_layout, heatmap_canvas, HeatmapCaches, HeatmapCanvas,
@@ -885,8 +885,8 @@ fn layout_bounds_pass_across_all_states_and_viewports() {
             }
 
             if *name == "drawer_repo_long_names" && size == MIN_VIEWPORT {
-                // `root` (Stack: backdrop, workspace) -> `Stack[shell, drawer]`
-                let content_stack = &_node.children()[1].children()[0];
+                // `root` (Stack: workspace, overlays) -> `Stack[shell, drawer]`
+                let content_stack = &_node.children()[0].children()[0];
                 let columns = &content_stack.children()[0];
                 let rail = columns.children()[0].bounds();
                 assert_eq!(rail.width, shell::RAIL_W, "long names must not widen the rail");
@@ -942,7 +942,7 @@ fn layout_bounds_pass_across_all_states_and_viewports() {
 fn paint_controls_and_action_row_fit_the_inspector() {
     let hold_state = HoldConfirmState::new(Duration::from_millis(900));
     let make_row = |next_action: NextAction| {
-        let (secondary, primary) = draft_action_slots(DraftActionProps {
+        draft_action_row(DraftActionProps {
             next_action,
             selected_step: StepId::Commits,
             busy: false,
@@ -954,8 +954,7 @@ fn paint_controls_and_action_row_fit_the_inspector() {
             on_execute_commits: (),
             on_go_to_push: (),
             on_select_step: |_| (),
-        });
-        action_row(secondary, primary)
+        })
     };
 
     // The row's content width in the 320 px and 300 px inspectors.

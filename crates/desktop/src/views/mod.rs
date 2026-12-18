@@ -1,5 +1,5 @@
 pub mod autofill_modal;
-pub mod backdrop;
+pub mod glass_scene;
 pub mod guide_zone;
 pub mod hero;
 pub mod inspector;

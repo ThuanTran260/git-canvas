@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
 members = ["crates/core", "crates/desktop", "crates/xtask"]
+exclude = ["vendor"]
+
+# Software renderer with damage-sized drawing; see vendor/iced_tiny_skia/PATCH.md.
+[patch.crates-io]
+iced_tiny_skia = { path = "vendor/iced_tiny_skia" }
 
 [profile.release]
 opt-level = "s"
@@ -28,4 +33,7 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.cosmic-text]
+opt-level = 3
+
+[profile.release.package.git-canvas-desktop]
 opt-level = 3

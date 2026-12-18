@@ -14,6 +14,9 @@ use crate::views::steps::{pick_list_menu_style, pick_list_style};
 /// Years shown as segments; older ones move to the overflow menu.
 pub const MAX_YEAR_SEGMENTS: usize = 4;
 
+/// Height reserved for the badge and legend row.
+const BADGE_H: f32 = 20.0;
+
 pub struct HeroProps<'a, Message> {
     /// Fetched contributions of the viewed year; `None` until it is synced.
     pub total: Option<u64>,
@@ -141,7 +144,9 @@ fn legend<'a, Message: 'a>() -> Element<'a, Message> {
             }),
         );
     }
-    legend.push(caption("Nhiều")).into()
+    // As tall as the badges beside it: the panel, and so the rendered glass, keeps its
+    // size when the first draft cell brings a badge in.
+    container(legend.push(caption("Nhiều"))).center_y(Length::Fixed(BADGE_H)).into()
 }
 
 pub fn hero<'a, Message: Clone + 'a>(props: HeroProps<'a, Message>) -> Element<'a, Message> {

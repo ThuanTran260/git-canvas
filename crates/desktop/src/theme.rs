@@ -65,20 +65,9 @@ pub mod role {
     pub const GLASS_FILL_BOTTOM: Color = color!(0xffffff, 0.075);
     pub const GLASS_EDGE: Color = color!(0xffffff, 0.16);
     pub const GLASS_HIGHLIGHT: Color = color!(0xffffff, 0.22);
-    /// Darker bottom edge of a column panel.
-    pub const GLASS_SHADE: Color = color!(0x000000, 0.25);
     pub const INSET_FILL: Color = color!(0x000000, 0.22);
 
     pub const BACKDROP_BASE: Color = color!(0x0f1d3a);
-    pub const BACKDROP_GLOW_BLUE: Color = color!(0x1f4e8c);
-    pub const BACKDROP_GLOW_TEAL: Color = color!(0x2c8a8f);
-    pub const BACKDROP_GLOW_GREEN: Color = color!(0x134a3a);
-    // Peak strength of each backdrop wash. Stronger washes drop `SECONDARY_LABEL`
-    // on a panel below 4.5:1 (limits: blue 0.175, teal 0.089, green 0.248, lower
-    // where two washes overlap).
-    pub const GLOW_PEAK_ALPHA_BLUE: f32 = 0.11;
-    pub const GLOW_PEAK_ALPHA_TEAL: f32 = 0.07;
-    pub const GLOW_PEAK_ALPHA_GREEN: f32 = 0.16;
 
     /// Drop shadow of floating overlays; column panels cast none.
     pub const SHADOW: Color = color!(0x000000, 0.45);
@@ -169,7 +158,7 @@ pub mod radii {
     pub const CELL: f32 = 3.0;
     pub const CONTROL: f32 = 9.0;
     pub const GROUP: f32 = 11.0;
-    pub const PANEL: f32 = 14.0;
+    pub const PANEL: f32 = 18.0;
     pub const PILL: f32 = 999.0;
 }
 
@@ -380,9 +369,6 @@ mod tests {
             ("glass_highlight", role::GLASS_HIGHLIGHT, color!(0xffffff, 0.22)),
             ("inset_fill", role::INSET_FILL, color!(0x000000, 0.22)),
             ("backdrop_base", role::BACKDROP_BASE, color!(0x0f1d3a)),
-            ("backdrop_glow_blue", role::BACKDROP_GLOW_BLUE, color!(0x1f4e8c)),
-            ("backdrop_glow_teal", role::BACKDROP_GLOW_TEAL, color!(0x2c8a8f)),
-            ("backdrop_glow_green", role::BACKDROP_GLOW_GREEN, color!(0x134a3a)),
             ("heat_0", role::HEAT[0], color!(0xffffff, 0.07)),
             ("heat_1", role::HEAT[1], color!(0x0f5a37)),
             ("heat_2", role::HEAT[2], color!(0x178a4a)),
@@ -462,7 +448,7 @@ mod tests {
                 radii::PANEL,
                 radii::PILL,
             ],
-            [3.0, 9.0, 11.0, 14.0, 999.0]
+            [3.0, 9.0, 11.0, 18.0, 999.0]
         );
     }
 
