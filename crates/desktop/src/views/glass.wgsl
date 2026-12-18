@@ -1,0 +1,188 @@
+// The window's liquid glass in one fragment shader: wallpaper, panels, light and waves.
+//
+// This file is the algorithm; the numbers shared with the CPU image (`glass_scene.rs`) are
+// declared by `glass_gpu::prelude()`, which is put in front of it, and the wallpaper's
+// ribbons replace the marker in `wall`. Everything is done in sRGB values and converted to
+// linear only when the target is an sRGB format (`u.b.y`).
+//
+// Text is never drawn here and never moves: the widgets are drawn in a later layer. The
+// body colour is capped to `MAX_BODY_LUMINANCE` *after* every light is added, so no drift
+// phase, wave or pointer light can take text below its contrast floor.
+
+struct Uniforms {
+    // resolution (physical px), display scale, drift (s)
+    a: vec4<f32>,
+    // panel count, 1.0 when the target is sRGB, pointer light strength, unused
+    b: vec4<f32>,
+    // pointer light: x, y, radius (physical px), unused
+    pointer: vec4<f32>,
+    // panels: x, y, w, h in physical px
+    panels: array<vec4<f32>, 8>,
+    // waves: origin x, origin y, front radius (physical px), amplitude
+    waves: array<vec4<f32>, 6>,
+};
+
+@group(0) @binding(0) var<uniform> u: Uniforms;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+
+fn smooth_step(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = clamp((x - lo) / (hi - lo), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// One ribbon of light. At drift 0 this is exactly the CPU image; the drift only breathes the
+// edge and crawls the wave along it.
+fn ribbon(
+    base: vec3<f32>, col: vec3<f32>, strength: f32,
+    start: f32, slope: f32, wave: f32, freq: f32, phase: f32, fade: f32,
+    x: f32, v: f32, soft: f32, t: f32, k: f32,
+) -> vec3<f32> {
+    let breathe = 0.012 * (sin(t * 0.11 + k * 1.7) - sin(k * 1.7));
+    let edge = start + breathe
+        + slope * x + wave * sin(freq * x + phase + t * (0.05 + 0.02 * k));
+    let below = (v - edge) / fade;
+    let light = smooth_step(-0.05 * soft, 0.05 * soft, below) * exp(-2.2 * max(below, 0.0));
+    return mix(base, col, light * strength);
+}
+
+// Wallpaper colour at fractions (x, v) of the window. `soft` widens the ribbon edges.
+fn wall(x: f32, v: f32, soft: f32) -> vec3<f32> {
+    let t = u.a.w;
+    var c = mix(SKY_TOP, SKY_BOTTOM, clamp(v, 0.0, 1.0));
+//@ribbons@
+    return c;
+}
+
+fn wall_px(p: vec2<f32>, soft: f32) -> vec3<f32> {
+    return wall(p.x / u.a.x, p.y / u.a.y, soft);
+}
+
+// Frosted wallpaper: softer edges plus three taps across the blur radius (no blur pass).
+fn frost(p: vec2<f32>) -> vec3<f32> {
+    let dv = FROST_BLUR * u.a.z / u.a.y;
+    let x = p.x / u.a.x;
+    let v = p.y / u.a.y;
+    return (wall(x, v - dv, 3.0) + 2.0 * wall(x, v, 3.0) + wall(x, v + dv, 3.0)) * 0.25;
+}
+
+fn luminance(c: vec3<f32>) -> f32 {
+    return 0.2126 * c.r * c.r + 0.7152 * c.g * c.g + 0.0722 * c.b * c.b;
+}
+
+// (signed distance, outward normal) of the rounded outline of `r` at `p`.
+fn rounded(r: vec4<f32>, rad0: f32, p: vec2<f32>) -> vec3<f32> {
+    let rad = min(rad0, min(r.z, r.w) * 0.5);
+    let c = r.xy + r.zw * 0.5;
+    let d = p - c;
+    let q = abs(d) - r.zw * 0.5 + rad;
+    if (q.x > 0.0 && q.y > 0.0) {
+        let l = length(q);
+        let s = select(vec2<f32>(-1.0), vec2<f32>(1.0), d >= vec2<f32>(0.0));
+        return vec3<f32>(l - rad, q.x / l * s.x, q.y / l * s.y);
+    } else if (q.x > q.y) {
+        return vec3<f32>(q.x - rad, select(-1.0, 1.0, d.x >= 0.0), 0.0);
+    }
+    return vec3<f32>(q.y - rad, 0.0, select(-1.0, 1.0, d.y >= 0.0));
+}
+
+fn to_linear(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
+@fragment
+fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = frag.xy;
+    let scale = u.a.z;
+
+    // Waves bend what is seen through the water and light what they cross.
+    var disp = vec2<f32>(0.0);
+    var glow = 0.0;
+    for (var i = 0; i < 6; i++) {
+        let w = u.waves[i];
+        if (w.w > 0.0) {
+            let o = p - w.xy;
+            let d = length(o);
+            let x = (d - w.z) / (WAVE_WIDTH * scale);
+            let e = exp(-x * x) * w.w;
+            glow += e;
+            disp += o / max(d, 1.0) * (-x * e) * WAVE_BEND * scale;
+        }
+    }
+    let sp = p + disp;
+
+    // Light that follows the pointer, strongest on the rims it comes near.
+    let to_pointer = (p - u.pointer.xy) / max(u.pointer.z, 1.0);
+    let near = exp(-dot(to_pointer, to_pointer)) * u.b.z;
+
+    let radius = PANEL_RADIUS * scale;
+    var shade = 0.0;
+    var covering = false;
+    var cover = vec3<f32>(0.0);
+    var crect = vec4<f32>(0.0);
+    let n = i32(u.b.x);
+    for (var i = 0; i < 8; i++) {
+        if (i >= n) { break; }
+        let r = u.panels[i];
+        let q = rounded(r, radius, p);
+        if (q.x < 0.5) {
+            covering = true;
+            cover = q;
+            crect = r;
+        }
+        let shadow_q = rounded(r, radius, p - vec2<f32>(0.0, SHADOW_DROP * scale));
+        shade = max(shade, (1.0 - smooth_step(0.0, SHADOW_BLUR * scale, shadow_q.x)) * SHADOW_ALPHA);
+    }
+
+    var color = wall_px(sp, 1.0) * (1.0 - shade);
+    if (covering) {
+        let dist = cover.x;
+        let nrm = cover.yz;
+        let depth = max(-dist / scale, 0.0);
+
+        var body = frost(sp);
+        let grey = (body.r + body.g + body.b) / 3.0;
+        body = clamp(grey + (body - grey) * SATURATION, vec3<f32>(0.0), vec3<f32>(1.0));
+        body = mix(body, GLASS_TINT, GLASS_TINT_AMOUNT);
+        // A passing wave and the pointer lift the body a little ...
+        body += vec3<f32>(0.30, 0.45, 0.70) * glow * WAVE_BODY_LIFT;
+        body += vec3<f32>(0.50, 0.60, 0.90) * near * POINTER_BODY_LIFT;
+        // ... and this cap, after every addition, is what keeps text readable.
+        let over = luminance(body) / MAX_BODY_LUMINANCE;
+        if (over > 1.0) {
+            body = body / sqrt(over);
+        }
+
+        var glass = body;
+        if (depth < LENS_W) {
+            let bend = pow(1.0 - depth / LENS_W, 2.0);
+            let seen = wall_px(sp + nrm * LENS_SHIFT * bend * scale, 1.0);
+            glass = mix(body, seen, 0.85 * bend);
+            let facing = dot(nrm, LIGHT);
+            var lit = 0.20 + 0.30 * facing * facing;
+            if (facing >= 0.0) {
+                lit = 0.26 + 0.62 * facing * facing;
+            }
+            let line = clamp(1.5 - depth, 0.0, 1.0);
+            let glw = pow(max(1.0 - depth / 6.0, 0.0), 2.0) * 0.20;
+            let along = 1.0 - 0.45 * clamp((p.x - crect.x) / crect.z, 0.0, 1.0);
+            let amount = lit * (line + glw) * along + (glow * WAVE_RIM_LIGHT + near * POINTER_RIM_LIGHT) * bend;
+            glass = mix(glass, vec3<f32>(1.0), clamp(amount, 0.0, 1.0));
+        }
+        color = mix(color, glass, clamp(0.5 - cover.x, 0.0, 1.0));
+    }
+
+    // Noise below one 8-bit step hides banding.
+    let noise = fract(sin(dot(p, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+    color = clamp(color + (noise - 0.5) / 255.0, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (u.b.y > 0.5) {
+        color = to_linear(color);
+    }
+    return vec4<f32>(color, 1.0);
+}

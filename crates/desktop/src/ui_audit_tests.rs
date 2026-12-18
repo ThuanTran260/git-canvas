@@ -49,8 +49,7 @@ const MIN_VIEWPORT: Size = Size::new(960.0, 680.0);
 const BOUNDS_EPSILON: f32 = 0.5;
 
 fn headless_renderer(font_size: f32) -> iced::Renderer {
-    theme::register_bundled_fonts_for_test();
-    iced_tiny_skia::Renderer::new(theme::UI_FONT, iced::Pixels(font_size))
+    theme::test_renderer(font_size)
 }
 
 #[derive(Debug, Default)]
@@ -1617,7 +1616,7 @@ fn r5_tiny_skia_damage_and_frame_budget() {
         &style,
         iced::mouse::Cursor::Unavailable,
     );
-    let prev_layers = renderer.layers().to_vec();
+    let prev_layers = theme::skia(&mut renderer).layers().to_vec();
     let cache = ui1.into_cache();
 
     renderer.reset(Rectangle::with_size(size));
@@ -1628,7 +1627,7 @@ fn r5_tiny_skia_damage_and_frame_budget() {
         &style,
         iced::mouse::Cursor::Unavailable,
     );
-    let next_layers = renderer.layers().to_vec();
+    let next_layers = theme::skia(&mut renderer).layers().to_vec();
 
     let unchanged_damage = iced_tiny_skia::graphics::damage::diff(
         &prev_layers,
@@ -1688,7 +1687,7 @@ fn r5_tiny_skia_damage_and_frame_budget() {
                 iced::mouse::Cursor::Unavailable,
             );
             let _ = r.screenshot(phys, 1.0, role::BACKDROP_BASE);
-            let mut prev = r.layers().to_vec();
+            let mut prev = theme::skia(&mut r).layers().to_vec();
             ui_cache = warmup_ui.into_cache();
 
             let mut total_ui_secs = 0.0_f64;
@@ -1706,7 +1705,7 @@ fn r5_tiny_skia_damage_and_frame_budget() {
                     &style,
                     iced::mouse::Cursor::Unavailable,
                 );
-                let cur = r.layers().to_vec();
+                let cur = theme::skia(&mut r).layers().to_vec();
                 let dmg = iced_tiny_skia::graphics::damage::diff(
                     &prev,
                     &cur,

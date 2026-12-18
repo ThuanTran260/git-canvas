@@ -42,6 +42,7 @@ use iced::{Alignment, Background, Element, Length, Padding, Point, Size, Subscri
 use crate::anim::AnimState;
 use crate::cell_fx::{CellFx, CellKey, FxKind, PaintOrigin};
 use crate::glass::{self, glass_panel, glass_panel_fit};
+use crate::motion::WaveField;
 use crate::pending::PendingPush;
 use crate::theme::{self, radii, role};
 use crate::views::autofill_modal::{
@@ -60,6 +61,7 @@ use crate::views::paint_toolbar::{
     draft_action_row, resolve_next_action, step_brush_count, BrushProps, DraftActionProps,
     NextAction, NextActionInput, MAX_BRUSH_COUNT, MIN_BRUSH_COUNT,
 };
+use crate::views::glass_gpu::SurfaceInput;
 use crate::views::shell::three_column;
 use crate::views::sidebar::{
     authenticated_login, boot_status_line, icon_rail, repo_chip_label, sidebar, RepoChipTone,
@@ -242,10 +244,15 @@ pub enum Message {
     SelectStep(StepId),
     FocusRepoStep(RepoFocusTarget),
     ToggleReducedMotion,
+    /// "Nền chuyển động": the glass drifts or stands still.
+    ToggleMotionBackground,
     ToggleDrawer(DrawerTab),
     SelectDrawerTab(DrawerTab),
     CloseDrawer,
     WindowFocused,
+    WindowUnfocused,
+    /// The logical size of the window; a window with no area is minimised.
+    WindowResized(Size),
     WindowOpened(iced::window::Id),
     WindowRescaled(f32),
     CloseRequested(iced::window::Id),
@@ -344,6 +351,13 @@ pub struct App {
     pub today: NaiveDate,
     /// Display scale of the window, at which the glass panels are rendered.
     pub window_scale: f32,
+    /// Waves of the moving glass in flight, evaluated by the shell at each frame's own time.
+    pub waves: WaveField,
+    /// Whether the glass drifts. Lasts for the session, like reduced motion.
+    pub motion_background: bool,
+    pub window_focused: bool,
+    pub window_minimized: bool,
+    pub window_size: Size,
     pub year_option: YearOption,
     pub auth_mode: AuthMode,
     pub sync_username_input: String,
@@ -484,6 +498,10 @@ fn window_event(
 ) -> Option<Message> {
     match event {
         iced::Event::Window(iced::window::Event::Focused) => Some(Message::WindowFocused),
+        iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::WindowUnfocused),
+        iced::Event::Window(iced::window::Event::Resized(size)) => {
+            Some(Message::WindowResized(size))
+        }
         iced::Event::Window(iced::window::Event::Opened { .. }) => {
             Some(Message::WindowOpened(window))
         }
@@ -542,6 +560,11 @@ impl App {
             anim: AnimState::for_boot(),
             today,
             window_scale: 1.0,
+            waves: WaveField::new(),
+            motion_background: true,
+            window_focused: true,
+            window_minimized: false,
+            window_size: DEFAULT_WINDOW_SIZE,
             year_option,
             auth_mode: AuthMode::Gh,
             sync_username_input: String::new(),
@@ -1416,6 +1439,44 @@ impl App {
             || !self.cell_fx.is_empty()
     }
 
+    /// Drift runs: the switch is on and the window is focused, visible and not in reduced motion.
+    pub fn drift_running(&self) -> bool {
+        self.motion_background
+            && self.window_focused
+            && !self.window_minimized
+            && !self.anim.reduced_motion
+    }
+
+    /// The moving glass may ask for frames: it drifts, or a wave is in flight. The shell asks
+    /// for them itself on every redraw, so this is not part of `needs_animation_frames`, which
+    /// drives the `AnimationTick` messages and a view rebuild per frame.
+    /// Prune the waves first: `WaveField::is_empty` is only right after `prune`.
+    pub fn surface_needs_frames(&self) -> bool {
+        !self.window_minimized
+            && !self.anim.reduced_motion
+            && (self.drift_running() || !self.waves.is_empty())
+    }
+
+    /// What the shell needs to know about the moving glass.
+    pub fn surface_input(&self) -> SurfaceInput<'_> {
+        SurfaceInput {
+            waves: Some(&self.waves),
+            awake: self.surface_needs_frames(),
+            drift: self.drift_running(),
+            pointer_light: !self.window_minimized && !self.anim.reduced_motion,
+        }
+    }
+
+    /// Starts a wave of `strength` at `origin` (window coordinates); false when refused
+    /// (reduced motion, minimised, or the wave limits of `WaveField::spawn`).
+    pub fn spawn_wave(&mut self, origin: Point, strength: f32) -> bool {
+        if self.window_minimized {
+            return false;
+        }
+        let now = self.fx_spawn_now();
+        self.waves.spawn(now, origin, strength, self.window_size)
+    }
+
     pub fn needs_toast_expiry_ticks(&self) -> bool {
         self.toasts.has_expiring()
     }
@@ -1472,6 +1533,11 @@ impl App {
                 self.heatmap_focus_active = false;
                 self.anim.set_reduced_motion(!self.anim.reduced_motion);
                 self.cell_fx.set_reduced_motion(self.anim.reduced_motion);
+                self.waves.set_reduced_motion(self.anim.reduced_motion);
+            }
+            Message::ToggleMotionBackground => {
+                self.heatmap_focus_active = false;
+                self.motion_background = !self.motion_background;
             }
             Message::ToggleDrawer(tab) => {
                 self.heatmap_focus_active = false;
@@ -1501,7 +1567,19 @@ impl App {
             }
             Message::WindowRescaled(scale) => self.window_scale = scale,
             Message::WindowFocused => {
+                self.window_focused = true;
                 self.apply_today(chrono::Local::now().date_naive());
+            }
+            Message::WindowUnfocused => self.window_focused = false,
+            Message::WindowResized(size) => {
+                let minimized = size.width < 1.0 || size.height < 1.0;
+                if minimized {
+                    // Old waves must not wait for the window to come back.
+                    self.waves.clear();
+                } else {
+                    self.window_size = size;
+                }
+                self.window_minimized = minimized;
             }
             Message::CloseRequested(id) => {
                 // Quitting mid-operation can leave commits without undo history or kill a push.
@@ -1533,6 +1611,16 @@ impl App {
                         let new_level = self.cell_level(cell);
                         let now = self.fx_spawn_now();
                         self.cell_fx.spawn_paint(now, cell, old_level, new_level, origin);
+                        if origin == PaintOrigin::Press {
+                            // Paint one cell: a full-window wave (strength 1.0). The origin is
+                            // the window's middle until the heatmap publishes the cell's own
+                            // window position (Task 6).
+                            let middle = Point::new(
+                                self.window_size.width / 2.0,
+                                self.window_size.height / 2.0,
+                            );
+                            self.spawn_wave(middle, 1.0);
+                        }
                     }
                 }
             }
@@ -2616,6 +2704,7 @@ impl App {
             }
             Message::AnimationTick(now) => {
                 self.fx_now = now;
+                self.waves.prune(now);
                 self.cell_fx.prune(now);
                 let mut tasks = Vec::new();
                 if self.clear_draft_hold.advance(now) && !self.year_draft_is_empty() {
@@ -3399,6 +3488,7 @@ impl App {
             self.view_center_column(),
             glass_panel(self.view_inspector()),
             self.window_scale,
+            self.surface_input(),
         );
 
         let mut content_stack = Stack::new()
@@ -3417,6 +3507,8 @@ impl App {
             on_select_tab: Message::SelectDrawerTab,
             on_close: Message::CloseDrawer,
             on_toggle_reduced_motion: Message::ToggleReducedMotion,
+            motion_background: self.motion_background,
+            on_toggle_motion_background: Message::ToggleMotionBackground,
             on_focus_repo: Message::FocusRepoStep,
             on_open_external_url: Message::OpenExternalUrl,
         });
@@ -3540,6 +3632,118 @@ pub mod tests {
         tick_frames(&mut app, 25);
         assert!(!app.needs_animation_frames(), "boot settled");
         app
+    }
+
+    // ---- the moving glass surface --------------------------------------------------
+
+    fn after(t0: Instant, ms: u64) -> Instant {
+        t0 + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn the_surface_asks_for_frames_only_while_something_moves() {
+        let mut app = settled_boot_app();
+        // Drift on and the window focused: the surface wants frames, the app's own ticks do not.
+        assert!(app.surface_needs_frames());
+        assert!(!app.needs_animation_frames(), "drift is driven by the widget, not by messages");
+
+        let _ = app.update(Message::WindowUnfocused);
+        assert!(!app.surface_needs_frames(), "unfocused and settled");
+        let _ = app.update(Message::WindowFocused);
+        assert!(app.surface_needs_frames());
+
+        let _ = app.update(Message::WindowResized(Size::new(0.0, 0.0)));
+        assert!(!app.surface_needs_frames(), "minimised");
+        let _ = app.update(Message::WindowResized(Size::new(1360.0, 860.0)));
+        assert!(app.surface_needs_frames(), "restored");
+
+        let _ = app.update(Message::ToggleMotionBackground);
+        assert!(!app.surface_needs_frames(), "the switch is off and nothing moves");
+        let _ = app.update(Message::ToggleMotionBackground);
+        assert!(app.surface_needs_frames());
+
+        let _ = app.update(Message::ToggleReducedMotion);
+        assert!(!app.surface_needs_frames(), "reduced motion");
+        assert!(!app.drift_running());
+        let _ = app.update(Message::ToggleReducedMotion);
+        assert!(app.surface_needs_frames());
+    }
+
+    #[test]
+    fn a_wave_in_flight_keeps_the_surface_awake_until_it_is_pruned() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::ToggleMotionBackground);
+        let _ = app.update(Message::WindowUnfocused);
+        assert!(!app.surface_needs_frames());
+        app.spawn_wave(Point::new(600.0, 400.0), 1.0);
+        assert!(app.surface_needs_frames(), "a wave is moving, focus or not");
+        assert!(!app.drift_running());
+        // Prune before asking: `WaveField::is_empty` is only right after `prune`.
+        let _ = app.update(Message::AnimationTick(Instant::now() + Duration::from_secs(2)));
+        assert!(!app.surface_needs_frames(), "the wave is over");
+    }
+
+    #[test]
+    fn minimising_and_reduced_motion_drop_every_wave_and_none_start_after() {
+        let mut app = settled_boot_app();
+        app.spawn_wave(Point::new(600.0, 400.0), 1.0);
+        assert!(!app.waves.is_empty());
+        let _ = app.update(Message::WindowResized(Size::new(0.0, 0.0)));
+        assert!(app.waves.is_empty(), "no stale wave waits for the window to return");
+        app.spawn_wave(Point::new(600.0, 400.0), 1.0);
+        let _ = app.update(Message::WindowResized(Size::new(1360.0, 860.0)));
+        assert!(app.waves.is_empty(), "a wave spawned while minimised is not kept");
+
+        let _ = app.update(Message::ToggleReducedMotion);
+        app.spawn_wave(Point::new(600.0, 400.0), 1.0);
+        assert!(app.waves.is_empty(), "reduced motion refuses waves");
+    }
+
+    #[test]
+    fn painting_one_cell_starts_one_full_window_wave_from_the_painted_cell_only() {
+        let mut app = settled_boot_app();
+        let date = app.today.format("%Y-%m-%d").to_string();
+        let _ = app.update(Message::HeatmapPaint(date.clone(), PaintOrigin::Press));
+        let now = Instant::now();
+        let waves: Vec<_> = app.waves.waves(now).collect();
+        assert_eq!(waves.len(), 1, "one wave for one painted cell");
+        assert_eq!(waves[0].origin, Point::new(680.0, 430.0), "from the window's middle for now");
+        assert!(waves[0].amplitude <= 1.0);
+        // Nothing else spawns one in this task: erasing, stepping and pressing buttons do not.
+        let mut quiet = settled_boot_app();
+        let _ = quiet.update(Message::SelectStep(StepId::Paint));
+        let _ = quiet.update(Message::ToggleDrawer(DrawerTab::Guide));
+        let _ = quiet.update(Message::HeatmapErase(date));
+        assert!(quiet.waves.is_empty());
+    }
+
+    #[test]
+    fn the_surface_input_follows_the_app_state() {
+        let mut app = settled_boot_app();
+        let input = app.surface_input();
+        assert!(input.awake && input.drift && input.pointer_light);
+        let _ = app.update(Message::ToggleReducedMotion);
+        let input = app.surface_input();
+        assert!(!input.awake && !input.drift && !input.pointer_light);
+        let _ = app.update(Message::ToggleReducedMotion);
+        let _ = app.update(Message::WindowUnfocused);
+        let input = app.surface_input();
+        assert!(!input.drift && input.pointer_light, "unfocused: no drift, the light still follows");
+    }
+
+    #[test]
+    fn window_size_is_tracked_and_waves_reach_the_far_corner() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::WindowResized(Size::new(1120.0, 720.0)));
+        assert_eq!(app.window_size, Size::new(1120.0, 720.0));
+        app.spawn_wave(Point::new(0.0, 0.0), 1.0);
+        let far = (1120.0_f32.hypot(720.0)) + 100.0;
+        let mut reached = 0.0_f32;
+        let t0 = Instant::now();
+        for ms in (0..950).step_by(10) {
+            reached = reached.max(app.waves.waves(after(t0, ms)).map(|w| w.front).fold(0.0, f32::max));
+        }
+        assert!(reached > far - 1.0, "front {reached} against the corner {far}");
     }
 
     #[test]
@@ -5296,12 +5500,20 @@ pub mod tests {
             id,
         );
         assert!(matches!(focused, Some(Message::WindowFocused)));
-        assert!(window_event(
+        // Losing focus and resizing now reach the app: the moving glass stops with the first
+        // and a window with no area (minimised) with the second.
+        let unfocused = window_event(
             iced::Event::Window(iced::window::Event::Unfocused),
             iced::event::Status::Ignored,
             id,
-        )
-        .is_none());
+        );
+        assert!(matches!(unfocused, Some(Message::WindowUnfocused)));
+        let resized = window_event(
+            iced::Event::Window(iced::window::Event::Resized(Size::new(1360.0, 860.0))),
+            iced::event::Status::Ignored,
+            id,
+        );
+        assert!(matches!(resized, Some(Message::WindowResized(size)) if size == Size::new(1360.0, 860.0)));
     }
 
     fn sample_repo_summary(full_name: &str) -> GitHubRepoSummary {
@@ -5552,7 +5764,7 @@ pub mod tests {
     }
 
     fn headless_renderer() -> iced::Renderer {
-        iced_tiny_skia::Renderer::new(theme::UI_FONT, iced::Pixels(16.0))
+        crate::theme::test_renderer(16.0)
     }
 
     #[test]
@@ -6194,7 +6406,7 @@ pub mod tests {
         target: &'static str,
     ) -> (f32, f32, f32) {
         use iced::advanced::layout::{Layout, Limits};
-        let renderer = iced_tiny_skia::Renderer::new(theme::UI_FONT, iced::Pixels(13.0));
+        let renderer = crate::theme::test_renderer(13.0);
         let mut element = app.view();
         tree.diff(element.as_widget());
         let node = element.as_widget_mut().layout(
@@ -6654,7 +6866,7 @@ pub mod tests {
         let height: u32 = 900;
         let size = iced::Size::new(width as f32, height as f32);
         let mut renderer: iced::Renderer =
-            iced_tiny_skia::Renderer::new(theme::UI_FONT, iced::Pixels(13.0));
+            crate::theme::test_renderer(13.0);
         let app_theme = theme::dark_theme();
         let mut ui = UserInterface::build(app.view(), size, Cache::new(), &mut renderer);
         ui.draw(
@@ -6846,7 +7058,7 @@ pub mod tests {
 
     fn headless() -> iced::Renderer {
         theme::register_bundled_fonts_for_test();
-        iced_tiny_skia::Renderer::new(theme::UI_FONT, iced::Pixels(13.0))
+        crate::theme::test_renderer(13.0)
     }
 
     /// The vendored renderer draws a small damaged region into its own tile. Whatever the
@@ -6878,7 +7090,7 @@ pub mod tests {
                 let mut full = tiny_skia::Pixmap::new(physical.width, physical.height).unwrap();
                 let mut partial = full.clone();
                 let window = iced::Rectangle::with_size(viewport.logical_size());
-                renderer.draw(&mut full.as_mut(), &mut mask, &viewport, &[window], role::BACKDROP_BASE);
+                theme::skia(&mut renderer).draw(&mut full.as_mut(), &mut mask, &viewport, &[window], role::BACKDROP_BASE);
 
                 // Regions of uneven size that together cover the window.
                 let (columns, rows) = (5_u8, 4_u8);
@@ -6898,7 +7110,7 @@ pub mod tests {
                     .collect();
                 // One at a time: together they would count as a full redraw.
                 for region in regions {
-                    renderer.draw(&mut partial.as_mut(), &mut mask, &viewport, &[region], role::BACKDROP_BASE);
+                    theme::skia(&mut renderer).draw(&mut partial.as_mut(), &mut mask, &viewport, &[region], role::BACKDROP_BASE);
                 }
 
                 let worst = full
@@ -6951,25 +7163,25 @@ pub mod tests {
         let mut run = |name: &str, app: &mut App, start: &dyn Fn(&mut App)| {
             let mut renderer = headless();
             let mut cache = record(app, size, Default::default(), &mut renderer);
-            renderer.draw(&mut pixels.as_mut(), &mut mask, &viewport, &[window], role::BACKDROP_BASE);
+            theme::skia(&mut renderer).draw(&mut pixels.as_mut(), &mut mask, &viewport, &[window], role::BACKDROP_BASE);
             start(app);
             let (mut times, mut recorded) = (Vec::new(), 0.0);
             while times.len() < 60 {
                 tick_frames(app, 1);
-                let previous = renderer.layers().to_vec();
+                let previous = theme::skia(&mut renderer).layers().to_vec();
                 let begin = std::time::Instant::now();
                 cache = record(app, size, cache, &mut renderer);
                 recorded += begin.elapsed().as_secs_f64() * 1e3;
                 let regions = damage::group(
                     damage::diff(
                         &previous,
-                        renderer.layers(),
+                        theme::skia(&mut renderer).layers(),
                         |layer| vec![layer.bounds],
                         iced_tiny_skia::Layer::damage,
                     ),
                     window,
                 );
-                renderer.draw(&mut pixels.as_mut(), &mut mask, &viewport, &regions, role::BACKDROP_BASE);
+                theme::skia(&mut renderer).draw(&mut pixels.as_mut(), &mut mask, &viewport, &regions, role::BACKDROP_BASE);
                 times.push(begin.elapsed().as_secs_f64() * 1e3);
                 if !app.needs_animation_frames() {
                     break;
@@ -7005,10 +7217,10 @@ pub mod tests {
         for (name, app) in [("full frame", &app), ("full, drawer open", &open)] {
             let mut renderer = headless();
             let _ = record(app, size, Default::default(), &mut renderer);
-            renderer.draw(&mut pixels.as_mut(), &mut mask, &viewport, &[window], role::BACKDROP_BASE);
+            theme::skia(&mut renderer).draw(&mut pixels.as_mut(), &mut mask, &viewport, &[window], role::BACKDROP_BASE);
             let begin = std::time::Instant::now();
             for _ in 0..20 {
-                renderer.draw(&mut pixels.as_mut(), &mut mask, &viewport, &[window], role::BACKDROP_BASE);
+                theme::skia(&mut renderer).draw(&mut pixels.as_mut(), &mut mask, &viewport, &[window], role::BACKDROP_BASE);
             }
             println!("{name:<18} {:5.2} ms", begin.elapsed().as_secs_f64() * 50.0);
         }

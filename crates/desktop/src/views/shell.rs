@@ -3,9 +3,10 @@
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{tree, Operation, Tree, Widget};
 use iced::advanced::{mouse, overlay, renderer, Clipboard, Renderer as _, Shell};
-use iced::{Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, Vector};
+use iced::{window, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, Vector};
 
 use crate::theme::space;
+use crate::views::glass_gpu::{self, Redraw, SurfaceInput, SurfaceState, Uniforms, MAX_PANELS};
 use crate::views::glass_scene::SceneCache;
 
 pub const SIDEBAR_W: f32 = 232.0;
@@ -46,46 +47,102 @@ fn inspector_width(window_width: f32, side_width: f32) -> f32 {
 /// Fills the window with three glass columns over the wallpaper, choosing `rail` over
 /// `sidebar` from its own width. Every direct child of `center` gets its own panel.
 ///
-/// `scale` is the display scale the glass is rendered at.
+/// `scale` is the display scale the CPU glass image is rendered at; the GPU surface takes the
+/// renderer's own. `surface` is what the app knows about the moving glass.
 pub fn three_column<'a, M: 'a>(
     sidebar: Element<'a, M>,
     rail: Element<'a, M>,
     center: Element<'a, M>,
     inspector: Element<'a, M>,
     scale: f32,
+    surface: SurfaceInput<'a>,
 ) -> Element<'a, M> {
     Element::new(ThreeColumn {
         children: [sidebar, rail, center, inspector],
         scale,
+        surface,
     })
 }
 
 /// The glass panels of a laid out shell: both side columns and each child of the center.
+fn panel_rects(layout: Layout<'_>) -> impl Iterator<Item = Rectangle> + '_ {
+    let mut columns = layout.children();
+    let (side, center, inspector) = (columns.next(), columns.next(), columns.next());
+    side.into_iter()
+        .map(|side| side.bounds())
+        .chain(center.into_iter().flat_map(|center| center.children().map(|panel| panel.bounds())))
+        .chain(inspector.into_iter().map(|inspector| inspector.bounds()))
+}
+
 fn panel_bounds(layout: Layout<'_>) -> Vec<Rectangle> {
-    let columns: Vec<Layout<'_>> = layout.children().collect();
-    let [side, center, inspector] = columns[..] else {
-        return Vec::new();
-    };
-    [side.bounds()]
-        .into_iter()
-        .chain(center.children().map(|panel| panel.bounds()))
-        .chain([inspector.bounds()])
-        .collect()
+    panel_rects(layout).collect()
+}
+
+/// The same panels without a heap allocation, for the GPU frame; extra ones are dropped.
+fn panel_array(layout: Layout<'_>) -> ([Rectangle; MAX_PANELS], usize) {
+    let mut panels = [Rectangle::default(); MAX_PANELS];
+    let mut count = 0;
+    for (slot, panel) in panels.iter_mut().zip(panel_rects(layout)) {
+        *slot = panel;
+        count += 1;
+    }
+    (panels, count)
+}
+
+/// What the shell keeps in its tree: the static glass for the CPU renderer, and the clock,
+/// light and waves of the moving glass for the GPU one.
+#[derive(Default)]
+struct ShellState {
+    cache: SceneCache,
+    surface: SurfaceState,
 }
 
 struct ThreeColumn<'a, M> {
     /// `[sidebar, rail, center, inspector]`; the layout node has one child per live slot.
     children: [Element<'a, M>; 4],
     scale: f32,
+    surface: SurfaceInput<'a>,
+}
+
+impl<M> ThreeColumn<'_, M> {
+    /// Frames for the moving glass: asked for from here on every redraw, so drift, the
+    /// pointer light and waves need no message and no view rebuild.
+    fn drive_surface(
+        &self,
+        state: &mut SurfaceState,
+        event: &Event,
+        cursor: mouse::Cursor,
+        shell: &mut Shell<'_, M>,
+    ) {
+        match event {
+            Event::Window(window::Event::RedrawRequested(now)) => {
+                state.on_cursor(cursor.position(), &self.surface);
+                match state.tick(*now, &self.surface) {
+                    Redraw::NextFrame => shell.request_redraw(),
+                    Redraw::At(at) => shell.request_redraw_at(at),
+                    Redraw::Idle => {}
+                }
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position })
+                if state.on_cursor(Some(*position), &self.surface) =>
+            {
+                shell.request_redraw();
+            }
+            Event::Mouse(mouse::Event::CursorLeft) if state.on_cursor(None, &self.surface) => {
+                shell.request_redraw();
+            }
+            _ => {}
+        }
+    }
 }
 
 impl<M> Widget<M, Theme, Renderer> for ThreeColumn<'_, M> {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<SceneCache>()
+        tree::Tag::of::<ShellState>()
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(SceneCache::default())
+        tree::State::new(ShellState::default())
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -154,12 +211,20 @@ impl<M> Widget<M, Theme, Renderer> for ThreeColumn<'_, M> {
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        tree.state.downcast_ref::<SceneCache>().draw(
-            renderer,
-            bounds,
-            self.scale,
-            panel_bounds(layout),
-        );
+        let state = tree.state.downcast_ref::<ShellState>();
+        if matches!(renderer, Renderer::Primary(_)) {
+            // The moving glass is one shader. A layer of its own keeps it under the content.
+            let (panels, count) = panel_array(layout);
+            let uniforms = Uniforms::new(state.surface.frame(), &panels[..count]);
+            renderer.with_layer(bounds, |renderer| {
+                glass_gpu::draw(renderer, bounds, uniforms);
+            });
+        } else {
+            // Tiny-skia draws nothing for a shader: the static image stays its fallback.
+            state
+                .cache
+                .draw(renderer, bounds, self.scale, panel_bounds(layout));
+        }
 
         let hidden = hidden_slot(bounds.width);
         // A layer of its own: the scene image would otherwise cover the content.
@@ -213,6 +278,10 @@ impl<M> Widget<M, Theme, Renderer> for ThreeColumn<'_, M> {
         shell: &mut Shell<'_, M>,
         viewport: &Rectangle,
     ) {
+        if matches!(renderer, Renderer::Primary(_)) && layout.bounds().width > 0.0 {
+            let state = tree.state.downcast_mut::<ShellState>();
+            self.drive_surface(&mut state.surface, event, cursor, shell);
+        }
         let hidden = hidden_slot(layout.bounds().width);
         self.children
             .iter_mut()
@@ -294,7 +363,7 @@ mod tests {
     }
 
     fn columns<'a>() -> Element<'a, u8> {
-        three_column(filler(0), filler(1), filler(2), filler(3), 1.0)
+        three_column(filler(0), filler(1), filler(2), filler(3), 1.0, SurfaceInput::STILL)
     }
 
     fn layout_three_column(size: Size) -> layout::Node {
@@ -342,13 +411,52 @@ mod tests {
             container(gap()).width(Length::Fill).height(Length::Fill),
         ]
         .spacing(space::COLUMN_GAP);
-        let shell = three_column(filler(0), filler(1), center.into(), filler(3), 1.0);
+        let shell = three_column(filler(0), filler(1), center.into(), filler(3), 1.0, SurfaceInput::STILL);
         let node = overlay_harness::layout(shell, Size::new(1360.0, 860.0));
         let heights: Vec<f32> = panel_bounds(Layout::new(&node))
             .iter()
             .map(|panel| panel.height)
             .collect();
         assert_eq!(heights, [836.0, 200.0, 624.0, 836.0]);
+    }
+
+    /// The GPU surface and the widgets must agree on every panel edge at any display scale,
+    /// whether or not the selection bar (a widget, not part of the shader) is moving.
+    #[test]
+    fn panel_bounds_sent_to_the_shader_match_the_widgets_at_every_scale() {
+        use crate::views::glass_gpu::{panels_in, SurfaceFrame};
+
+        let center = iced::widget::column![
+            container(gap()).width(Length::Fill).height(200),
+            container(gap()).width(Length::Fill).height(Length::Fill),
+        ]
+        .spacing(space::COLUMN_GAP);
+        let shell = three_column(filler(0), filler(1), center.into(), filler(3), 1.0, SurfaceInput::STILL);
+        let node = overlay_harness::layout(shell, Size::new(1360.0, 860.0));
+        let layout = Layout::new(&node);
+        let (panels, count) = panel_array(layout);
+        let widgets = panel_bounds(layout);
+        assert_eq!(widgets.len(), 4);
+        assert_eq!(&panels[..count], &widgets[..], "same panels, no allocation");
+        for scale in [1.0_f32, 1.25, 1.5] {
+            let physical = Size::new((1360.0 * scale).round(), (860.0 * scale).round());
+            let bytes = Uniforms::new(&SurfaceFrame::default(), &panels[..count])
+                .to_bytes(scale, physical, false);
+            let sent = panels_in(&bytes);
+            assert_eq!(sent.len(), widgets.len());
+            for (sent, widget) in sent.iter().zip(&widgets) {
+                // What the CPU image draws for the same panel (`panel * scale`).
+                let expected = *widget * scale;
+                for (a, b) in [
+                    (sent.x, expected.x),
+                    (sent.y, expected.y),
+                    (sent.width, expected.width),
+                    (sent.height, expected.height),
+                ] {
+                    assert!((a - b).abs() < 1e-3, "scale {scale}: {sent:?} against {expected:?}");
+                }
+            }
+        }
     }
 
     #[test]

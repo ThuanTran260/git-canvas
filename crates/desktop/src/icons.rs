@@ -803,14 +803,11 @@ mod tests {
             IconKind::ChevronUp,
         ];
 
-        let mut renderer = iced_tiny_skia::Renderer::new(
-            crate::theme::UI_FONT,
-            iced::Pixels(13.0),
-        );
+        let mut renderer = crate::theme::test_renderer(13.0);
         let theme = crate::theme::dark_theme();
         let bg = crate::theme::role::BACKDROP_BASE;
 
-        let render_one = |renderer: &mut iced_tiny_skia::Renderer, elem: Element<'_, ()>| {
+        let render_one = |renderer: &mut iced::Renderer, elem: Element<'_, ()>| {
             let size = Size::new(24.0, 24.0);
             let mut ui = UserInterface::build(elem, size, Cache::new(), renderer);
             ui.draw(

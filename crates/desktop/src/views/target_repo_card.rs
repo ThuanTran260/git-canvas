@@ -630,7 +630,7 @@ mod tests {
     fn transfer_rail_and_card_draw_cleanly_for_idle_push_glow_and_reduced_motion() {
         crate::theme::register_bundled_fonts_for_test();
         let mut renderer: iced::Renderer =
-            iced_tiny_skia::Renderer::new(theme::UI_FONT, iced::Pixels(13.0));
+            crate::theme::test_renderer(13.0);
         let theme = crate::theme::dark_theme();
         let bounds = Rectangle::new(Point::ORIGIN, Size::new(140.0, 10.0));
 

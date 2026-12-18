@@ -25,6 +25,24 @@ pub const MONO_FONT_MEDIUM: Font = Font {
     ..Font::with_name("JetBrains Mono")
 };
 
+/// A tiny-skia renderer in the shape of the app's renderer (a fallback enum once the GPU
+/// renderer is compiled in), for tests that draw without a window.
+#[cfg(test)]
+pub fn test_renderer(font_size: f32) -> iced::Renderer {
+    register_bundled_fonts_for_test();
+    iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(UI_FONT, iced::Pixels(font_size)))
+}
+
+/// The tiny-skia renderer inside a [`test_renderer`], for what only it can do (screenshots,
+/// layers, drawing into a pixmap).
+#[cfg(test)]
+pub fn skia(renderer: &mut iced::Renderer) -> &mut iced_tiny_skia::Renderer {
+    match renderer {
+        iced::Renderer::Secondary(renderer) => renderer,
+        iced::Renderer::Primary(_) => panic!("tests draw with tiny-skia"),
+    }
+}
+
 #[cfg(test)]
 pub fn register_bundled_fonts_for_test() {
     use std::borrow::Cow;

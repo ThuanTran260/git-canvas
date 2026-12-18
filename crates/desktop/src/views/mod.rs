@@ -1,4 +1,5 @@
 pub mod autofill_modal;
+pub mod glass_gpu;
 pub mod glass_scene;
 pub mod guide_zone;
 pub mod hero;

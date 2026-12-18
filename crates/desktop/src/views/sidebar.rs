@@ -731,7 +731,7 @@ mod tests {
 
     fn renderer() -> iced::Renderer {
         crate::theme::register_bundled_fonts_for_test();
-        iced_tiny_skia::Renderer::new(crate::theme::UI_FONT, iced::Pixels(13.0))
+        crate::theme::test_renderer(13.0)
     }
 
     /// Every text the view draws, with its bounds, when laid out at `size`.
@@ -1035,7 +1035,7 @@ mod tests {
         use iced_runtime::user_interface::{Cache, UserInterface};
 
         crate::theme::register_bundled_fonts_for_test();
-        let mut renderer = iced_tiny_skia::Renderer::new(crate::theme::UI_FONT, iced::Pixels(13.0));
+        let mut renderer = crate::theme::test_renderer(13.0);
         let cursor = mouse::Cursor::Available(at);
         let mut ui = UserInterface::build(view, size, Cache::new(), &mut renderer);
         // A button learns it is hovered from the redraw event.

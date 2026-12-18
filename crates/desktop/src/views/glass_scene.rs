@@ -12,33 +12,33 @@ use iced::{Rectangle, Renderer, Size};
 
 use crate::theme::radii;
 
-type Rgb = [f32; 3];
+pub(crate) type Rgb = [f32; 3];
 
 /// Wallpaper colours, from the top of the window to the bottom.
-const SKY_TOP: Rgb = rgb(0x0b1c52);
-const SKY_BOTTOM: Rgb = rgb(0x04202f);
+pub(crate) const SKY_TOP: Rgb = rgb(0x0b1c52);
+pub(crate) const SKY_BOTTOM: Rgb = rgb(0x04202f);
 /// Tint of the glass body, mixed into the frosted wallpaper.
-const GLASS_TINT: Rgb = rgb(0x16264a);
-const GLASS_TINT_AMOUNT: f32 = 0.42;
+pub(crate) const GLASS_TINT: Rgb = rgb(0x16264a);
+pub(crate) const GLASS_TINT_AMOUNT: f32 = 0.42;
 /// Vibrancy: how far frosted colours are pushed away from grey.
-const SATURATION: f32 = 1.25;
+pub(crate) const SATURATION: f32 = 1.25;
 /// Relative luminance the glass body never exceeds, so that `SECONDARY_LABEL` keeps
 /// 4.5:1 and small danger text stays readable anywhere on a panel.
-const MAX_BODY_LUMINANCE: f32 = 0.038;
+pub(crate) const MAX_BODY_LUMINANCE: f32 = 0.038;
 
 /// Width of the refracting rim, in logical pixels. Panel content starts further in.
-const LENS_W: f32 = 13.0;
+pub(crate) const LENS_W: f32 = 13.0;
 /// How far outwards the rim bends the wallpaper it shows.
-const LENS_SHIFT: f32 = 34.0;
+pub(crate) const LENS_SHIFT: f32 = 34.0;
 /// Blur radii of the rim and of the body.
 const LENS_BLUR: f32 = 5.0;
-const FROST_BLUR: f32 = 26.0;
+pub(crate) const FROST_BLUR: f32 = 26.0;
 /// Panel shadow on the wallpaper.
-const SHADOW_BLUR: f32 = 16.0;
-const SHADOW_ALPHA: f32 = 0.30;
-const SHADOW_DROP: f32 = 4.0;
+pub(crate) const SHADOW_BLUR: f32 = 16.0;
+pub(crate) const SHADOW_ALPHA: f32 = 0.30;
+pub(crate) const SHADOW_DROP: f32 = 4.0;
 /// Direction towards the light: above and slightly left.
-const LIGHT: [f32; 2] = [-0.50, -0.866];
+pub(crate) const LIGHT: [f32; 2] = [-0.50, -0.866];
 /// The blurred copies are kept at a fraction of the window resolution.
 const SHRINK: usize = 4;
 
@@ -51,20 +51,20 @@ const fn rgb(hex: u32) -> Rgb {
 }
 
 /// One band of light: bright along its upper edge, fading out below it.
-struct Ribbon {
-    color: Rgb,
-    strength: f32,
+pub(crate) struct Ribbon {
+    pub(crate) color: Rgb,
+    pub(crate) strength: f32,
     /// Height of the edge at the left side of the window, and its rise to the right.
-    start: f32,
-    slope: f32,
-    wave: f32,
-    frequency: f32,
-    phase: f32,
+    pub(crate) start: f32,
+    pub(crate) slope: f32,
+    pub(crate) wave: f32,
+    pub(crate) frequency: f32,
+    pub(crate) phase: f32,
     /// Fade length below the edge, as a fraction of the window height.
-    fade: f32,
+    pub(crate) fade: f32,
 }
 
-const RIBBONS: [Ribbon; 4] = [
+pub(crate) const RIBBONS: [Ribbon; 4] = [
     Ribbon {
         color: rgb(0x2f6bff),
         strength: 0.95,
@@ -117,7 +117,7 @@ fn smoothstep(low: f32, high: f32, x: f32) -> f32 {
 }
 
 /// Wallpaper colour at a point given as fractions of the window size.
-fn wallpaper(u: f32, v: f32) -> Rgb {
+pub(crate) fn wallpaper(u: f32, v: f32) -> Rgb {
     let mut color = mix(SKY_TOP, SKY_BOTTOM, v.clamp(0.0, 1.0));
     for ribbon in &RIBBONS {
         let edge = ribbon.start

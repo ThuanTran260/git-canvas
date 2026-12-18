@@ -1050,7 +1050,7 @@ mod tests {
         crate::theme::register_bundled_fonts_for_test();
         let viewport = Size::new(200.0, 60.0);
         let mut renderer: iced::Renderer =
-            iced_tiny_skia::Renderer::new(UI_FONT, iced::Pixels(13.0));
+            crate::theme::test_renderer(13.0);
         let mut cache = iced_runtime::user_interface::Cache::new();
         let theme = crate::theme::dark_theme();
         let button = idle_button()
@@ -1090,7 +1090,7 @@ mod tests {
         crate::theme::register_bundled_fonts_for_test();
         let viewport = Size::new(600.0, 80.0);
         let mut renderer: iced::Renderer =
-            iced_tiny_skia::Renderer::new(UI_FONT, iced::Pixels(13.0));
+            crate::theme::test_renderer(13.0);
 
         for with_icon in [false, true] {
             let mut widths = Vec::new();
@@ -1271,7 +1271,7 @@ mod tests {
             let element = container(hold_confirm_button(btn, Length::Fixed(200.0))).padding(10);
 
             let mut renderer: iced::Renderer =
-                iced_tiny_skia::Renderer::new(UI_FONT, iced::Pixels(13.0));
+                crate::theme::test_renderer(13.0);
             let mut ui = iced_runtime::UserInterface::build(
                 element,
                 viewport,

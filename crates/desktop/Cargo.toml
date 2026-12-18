@@ -7,7 +7,11 @@ edition = "2021"
 
 [dependencies]
 git-canvas-core = { path = "../core" }
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "canvas", "crisp", "advanced", "image-without-codecs"] }
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "wgpu-bare", "web-colors", "tokio", "canvas", "crisp", "advanced", "image-without-codecs"] }
+# The primitive traits are not re-exported by iced, so iced_wgpu is named directly (the crate iced uses).
+iced_wgpu = { version = "0.14", default-features = false }
+# `wgpu-bare` enables no graphics backend; DX12 and Vulkan are switched on here (the wgpu 27 iced_wgpu uses).
+wgpu = { version = "27", default-features = false, features = ["std", "wgsl", "dx12", "vulkan"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 tokio = { version = "1", features = ["sync", "time", "rt-multi-thread"] }
 rfd = "0.15"
@@ -25,6 +29,8 @@ iced = { version = "0.14", default-features = false, features = ["x11", "wayland
 iced_runtime = "0.14"
 iced_tiny_skia = "0.14"
 tiny-skia = "0.11"
+# Parses and validates the glass shader in tests (the naga version wgpu 27 uses).
+naga = { version = "27", default-features = false, features = ["wgsl-in"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

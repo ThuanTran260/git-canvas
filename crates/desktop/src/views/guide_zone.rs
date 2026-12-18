@@ -96,6 +96,9 @@ pub struct DrawerOverlayProps<'a, Message> {
     pub on_select_tab: fn(DrawerTab) -> Message,
     pub on_close: Message,
     pub on_toggle_reduced_motion: Message,
+    /// "Nền chuyển động": whether the glass drifts.
+    pub motion_background: bool,
+    pub on_toggle_motion_background: Message,
     pub on_focus_repo: fn(RepoFocusTarget) -> Message,
     pub on_open_external_url: fn(String) -> Message,
 }
@@ -307,10 +310,23 @@ fn guide_tab<'a, Message: Clone + 'a>(props: &DrawerOverlayProps<'a, Message>) -
 
     column![
         body,
-        reduced_motion_row(
-            props.anim.reduced_motion,
-            props.on_toggle_reduced_motion.clone()
-        ),
+        column![
+            switch_row(
+                IconKind::MagicWand,
+                "Nền chuyển động",
+                "Cho kính trôi chậm; tắt để nền đứng yên",
+                props.motion_background,
+                props.on_toggle_motion_background.clone(),
+            ),
+            switch_row(
+                IconKind::ReducedMotion,
+                "Giảm chuyển động",
+                "Tắt hiệu ứng trượt, mờ dần và đếm số",
+                props.anim.reduced_motion,
+                props.on_toggle_reduced_motion.clone(),
+            ),
+        ]
+        .spacing(8),
     ]
     .spacing(12)
     .height(Length::Fill)
@@ -461,22 +477,24 @@ fn shortcuts_card<'a, Message: 'a>() -> Element<'a, Message> {
         .into()
 }
 
-fn reduced_motion_row<'a, Message: Clone + 'a>(
+/// A card with an icon, a title and a line under it, and a switch.
+fn switch_row<'a, Message: Clone + 'a>(
+    icon: IconKind,
+    title: &'static str,
+    detail: &'static str,
     enabled: bool,
     on_toggle: Message,
 ) -> Element<'a, Message> {
     let labels = column![
-        text("Giảm chuyển động").size(13).color(role::LABEL),
-        text("Tắt hiệu ứng trượt, mờ dần và đếm số")
-            .size(11)
-            .color(role::SECONDARY_LABEL),
+        text(title).size(13).color(role::LABEL),
+        text(detail).size(11).color(role::SECONDARY_LABEL),
     ]
     .spacing(2)
     .width(Length::Fill);
 
     container(
         row![
-            icons::icon(IconKind::ReducedMotion, 16.0, role::SECONDARY_LABEL),
+            icons::icon(icon, 16.0, role::SECONDARY_LABEL),
             labels,
             toggler(enabled)
                 .size(18)
@@ -771,7 +789,7 @@ pub(crate) mod overlay_harness {
     }
 
     fn renderer() -> iced::Renderer {
-        iced_tiny_skia::Renderer::new(crate::theme::UI_FONT, iced::Pixels(16.0))
+        crate::theme::test_renderer(16.0)
     }
 
     fn dispatch<Message>(
@@ -809,6 +827,7 @@ mod tests {
         Close,
         SelectTab(DrawerTab),
         ToggleReducedMotion,
+        ToggleMotionBackground,
         Focus,
         Url,
     }
@@ -836,6 +855,8 @@ mod tests {
             on_select_tab: TestMsg::SelectTab,
             on_close: TestMsg::Close,
             on_toggle_reduced_motion: TestMsg::ToggleReducedMotion,
+            motion_background: true,
+            on_toggle_motion_background: TestMsg::ToggleMotionBackground,
             on_focus_repo: |_| TestMsg::Focus,
             on_open_external_url: |_| TestMsg::Url,
         }
@@ -924,6 +945,20 @@ mod tests {
             SIZE,
             footer,
         );
+        assert!(messages.contains(&TestMsg::ToggleReducedMotion), "got {messages:?}");
+        assert!(!messages.contains(&TestMsg::Under), "got {messages:?}");
+    }
+
+    #[test]
+    fn guide_tab_exposes_the_motion_background_switch_beside_reduced_motion() {
+        let anim = anim_at(1.0);
+        let footer = overlay_harness::grid(650..1000, 640..800);
+        let messages = overlay_harness::click_each(
+            drawer_over_under(&anim, DrawerTab::Guide),
+            SIZE,
+            footer,
+        );
+        assert!(messages.contains(&TestMsg::ToggleMotionBackground), "got {messages:?}");
         assert!(messages.contains(&TestMsg::ToggleReducedMotion), "got {messages:?}");
         assert!(!messages.contains(&TestMsg::Under), "got {messages:?}");
     }

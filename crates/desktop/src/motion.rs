@@ -1,6 +1,5 @@
 //! Motion core: critically damped springs, the selection-bar shape and the
 //! shared wave field. Pure: time is passed in, nothing is drawn or read from a clock.
-#![allow(dead_code)] // Nothing calls the motion core until Task 3 (moving glass surface) wires it in; Task 3 removes this.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
