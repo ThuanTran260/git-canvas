@@ -131,7 +131,7 @@ pub fn next_action_label(action: &NextAction) -> String {
         NextAction::ExecuteReady(count) => format!("Tạo {count} commit (Local)"),
         NextAction::ExecuteBlocked { blocker, .. } => match blocker {
             ExecuteBlocker::NeedLargeBatchConfirm { threshold, .. } => {
-                format!("Xác nhận >{threshold} commit trước")
+                format!("Xác nhận >{threshold} trước")
             }
             ExecuteBlocker::NeedReloadStatus => "Cần tải lại trạng thái".to_string(),
             ExecuteBlocker::NeedRepoSetup => "Kiểm tra Repo (Bước 2)".to_string(),
@@ -514,7 +514,7 @@ pub fn draft_action_row<'a, Message: Clone + 'a>(
 mod tests {
     use super::*;
     use crate::views::guide_zone::overlay_harness;
-    use crate::views::inspector::{inspector, PRIMARY_W};
+    use crate::views::inspector::{inspector, ACTION_SPACING, PRIMARY_W};
     use crate::views::shell::INSPECTOR_MIN_W;
     use iced::Size;
 
@@ -723,7 +723,7 @@ mod tests {
                 },
                 has_preview: true,
             }),
-            "Xác nhận >500 commit trước"
+            "Xác nhận >500 trước"
         );
         assert_eq!(
             next_action_label(&NextAction::ExecuteBlocked {
@@ -866,49 +866,189 @@ mod tests {
         );
     }
 
-    fn every_state() -> [NextAction; 6] {
-        [
-            NextAction::Hint,
-            NextAction::PreviewDraft(540),
-            NextAction::ExecuteReady(540),
-            NextAction::ExecuteBlocked {
-                blocker: ExecuteBlocker::NeedLargeBatchConfirm {
-                    total: 540,
-                    threshold: 500,
-                },
-                has_preview: true,
-            },
-            NextAction::ExecuteBlocked {
-                blocker: ExecuteBlocker::NeedRepoSetup,
-                has_preview: false,
-            },
-            NextAction::GoToPush(540),
-        ]
+    /// The action row's content width in the 320 px and 300 px inspectors: the inspector
+    /// minus the panel padding on both sides.
+    const ROW_WIDTHS: [f32; 2] = [288.0, 268.0];
+    /// Room a label keeps on each side inside its slot, at least the button's padding.
+    const LABEL_MARGIN: f32 = 4.0;
+
+    /// Commit counts a label can carry: a typical batch and the widest one (the cap is 5000).
+    const COUNTS: [u32; 2] = [540, 5000];
+
+    /// Both steps that show the row, with each count.
+    fn step_counts() -> Vec<(StepId, u32)> {
+        [StepId::Paint, StepId::Commits]
+            .into_iter()
+            .flat_map(|step| COUNTS.map(|count| (step, count)))
+            .collect()
+    }
+
+    /// Every draft state that puts a button in the row, on both steps that show it.
+    fn button_states() -> Vec<(NextAction, StepId)> {
+        let blockers = [
+            large_batch(),
+            ExecuteBlocker::NeedRepoSetup,
+            ExecuteBlocker::NeedSyncFetch,
+            ExecuteBlocker::NeedReloadStatus,
+        ];
+        let mut states = Vec::new();
+        for (step, count) in step_counts() {
+            states.push((NextAction::PreviewDraft(count), step));
+            states.push((NextAction::ExecuteReady(count), step));
+            states.push((NextAction::GoToPush(count), step));
+            for blocker in blockers.clone() {
+                for has_preview in [true, false] {
+                    states.push((
+                        NextAction::ExecuteBlocked {
+                            blocker: blocker.clone(),
+                            has_preview,
+                        },
+                        step,
+                    ));
+                }
+            }
+        }
+        states
+    }
+
+    fn holding() -> HoldConfirmState {
+        let mut hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
+        hold.start(std::time::Instant::now());
+        hold
     }
 
     #[test]
     fn action_row_keeps_one_height_and_primary_width_across_states() {
         crate::theme::register_bundled_fonts_for_test();
         let hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
-        // The row's content width in the 320 px and 300 px inspectors.
-        for width in [312.0, 292.0] {
-            for action in every_state() {
+        for width in ROW_WIDTHS {
+            for (action, step) in button_states() {
                 let node = overlay_harness::layout(
-                    row_for(&hold, action.clone()),
+                    row_on(&hold, action.clone(), step),
                     Size::new(width, 200.0),
                 );
-                assert_eq!(node.bounds().height, ACTION_H, "{action:?} at {width}");
-                if action == NextAction::Hint {
-                    // One centred line across the whole row, not a wrapped one at its right.
-                    let line = node.children()[0].bounds();
-                    assert!(line.height < 20.0, "the hint wraps at {width}: {line:?}");
-                    let (left, right) = (line.x, width - line.x - line.width);
-                    assert!((left - right).abs() <= 1.0, "off centre: {left} / {right}");
+                let state = format!("{action:?} on {step:?} at {width}");
+                assert_eq!(node.bounds().height, ACTION_H, "{state}");
+                if matches!(action, NextAction::GoToPush(_)) {
+                    // A lone button spans the whole row.
+                    assert_eq!(node.children().len(), 1, "{state}");
+                    let lone = node.children()[0].bounds();
+                    assert_eq!((lone.x, lone.width), (0.0, width), "{state}");
                     continue;
                 }
+                // With two buttons the primary is the same slot in every state.
                 let primary = node.children()[1].bounds();
-                assert_eq!(primary.width, PRIMARY_W, "{action:?} at {width}");
-                assert_eq!(primary.x + primary.width, width, "{action:?} at {width}");
+                assert_eq!(primary.width, PRIMARY_W, "{state}");
+                assert_eq!(primary.x, width - PRIMARY_W, "{state}");
+                let secondary = node.children()[0].bounds();
+                assert_eq!(secondary.x, 0.0, "{state}");
+                assert_eq!(secondary.width, width - PRIMARY_W - ACTION_SPACING, "{state}");
+            }
+            let hint = overlay_harness::layout(
+                row_for(&hold, NextAction::Hint),
+                Size::new(width, 200.0),
+            );
+            assert_eq!(hint.bounds().height, ACTION_H);
+            // One centred line across the whole row, not a wrapped one at its right.
+            let line = hint.children()[0].bounds();
+            assert!(line.height < 20.0, "the hint wraps at {width}: {line:?}");
+            let (left, right) = (line.x, width - line.x - line.width);
+            assert!((left - right).abs() <= 1.0, "off centre: {left} / {right}");
+        }
+    }
+
+    /// Prints every measured label so a report can quote the widths (`--nocapture`).
+    #[test]
+    fn every_draft_label_fits_its_slot_in_both_inspectors() {
+        crate::theme::register_bundled_fonts_for_test();
+        for width in ROW_WIDTHS {
+            for hold in [
+                HoldConfirmState::new(std::time::Duration::from_secs(1)),
+                holding(),
+            ] {
+                for (action, step) in button_states() {
+                    let state = format!("{action:?} on {step:?} at {width}");
+                    let (node, texts) = overlay_harness::layout_with_texts(
+                        row_on(&hold, action.clone(), step),
+                        Size::new(width, 200.0),
+                    );
+                    let slots: Vec<_> = node.children().iter().map(|n| n.bounds()).collect();
+                    let primary_slot = *slots.last().expect("a slot");
+                    let find = |label: &str| {
+                        texts
+                            .iter()
+                            .find(|(_, text)| text == label)
+                            .map(|(bounds, _)| *bounds)
+                    };
+
+                    let label = next_action_label(&action);
+                    let text = find(&label).unwrap_or_else(|| panic!("{state}: no {label:?}"));
+                    assert!(text.height < 20.0, "{state}: {label:?} wraps: {text:?}");
+                    // The check icon and its gap sit left of the text.
+                    let icon = if matches!(action, NextAction::ExecuteReady(_)) {
+                        14.0 + 6.0
+                    } else {
+                        0.0
+                    };
+                    let (left, right) = (
+                        text.x - icon - primary_slot.x,
+                        primary_slot.x + primary_slot.width - text.x - text.width,
+                    );
+                    eprintln!(
+                        "width {width}: {label:?} text {:.1} px in slot {:.1} px (margins {left:.1}/{right:.1})",
+                        text.width + icon,
+                        primary_slot.width
+                    );
+                    assert!(
+                        left >= LABEL_MARGIN && right >= LABEL_MARGIN,
+                        "{state}: {label:?} is cramped or clipped in its slot: {left:.1}/{right:.1}"
+                    );
+
+                    if slots.len() == 1 {
+                        continue;
+                    }
+                    let secondary_slot = slots[0];
+                    if let Some(text) = find("← Sửa nháp") {
+                        assert!(text.height < 20.0, "{state}: wraps: {text:?}");
+                        let (left, right) = (
+                            text.x - secondary_slot.x,
+                            secondary_slot.x + secondary_slot.width - text.x - text.width,
+                        );
+                        eprintln!(
+                            "width {width}: \"← Sửa nháp\" text {:.1} px in slot {:.1} px",
+                            text.width, secondary_slot.width
+                        );
+                        assert!(
+                            left >= LABEL_MARGIN && right >= LABEL_MARGIN,
+                            "{state}: back label cramped: {left:.1}/{right:.1}"
+                        );
+                    } else {
+                        // The hold button: what it needs to show either label in full.
+                        let shrunk = hold_confirm_button(
+                            HoldConfirmButton::new(
+                                &hold,
+                                "Xóa draft",
+                                "Đang xóa…",
+                                TestMsg::HoldStart,
+                                TestMsg::HoldCancel,
+                            )
+                            .height(ACTION_H),
+                            Length::Shrink,
+                        );
+                        let needed = overlay_harness::layout(shrunk, Size::new(300.0, ACTION_H))
+                            .bounds()
+                            .width;
+                        eprintln!(
+                            "width {width}: hold \"Xóa draft\"/\"Đang xóa…\" needs {needed:.1} px in slot {:.1} px",
+                            secondary_slot.width
+                        );
+                        assert!(
+                            secondary_slot.width >= needed,
+                            "{state}: hold needs {needed}, slot is {}",
+                            secondary_slot.width
+                        );
+                    }
+                }
             }
         }
     }
@@ -916,8 +1056,7 @@ mod tests {
     #[test]
     fn holding_clear_draft_fits_the_secondary_slot_in_the_narrow_inspector() {
         crate::theme::register_bundled_fonts_for_test();
-        let mut hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
-        hold.start(std::time::Instant::now());
+        let hold = holding();
 
         // What the button needs to show either of its labels in full.
         let shrunk = hold_confirm_button(

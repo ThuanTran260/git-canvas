@@ -5109,6 +5109,82 @@ pub mod tests {
         assert_eq!(action_row_messages(&app), names(&["InitDedicatedRepo"]));
     }
 
+    /// Steps 1, 2 and 5 each put one button in the row. Each label must show in full,
+    /// inside the row, in both inspector sizes (`--nocapture` prints the widths).
+    #[test]
+    fn single_button_labels_fit_the_row_in_both_inspectors() {
+        use crate::icons::IconKind;
+        use crate::views::guide_zone::overlay_harness;
+        use crate::widgets::hold_button::{hold_confirm_button, HoldConfirmButton, HoldTone};
+
+        crate::theme::register_bundled_fonts_for_test();
+        const MARGIN: f32 = 4.0;
+        let check_text = |app: &App, width: f32, label: &str| {
+            let (node, texts) = overlay_harness::layout_with_texts(
+                app.view_action_row(),
+                iced::Size::new(width, 40.0),
+            );
+            let row = node.bounds();
+            assert_eq!((row.x, row.width), (0.0, width), "{label:?} spans the row");
+            let text = texts
+                .iter()
+                .find(|(_, text)| text == label)
+                .map(|(bounds, _)| *bounds)
+                .unwrap_or_else(|| panic!("no {label:?} at {width}"));
+            assert!(text.height < 20.0, "{label:?} wraps at {width}: {text:?}");
+            eprintln!("width {width}: {label:?} text {:.1} px in row {width} px", text.width);
+            assert!(
+                text.x >= MARGIN && width - text.x - text.width >= MARGIN,
+                "{label:?} is cramped or clipped at {width}: {text:?}"
+            );
+        };
+
+        let (mut app, _) = app_with_ready_repo_and_draft();
+        for width in [288.0, 268.0] {
+            app.session.selected_step_id = StepId::Sync;
+            app.sync_loading = false;
+            check_text(&app, width, "Tải lại biểu đồ");
+            app.sync_loading = true;
+            check_text(&app, width, "Đang tải…");
+            app.sync_loading = false;
+
+            app.session.selected_step_id = StepId::Repo;
+            app.editing_origin = false;
+            app.author_name_draft = None;
+            app.repo_path_draft = None;
+            check_text(&app, width, "Tiếp sang Bước 3 →");
+            app.editing_origin = true;
+            check_text(&app, width, "Lưu Origin");
+            app.author_name_draft = Some("Someone".to_string());
+            check_text(&app, width, "Lưu Author Local");
+            app.repo_path_draft = Some(r"C:\ContribFillerTests\other".to_string());
+            check_text(&app, width, "Khởi tạo Repo mới");
+            app.editing_origin = false;
+            app.author_name_draft = None;
+            app.repo_path_draft = None;
+
+            // The push hold shows "Giữ để Push" with its icon, or the confirming label.
+            let hold = hold_confirm_button(
+                HoldConfirmButton::new(
+                    &app.action_hold,
+                    "Giữ để Push",
+                    "Đang xác nhận Push…",
+                    Message::ActionHoldStart,
+                    Message::CancelAllHolds,
+                )
+                .tone(HoldTone::Primary)
+                .height(crate::views::inspector::ACTION_H)
+                .icon(Some(IconKind::CloudUpload)),
+                iced::Length::Shrink,
+            );
+            let needed = overlay_harness::layout(hold, iced::Size::new(width, 40.0))
+                .bounds()
+                .width;
+            eprintln!("width {width}: push hold needs {needed:.1} px in row {width} px");
+            assert!(needed <= width, "the push hold needs {needed}, the row is {width}");
+        }
+    }
+
     #[test]
     fn paint_controls_live_in_the_inspector() {
         use crate::views::guide_zone::overlay_harness;

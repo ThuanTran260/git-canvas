@@ -706,6 +706,44 @@ pub(crate) mod overlay_harness {
             .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size))
     }
 
+    /// Every text the view shows, with its laid-out bounds.
+    #[derive(Default)]
+    struct Texts(Vec<(iced::Rectangle, String)>);
+
+    impl iced::advanced::widget::Operation for Texts {
+        fn traverse(
+            &mut self,
+            operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation),
+        ) {
+            operate(self);
+        }
+
+        fn text(&mut self, _id: Option<&iced::widget::Id>, bounds: iced::Rectangle, text: &str) {
+            self.0.push((bounds, text.to_string()));
+        }
+    }
+
+    /// The layout tree of `view` at `size` and each text in it, measured by the real
+    /// text engine. Fonts must be registered first (`register_bundled_fonts_for_test`).
+    pub(crate) fn layout_with_texts<Message>(
+        mut view: Element<'_, Message>,
+        size: Size,
+    ) -> (Node, Vec<(iced::Rectangle, String)>) {
+        let renderer = renderer();
+        let mut tree = Tree::new(view.as_widget());
+        let node = view
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
+        let mut texts = Texts::default();
+        view.as_widget_mut().operate(
+            &mut tree,
+            iced::advanced::Layout::new(&node),
+            &renderer,
+            &mut texts,
+        );
+        (node, texts.0)
+    }
+
     /// Messages published by one wheel notch over `at`.
     pub(crate) fn scroll<Message>(
         view: Element<'_, Message>,

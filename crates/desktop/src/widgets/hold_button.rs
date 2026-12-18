@@ -331,7 +331,7 @@ fn make_overlay<'a, Message: 'a>(
     };
 
     container(content)
-        .padding([0, 12])
+        .padding([0, 8])
         .width(Length::Shrink)
         .height(Length::Fixed(height))
         .align_x(Horizontal::Center)

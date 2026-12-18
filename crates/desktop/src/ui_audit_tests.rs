@@ -958,7 +958,7 @@ fn paint_controls_and_action_row_fit_the_inspector() {
     };
 
     // The row's content width in the 320 px and 300 px inspectors.
-    for width in [300.0, 280.0] {
+    for width in [288.0, 268.0] {
         for (action, labels) in [
             (NextAction::PreviewDraft(540), ["Xóa draft", "Xem trước 540 commit →"]),
             (NextAction::ExecuteReady(540), ["← Sửa nháp", "Tạo 540 commit (Local)"]),

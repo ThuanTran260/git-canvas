@@ -7,27 +7,32 @@ use iced::{Alignment, Element, Length, Padding};
 use crate::glass;
 use crate::theme::{role, space as layout, type_scale};
 
-/// Width of the action row's primary slot, the same in every state so the pointer
-/// never has to move between one step of the flow and the next.
-pub const PRIMARY_W: f32 = 196.0;
+/// Width of the action row's primary slot when there are two buttons, the same in every
+/// state so the primary never moves between one step of the flow and the next. Every
+/// two-button label fits it (a test measures them); the secondary gets the rest, 84 px in
+/// a 300 px inspector, which still holds "Đang xóa…" while the clear-draft hold runs.
+pub const PRIMARY_W: f32 = 176.0;
 /// Height of both action row slots.
 pub const ACTION_H: f32 = 32.0;
-/// Side padding and slot gap stay this tight so that, beside the fixed primary, the
-/// secondary slot of a 300 px inspector still fits "Đang xóa…".
-const ACTION_PAD_X: f32 = 4.0;
-const ACTION_SPACING: f32 = 4.0;
+/// The row lines up with the panel's text: the panel padding on both sides.
+const ACTION_PAD_X: f32 = layout::PANEL_PAD;
+/// Gap between the two slots.
+pub const ACTION_SPACING: f32 = 8.0;
 const ACTION_PAD_Y: f32 = 10.0;
 /// Height of the pinned area: the row and its padding.
 pub const ACTION_AREA_H: f32 = ACTION_H + 2.0 * ACTION_PAD_Y;
 /// Room a panel's scrollbar takes from the panel's right padding.
 const SCROLL_GUTTER: f32 = 12.0;
 
-/// The row pinned under the inspector: `secondary` on the left, `primary` on the right.
+/// The row pinned under the inspector. A lone button fills the row; with two, `secondary`
+/// takes the left and `primary` is right-aligned at the fixed [`PRIMARY_W`].
 pub fn action_row<'a, M: Clone + 'a>(
     secondary: Option<Element<'a, M>>,
     primary: Element<'a, M>,
 ) -> Element<'a, M> {
-    let secondary = secondary.unwrap_or_else(|| space().into());
+    let Some(secondary) = secondary else {
+        return container(primary).width(Length::Fill).into();
+    };
     row![
         container(secondary).width(Length::Fill),
         container(primary).width(Length::Fixed(PRIMARY_W)),
@@ -132,25 +137,67 @@ mod tests {
             .into()
     }
 
+    /// The action row's bounds inside a whole inspector of `width`.
+    fn row_in_inspector(
+        width: f32,
+        secondary: Option<Element<'static, u8>>,
+    ) -> iced::Rectangle {
+        let view = inspector(
+            "Title",
+            "Help",
+            text("body").into(),
+            action_row(secondary, slot(2)),
+        );
+        let node = overlay_harness::layout(view, Size::new(width, 600.0));
+        // Inspector column -> actions container -> the row.
+        let actions = node.children()[3].bounds();
+        let row = node.children()[3].children()[0].bounds();
+        iced::Rectangle {
+            x: actions.x + row.x,
+            y: actions.y + row.y,
+            ..row
+        }
+    }
+
     #[test]
-    fn action_row_primary_is_196_wide() {
-        // The row's content width in the 320 px and 300 px inspectors.
-        for width in [312.0, 292.0] {
+    fn action_row_has_equal_16_px_margins_in_both_inspectors() {
+        for width in [320.0, 300.0] {
             for secondary in [None, Some(slot(1))] {
                 let with_secondary = secondary.is_some();
-                let node = overlay_harness::layout(
-                    action_row(secondary, slot(2)),
-                    Size::new(width, 100.0),
+                let row = row_in_inspector(width, secondary);
+                let state = format!("{width}, secondary: {with_secondary}");
+                assert_eq!(row.x, layout::PANEL_PAD, "left margin, {state}");
+                assert_eq!(
+                    width - row.x - row.width,
+                    layout::PANEL_PAD,
+                    "right margin, {state}"
                 );
-                let primary = node.children().last().expect("primary slot").bounds();
-                assert_eq!(primary.width, PRIMARY_W, "secondary: {with_secondary}");
-                assert_eq!(primary.x + primary.width, width, "secondary: {with_secondary}");
-                if with_secondary {
-                    let secondary = node.children()[0].bounds();
-                    assert!(secondary.width > 0.0);
-                    assert!(secondary.x + secondary.width < primary.x);
-                }
             }
+        }
+    }
+
+    #[test]
+    fn a_lone_button_spans_the_row() {
+        for width in [312.0, 292.0, 288.0, 268.0] {
+            let node = overlay_harness::layout(action_row(None, slot(2)), Size::new(width, 100.0));
+            let button = node.children().last().expect("the button").bounds();
+            assert_eq!((button.x, button.width), (0.0, width), "{width}");
+        }
+    }
+
+    #[test]
+    fn two_buttons_keep_a_fixed_right_aligned_primary_and_an_8_px_gap() {
+        for width in [312.0, 292.0, 288.0, 268.0] {
+            let node = overlay_harness::layout(
+                action_row(Some(slot(1)), slot(2)),
+                Size::new(width, 100.0),
+            );
+            let secondary = node.children()[0].bounds();
+            let primary = node.children()[1].bounds();
+            assert_eq!(primary.width, PRIMARY_W, "{width}");
+            assert_eq!(primary.x + primary.width, width, "{width}");
+            assert_eq!(primary.x - (secondary.x + secondary.width), 8.0, "{width}");
+            assert_eq!(secondary.x, 0.0, "{width}");
         }
     }
 
