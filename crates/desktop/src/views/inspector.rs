@@ -39,26 +39,31 @@ pub fn action_row<'a, M: Clone + 'a>(
 }
 
 /// A panel's content scrolling inside its padding, with the bar in the right margin.
+///
+/// `id` names the scrollable so its offset can be reset from outside.
 pub fn scrolling_body<'a, M: 'a>(
     content: Element<'a, M>,
     top: f32,
     bottom: f32,
+    id: Option<&'static str>,
 ) -> iced::widget::Container<'a, M> {
-    let viewport = container(
-        scrollable(
-            container(content)
-                .padding(Padding {
-                    right: SCROLL_GUTTER,
-                    ..Padding::ZERO
-                })
-                .width(Length::Fill),
-        )
-        .width(Length::Fill)
-        .style(glass::scrollable_style),
+    let mut scroll = scrollable(
+        container(content)
+            .padding(Padding {
+                right: SCROLL_GUTTER,
+                ..Padding::ZERO
+            })
+            .width(Length::Fill),
     )
     .width(Length::Fill)
-    .height(Length::Fill)
-    .clip(true);
+    .style(glass::scrollable_style);
+    if let Some(id) = id {
+        scroll = scroll.id(id);
+    }
+    let viewport = container(scroll)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true);
 
     container(viewport)
         .padding(Padding {
@@ -98,7 +103,7 @@ pub fn inspector<'a, M: 'a>(
             bottom: 0.0,
             left: layout::PANEL_PAD,
         }),
-        scrolling_body(body, 12.0, 8.0),
+        scrolling_body(body, 12.0, 8.0, None),
         container(space().width(Length::Fill).height(1))
             .width(Length::Fill)
             .style(glass::hairline_style),

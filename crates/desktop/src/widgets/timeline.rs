@@ -1,43 +1,18 @@
 //! Badge rule of the workflow steps, shared by the sidebar rows and the rail tooltips.
 
 use git_canvas_core::workflow::{NodeVisual, WorkflowStep};
-use iced::Color;
 
-use crate::theme::{role, tokens};
-
+/// The badge text a step shows beside its name, if any. A warning replaces it, except
+/// while the step runs or has failed: those states say more.
 pub fn step_badge_display(
     step: &WorkflowStep,
     visual: NodeVisual,
     is_warning: bool,
-) -> Option<(String, Color, Color, Color)> {
+) -> Option<String> {
     if is_warning && !matches!(visual, NodeVisual::Running | NodeVisual::Failed) {
-        return Some((
-            "Cảnh báo".to_string(),
-            role::WARNING.scale_alpha(0.15),
-            role::WARNING.scale_alpha(tokens::PILL_BORDER_ALPHA),
-            role::WARNING,
-        ));
+        return Some("Cảnh báo".to_string());
     }
-    let badge = step.badge.as_ref()?;
-    let (bg, border, text) = match visual {
-        NodeVisual::Failed => (
-            role::DANGER.scale_alpha(0.15),
-            role::DANGER.scale_alpha(tokens::PILL_BORDER_ALPHA),
-            role::DANGER,
-        ),
-        NodeVisual::Done => (
-            role::HEAT[2].scale_alpha(0.15),
-            role::SUCCESS.scale_alpha(tokens::PILL_BORDER_ALPHA),
-            role::SUCCESS,
-        ),
-        NodeVisual::Current | NodeVisual::Running => (
-            role::PRIMARY.scale_alpha(0.15),
-            role::PRIMARY.scale_alpha(tokens::PILL_BORDER_ALPHA),
-            role::PRIMARY,
-        ),
-        NodeVisual::Upcoming => (role::BACKDROP_BASE, role::BORDER_SOLID, role::SECONDARY_LABEL),
-    };
-    Some((badge.clone(), bg, border, text))
+    step.badge.clone()
 }
 
 #[cfg(test)]
@@ -56,19 +31,25 @@ mod tests {
             badge: Some("Preview".to_string()),
         };
 
-        let (label, _bg, _border, text_color) =
-            step_badge_display(&step, NodeVisual::Current, true).expect("warning badge");
+        let label = step_badge_display(&step, NodeVisual::Current, true).expect("warning badge");
         assert_eq!(label, "Cảnh báo");
-        assert_eq!(text_color, role::WARNING);
 
-        let (normal_label, _, _, _) =
-            step_badge_display(&step, NodeVisual::Current, false).expect("normal badge");
-        assert_eq!(normal_label, "Preview");
+        let normal = step_badge_display(&step, NodeVisual::Current, false).expect("normal badge");
+        assert_eq!(normal, "Preview");
 
         // Running/Failed still supersede the warning badge.
-        let (failed_label, _, _, failed_color) =
-            step_badge_display(&step, NodeVisual::Failed, true).expect("failed badge");
-        assert_eq!(failed_label, "Preview");
-        assert_eq!(failed_color, role::DANGER);
+        for visual in [NodeVisual::Failed, NodeVisual::Running] {
+            assert_eq!(
+                step_badge_display(&step, visual, true).as_deref(),
+                Some("Preview"),
+                "{visual:?}"
+            );
+        }
+
+        let bare = WorkflowStep {
+            badge: None,
+            ..step
+        };
+        assert_eq!(step_badge_display(&bare, NodeVisual::Current, false), None);
     }
 }

@@ -17,9 +17,8 @@ use git_canvas_core::gh_cli::evaluate_email_match;
 use git_canvas_core::git::SAFE_BATCH_WARNING_THRESHOLD;
 use git_canvas_core::models::{
     AuthMode, BatchRecord, CommitEntryInput, ConfigAndStatusResponse, ContributionsResponse,
-    DayContribution,
-    EmailMatchStatus, ExecuteResponse, GitHubAccountStatus, GitHubRepoSummary, PickFolderResponse,
-    PreviewResponse, PushRepoResponse, RepoStatus, ToolConfig, UndoResponse,
+    DayContribution, EmailMatchStatus, ExecuteResponse, GitHubAccountStatus, GitHubRepoSummary,
+    PickFolderResponse, PreviewResponse, PushRepoResponse, RepoStatus, ToolConfig, UndoResponse,
 };
 use git_canvas_core::services::{
     commits_execute_service, commits_preview_service, commits_undo_service, fetch_avatar_bytes,
@@ -44,20 +43,20 @@ use crate::anim::AnimState;
 use crate::cell_fx::{CellFx, CellKey, FxKind, PaintOrigin};
 use crate::glass::{self, glass_panel, glass_panel_fit};
 use crate::pending::PendingPush;
-use crate::theme::{self, role, radii};
-use crate::views::hero::{hero, HeroProps};
+use crate::theme::{self, radii, role};
 use crate::views::autofill_modal::{
     autofill_modal_overlay, compute_autofill_preview_and_draft, default_modal_state,
     AutoFillModalProps, AutoFillModalState, AutoFillMode, AutoFillPlan,
 };
 use crate::views::backdrop::window_backdrop;
 use crate::views::guide_zone::{drawer_overlay, DrawerOverlayProps, DrawerTab};
+use crate::views::hero::{hero, HeroProps};
+use crate::views::inspector::{action_row, inspector, scrolling_body};
 use crate::views::loading::{
     activity_status_strip, boot_heatmap_overlay, boot_sync_checklist_card, boot_sync_steps,
     boot_toolbar_skeleton, boot_year_skeletons, heatmap_loading_overlay, preview_skeleton,
     top_shimmer_bar,
 };
-use crate::views::inspector::{action_row, inspector, scrolling_body};
 use crate::views::paint_toolbar::{
     draft_action_slots, resolve_next_action, step_brush_count, BrushProps, DraftActionProps,
     NextAction, NextActionInput, MAX_BRUSH_COUNT, MIN_BRUSH_COUNT,
@@ -144,8 +143,8 @@ const CLEAR_DRAFT_HOLD_DURATION: Duration = Duration::from_millis(900);
 const UNDO_HOLD_DURATION: Duration = Duration::from_millis(900);
 const ACTION_HOLD_DURATION: Duration = Duration::from_millis(1100);
 /// Padding of the boot overlay's column.
-const MAIN_PADDING_Y: f32 = 12.0;
-const MAIN_PADDING_X: f32 = 18.0;
+const BOOT_PAD_Y: f32 = 12.0;
+const BOOT_PAD_X: f32 = 18.0;
 
 const AVATAR_MAX_DIM: u32 = 36;
 const MAX_AVATAR_DECODE_DIM: u32 = 4096;
@@ -479,8 +478,17 @@ fn window_focus_event(
 
 /// Panel padding around a vertical scrollable, whose gutter is part of the right padding.
 fn scrolling_panel_body(content: Element<'_, Message>) -> container::Container<'_, Message> {
-    scrolling_body(content, theme::space::PANEL_PAD, theme::space::PANEL_PAD)
+    scrolling_body(
+        content,
+        theme::space::PANEL_PAD,
+        theme::space::PANEL_PAD,
+        Some(DETAIL_SCROLL_ID),
+    )
 }
+
+/// The center column's detail scrollable. It is one widget for every step, so its
+/// offset is reset when the step changes.
+const DETAIL_SCROLL_ID: &str = "detail-scroll";
 
 impl App {
     pub fn boot(services: Arc<AppServices>) -> (Self, Task<Message>) {
@@ -1409,6 +1417,19 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let step = self.session.selected_step_id;
+        let task = self.handle_message(message);
+        if self.session.selected_step_id == step {
+            return task;
+        }
+        // Every step shares one detail scrollable: each opens at its top.
+        Task::batch([
+            task,
+            operation::snap_to(DETAIL_SCROLL_ID, scrollable::RelativeOffset::START),
+        ])
+    }
+
+    fn handle_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::SelectStep(step) => {
                 self.heatmap_focus_active = false;
@@ -3136,12 +3157,10 @@ impl App {
                 // Its badge is the username, which the account row shows in full.
                 None
             } else {
-                step_badge_display(step, visual, warning)
-                    .map(|(badge, ..)| badge)
-                    .filter(|badge| {
-                        // "OK" and "✓" say nothing the done mark does not.
-                        !(glyph == StepGlyph::Done && matches!(badge.as_str(), "OK" | "✓"))
-                    })
+                step_badge_display(step, visual, warning).filter(|badge| {
+                    // "OK" and "✓" say nothing the done mark does not.
+                    !(glyph == StepGlyph::Done && matches!(badge.as_str(), "OK" | "✓"))
+                })
             };
             StepRow {
                 id,
@@ -3294,10 +3313,10 @@ impl App {
             .style(glass::scrollable_style),
         )
         .padding(Padding {
-            top: MAIN_PADDING_Y,
-            right: (MAIN_PADDING_X - 12.0).max(0.0),
-            bottom: MAIN_PADDING_Y,
-            left: MAIN_PADDING_X,
+            top: BOOT_PAD_Y,
+            right: (BOOT_PAD_X - 12.0).max(0.0),
+            bottom: BOOT_PAD_Y,
+            left: BOOT_PAD_X,
         })
         .width(Length::Fill)
         .height(Length::Fill);
@@ -6006,8 +6025,125 @@ pub mod tests {
         assert!(!app.draft_counts.contains_key(&date));
     }
 
+    /// What a probe of the widget tree reports about one scrollable.
+    #[derive(Debug, Default)]
+    struct ScrollProbe {
+        target: &'static str,
+        /// `(bounds height, content height, scrolled by)` of the scrollable named `target`.
+        found: Option<(f32, f32, f32)>,
+    }
+
+    impl iced::advanced::widget::Operation for ScrollProbe {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+            operate(self);
+        }
+
+        fn scrollable(
+            &mut self,
+            id: Option<&iced::widget::Id>,
+            bounds: iced::Rectangle,
+            content_bounds: iced::Rectangle,
+            translation: iced::Vector,
+            _state: &mut dyn iced::advanced::widget::operation::Scrollable,
+        ) {
+            if id == Some(&iced::widget::Id::new(self.target)) {
+                self.found = Some((bounds.height, content_bounds.height, translation.y));
+            }
+        }
+    }
+
+    /// The widget operations a task would run, in order.
+    fn widget_operations(task: Task<Message>) -> Vec<Box<dyn iced::advanced::widget::Operation>> {
+        use iced::futures::StreamExt;
+        let Some(stream) = iced_runtime::task::into_stream(task) else {
+            return Vec::new();
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        runtime
+            .block_on(stream.collect::<Vec<_>>())
+            .into_iter()
+            .filter_map(|action| match action {
+                iced_runtime::Action::Widget(operation) => Some(operation),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Lays out `app`'s view on `tree`, runs `operations` on it, then probes the scrollable.
+    fn run_on_view(
+        app: &App,
+        tree: &mut iced::advanced::widget::Tree,
+        operations: Vec<Box<dyn iced::advanced::widget::Operation>>,
+        target: &'static str,
+    ) -> (f32, f32, f32) {
+        use iced::advanced::layout::{Layout, Limits};
+        let renderer = iced_tiny_skia::Renderer::new(theme::UI_FONT, iced::Pixels(13.0));
+        let mut element = app.view();
+        tree.diff(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            tree,
+            &renderer,
+            &Limits::new(Size::ZERO, Size::new(1360.0, 860.0)),
+        );
+        for mut operation in operations {
+            element
+                .as_widget_mut()
+                .operate(tree, Layout::new(&node), &renderer, operation.as_mut());
+        }
+        let mut probe = ScrollProbe {
+            target,
+            found: None,
+        };
+        element
+            .as_widget_mut()
+            .operate(tree, Layout::new(&node), &renderer, &mut probe);
+        probe.found.expect("the scrollable is on screen")
+    }
+
     #[test]
-    fn keyboard_adjust_on_commits_step_switches_to_paint() {
+    fn detail_scroll_returns_to_the_top_when_the_step_changes() {
+        crate::theme::register_bundled_fonts_for_test();
+        let (mut app, _) = app_with_ready_repo_and_draft();
+        // Long content on both Step 3 (draft list) and Step 4 (dry-run table).
+        for back in 2..120 {
+            let day = days_ago(&app, back);
+            app.draft_counts.insert(day, 2);
+        }
+        app.rebuild_heatmap_grid();
+        app.preview_request_key = Some(app.current_preview_input_key());
+        app.preview = Some(PreviewResponse {
+            total_commits: 120,
+            commits: (0..120)
+                .map(|n| PlannedCommit {
+                    message: format!("chore: log {n}"),
+                    ..sample_preview_with_commit().commits.remove(0)
+                })
+                .collect(),
+            ..sample_preview_with_commit()
+        });
+        let _ = app.update(Message::SelectStep(StepId::Commits));
+
+        let mut tree = iced::advanced::widget::Tree::empty();
+        let (viewport, content, _) = run_on_view(&app, &mut tree, Vec::new(), DETAIL_SCROLL_ID);
+        assert!(content > viewport + 400.0, "the dry-run table must overflow: {content} in {viewport}");
+        let scroll = iced::widget::operation::scroll_to(
+            DETAIL_SCROLL_ID,
+            iced::widget::scrollable::AbsoluteOffset { x: None, y: Some(300.0) },
+        );
+        let (_, _, scrolled) = run_on_view(&app, &mut tree, widget_operations(scroll), DETAIL_SCROLL_ID);
+        assert_eq!(scrolled, 300.0, "the test scrolled the table");
+
+        let task = app.update(Message::SelectStep(StepId::Paint));
+        let (viewport, content, offset) =
+            run_on_view(&app, &mut tree, widget_operations(task), DETAIL_SCROLL_ID);
+        assert!(content > viewport + 400.0, "the draft list must overflow: {content} in {viewport}");
+        assert_eq!(offset, 0.0, "the draft list opens part-way down");
+    }
+
+    #[test]
+    fn wheel_adjust_on_commits_step_switches_to_paint() {
         let mut app = settled_boot_app();
         let _ = app.update(Message::SelectStep(StepId::Commits));
         let date = days_ago(&app, 1);
@@ -6016,6 +6152,19 @@ pub mod tests {
         assert_eq!(app.session.selected_step_id, StepId::Paint);
         assert!(app.draft_counts.contains_key(&date));
         assert!(!app.heatmap_focus_active, "a wheel adjust leaves focus alone");
+    }
+
+    #[test]
+    fn keyboard_paint_on_commits_step_switches_to_paint_and_keeps_focus() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::SelectStep(StepId::Commits));
+        let date = days_ago(&app, 1);
+        let _ = app.update(Message::HeatmapPaint(date.clone(), PaintOrigin::Keyboard));
+
+        assert_eq!(app.session.selected_step_id, StepId::Paint);
+        assert!(app.draft_counts.contains_key(&date));
+        assert!(app.heatmap_focus_active, "a keyboard paint keeps the grid focused");
+        assert_eq!(app.focused_date.as_deref(), Some(date.as_str()));
     }
 
     #[test]

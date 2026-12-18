@@ -3,6 +3,8 @@
 use iced::widget::{button, column, container, pick_list, row, space, text};
 use iced::{Alignment, Border, Element, Length};
 
+use git_canvas_core::calendar::YearOption;
+
 use crate::glass;
 use crate::theme::{radii, role, space as layout, type_scale, TextStyle};
 use crate::views::split_wrap_row;
@@ -54,6 +56,15 @@ fn group_thousands(value: u64) -> String {
 fn headline_text(total: Option<u64>) -> String {
     let total = total.map_or_else(|| "—".to_string(), group_thousands);
     format!("{total} contribution")
+}
+
+/// Second headline line: the period shown and how many cells the draft paints.
+fn period_caption(selected: YearOption, year_label: &str, draft_cells: usize) -> String {
+    let period = match selected {
+        YearOption::LastYear => "trong 12 tháng qua".to_string(),
+        YearOption::Specific(_) => format!("trong năm {year_label}"),
+    };
+    format!("{period} · {draft_cells} ô đang tô nháp")
 }
 
 fn styled<'a>(content: impl text::IntoFragment<'a>, style: TextStyle) -> iced::widget::Text<'a> {
@@ -137,10 +148,7 @@ pub fn hero<'a, Message: Clone + 'a>(props: HeroProps<'a, Message>) -> Element<'
     let headline = column![
         styled(headline_text(props.total), type_scale::TITLE).color(role::LABEL),
         styled(
-            format!(
-                "trong năm {} · {} ô đang tô nháp",
-                props.year_label, props.draft_cells
-            ),
+            period_caption(props.selected_year.option, &props.year_label, props.draft_cells),
             type_scale::BODY
         )
         .color(role::SECONDARY_LABEL),
@@ -174,7 +182,6 @@ pub fn hero<'a, Message: Clone + 'a>(props: HeroProps<'a, Message>) -> Element<'
 
 #[cfg(test)]
 mod tests {
-    use git_canvas_core::calendar::YearOption;
     use iced::{Point, Size};
 
     use super::*;
@@ -207,6 +214,17 @@ mod tests {
         assert_eq!(headline_text(Some(1234)), "1.234 contribution");
         assert_eq!(headline_text(Some(1_234_567)), "1.234.567 contribution");
         assert_eq!(headline_text(None), "— contribution");
+    }
+
+    #[test]
+    fn caption_names_the_period_without_the_english_year_label() {
+        assert_eq!(
+            period_caption(YearOption::Specific(2025), "2025", 3),
+            "trong năm 2025 · 3 ô đang tô nháp"
+        );
+        let trailing = period_caption(YearOption::LastYear, "Last year", 0);
+        assert_eq!(trailing, "trong 12 tháng qua · 0 ô đang tô nháp");
+        assert!(!trailing.contains("Last year"));
     }
 
     /// Years published by clicking across the control, in first-hit order.
