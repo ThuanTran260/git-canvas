@@ -42,11 +42,11 @@ fn ribbon(
     start: f32, slope: f32, wave: f32, freq: f32, phase: f32, fade: f32,
     x: f32, v: f32, soft: f32, t: f32, k: f32,
 ) -> vec3<f32> {
-    let breathe = 0.012 * (sin(t * 0.11 + k * 1.7) - sin(k * 1.7));
+    let breathe = DRIFT_BREATHE * (sin(t * DRIFT_BREATHE_RATE + k * RIBBON_PHASE_STEP) - sin(k * RIBBON_PHASE_STEP));
     let edge = start + breathe
-        + slope * x + wave * sin(freq * x + phase + t * (0.05 + 0.02 * k));
+        + slope * x + wave * sin(freq * x + phase + t * (DRIFT_CRAWL + DRIFT_CRAWL_STEP * k));
     let below = (v - edge) / fade;
-    let light = smooth_step(-0.05 * soft, 0.05 * soft, below) * exp(-2.2 * max(below, 0.0));
+    let light = smooth_step(-RIBBON_EDGE_SOFT * soft, RIBBON_EDGE_SOFT * soft, below) * exp(-RIBBON_DECAY * max(below, 0.0));
     return mix(base, col, light * strength);
 }
 
@@ -152,7 +152,7 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 
     var color = wall_px(sp, 1.0) * (1.0 - shade);
     // Gaps carry no text: the wave may light them freely.
-    color = color * exp(-dark * WAVE_GAP_DARK) + WAVE_GAP_TINT * lift + vec3<f32>(0.55, 0.85, 1.0) * line * WAVE_GAP_LINE;
+    color = color * exp(-dark * WAVE_GAP_DARK) + WAVE_GAP_TINT * lift + WAVE_LINE_TINT * line * WAVE_GAP_LINE;
     if (covering) {
         let dist = cover.x;
         let nrm = cover.yz;
@@ -167,7 +167,7 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         // lifts it a little ...
         body *= exp(-dark * WAVE_BODY_DARK);
         body += WAVE_BODY_TINT * lift;
-        body += vec3<f32>(0.50, 0.60, 0.90) * near * POINTER_BODY_LIFT;
+        body += POINTER_BODY_TINT * near * POINTER_BODY_LIFT;
         // ... and this cap, after every addition, is what keeps text readable.
         let over = luminance(body) / MAX_BODY_LUMINANCE;
         if (over > 1.0) {

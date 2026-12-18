@@ -1450,18 +1450,26 @@ impl App {
     /// The moving glass may ask for frames: it drifts, or a wave is in flight. The shell asks
     /// for them itself on every redraw, so this is not part of `needs_animation_frames`, which
     /// drives the `AnimationTick` messages and a view rebuild per frame.
-    /// Prune the waves first: `WaveField::is_empty` is only right after `prune`.
+    #[cfg(test)]
     pub fn surface_needs_frames(&self) -> bool {
+        self.surface_needs_frames_at(Instant::now())
+    }
+
+    /// `surface_needs_frames` at `now`. A wave is asked by its own age, not by whether
+    /// `AnimationTick` has pruned it yet: nothing may keep the surface awake after the last
+    /// wave is over, and without a tick nothing prunes.
+    pub fn surface_needs_frames_at(&self, now: Instant) -> bool {
         !self.window_minimized
             && !self.anim.reduced_motion
-            && (self.drift_running() || !self.waves.is_empty())
+            && (self.drift_running() || self.waves.waves(now).next().is_some())
     }
 
     /// What the shell needs to know about the moving glass.
     pub fn surface_input(&self) -> SurfaceInput<'_> {
+        let now = Instant::now();
         SurfaceInput {
             waves: Some(&self.waves),
-            awake: self.surface_needs_frames(),
+            awake: self.surface_needs_frames_at(now),
             drift: self.drift_running(),
             pointer_light: !self.window_minimized && !self.anim.reduced_motion,
         }
@@ -3670,17 +3678,20 @@ pub mod tests {
     }
 
     #[test]
-    fn a_wave_in_flight_keeps_the_surface_awake_until_it_is_pruned() {
+    fn a_wave_keeps_the_surface_awake_only_while_it_lasts_with_or_without_a_tick() {
         let mut app = settled_boot_app();
         let _ = app.update(Message::ToggleMotionBackground);
         let _ = app.update(Message::WindowUnfocused);
         assert!(!app.surface_needs_frames());
-        app.spawn_wave(Point::new(600.0, 400.0), 1.0);
-        assert!(app.surface_needs_frames(), "a wave is moving, focus or not");
+        assert!(app.spawn_wave(Point::new(600.0, 400.0), 1.0));
+        let born = app.fx_now;
+        assert!(app.surface_needs_frames_at(born + Duration::from_millis(100)), "a wave is moving, focus or not");
         assert!(!app.drift_running());
-        // Prune before asking: `WaveField::is_empty` is only right after `prune`.
-        let _ = app.update(Message::AnimationTick(Instant::now() + Duration::from_secs(2)));
-        assert!(!app.surface_needs_frames(), "the wave is over");
+        // No `AnimationTick` ran, so nothing pruned the wave; it is over all the same.
+        assert!(
+            !app.surface_needs_frames_at(born + Duration::from_secs(2)),
+            "two seconds on, with no tick, the surface sleeps"
+        );
     }
 
     #[test]

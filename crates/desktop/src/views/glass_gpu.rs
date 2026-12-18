@@ -84,7 +84,20 @@ const WAVE_GAP_LINE: f32 = 0.30;
 /// On the rims (no text either): the crest's light and the specular line.
 const WAVE_RIM_LIGHT: f32 = 0.45;
 const WAVE_RIM_LINE: f32 = 0.50;
+/// Colour of the specular line in the gaps.
+const WAVE_LINE_TINT: [f32; 3] = [0.55, 0.85, 1.0];
+/// The wallpaper's drift: how far a ribbon's edge breathes (a share of the window height),
+/// how fast, how much each ribbon's phase differs, how fast the wave along an edge crawls and
+/// how that differs per ribbon; and how soft and how long a ribbon's edge is.
+const DRIFT_BREATHE: f32 = 0.012;
+const DRIFT_BREATHE_RATE: f32 = 0.11;
+const RIBBON_PHASE_STEP: f32 = 1.7;
+const DRIFT_CRAWL: f32 = 0.05;
+const DRIFT_CRAWL_STEP: f32 = 0.02;
+const RIBBON_EDGE_SOFT: f32 = 0.05;
+const RIBBON_DECAY: f32 = 2.2;
 /// The pointer's light on bodies and rims.
+const POINTER_BODY_TINT: [f32; 3] = [0.50, 0.60, 0.90];
 const POINTER_BODY_LIFT: f32 = 0.05;
 const POINTER_RIM_LIGHT: f32 = 0.30;
 
@@ -177,6 +190,9 @@ fn prelude() -> String {
          const WAVE_LINE_SHARP = {:?};\nconst WAVE_BODY_DARK = {:?};\nconst WAVE_BODY_TINT = {};\n\
          const WAVE_GAP_DARK = {:?};\nconst WAVE_GAP_TINT = {};\nconst WAVE_GAP_LINE = {:?};\n\
          const WAVE_RIM_LIGHT = {:?};\nconst WAVE_RIM_LINE = {:?};\n\
+         const WAVE_LINE_TINT = {};\nconst DRIFT_BREATHE = {:?};\nconst DRIFT_BREATHE_RATE = {:?};\n\
+         const RIBBON_PHASE_STEP = {:?};\nconst DRIFT_CRAWL = {:?};\nconst DRIFT_CRAWL_STEP = {:?};\n\
+         const RIBBON_EDGE_SOFT = {:?};\nconst RIBBON_DECAY = {:?};\nconst POINTER_BODY_TINT = {};\n\
          const POINTER_BODY_LIFT = {:?};\nconst POINTER_RIM_LIGHT = {:?};\n",
         v3(SKY_TOP),
         v3(SKY_BOTTOM),
@@ -215,6 +231,15 @@ fn prelude() -> String {
         WAVE_GAP_LINE,
         WAVE_RIM_LIGHT,
         WAVE_RIM_LINE,
+        v3(WAVE_LINE_TINT),
+        DRIFT_BREATHE,
+        DRIFT_BREATHE_RATE,
+        RIBBON_PHASE_STEP,
+        DRIFT_CRAWL,
+        DRIFT_CRAWL_STEP,
+        RIBBON_EDGE_SOFT,
+        RIBBON_DECAY,
+        v3(POINTER_BODY_TINT),
         POINTER_BODY_LIFT,
         POINTER_RIM_LIGHT,
     )
@@ -259,7 +284,8 @@ pub fn panels_in(bytes: &[u8; UNIFORM_BYTES]) -> Vec<Rectangle> {
 /// so the wallpaper goes on from where it was.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DriftClock {
-    phase: f32,
+    /// Kept in f64: at 200 Hz a 5 ms step is lost in an f32 after about 36 hours.
+    phase: f64,
     last: Option<Instant>,
 }
 
@@ -268,19 +294,20 @@ impl DriftClock {
     pub fn advance(&mut self, now: Instant, running: bool) -> f32 {
         if running {
             if let Some(before) = self.last {
-                let dt = now.saturating_duration_since(before).as_secs_f32();
-                self.phase += dt.min(MAX_DRIFT_STEP);
+                let dt = now.saturating_duration_since(before).as_secs_f64();
+                self.phase += dt.min(f64::from(MAX_DRIFT_STEP));
             }
             self.last = Some(now);
         } else {
             // The pause is not counted: the next step after it starts from here.
             self.last = None;
         }
-        self.phase
+        self.phase()
     }
 
+    /// The shader takes seconds as an f32; that is plenty for the slow sines it feeds.
     pub fn phase(&self) -> f32 {
-        self.phase
+        self.phase as f32
     }
 }
 
@@ -475,9 +502,16 @@ pub fn only_software(types: impl IntoIterator<Item = wgpu::DeviceType>) -> bool 
     types.into_iter().all(|kind| kind == wgpu::DeviceType::Cpu)
 }
 
+/// The backends iced_wgpu 0.14 tries (`window/compositor.rs`, `from_env` or the default of
+/// `iced_wgpu::Settings`): `WGPU_BACKEND` if it is set, otherwise every backend that is compiled
+/// in, which is DX12 only on Windows (`Cargo.toml`). The probe below uses the same set.
+pub fn backends() -> wgpu::Backends {
+    wgpu::Backends::from_env().unwrap_or_else(wgpu::Backends::all)
+}
+
 /// Looks at the adapters iced_wgpu would choose from (the same backends).
 pub fn machine_has_only_software_adapters() -> bool {
-    let backends = wgpu::Backends::from_env().unwrap_or_else(wgpu::Backends::all);
+    let backends = backends();
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends,
         ..Default::default()
@@ -506,6 +540,11 @@ struct GlassPipeline {
 
 impl Pipeline for GlassPipeline {
     fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        // iced has no recovery from a lost device; at least say so, where the next
+        // bug report can find it.
+        device.set_device_lost_callback(|reason, message| {
+            eprintln!("the GPU device was lost ({reason:?}): {message}");
+        });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("liquid glass"),
             source: wgpu::ShaderSource::Wgsl(shader_source().into()),
@@ -743,13 +782,14 @@ mod tests {
         let mut c = mix(SKY_TOP, SKY_BOTTOM, v.clamp(0.0, 1.0));
         for (k, r) in RIBBONS.iter().enumerate() {
             let k = k as f32;
-            let breathe = 0.012 * ((t * 0.11 + k * 1.7).sin() - (k * 1.7).sin());
+            let breathe = DRIFT_BREATHE
+                * ((t * DRIFT_BREATHE_RATE + k * RIBBON_PHASE_STEP).sin() - (k * RIBBON_PHASE_STEP).sin());
             let edge = r.start
                 + breathe
                 + r.slope * x
-                + r.wave * (r.frequency * x + r.phase + t * (0.05 + 0.02 * k)).sin();
+                + r.wave * (r.frequency * x + r.phase + t * (DRIFT_CRAWL + DRIFT_CRAWL_STEP * k)).sin();
             let below = (v - edge) / r.fade;
-            let light = smooth(-0.05 * soft, 0.05 * soft, below) * (-2.2 * below.max(0.0)).exp();
+            let light = smooth(-RIBBON_EDGE_SOFT * soft, RIBBON_EDGE_SOFT * soft, below) * (-RIBBON_DECAY * below.max(0.0)).exp();
             c = mix(c, r.color, light * r.strength);
         }
         c
@@ -811,7 +851,7 @@ mod tests {
         body = body.map(|c| c * darker);
         for i in 0..3 {
             body[i] += WAVE_BODY_TINT[i] * wave.lift;
-            body[i] += [0.50, 0.60, 0.90][i] * near * POINTER_BODY_LIFT;
+            body[i] += POINTER_BODY_TINT[i] * near * POINTER_BODY_LIFT;
         }
         let over = luminance(body) / MAX_BODY_LUMINANCE;
         if over > 1.0 {
@@ -939,6 +979,19 @@ mod tests {
     }
 
     #[test]
+    fn drift_keeps_counting_5_ms_frames_after_36_hours_focused() {
+        let start = t0();
+        let mut clock = DriftClock { phase: 36.0 * 3600.0, last: None };
+        clock.advance(start, true);
+        let from = clock.phase;
+        for frame in 1..=1000 {
+            clock.advance(after(start, frame * 5), true);
+        }
+        let moved = clock.phase - from;
+        assert!((moved - 5.0).abs() < 1e-6, "1000 frames of 5 ms moved the drift by {moved} s");
+    }
+
+    #[test]
     fn the_light_follows_the_pointer_without_sweeping_in_and_then_settles() {
         let start = t0();
         let mut light = PointerLight::default();
@@ -1028,6 +1081,26 @@ mod tests {
         assert_eq!(state.tick(after(start, 2_120), &still), Redraw::Idle);
         assert!(state.frame().waves.is_empty());
         assert_eq!(state.frame().pointer_strength, 0.0);
+    }
+
+    /// The probe must look at what iced will choose from: the same backends, and on Windows
+    /// only DX12, which is the only one compiled in.
+    #[test]
+    fn the_probe_and_iced_use_the_same_backends_and_on_windows_only_dx12() {
+        if std::env::var_os("WGPU_BACKEND").is_none() {
+            assert_eq!(backends(), iced_wgpu::Settings::default().backends);
+        }
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: backends(),
+            ..Default::default()
+        });
+        for adapter in instance.enumerate_adapters(backends()) {
+            let info = adapter.get_info();
+            eprintln!("adapter seen by the probe: {} ({:?}, {:?})", info.name, info.device_type, info.backend);
+            if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
+                assert_eq!(info.backend, wgpu::Backend::Dx12, "{} is not on DX12", info.name);
+            }
+        }
     }
 
     #[test]

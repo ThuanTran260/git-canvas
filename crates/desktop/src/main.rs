@@ -156,10 +156,23 @@ fn run_and_report_startup_error<E: std::fmt::Display>(
 /// still picks it when it is the only one), and a full-window shader on it would load the CPU.
 /// Then the app asks for tiny-skia, which draws the static glass. An explicit `ICED_BACKEND`
 /// is left alone.
-fn prefer_tiny_skia_without_a_gpu() {
-    if std::env::var_os("ICED_BACKEND").is_none()
-        && views::glass_gpu::machine_has_only_software_adapters()
-    {
+///
+/// Looking at the adapters takes about 150 ms (it creates a D3D12 device per adapter), so it
+/// runs on a thread beside `build_app_services` and `prefer_tiny_skia_without_a_gpu` waits for
+/// it, before iced starts and while no other thread of ours is running.
+fn start_gpu_probe() -> Option<std::thread::JoinHandle<bool>> {
+    if std::env::var_os("ICED_BACKEND").is_some() {
+        return None;
+    }
+    std::thread::Builder::new()
+        .name("gpu-probe".into())
+        .spawn(views::glass_gpu::machine_has_only_software_adapters)
+        .ok()
+}
+
+fn prefer_tiny_skia_without_a_gpu(probe: Option<std::thread::JoinHandle<bool>>) {
+    // A probe that panicked says nothing: leave the choice to iced.
+    if probe.and_then(|probe| probe.join().ok()) == Some(true) {
         std::env::set_var("ICED_BACKEND", "tiny-skia");
     }
 }
@@ -183,9 +196,11 @@ fn run(
         return Ok(());
     }
     *instance_guard = Some(instance);
-    prefer_tiny_skia_without_a_gpu();
+    let gpu_probe = start_gpu_probe();
 
-    let services = build_app_services().map_err(std::io::Error::other)?;
+    let services = build_app_services().map_err(std::io::Error::other);
+    prefer_tiny_skia_without_a_gpu(gpu_probe);
+    let services = services?;
 
     let window = app::window_plan(None);
     let builder = theme::BUNDLED_FONTS.into_iter().fold(

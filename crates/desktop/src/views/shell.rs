@@ -349,10 +349,56 @@ impl<M> Widget<M, Theme, Renderer> for ThreeColumn<'_, M> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use iced::widget::{button, container, space as gap};
 
     use super::*;
     use crate::views::guide_zone::overlay_harness;
+
+    /// What `drive_surface` asks of the shell for one `RedrawRequested` at `now`.
+    fn redraw_asked_after(surface: SurfaceInput<'_>, now: Instant) -> window::RedrawRequest {
+        let column = ThreeColumn { children: [filler(0), filler(1), filler(2), filler(3)], scale: 1.0, surface };
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        let mut state = SurfaceState::default();
+        column.drive_surface(
+            &mut state,
+            &Event::Window(window::Event::RedrawRequested(now)),
+            mouse::Cursor::Unavailable,
+            &mut shell,
+        );
+        shell.redraw_request()
+    }
+
+    #[test]
+    fn a_redraw_leads_to_the_next_one_after_the_drift_frame_at_once_in_a_wave_and_never_when_idle() {
+        use crate::motion::WaveField;
+        use crate::views::glass_gpu::DRIFT_FRAME;
+
+        let now = Instant::now();
+        assert!(matches!(redraw_asked_after(SurfaceInput::STILL, now), window::RedrawRequest::Wait), "idle");
+
+        let drifting = SurfaceInput { awake: true, drift: true, ..SurfaceInput::STILL };
+        match redraw_asked_after(drifting, now) {
+            window::RedrawRequest::At(at) => assert_eq!(at, now + DRIFT_FRAME, "drift alone: the slow rate"),
+            other => panic!("drift should ask for a frame at the slow rate, got {other:?}"),
+        }
+
+        let mut waves = WaveField::new();
+        assert!(waves.spawn(now, Point::new(300.0, 200.0), 1.0, Size::new(1360.0, 860.0)));
+        let in_a_wave = SurfaceInput { waves: Some(&waves), awake: true, drift: true, ..SurfaceInput::STILL };
+        let later = now + Duration::from_millis(200);
+        assert!(
+            matches!(redraw_asked_after(in_a_wave, later), window::RedrawRequest::NextFrame),
+            "a wave in flight: the very next frame, drift or not"
+        );
+        // The wave is over a second on: back to the slow rate, and with drift off to nothing.
+        let over = now + Duration::from_secs(2);
+        assert!(matches!(redraw_asked_after(in_a_wave, over), window::RedrawRequest::At(_)));
+        let over_no_drift = SurfaceInput { drift: false, ..in_a_wave };
+        assert!(matches!(redraw_asked_after(over_no_drift, over), window::RedrawRequest::Wait));
+    }
 
     fn filler<'a>(message: u8) -> Element<'a, u8> {
         button(gap())

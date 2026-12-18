@@ -356,3 +356,36 @@ fn the_shader_agrees_with_the_cpu_copy_on_panel_bodies_with_a_wave_crossing() {
     eprintln!("{checked} body pixels checked, largest shader/cpu difference {worst:.2} of 255");
     assert!(checked > 200);
 }
+
+#[test]
+fn the_shader_agrees_with_the_cpu_copy_under_drift_and_the_pointer_light() {
+    let gpu = gpu_or_skip!();
+    let pointer = Point::new(600.0, 420.0);
+    let drift = 37.0;
+    let frame = SurfaceFrame { drift, pointer, pointer_strength: 1.0, waves: vec![] };
+    let shown = gpu.render(&Uniforms::new(&frame, &panels()));
+    let mut worst = 0.0_f32;
+    let mut lit = 0;
+    for y in (40..H).step_by(19) {
+        for x in (30..W).step_by(23) {
+            if depth(x, y) < LENS_W + 6.0 {
+                continue;
+            }
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let to = [(px - pointer.x) / POINTER_RADIUS, (py - pointer.y) / POINTER_RADIUS];
+            let near = (-(to[0] * to[0] + to[1] * to[1])).exp();
+            if near > 0.3 {
+                lit += 1;
+            }
+            let body = body_colour(px / W as f32, py / H as f32, drift, WaveTerms::default(), near, 1.0);
+            let got = shown.at(x, y);
+            for i in 0..3 {
+                let off = (got[i] as f32 - body[i] * 255.0).abs();
+                worst = worst.max(off);
+                assert!(off <= 3.0, "({x},{y}) channel {i}: shader {} cpu {:.1}", got[i], body[i] * 255.0);
+            }
+        }
+    }
+    eprintln!("{lit} pixels under the light, largest shader/cpu difference {worst:.2} of 255");
+    assert!(lit > 20);
+}
