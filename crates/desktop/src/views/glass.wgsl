@@ -101,18 +101,28 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let p = frag.xy;
     let scale = u.a.z;
 
-    // Waves bend what is seen through the water and light what they cross.
+    // A wave is water: a crest with a trough just before and just behind it, a faint second
+    // ring in its wake and a thin specular line on the crest. `x` is the distance to the front
+    // in wave widths (positive ahead of it). The bodies of the panels get colour and darkness
+    // only (their luminance is capped below); the gaps and the rims get the light.
     var disp = vec2<f32>(0.0);
-    var glow = 0.0;
+    var lift = 0.0;
+    var dark = 0.0;
+    var line = 0.0;
     for (var i = 0; i < 6; i++) {
         let w = u.waves[i];
         if (w.w > 0.0) {
             let o = p - w.xy;
             let d = length(o);
             let x = (d - w.z) / (WAVE_WIDTH * scale);
-            let e = exp(-x * x) * w.w;
-            glow += e;
-            disp += o / max(d, 1.0) * (-x * e) * WAVE_BEND * scale;
+            let a = pow(w.w, WAVE_RESPONSE);
+            let ahead = x - WAVE_AHEAD_AT;
+            let behind = x - WAVE_BEHIND_AT;
+            let ring = x + WAVE_RING_AT;
+            lift += (exp(-x * x * select(WAVE_CREST_BEHIND_SHARP, WAVE_CREST_AHEAD_SHARP, x > 0.0)) + WAVE_RING_LIFT * exp(-ring * ring * WAVE_RING_SHARP)) * a;
+            dark += (exp(-ahead * ahead * WAVE_AHEAD_SHARP) + exp(-behind * behind * WAVE_BEHIND_SHARP)) * a;
+            line += exp(-x * x * WAVE_LINE_SHARP) * a;
+            disp += o / max(d, 1.0) * (-x * exp(-x * x * WAVE_BEND_SHARP)) * (a * WAVE_BEND * scale * WAVE_BEND_NORM);
         }
     }
     let sp = p + disp;
@@ -141,6 +151,8 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     }
 
     var color = wall_px(sp, 1.0) * (1.0 - shade);
+    // Gaps carry no text: the wave may light them freely.
+    color = color * exp(-dark * WAVE_GAP_DARK) + WAVE_GAP_TINT * lift + vec3<f32>(0.55, 0.85, 1.0) * line * WAVE_GAP_LINE;
     if (covering) {
         let dist = cover.x;
         let nrm = cover.yz;
@@ -150,8 +162,11 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         let grey = (body.r + body.g + body.b) / 3.0;
         body = clamp(grey + (body - grey) * SATURATION, vec3<f32>(0.0), vec3<f32>(1.0));
         body = mix(body, GLASS_TINT, GLASS_TINT_AMOUNT);
-        // A passing wave and the pointer lift the body a little ...
-        body += vec3<f32>(0.30, 0.45, 0.70) * glow * WAVE_BODY_LIFT;
+        // A passing wave darkens the body in its troughs and shifts it towards cyan on its
+        // crest, mostly in the blue and green channels that carry little luminance; the pointer
+        // lifts it a little ...
+        body *= exp(-dark * WAVE_BODY_DARK);
+        body += WAVE_BODY_TINT * lift;
         body += vec3<f32>(0.50, 0.60, 0.90) * near * POINTER_BODY_LIFT;
         // ... and this cap, after every addition, is what keeps text readable.
         let over = luminance(body) / MAX_BODY_LUMINANCE;
@@ -172,7 +187,7 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             let line = clamp(1.5 - depth, 0.0, 1.0);
             let glw = pow(max(1.0 - depth / 6.0, 0.0), 2.0) * 0.20;
             let along = 1.0 - 0.45 * clamp((p.x - crect.x) / crect.z, 0.0, 1.0);
-            let amount = lit * (line + glw) * along + (glow * WAVE_RIM_LIGHT + near * POINTER_RIM_LIGHT) * bend;
+            let amount = lit * (line + glw) * along + (lift * WAVE_RIM_LIGHT + line * WAVE_RIM_LINE + near * POINTER_RIM_LIGHT) * bend;
             glass = mix(glass, vec3<f32>(1.0), clamp(amount, 0.0, 1.0));
         }
         color = mix(color, glass, clamp(0.5 - cover.x, 0.0, 1.0));

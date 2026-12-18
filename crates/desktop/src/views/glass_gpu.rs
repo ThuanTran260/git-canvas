@@ -46,11 +46,45 @@ const POINTER_RADIUS: f32 = 150.0;
 /// The light's spring is softer than the selection bar's: it trails the pointer a little.
 const POINTER_STIFFNESS: f32 = 170.0;
 const POINTER_FADE_STIFFNESS: f32 = 90.0;
-/// A wave bends the wallpaper by up to this many px; its body and rim light, and the
-/// pointer's. The body lifts are small and are capped by the shader's luminance limit.
-const WAVE_BEND: f32 = 16.0;
-const WAVE_BODY_LIFT: f32 = 0.10;
+/// A wave is water: a crest with a trough just before and just behind it, a faint ring in
+/// its wake and a thin specular line on the crest. Distances are in `WAVE_WIDTH`s from the
+/// front, positive ahead of it (`x` below). The shader and the CPU copy in the tests read the
+/// same numbers.
+///
+/// How far the wave bends what is seen through it, px at the steepest point.
+const WAVE_BEND: f32 = 30.0;
+/// Bend profile `-x * exp(-sharp * x^2)`: it is gone one width from the front.
+const WAVE_BEND_SHARP: f32 = 7.0;
+/// The amplitude is shaped by `amplitude ^ response`, so a weak wave still shows.
+const WAVE_RESPONSE: f32 = 0.85;
+/// Crest `exp(-sharp * x^2)`: it falls off quickly ahead of the front and slowly behind it.
+const WAVE_CREST_AHEAD_SHARP: f32 = 7.0;
+const WAVE_CREST_BEHIND_SHARP: f32 = 2.2;
+/// Troughs `exp(-sharp * (x - at)^2)`: a narrow one just ahead of the crest, so that nothing
+/// reaches past the band, and a broad one behind it.
+const WAVE_AHEAD_AT: f32 = 0.42;
+const WAVE_AHEAD_SHARP: f32 = 40.0;
+const WAVE_BEHIND_AT: f32 = -0.6;
+const WAVE_BEHIND_SHARP: f32 = 2.3;
+/// The faint second ring in the wake.
+const WAVE_RING_AT: f32 = 2.0;
+const WAVE_RING_SHARP: f32 = 5.0;
+const WAVE_RING_LIFT: f32 = 0.22;
+/// Specular line `exp(-sharp * x^2)`.
+const WAVE_LINE_SHARP: f32 = 30.0;
+/// Panel bodies: darkness in the troughs (`exp(-dark * depth)`) and the crest's colour. The
+/// tint is mostly blue and green, which carry little of the luminance, and the shader's cap on
+/// the body's luminance comes after both, so no wave can take text below its floor.
+const WAVE_BODY_DARK: f32 = 1.35;
+const WAVE_BODY_TINT: [f32; 3] = [0.03, 0.20, 0.50];
+/// Gaps between panels have no text: they are lit more freely, with the specular line.
+const WAVE_GAP_DARK: f32 = 0.6;
+const WAVE_GAP_TINT: [f32; 3] = [0.05, 0.32, 0.50];
+const WAVE_GAP_LINE: f32 = 0.30;
+/// On the rims (no text either): the crest's light and the specular line.
 const WAVE_RIM_LIGHT: f32 = 0.45;
+const WAVE_RIM_LINE: f32 = 0.50;
+/// The pointer's light on bodies and rims.
 const POINTER_BODY_LIFT: f32 = 0.05;
 const POINTER_RIM_LIGHT: f32 = 0.30;
 
@@ -119,6 +153,12 @@ impl Uniforms {
     }
 }
 
+/// Scales the bend profile `-x * exp(-sharp * x^2)` so that its steepest point is `WAVE_BEND`.
+fn wave_bend_norm() -> f32 {
+    let peak_at = (1.0 / (2.0 * WAVE_BEND_SHARP)).sqrt();
+    1.0 / (peak_at * (-WAVE_BEND_SHARP * peak_at * peak_at).exp())
+}
+
 /// Numbers the shader shares with the CPU image and with the widgets.
 fn prelude() -> String {
     let v3 = |c: [f32; 3]| format!("vec3<f32>({:?}, {:?}, {:?})", c[0], c[1], c[2]);
@@ -129,7 +169,14 @@ fn prelude() -> String {
          const FROST_BLUR = {:?};\nconst SHADOW_BLUR = {:?};\nconst SHADOW_ALPHA = {:?};\n\
          const SHADOW_DROP = {:?};\nconst LIGHT = vec2<f32>({:?}, {:?});\n\
          const PANEL_RADIUS = {:?};\nconst WAVE_WIDTH = {:?};\nconst WAVE_BEND = {:?};\n\
-         const WAVE_BODY_LIFT = {:?};\nconst WAVE_RIM_LIGHT = {:?};\n\
+         const WAVE_BEND_SHARP = {:?};\nconst WAVE_BEND_NORM = {:?};\n\
+         const WAVE_RESPONSE = {:?};\nconst WAVE_CREST_AHEAD_SHARP = {:?};\nconst WAVE_CREST_BEHIND_SHARP = {:?};\n\
+         const WAVE_AHEAD_AT = {:?};\nconst WAVE_AHEAD_SHARP = {:?};\n\
+         const WAVE_BEHIND_AT = {:?};\nconst WAVE_BEHIND_SHARP = {:?};\n\
+         const WAVE_RING_AT = {:?};\nconst WAVE_RING_SHARP = {:?};\nconst WAVE_RING_LIFT = {:?};\n\
+         const WAVE_LINE_SHARP = {:?};\nconst WAVE_BODY_DARK = {:?};\nconst WAVE_BODY_TINT = {};\n\
+         const WAVE_GAP_DARK = {:?};\nconst WAVE_GAP_TINT = {};\nconst WAVE_GAP_LINE = {:?};\n\
+         const WAVE_RIM_LIGHT = {:?};\nconst WAVE_RIM_LINE = {:?};\n\
          const POINTER_BODY_LIFT = {:?};\nconst POINTER_RIM_LIGHT = {:?};\n",
         v3(SKY_TOP),
         v3(SKY_BOTTOM),
@@ -148,8 +195,26 @@ fn prelude() -> String {
         radii::PANEL,
         WAVE_WIDTH,
         WAVE_BEND,
-        WAVE_BODY_LIFT,
+        WAVE_BEND_SHARP,
+        wave_bend_norm(),
+        WAVE_RESPONSE,
+        WAVE_CREST_AHEAD_SHARP,
+        WAVE_CREST_BEHIND_SHARP,
+        WAVE_AHEAD_AT,
+        WAVE_AHEAD_SHARP,
+        WAVE_BEHIND_AT,
+        WAVE_BEHIND_SHARP,
+        WAVE_RING_AT,
+        WAVE_RING_SHARP,
+        WAVE_RING_LIFT,
+        WAVE_LINE_SHARP,
+        WAVE_BODY_DARK,
+        v3(WAVE_BODY_TINT),
+        WAVE_GAP_DARK,
+        v3(WAVE_GAP_TINT),
+        WAVE_GAP_LINE,
         WAVE_RIM_LIGHT,
+        WAVE_RIM_LINE,
         POINTER_BODY_LIFT,
         POINTER_RIM_LIGHT,
     )
@@ -554,6 +619,8 @@ mod tests {
     use crate::glass::{composite_over, contrast_ratio, readable_accent_text};
     use crate::theme::role;
 
+    mod render;
+
     fn parse() -> naga::Module {
         naga::front::wgsl::parse_str(&shader_source()).unwrap_or_else(|error| {
             panic!("the glass shader does not parse:\n{}", error.emit_to_string(&shader_source()))
@@ -660,7 +727,7 @@ mod tests {
 
     // ---- the body colour, copied from the shader --------------------------------------
 
-    type Rgb = [f32; 3];
+    pub(super) type Rgb = [f32; 3];
 
     fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
         [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t)
@@ -692,17 +759,58 @@ mod tests {
         0.2126 * c[0] * c[0] + 0.7152 * c[1] * c[1] + 0.0722 * c[2] * c[2]
     }
 
-    /// The glass body of the shader at window fractions `(x, v)`, for a wave `glow`, a pointer
-    /// `near` and a sample moved by a wave's bend (`dv`, as a fraction of the height).
-    fn body_colour(x: f32, v: f32, t: f32, glow: f32, near: f32, scale_px: f32) -> Rgb {
+    /// What the waves do at one pixel, as the shader's loop adds it up: crest light, trough
+    /// darkness, specular line and the wallpaper's bend in px.
+    #[derive(Debug, Clone, Copy, Default, PartialEq)]
+    pub(super) struct WaveTerms {
+        pub lift: f32,
+        pub dark: f32,
+        pub line: f32,
+        pub bend: [f32; 2],
+    }
+
+    /// One wave at `x` widths from its front (positive ahead of it) and `amplitude`, with the
+    /// outward direction `dir` of the pixel from the origin.
+    pub(super) fn wave_terms_at(x: f32, amplitude: f32, dir: [f32; 2]) -> WaveTerms {
+        let a = amplitude.powf(WAVE_RESPONSE);
+        let g = |at: f32, sharp: f32| (-(x - at) * (x - at) * sharp).exp();
+        let shape = -x * (-x * x * WAVE_BEND_SHARP).exp() * a * WAVE_BEND * wave_bend_norm();
+        WaveTerms {
+            lift: (g(0.0, if x > 0.0 { WAVE_CREST_AHEAD_SHARP } else { WAVE_CREST_BEHIND_SHARP }) + WAVE_RING_LIFT * g(-WAVE_RING_AT, WAVE_RING_SHARP)) * a,
+            dark: (g(WAVE_AHEAD_AT, WAVE_AHEAD_SHARP) + g(WAVE_BEHIND_AT, WAVE_BEHIND_SHARP)) * a,
+            line: g(0.0, WAVE_LINE_SHARP) * a,
+            bend: [dir[0] * shape, dir[1] * shape],
+        }
+    }
+
+    /// The sum over `waves` at pixel `p` (logical px; scale 1), like the shader's loop.
+    pub(super) fn wave_terms(p: [f32; 2], waves: &[Wave]) -> WaveTerms {
+        let mut sum = WaveTerms::default();
+        for w in waves.iter().filter(|w| w.amplitude > 0.0) {
+            let o = [p[0] - w.origin.x, p[1] - w.origin.y];
+            let d = (o[0] * o[0] + o[1] * o[1]).sqrt();
+            let t = wave_terms_at((d - w.front) / WAVE_WIDTH, w.amplitude, [o[0] / d.max(1.0), o[1] / d.max(1.0)]);
+            sum.lift += t.lift;
+            sum.dark += t.dark;
+            sum.line += t.line;
+            sum.bend = [sum.bend[0] + t.bend[0], sum.bend[1] + t.bend[1]];
+        }
+        sum
+    }
+
+    /// The glass body of the shader at window fractions `(x, v)` for the wave terms `wave` and
+    /// a pointer `near`; `(x, v)` is already the sample moved by the wave's bend.
+    pub(super) fn body_colour(x: f32, v: f32, t: f32, wave: WaveTerms, near: f32, scale_px: f32) -> Rgb {
         let dv = FROST_BLUR * scale_px / 860.0;
         let f = |dy: f32| wall(x, v + dy, 3.0, t);
         let frost: Rgb = [0, 1, 2].map(|i| (f(-dv)[i] + 2.0 * f(0.0)[i] + f(dv)[i]) * 0.25);
         let grey = (frost[0] + frost[1] + frost[2]) / 3.0;
         let mut body = frost.map(|c| (grey + (c - grey) * SATURATION).clamp(0.0, 1.0));
         body = mix(body, GLASS_TINT, GLASS_TINT_AMOUNT);
+        let darker = (-wave.dark * WAVE_BODY_DARK).exp();
+        body = body.map(|c| c * darker);
         for i in 0..3 {
-            body[i] += [0.30, 0.45, 0.70][i] * glow * WAVE_BODY_LIFT;
+            body[i] += WAVE_BODY_TINT[i] * wave.lift;
             body[i] += [0.50, 0.60, 0.90][i] * near * POINTER_BODY_LIFT;
         }
         let over = luminance(body) / MAX_BODY_LUMINANCE;
@@ -724,19 +832,36 @@ mod tests {
         }
     }
 
+    /// The most one wave can add at any distance from its front, at full amplitude.
+    fn strongest_terms() -> WaveTerms {
+        let mut best = WaveTerms::default();
+        for i in -400..=400 {
+            let t = wave_terms_at(i as f32 * 0.01, 1.0, [1.0, 0.0]);
+            best.lift = best.lift.max(t.lift);
+            best.dark = best.dark.max(t.dark);
+            best.line = best.line.max(t.line);
+        }
+        best
+    }
+
     #[test]
-    fn text_keeps_its_floors_at_every_drift_phase_wave_peak_and_pointer_light() {
+    fn text_keeps_its_floors_at_every_drift_phase_wave_crest_crossing_and_pointer_light() {
         let danger = readable_accent_text(role::DANGER);
         let (w, h) = (1360.0_f32, 860.0_f32);
+        let one = strongest_terms();
         let mut worst = f32::INFINITY;
-        // Eight drift phases, no wave / one peak / six peaks stacked, with and without the
-        // pointer, and a sample bent by a wave.
+        // Eight drift phases; no wave, one crest, two crests crossing and six stacked, each
+        // alone and together with the deepest troughs; with and without the pointer; and a
+        // sample bent by a wave.
         for t in [0.0, 7.0, 19.0, 40.0, 83.0, 160.0, 311.0, 1000.0] {
-            for (glow, near) in [(0.0, 0.0), (1.0, 0.0), (6.0, 1.0)] {
-                for bend in [0.0, 0.01] {
+            for (crests, troughs, near) in
+                [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (2.0, 0.0, 0.0), (2.0, 2.0, 1.0), (6.0, 6.0, 1.0)]
+            {
+                let wave = WaveTerms { lift: one.lift * crests, dark: one.dark * troughs, ..Default::default() };
+                for bend in [0.0, 0.025] {
                     for y in (24..836).step_by(36) {
                         for x in (24..1340).step_by(36) {
-                            let body = body_colour(x as f32 / w, y as f32 / h + bend, t, glow, near, 1.0);
+                            let body = body_colour(x as f32 / w, y as f32 / h + bend, t, wave, near, 1.0);
                             let body = Color::from_rgb(body[0], body[1], body[2]);
                             for (text, floor) in [
                                 (role::LABEL, 4.5),
@@ -748,7 +873,7 @@ mod tests {
                                 worst = worst.min(ratio / floor);
                                 assert!(
                                     ratio >= floor,
-                                    "t={t} glow={glow} near={near} ({x},{y}) {text:?}: {ratio:.2} < {floor}"
+                                    "t={t} crests={crests} troughs={troughs} near={near} ({x},{y}) {text:?}: {ratio:.2} < {floor}"
                                 );
                             }
                             let hovered = composite_over(role::DANGER.scale_alpha(0.10), body);
