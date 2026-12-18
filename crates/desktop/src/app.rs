@@ -128,7 +128,16 @@ pub fn window_plan(monitor: Option<Size>) -> WindowPlan {
 /// Centres a window of inner `size`, title bar included, in the area above the taskbar.
 fn window_position(monitor: Size, size: Size) -> Point {
     let free_height = monitor.height - TASKBAR_HEIGHT - TITLE_BAR_HEIGHT - size.height;
-    Point::new((monitor.width - size.width) / 2.0, (free_height / 2.0).max(0.0))
+    Point::new(
+        ((monitor.width - size.width) / 2.0).max(0.0),
+        (free_height / 2.0).max(0.0),
+    )
+}
+
+/// Where the window opens. The OS default cascades every launch further down, until the
+/// action row sits below the taskbar.
+pub fn initial_window_position(size: Size, monitor: Size) -> Point {
+    window_position(monitor, size)
 }
 
 /// One year offered by the hero's year control.
@@ -3550,6 +3559,21 @@ pub mod tests {
     fn window_position_never_goes_above_the_screen_top() {
         let p = window_position(Size::new(1366.0, 700.0), Size::new(1229.0, 640.0));
         assert_eq!(p, Point::new(68.5, 0.0));
+    }
+
+    #[test]
+    fn window_opens_centred_above_the_taskbar_on_1080p() {
+        let size = window_plan(None).size;
+        let monitor = Size::new(1920.0, 1080.0);
+        let p = initial_window_position(size, monitor);
+        assert_eq!(p, Point::new(280.0, 70.5));
+        assert!(p.y + TITLE_BAR_HEIGHT + size.height <= monitor.height - TASKBAR_HEIGHT);
+    }
+
+    #[test]
+    fn window_opens_on_screen_even_when_it_is_larger_than_the_monitor() {
+        let p = initial_window_position(window_plan(None).size, Size::new(1280.0, 720.0));
+        assert_eq!(p, Point::ORIGIN);
     }
 
     #[test]

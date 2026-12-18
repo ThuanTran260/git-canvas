@@ -190,6 +190,7 @@ fn run(
         .window(iced::window::Settings {
             size: window.size,
             min_size: Some(window.min_size),
+            position: iced::window::Position::SpecificWith(app::initial_window_position),
             icon: load_window_icon(),
             // The app decides when to close, so a running repository operation can finish.
             exit_on_close_request: false,
