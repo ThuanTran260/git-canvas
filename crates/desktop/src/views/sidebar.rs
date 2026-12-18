@@ -202,7 +202,7 @@ fn glyph<'a, M: 'a>(glyph: StepGlyph) -> Element<'a, M> {
     match glyph {
         StepGlyph::Number(n) => circle(
             GLYPH_SIZE,
-            styled(n.to_string(), type_scale::CAPTION2, role::SECONDARY_LABEL).into(),
+            styled(n.to_string(), type_scale::CAPTION2, glass::ROW_DETAIL_LABEL).into(),
             None,
             role::TERTIARY_LABEL,
         ),
@@ -333,6 +333,7 @@ fn source_row<'a, M: Clone + 'a>(
     label: &'static str,
     label_color: Color,
     trailing: Option<(String, Color)>,
+    selected: bool,
     on_press: Option<M>,
 ) -> Element<'a, M> {
     let mut content = row![
@@ -349,7 +350,7 @@ fn source_row<'a, M: Clone + 'a>(
     button(content)
         .width(Length::Fill)
         .padding([(layout_space::ROW_MIN_H - GLYPH_SIZE) / 2.0, 8.0])
-        .style(glass::source_row_style)
+        .style(glass::source_row_style(selected))
         .on_press_maybe(on_press)
         .into()
 }
@@ -365,14 +366,15 @@ fn step_list<'a, M: Clone + 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
         let selected = step.id == p.selected_step_id;
         let (label_color, trailing_color) = match step.glyph {
             StepGlyph::Warning => (role::WARNING, role::WARNING),
-            StepGlyph::Number(_) if !selected => (role::SECONDARY_LABEL, role::SECONDARY_LABEL),
-            _ => (role::LABEL, role::SECONDARY_LABEL),
+            StepGlyph::Number(_) if !selected => (glass::ROW_DETAIL_LABEL, glass::ROW_DETAIL_LABEL),
+            _ => (role::LABEL, glass::ROW_DETAIL_LABEL),
         };
         rows.push(source_row(
             glyph(step.glyph),
             step.label,
             label_color,
             step.trailing.clone().map(|t| (t, trailing_color)),
+            selected,
             p.select(step.id),
         ));
     }
@@ -383,7 +385,8 @@ fn step_list<'a, M: Clone + 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
             .into(),
         "Hướng dẫn",
         role::LABEL,
-        Some((p.guide_progress(), role::SECONDARY_LABEL)),
+        Some((p.guide_progress(), glass::ROW_DETAIL_LABEL)),
+        p.drawer_open(DrawerTab::Guide),
         p.toggle(DrawerTab::Guide),
     );
     column![
@@ -509,6 +512,7 @@ fn with_tip<'a, M: 'a>(content: impl Into<Element<'a, M>>, tip: String) -> Eleme
 fn rail_button<'a, M: Clone + 'a>(
     mark: Element<'a, M>,
     tip: String,
+    selected: bool,
     on_press: Option<M>,
 ) -> Element<'a, M> {
     with_tip(
@@ -516,7 +520,7 @@ fn rail_button<'a, M: Clone + 'a>(
             .width(Length::Fixed(RAIL_BUTTON_W))
             .height(Length::Fixed(RAIL_BUTTON_H))
             .padding(0)
-            .style(glass::source_row_style)
+            .style(glass::source_row_style(selected))
             .on_press_maybe(on_press),
         tip,
     )
@@ -548,7 +552,12 @@ pub fn icon_rail<'a, M: Clone + 'a>(p: SidebarProps<'a, M>) -> Element<'a, M> {
         .steps
         .iter()
         .map(|step| {
-            rail_button(glyph(step.glyph), rail_step_tip(&p, step), p.select(step.id))
+            rail_button(
+                glyph(step.glyph),
+                rail_step_tip(&p, step),
+                step.id == p.selected_step_id,
+                p.select(step.id),
+            )
         })
         .collect();
     rail = rail.push(bar(steps, step_selection(&p)));
@@ -556,6 +565,7 @@ pub fn icon_rail<'a, M: Clone + 'a>(p: SidebarProps<'a, M>) -> Element<'a, M> {
         vec![rail_button(
             icons::icon(IconKind::Help, 14.0, role::SECONDARY_LABEL),
             format!("Hướng dẫn · {}", p.guide_progress()),
+            p.drawer_open(DrawerTab::Guide),
             p.toggle(DrawerTab::Guide),
         )],
         p.drawer_open(DrawerTab::Guide).then_some(0),
@@ -569,6 +579,7 @@ pub fn icon_rail<'a, M: Clone + 'a>(p: SidebarProps<'a, M>) -> Element<'a, M> {
                 p.branch,
                 p.ahead_count,
             ),
+            p.drawer_open(DrawerTab::Repo),
             p.toggle(DrawerTab::Repo),
         )],
         p.drawer_open(DrawerTab::Repo).then_some(0),
@@ -1014,5 +1025,82 @@ mod tests {
         {
             assert!(hits.contains(&wanted), "{wanted:?} unreachable: {hits:?}");
         }
+    }
+
+    /// Draws `view` with the pointer at `at` (so the row under it is hovered) and returns the
+    /// RGB of the pixel at `at`.
+    fn pixel_under_pointer(view: Element<'_, Msg>, size: Size, at: Point) -> [u8; 3] {
+        use iced::advanced::clipboard::Null;
+        use iced_runtime::core::renderer::Headless as _;
+        use iced_runtime::user_interface::{Cache, UserInterface};
+
+        crate::theme::register_bundled_fonts_for_test();
+        let mut renderer = iced_tiny_skia::Renderer::new(crate::theme::UI_FONT, iced::Pixels(13.0));
+        let cursor = mouse::Cursor::Available(at);
+        let mut ui = UserInterface::build(view, size, Cache::new(), &mut renderer);
+        // A button learns it is hovered from the redraw event.
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[Event::Window(iced::window::Event::RedrawRequested(std::time::Instant::now()))],
+            cursor,
+            &mut renderer,
+            &mut Null,
+            &mut messages,
+        );
+        ui.draw(
+            &mut renderer,
+            &crate::theme::dark_theme(),
+            &iced::advanced::renderer::Style { text_color: role::LABEL },
+            cursor,
+        );
+        let rgba = renderer.screenshot(Size::new(size.width as u32, size.height as u32), 1.0, iced::Color::BLACK);
+        let i = ((at.y as u32 * size.width as u32 + at.x as u32) * 4) as usize;
+        [rgba[i], rgba[i + 1], rgba[i + 2]]
+    }
+
+    /// The colour of the bar at rest, as drawn.
+    fn bar_rgb() -> [u8; 3] {
+        let Background::Gradient(iced::Gradient::Linear(linear)) = glass::source_row_bar().background
+        else {
+            panic!("the bar is a gradient");
+        };
+        let c = linear.stops.iter().flatten().next().expect("a stop").color;
+        assert_eq!(c.a, 1.0, "the bar is opaque");
+        [c.r, c.g, c.b].map(|v| (v * 255.0).round() as u8)
+    }
+
+    fn near_rgb(a: [u8; 3], b: [u8; 3]) -> bool {
+        a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 2)
+    }
+
+    /// The bar must show through the real, styled rows: a fill on the selected button, even a
+    /// hover or pressed one, would hide it (the pointer rests on the row after a click).
+    #[test]
+    fn the_bar_stays_visible_under_the_pointer_on_real_sidebar_and_rail_rows() {
+        let size = Size::new(220.0, 260.0);
+        let p = props("o/r", 0);
+        let node = overlay_harness::layout(step_list(&p), size);
+        let selected = Layout::new(&node).children().next().expect("steps").children().nth(2).expect("row 3").bounds();
+        // Left of the glyph, inside the row's rounded corners: no text or icon there.
+        let at = Point::new(selected.x + 3.0, selected.center_y());
+        assert!(
+            near_rgb(pixel_under_pointer(step_list(&p), size, at), bar_rgb()),
+            "sidebar row hidden under the pointer"
+        );
+
+        let rail = || {
+            let buttons = (0..5)
+                .map(|i| rail_button(space().width(1).height(1).into(), String::new(), i == 2, None))
+                .collect();
+            selection_list(buttons, Some(2), Axis::Vertical, 6.0, true, glass::source_row_bar())
+        };
+        let rail_size = Size::new(64.0, 260.0);
+        let node = overlay_harness::layout(rail(), rail_size);
+        let button = Layout::new(&node).children().nth(2).expect("button 3").bounds();
+        let at = Point::new(button.x + 3.0, button.center_y());
+        assert!(
+            near_rgb(pixel_under_pointer(rail(), rail_size, at), bar_rgb()),
+            "rail button hidden under the pointer"
+        );
     }
 }

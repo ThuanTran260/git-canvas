@@ -147,9 +147,16 @@ impl Spawned {
         now.saturating_duration_since(self.born).as_secs_f32() / WAVE_SECS
     }
 
-    /// Strength of the wave right now; a wave that is over counts as 0.
-    fn current_amplitude(&self, now: Instant) -> f32 {
-        self.at(now).map_or(0.0, |wave| wave.amplitude)
+    /// The strength the wave stands for right now, ramp-in left out: a wave in its first 0.1 s
+    /// is still climbing to this, so it is compared by it and not by how high it is yet.
+    /// A wave that is over counts as 0.
+    fn standing_amplitude(&self, now: Instant) -> f32 {
+        let t = self.progress(now);
+        if t >= 1.0 {
+            0.0
+        } else {
+            self.strength * (1.0 - t).powf(0.4)
+        }
     }
 
     fn at(&self, now: Instant) -> Option<Wave> {
@@ -174,8 +181,8 @@ impl WaveField {
     /// Starts a wave of `strength` (`0.0..=1.0`) at `origin`; `false` when refused: reduced
     /// motion, input that is not a finite point, size and strength, a fourth full wave
     /// (strength 0.3 or more) inside one second, or a wave weaker than all six already alive.
-    /// When six are alive the one with the lowest amplitude right now is dropped (the oldest
-    /// of equals); a new wave counts with its strength, the amplitude it ramps up to.
+    /// When six are alive the one with the lowest standing amplitude is dropped (the oldest
+    /// of equals); a wave is compared by the amplitude it ramps up to, not the height it has reached.
     pub fn spawn(&mut self, now: Instant, origin: Point, strength: f32, window: Size) -> bool {
         let sane = origin.x.is_finite()
             && origin.y.is_finite()
@@ -200,7 +207,7 @@ impl WaveField {
                 .live
                 .iter()
                 .enumerate()
-                .map(|(i, w)| (i, w.current_amplitude(now)))
+                .map(|(i, w)| (i, w.standing_amplitude(now)))
                 .fold((0, f32::INFINITY), |best, next| if next.1 < best.1 { next } else { best });
             if strength < amplitude {
                 return false;
@@ -658,6 +665,26 @@ mod tests {
         assert_eq!(origins(&field, now), before, "a refusal changes nothing");
         // Equal to the weakest is not weaker: it takes the place of the older one.
         assert!(field.spawn(now, Point::new(950.0, 300.0), 0.2, WINDOW));
+    }
+
+    #[test]
+    fn a_wave_still_ramping_in_is_not_evicted_as_the_weakest() {
+        let t0 = base();
+        let mut field = WaveField::new();
+        // Five older quiet waves, then a strong newborn.
+        for i in 0..5u64 {
+            assert!(field.spawn(at(t0, i * 5), Point::new(100.0 + i as f32 * 100.0, 300.0), 0.1, WINDOW));
+        }
+        assert!(field.spawn(at(t0, 100), Point::new(800.0, 300.0), 0.28, WINDOW));
+        // 10 ms later the newborn is at a tenth of its height, far below the old waves.
+        let now = at(t0, 110);
+        let newborn = field.waves(now).last().expect("newborn").amplitude;
+        assert!(newborn < 0.05, "still ramping: {newborn}");
+        assert!(field.spawn(now, Point::new(900.0, 300.0), 0.2, WINDOW));
+        let alive = origins(&field, now);
+        assert_eq!(alive.len(), MAX_WAVES);
+        assert!(alive.contains(&800.0), "the strong newborn survives: {alive:?}");
+        assert!(alive.contains(&900.0), "the newcomer is in: {alive:?}");
     }
 
     #[test]

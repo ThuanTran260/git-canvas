@@ -493,8 +493,8 @@ mod tests {
 
     use iced::advanced::layout::{Limits, Node};
     use iced::advanced::widget::operation::Focusable;
-    use iced::advanced::{Layout, Renderer as _};
-    use iced::{Color, Point, Theme, Transformation};
+    use iced::advanced::Layout;
+    use iced::{Color, Theme, Transformation};
 
     use super::*;
 
@@ -781,7 +781,6 @@ mod tests {
         let clicks = [4, 1, 3, 0, 2, 4, 2];
         let mut ms = 1000.0;
         let mut previous: Option<f32> = None;
-        let mut last = None;
         for (n, target) in clicks.iter().enumerate() {
             reference.set_target(*target as f32 * 38.0);
             // A click every 80 ms, well before the bar has arrived.
@@ -799,7 +798,6 @@ mod tests {
                     assert!((middle - before).abs() <= 24.0, "{ms} ms: jumped {}", (middle - before).abs());
                 }
                 previous = Some(middle);
-                last = Some(frame);
                 ms += 1000.0 / 60.0;
             }
         }
@@ -807,7 +805,6 @@ mod tests {
         let end = frames.last().expect("frames");
         assert!(near(end.bars[0], end.items[2]), "ends on the last click");
         assert!(!end.asks_for_frame);
-        let _ = last;
     }
 
     #[test]
@@ -858,14 +855,43 @@ mod tests {
         let end = frames.last().expect("frames");
         assert!(near(end.bars[0], end.items[3]));
         assert_eq!(end.bars[0].width, 80.0);
-        // The right edge never runs ahead of the left by more than the items it crosses: a
-        // second spring would show as a gap between start and length, this checks there is none.
-        let spring_start = |bar: Rectangle| bar.x - frames[0].list.x;
-        let mut previous = spring_start(frames[0].bars[0]);
-        for frame in &frames[1..] {
-            let start = spring_start(frame.bars[0]);
-            assert!(start >= previous - 6.0, "start only moves forward (stretch aside)");
-            previous = start;
+        // One shape: on every frame the width is the length interpolated between the items at
+        // the bar's position, plus at most the 10 px of speed stretch. A length on a spring of
+        // its own would lag behind the start and break this.
+        let list = frames[0].list;
+        let starts: Vec<f32> = frames[0].items.iter().map(|item| item.x - list.x).collect();
+        let lens: Vec<f32> = frames[0].items.iter().map(|item| item.width).collect();
+        let length_at = |pos: f32| -> f32 {
+            if pos <= starts[0] {
+                return lens[0];
+            }
+            for i in 1..starts.len() {
+                if pos <= starts[i] {
+                    let t = (pos - starts[i - 1]) / (starts[i] - starts[i - 1]);
+                    return lens[i - 1] + (lens[i] - lens[i - 1]) * t;
+                }
+            }
+            lens[lens.len() - 1]
+        };
+        for (n, frame) in frames.iter().enumerate() {
+            let bar = frame.bars[0];
+            // Where the spring is: the bar's middle is `pos + length / 2` (stretch splits evenly).
+            let middle = bar.x - list.x + bar.width / 2.0;
+            let (mut low, mut high) = (starts[0], starts[starts.len() - 1]);
+            for _ in 0..40 {
+                let mid = (low + high) / 2.0;
+                if mid + length_at(mid) / 2.0 < middle {
+                    low = mid;
+                } else {
+                    high = mid;
+                }
+            }
+            let expected = length_at(low);
+            assert!(
+                bar.width >= expected - 1.0 && bar.width <= expected + 10.0 + 1.0,
+                "frame {n}: width {} against the interpolated {expected} (+ up to 10)",
+                bar.width
+            );
         }
     }
 
@@ -905,6 +931,21 @@ mod tests {
     }
 
     #[test]
+    fn a_long_gap_between_frames_in_mid_slide_lands_the_bar_and_asks_for_no_more() {
+        let mut rig = Rig::steps();
+        rig.run(0.0, Some(0));
+        let start = rig.frame(1000.0, Some(4));
+        assert!(start.asks_for_frame, "it is travelling");
+        let mid = rig.frame(1016.0, Some(4));
+        assert!(!near(mid.bars[0], mid.items[4]), "still on its way");
+        // The window was hidden for a minute: the next frame finds the bar on its target.
+        let back = rig.frame(61_000.0, Some(4));
+        assert!(near(back.bars[0], back.items[4]), "{:?}", back.bars[0]);
+        assert!(!back.asks_for_frame, "no frame is requested once it has landed");
+        assert!(!rig.frame(61_016.0, Some(4)).asks_for_frame);
+    }
+
+    #[test]
     fn a_resize_or_a_different_list_in_the_same_place_does_not_animate() {
         let mut rig = Rig::steps();
         rig.run(0.0, Some(1));
@@ -939,7 +980,7 @@ mod tests {
 
     #[test]
     fn every_item_still_gets_clicks_and_keyboard_focus() {
-        let mut rig = Rig::steps();
+        let rig = Rig::steps();
         let mut view = rig.view(Some(1));
         let mut tree = Tree::new(&view);
         let node = view
@@ -980,9 +1021,5 @@ mod tests {
         let mut count = Count(0);
         view.as_widget_mut().operate(&mut tree, layout, &rig.rec, &mut count);
         assert_eq!(count.0, 5);
-        let _ = &mut rig;
-        let _ = Point::ORIGIN;
-        let _ = rig.rec.quads.len();
-        rig.rec.start_layer(Rectangle::with_size(Size::ZERO));
     }
 }

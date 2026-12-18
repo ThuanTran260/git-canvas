@@ -460,20 +460,30 @@ pub fn secondary_button_style(_theme: &Theme, status: button::Status) -> button:
     button_surface(background, text_color, edge(rim, radii::CONTROL))
 }
 
+/// Step numbers, trailing counters and unselected labels of sidebar rows. `SECONDARY_LABEL`
+/// is 5.14:1 on the bare panel but only 3.99:1 on the blue bar, which slides under any row,
+/// so these use the lighter `LABEL`.
+pub const ROW_DETAIL_LABEL: Color = role::LABEL;
+
 /// Row of the sidebar source list and button of the icon rail. The selected one has no fill
-/// of its own: the sliding bar under the list (`source_row_bar`) is its blue tint.
-pub fn source_row_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let tint = match status {
-        button::Status::Hovered => Some(role::SEPARATOR),
-        button::Status::Pressed => Some(role::GLASS_EDGE),
-        button::Status::Active | button::Status::Disabled => None,
-    };
-    button::Style {
-        background: tint.map(|tint| over_panel(tint, tint)),
-        text_color: role::LABEL,
-        border: control_shape(),
-        snap: true,
-        shadow: Shadow::default(),
+/// of its own, whatever the pointer does: the sliding bar under the list (`source_row_bar`)
+/// is its blue tint. The others tint under the pointer with a see-through fill, so the bar
+/// stays visible when it passes under a hovered row.
+pub fn source_row_style(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let tint = match status {
+            _ if selected => None,
+            button::Status::Hovered => Some(role::SEPARATOR),
+            button::Status::Pressed => Some(role::GLASS_EDGE),
+            button::Status::Active | button::Status::Disabled => None,
+        };
+        button::Style {
+            background: tint.map(solid),
+            text_color: role::LABEL,
+            border: control_shape(),
+            snap: true,
+            shadow: Shadow::default(),
+        }
     }
 }
 
@@ -1025,10 +1035,55 @@ mod tests {
                     "segment selected={selected} {status:?}"
                 );
             }
-            let row = source_row_style(&theme, status);
+            // The selected row is the bar's: whatever the pointer does, it paints nothing over it.
+            let selected_row = source_row_style(true)(&theme, status);
+            assert!(selected_row.background.is_none(), "selected row {status:?}");
+            // Any other row may tint under the pointer, but only with a see-through fill:
+            // the bar can pass under it.
+            let row = source_row_style(false)(&theme, status);
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
             assert_eq!(row.background.is_some(), hovered, "{status:?}");
+            for stop in row.background.map(raw_stops).unwrap_or_default() {
+                assert!(stop.a < 1.0, "opaque {status:?} fill {stop:?} would hide the bar");
+            }
             assert_safe_border_radius(bar_segment_style(false)(&theme, status).border, "segment");
+        }
+    }
+
+    /// The stop colours of a fill, as written (not composited).
+    fn raw_stops(bg: Background) -> Vec<Color> {
+        match bg {
+            Background::Color(c) => vec![c],
+            Background::Gradient(Gradient::Linear(linear)) => {
+                linear.stops.iter().flatten().map(|stop| stop.color).collect()
+            }
+        }
+    }
+
+    /// What a sidebar or rail row can show under its label: the panel, the bar, each with the
+    /// hover or pressed tint on top.
+    fn row_backdrops() -> Vec<(&'static str, Color)> {
+        let theme = Theme::Dark;
+        let panel = panel_mid();
+        let bar = stops_over(source_row_bar().background, panel)[0];
+        let mut out = vec![("panel", panel), ("bar", bar)];
+        for status in [button::Status::Hovered, button::Status::Pressed] {
+            let fill = raw_stops(source_row_style(false)(&theme, status).background.expect("tint"))[0];
+            out.push(("panel + tint", composite_over(fill, panel)));
+            out.push(("bar + tint", composite_over(fill, bar)));
+        }
+        out
+    }
+
+    #[test]
+    fn row_labels_hold_their_floors_over_panel_bar_and_hover_tints() {
+        for (name, backdrop) in row_backdrops() {
+            let label = contrast_ratio(role::LABEL, backdrop);
+            let secondary = contrast_ratio(ROW_DETAIL_LABEL, backdrop);
+            let old = contrast_ratio(role::SECONDARY_LABEL, backdrop);
+            eprintln!("row backdrop {name}: LABEL {label:.2}, ROW_DETAIL_LABEL {secondary:.2} (SECONDARY_LABEL {old:.2})");
+            assert!(label >= 4.5, "LABEL over {name}: {label:.2}");
+            assert!(secondary >= 4.5, "row secondary label over {name}: {secondary:.2}");
         }
     }
 
