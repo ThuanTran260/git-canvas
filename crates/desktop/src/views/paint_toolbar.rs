@@ -182,6 +182,8 @@ pub struct BrushProps<Message> {
 /// What the draft's action row slots show and publish.
 pub struct DraftActionProps<'a, Message> {
     pub next_action: NextAction,
+    /// The step the row is shown on (Paint or Commits).
+    pub selected_step: StepId,
     pub busy: bool,
     pub clear_draft_hold: &'a HoldConfirmState,
     pub on_clear_draft_hold_start: Message,
@@ -446,7 +448,10 @@ pub fn draft_action_slots<'a, Message: Clone + 'a>(
             blocker,
             has_preview,
         } => {
-            let secondary = if *has_preview {
+            // On Paint the "back to edit" button would lead nowhere, and the large
+            // batch confirmation and status reload live on Step 4: point there.
+            let on_paint = props.selected_step == StepId::Paint;
+            let secondary = if *has_preview && !on_paint {
                 back_to_edit_button(props.on_back_to_edit_draft, props.busy)
             } else {
                 clear_draft_button(
@@ -460,7 +465,7 @@ pub fn draft_action_slots<'a, Message: Clone + 'a>(
                 ExecuteBlocker::NeedRepoSetup => Some(StepId::Repo),
                 ExecuteBlocker::NeedSyncFetch => Some(StepId::Sync),
                 ExecuteBlocker::NeedLargeBatchConfirm { .. }
-                | ExecuteBlocker::NeedReloadStatus => None,
+                | ExecuteBlocker::NeedReloadStatus => on_paint.then_some(StepId::Commits),
             };
             let mut guard_btn = slot_button(slot_label(label)).style(glass::guard_button_style);
             if !props.busy {
@@ -518,8 +523,17 @@ mod tests {
     const SIZE: Size = Size::new(300.0, ACTION_H);
 
     fn row_for(hold: &HoldConfirmState, next_action: NextAction) -> Element<'_, TestMsg> {
+        row_on(hold, next_action, StepId::Commits)
+    }
+
+    fn row_on(
+        hold: &HoldConfirmState,
+        next_action: NextAction,
+        selected_step: StepId,
+    ) -> Element<'_, TestMsg> {
         let (secondary, primary) = draft_action_slots(DraftActionProps {
             next_action,
+            selected_step,
             busy: false,
             clear_draft_hold: hold,
             on_clear_draft_hold_start: TestMsg::HoldStart,
@@ -551,12 +565,30 @@ mod tests {
     }
 
     fn clicks(action: NextAction) -> Vec<TestMsg> {
+        clicks_on(action, StepId::Commits)
+    }
+
+    fn clicks_on(action: NextAction, step: StepId) -> Vec<TestMsg> {
         let hold = HoldConfirmState::new(std::time::Duration::from_secs(1));
         overlay_harness::click_each(
-            row_for(&hold, action),
+            row_on(&hold, action, step),
             SIZE,
             overlay_harness::grid(0..300, 0..32),
         )
+    }
+
+    fn blocked(blocker: ExecuteBlocker) -> NextAction {
+        NextAction::ExecuteBlocked {
+            blocker,
+            has_preview: true,
+        }
+    }
+
+    fn large_batch() -> ExecuteBlocker {
+        ExecuteBlocker::NeedLargeBatchConfirm {
+            total: 540,
+            threshold: 500,
+        }
     }
 
     fn base_input() -> NextActionInput {
@@ -741,6 +773,38 @@ mod tests {
         });
         assert!(hits.contains(&TestMsg::BackToEdit), "got {hits:?}");
         assert!(!hits.contains(&TestMsg::Execute), "got {hits:?}");
+    }
+
+    #[test]
+    fn paint_step_blockers_lead_to_the_commits_step() {
+        for blocker in [large_batch(), ExecuteBlocker::NeedReloadStatus] {
+            let hits = clicks_on(blocked(blocker.clone()), StepId::Paint);
+            assert!(
+                hits.contains(&TestMsg::SelectStep(StepId::Commits)),
+                "{blocker:?} must lead to Step 4: {hits:?}"
+            );
+            assert!(
+                hits.contains(&TestMsg::HoldStart),
+                "{blocker:?} keeps Xóa draft on Paint: {hits:?}"
+            );
+            assert!(
+                !hits.contains(&TestMsg::BackToEdit),
+                "{blocker:?}: already on Paint, so no back button: {hits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn commits_step_blockers_stay_inert_and_offer_back_to_edit() {
+        for blocker in [large_batch(), ExecuteBlocker::NeedReloadStatus] {
+            let hits = clicks_on(blocked(blocker.clone()), StepId::Commits);
+            assert!(hits.contains(&TestMsg::BackToEdit), "{blocker:?}: {hits:?}");
+            assert!(
+                !hits.iter().any(|m| matches!(m, TestMsg::SelectStep(_))),
+                "{blocker:?} acts in Step 4 itself: {hits:?}"
+            );
+            assert!(!hits.contains(&TestMsg::HoldStart), "{blocker:?}: {hits:?}");
+        }
     }
 
     #[test]

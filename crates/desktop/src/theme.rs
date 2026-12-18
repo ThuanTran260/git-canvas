@@ -45,7 +45,12 @@ pub mod role {
     use iced::{color, Color};
 
     pub const PRIMARY: Color = color!(0x0a84ff);
+    /// Lighter tint of the accent for text, rims and marks on dark surfaces. A fill
+    /// that carries a white label uses `PRIMARY_FILL_HOVER` instead.
     pub const PRIMARY_HOVER: Color = color!(0x409cff);
+    /// Hover/pressed fill of the primary button and the selected segment: darker than
+    /// `PRIMARY`, so the white label never loses contrast as the pointer arrives.
+    pub const PRIMARY_FILL_HOVER: Color = color!(0x0071e3);
     pub const SUCCESS: Color = color!(0x30d158);
     pub const WARNING: Color = color!(0xffb340);
     pub const DANGER: Color = color!(0xff453a);
@@ -87,10 +92,10 @@ pub mod role {
     pub const BORDER_SOLID: Color = color!(0x35415a);
 
     /// Hover washes of the filled hold buttons.
-    pub const HOLD_DANGER_HOVER: Color = color!(0x2d1619);
-    pub const HOLD_SECONDARY_HOVER: Color = color!(0x292f38);
+    pub const HOLD_DANGER_HOVER: Color = color!(0x493a4f);
+    pub const HOLD_SECONDARY_HOVER: Color = color!(0x39445c);
     /// Face of the filled primary hold while it is held, under the progress fill.
-    pub const HOLD_PRIMARY_TRACK: Color = color!(0x0c56a6);
+    pub const HOLD_PRIMARY_TRACK: Color = color!(0x0b4b92);
 
     /// Highlight of each contribution level in the cell effects.
     pub const FX_LIGHT: [Color; 5] = [
@@ -173,6 +178,10 @@ pub mod tokens {
     pub const BANNER_BORDER_ALPHA: f32 = 0.45;
     pub const HOVER_BORDER_ALPHA: f32 = 0.60;
     pub const DISABLED_BORDER_ALPHA: f32 = 0.25;
+    /// White thumb of a scrollbar at rest, hovered and dragged.
+    pub const SCROLLER_ALPHA: f32 = 0.20;
+    pub const SCROLLER_HOVER_ALPHA: f32 = 0.34;
+    pub const SCROLLER_DRAG_ALPHA: f32 = 0.46;
 }
 
 /// Insets `rect` by half of `stroke_width` on every side so a centered canvas
@@ -356,6 +365,7 @@ mod tests {
         for (name, token, spec) in [
             ("primary", role::PRIMARY, color!(0x0a84ff)),
             ("primary_hover", role::PRIMARY_HOVER, color!(0x409cff)),
+            ("primary_fill_hover", role::PRIMARY_FILL_HOVER, color!(0x0071e3)),
             ("success", role::SUCCESS, color!(0x30d158)),
             ("warning", role::WARNING, color!(0xffb340)),
             ("danger", role::DANGER, color!(0xff453a)),

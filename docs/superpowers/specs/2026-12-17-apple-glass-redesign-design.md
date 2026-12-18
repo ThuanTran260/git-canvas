@@ -58,7 +58,8 @@ Derived from an Apple HIG–inspired token sheet, adapted for a dark Windows des
 | Role | Value | Use |
 |---|---|---|
 | `primary` | `#0A84FF` | The single accent: primary buttons, selected step, focus ring, selected segment |
-| `primary_hover` | `#409CFF` | Hover/pressed tint of primary |
+| `primary_hover` | `#409CFF` | Lighter tint of primary for text, rims and marks on dark surfaces. Never a fill under a white label (2.83:1) |
+| `primary_fill_hover` | `#0071E3` | Hover/pressed fill of the primary button, the selected segment and the push hold. Darker than `primary`, so the white label keeps ≥ 3.6:1 (4.70:1) |
 | `success` | `#30D158` | ✓ marks, "OK" states, done steps |
 | `warning` | `#FFB340` | Guard states, >500 threshold ring, amber callouts |
 | `danger` | `#FF453A` | Destructive holds (clear draft, undo), errors |
@@ -73,6 +74,8 @@ Derived from an Apple HIG–inspired token sheet, adapted for a dark Windows des
 | `backdrop_base` | `#0F1D3A` | Window background base |
 | `backdrop_glows` | `#1F4E8C`, `#2C8A8F`, `#134A3A` | Soft colour washes over the base (top-left blue, top-right teal, bottom green). iced 0.14 has **linear gradients only**, so the washes are approximated with 2–3 layered diagonal linear gradients (my call); no radial gradients, no bitmap |
 | `heat_0..heat_4` | `#FFFFFF`@0.07, `#0F5A37`, `#178A4A`, `#25B35C`, `#3EE07A` | Contribution levels (green stays reserved for data) |
+
+Fills that carry a white label (`primary`, `primary_fill_hover`, the push hold's progress fill) keep ≥ 3.6:1 in every state: `primary` itself is 3.65:1 (owner-approved), and hover goes darker, never lighter (final review ruling, 2026-12-18). Small `danger` text uses the readable tint (`glass::readable_accent_text`, `#FF8078`), not `danger` itself. Scrollbars have no rail and a white thumb at 0.20 alpha (0.34 hovered, 0.46 dragged), never a palette-derived blue.
 
 Contrast floor: `label` and `secondary_label` ≥ 4.5:1 against the composited panel colour over the darkest backdrop point; `tertiary_label` ≥ 3:1. `glass.rs` already has `contrast_ratio` / `composite_over` helpers for tests.
 

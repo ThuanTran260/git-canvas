@@ -330,7 +330,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
             column![
                 text(error_msg)
                     .size(12)
-                    .color(role::DANGER)
+                    .color(glass::readable_accent_text(role::DANGER))
                     .wrapping(text::Wrapping::WordOrGlyph),
                 wide_button(
                     retry_label,

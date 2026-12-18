@@ -53,7 +53,8 @@ pub fn scrolling_body<'a, M: 'a>(
                 })
                 .width(Length::Fill),
         )
-        .width(Length::Fill),
+        .width(Length::Fill)
+        .style(glass::scrollable_style),
     )
     .width(Length::Fill)
     .height(Length::Fill)

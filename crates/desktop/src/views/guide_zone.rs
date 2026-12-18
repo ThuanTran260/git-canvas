@@ -269,6 +269,7 @@ fn repo_tab<'a, Message: Clone + 'a>(props: &DrawerOverlayProps<'a, Message>) ->
             .width(Length::Fill),
     )
     .height(Length::Fill)
+    .style(glass::scrollable_style)
     .into()
 }
 
@@ -286,7 +287,8 @@ fn guide_tab<'a, Message: Clone + 'a>(props: &DrawerOverlayProps<'a, Message>) -
         })
         .width(Length::Fill),
     )
-    .height(Length::Fill);
+    .height(Length::Fill)
+    .style(glass::scrollable_style);
 
     column![
         body,

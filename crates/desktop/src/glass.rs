@@ -1,7 +1,9 @@
 use iced::gradient::Linear;
 use iced::overlay::menu;
 use iced::widget::canvas;
-use iced::widget::{button, column, container, pick_list, space, text_editor, text_input, Stack};
+use iced::widget::{
+    button, column, container, pick_list, scrollable, space, text_editor, text_input, Stack,
+};
 use iced::{
     Background, Border, Color, Element, Gradient, Length, Padding, Point, Radians, Rectangle,
     Shadow, Size, Theme,
@@ -333,6 +335,70 @@ pub fn drawer_panel_style(progress: f32) -> impl Fn(&Theme) -> container::Style 
     }
 }
 
+/// Scrollbar of every scrollable: no rail, a neutral white thumb that brightens on
+/// hover and drag. iced's default derives both from the navy backdrop and paints a
+/// saturated blue bar that competes with the accent.
+pub fn scrollable_style(_theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+    let (vertical, horizontal) = match status {
+        scrollable::Status::Active { .. } => (tokens::SCROLLER_ALPHA, tokens::SCROLLER_ALPHA),
+        scrollable::Status::Hovered {
+            is_vertical_scrollbar_hovered,
+            is_horizontal_scrollbar_hovered,
+            ..
+        } => (
+            if is_vertical_scrollbar_hovered {
+                tokens::SCROLLER_HOVER_ALPHA
+            } else {
+                tokens::SCROLLER_ALPHA
+            },
+            if is_horizontal_scrollbar_hovered {
+                tokens::SCROLLER_HOVER_ALPHA
+            } else {
+                tokens::SCROLLER_ALPHA
+            },
+        ),
+        scrollable::Status::Dragged {
+            is_vertical_scrollbar_dragged,
+            is_horizontal_scrollbar_dragged,
+            ..
+        } => (
+            if is_vertical_scrollbar_dragged {
+                tokens::SCROLLER_DRAG_ALPHA
+            } else {
+                tokens::SCROLLER_ALPHA
+            },
+            if is_horizontal_scrollbar_dragged {
+                tokens::SCROLLER_DRAG_ALPHA
+            } else {
+                tokens::SCROLLER_ALPHA
+            },
+        ),
+    };
+    let rail = |alpha: f32| scrollable::Rail {
+        background: None,
+        border: Border::default(),
+        scroller: scrollable::Scroller {
+            background: solid(Color::WHITE.scale_alpha(alpha)),
+            border: Border {
+                radius: radii::PILL.into(),
+                ..Border::default()
+            },
+        },
+    };
+    scrollable::Style {
+        container: container::Style::default(),
+        vertical_rail: rail(vertical),
+        horizontal_rail: rail(horizontal),
+        gap: None,
+        auto_scroll: scrollable::AutoScroll {
+            background: solid(role::SURFACE_SOLID),
+            border: edge(role::GLASS_HIGHLIGHT, radii::PILL),
+            shadow: Shadow::default(),
+            icon: role::LABEL,
+        },
+    }
+}
+
 /// Floating toast card (`toast.rs`).
 pub fn toast_card_style(theme: &Theme) -> container::Style {
     container::Style {
@@ -374,9 +440,10 @@ fn control_shape() -> Border {
 
 /// Solid accent fill shared by the primary button and the selected segment.
 fn accent_button(status: button::Status) -> button::Style {
+    // Hover and press go darker: the white label must not lose contrast.
     let fill = match status {
-        button::Status::Active => role::PRIMARY,
-        _ => role::PRIMARY_HOVER,
+        button::Status::Active | button::Status::Disabled => role::PRIMARY,
+        button::Status::Hovered | button::Status::Pressed => role::PRIMARY_FILL_HOVER,
     };
     button_surface(solid(fill), readable_accent_text(Color::WHITE), control_shape())
 }
@@ -735,6 +802,87 @@ mod tests {
     use super::*;
     use crate::theme::role;
 
+    fn status_active() -> scrollable::Status {
+        scrollable::Status::Active {
+            is_horizontal_scrollbar_disabled: false,
+            is_vertical_scrollbar_disabled: false,
+        }
+    }
+
+    fn status_hovered(vertical: bool) -> scrollable::Status {
+        scrollable::Status::Hovered {
+            is_horizontal_scrollbar_hovered: false,
+            is_vertical_scrollbar_hovered: vertical,
+            is_horizontal_scrollbar_disabled: false,
+            is_vertical_scrollbar_disabled: false,
+        }
+    }
+
+    fn status_dragged() -> scrollable::Status {
+        scrollable::Status::Dragged {
+            is_horizontal_scrollbar_dragged: false,
+            is_vertical_scrollbar_dragged: true,
+            is_horizontal_scrollbar_disabled: false,
+            is_vertical_scrollbar_disabled: false,
+        }
+    }
+
+    /// The colour of a flat fill, however `solid` encodes it.
+    fn flat_color(background: Background) -> Color {
+        match background {
+            Background::Color(color) => color,
+            Background::Gradient(Gradient::Linear(linear)) => {
+                let stops: Vec<_> = linear.stops.iter().flatten().collect();
+                assert!(stops.windows(2).all(|pair| pair[0].color == pair[1].color));
+                stops[0].color
+            }
+        }
+    }
+
+    fn thumb(style: &scrollable::Style) -> Color {
+        flat_color(style.vertical_rail.scroller.background)
+    }
+
+    #[test]
+    fn scrollbar_is_a_neutral_white_thumb_without_a_rail() {
+        let theme = crate::theme::dark_theme();
+        for status in [
+            status_active(),
+            status_hovered(true),
+            status_hovered(false),
+            status_dragged(),
+        ] {
+            let style = scrollable_style(&theme, status);
+            for rail in [style.vertical_rail, style.horizontal_rail] {
+                assert_eq!(rail.background, None, "{status:?}: no rail");
+                let color = flat_color(rail.scroller.background);
+                assert_eq!((color.r, color.g, color.b), (1.0, 1.0, 1.0), "{status:?}: not white");
+            }
+        }
+        let rest = thumb(&scrollable_style(&theme, status_active())).a;
+        assert!((rest - 0.2).abs() < 0.01, "resting thumb alpha {rest}");
+    }
+
+    #[test]
+    fn scrollbar_thumb_brightens_on_hover_and_drag_but_never_dims() {
+        let theme = crate::theme::dark_theme();
+        let rest = thumb(&scrollable_style(&theme, status_active())).a;
+        let hover = thumb(&scrollable_style(&theme, status_hovered(true))).a;
+        let drag = thumb(&scrollable_style(&theme, status_dragged())).a;
+        assert!(rest < hover && hover < drag, "{rest} {hover} {drag}");
+        // Pointing at the panel, not at the bar, leaves the thumb as it is.
+        assert_eq!(thumb(&scrollable_style(&theme, status_hovered(false))).a, rest);
+    }
+
+    #[test]
+    fn scrollbar_thumb_stays_visible_over_a_panel() {
+        let theme = crate::theme::dark_theme();
+        let panel = composite_over(role::GLASS_FILL_TOP, role::BACKDROP_BASE);
+        let thumb_color = thumb(&scrollable_style(&theme, status_active()));
+        let ratio = contrast_ratio(thumb_color, panel);
+        assert!(ratio >= 1.5, "thumb is lost on the panel: {ratio:.2}");
+    }
+
     fn assert_zero_shadow(shadow: Shadow, name: &str) {
         assert_eq!(
             shadow.color.a, 0.0,
@@ -858,8 +1006,8 @@ mod tests {
         let solid = |c: Color| Some(vertical_gradient_bg(&[(0.0, c), (1.0, c)]));
         for (status, fill) in [
             (button::Status::Active, role::PRIMARY),
-            (button::Status::Hovered, role::PRIMARY_HOVER),
-            (button::Status::Pressed, role::PRIMARY_HOVER),
+            (button::Status::Hovered, role::PRIMARY_FILL_HOVER),
+            (button::Status::Pressed, role::PRIMARY_FILL_HOVER),
         ] {
             for btn in [
                 primary_button_style(&theme, status),
@@ -974,14 +1122,80 @@ mod tests {
         }
     }
 
-    /// White on solid `role::PRIMARY` matches the owner-approved preview and macOS but
-    /// sits below AA. Ruling on Task 3 (2026-12-17): lower the floor for the primary
-    /// button and the selected segment only; every other surface keeps 4.5:1.
-    fn accent_fill_floor(status: button::Status) -> f32 {
-        match status {
-            button::Status::Active | button::Status::Disabled => 3.6,
-            button::Status::Hovered | button::Status::Pressed => 2.8,
+    /// Small destructive text (`Xóa draft`, `Giữ để Undo`, a config error) is set in
+    /// the readable tint, not in `role::DANGER` itself.
+    #[test]
+    fn danger_text_meets_aa_on_the_inspector_panel_and_sub_card() {
+        let theme = Theme::Dark;
+        let canvas = role::BACKDROP_BASE;
+        let text = readable_accent_text(role::DANGER);
+        assert_ne!(text, role::DANGER, "the raw danger red is below AA as small text");
+
+        let panel = column_panel_style(&theme).background.expect("bg");
+        for (name, background) in [
+            ("inspector panel", panel),
+            ("sub card", sub_card_style(&theme).background.expect("bg")),
+        ] {
+            let ratio = min_contrast_over_background(text, background, canvas);
+            assert!(ratio >= 4.5, "{name}: danger text contrast {ratio:.2} < 4.5");
         }
+
+        // A hovered ghost danger button tints the panel with the danger wash. The panel
+        // fades from its top stop to its bottom one; the title and help text fill the
+        // first tenth, so no control sits at the very top edge.
+        let Background::Gradient(Gradient::Linear(linear)) = panel else {
+            panic!("panel: expected linear gradient background");
+        };
+        let [Some(top), Some(bottom), ..] = linear.stops else {
+            panic!("panel: expected a two-stop gradient");
+        };
+        for t in [0.1, 0.5, 1.0] {
+            let fill = blend_color(top.color, bottom.color, t);
+            let hovered = composite_over(role::DANGER.scale_alpha(0.10), composite_over(fill, canvas));
+            let ratio = contrast_ratio(text, hovered);
+            assert!(ratio >= 4.5, "hovered danger button at {t}: contrast {ratio:.2} < 4.5");
+        }
+    }
+
+    /// White on solid `role::PRIMARY` matches the owner-approved preview and macOS but
+    /// sits below AA (3.65:1). Ruling on Task 3 (2026-12-17): lower the floor for the
+    /// primary button and the selected segment only; every other surface keeps 4.5:1.
+    /// Final review ruling: hover and press fill darker, so the floor is the same in
+    /// every state and the label never loses contrast as the pointer arrives.
+    const ACCENT_FILL_FLOOR: f32 = 3.6;
+
+    fn accent_fill_floor(_status: button::Status) -> f32 {
+        ACCENT_FILL_FLOOR
+    }
+
+    #[test]
+    fn white_label_never_loses_contrast_when_a_filled_control_is_hovered() {
+        let theme = Theme::Dark;
+        let white = readable_accent_text(Color::WHITE);
+        let ratio = |fill: Color| contrast_ratio(white, fill);
+        let rest = ratio(role::PRIMARY);
+        assert!(rest >= ACCENT_FILL_FLOOR, "resting white on primary {rest:.2}");
+        for status in [button::Status::Hovered, button::Status::Pressed] {
+            for (name, style) in [
+                ("primary_button_style", primary_button_style(&theme, status)),
+                ("segmented_selected", segmented_button_style(true)(&theme, status)),
+            ] {
+                let fill = flat_color(style.background.expect("fill"));
+                assert!(
+                    luminance_of(fill) < luminance_of(role::PRIMARY),
+                    "{name} ({status:?}) is lighter than rest"
+                );
+                assert!(
+                    ratio(fill) >= rest,
+                    "{name} ({status:?}): {:.2} < resting {rest:.2}",
+                    ratio(fill)
+                );
+            }
+        }
+    }
+
+    fn luminance_of(color: Color) -> f32 {
+        relative_luminance(color)
     }
 
     #[test]

@@ -2990,6 +2990,7 @@ impl App {
             StepId::Repo => (None, repo_primary(self.step_repo_props())),
             StepId::Paint | StepId::Commits => draft_action_slots(DraftActionProps {
                 next_action: self.next_action(),
+                selected_step: self.session.selected_step_id,
                 busy,
                 clear_draft_hold: &self.clear_draft_hold,
                 on_clear_draft_hold_start: Message::ClearDraftHoldStart,
@@ -3289,7 +3290,8 @@ impl App {
                 .width(Length::Fill),
             )
             .width(Length::Fill)
-            .height(Length::Fill),
+            .height(Length::Fill)
+            .style(glass::scrollable_style),
         )
         .padding(Padding {
             top: MAIN_PADDING_Y,
@@ -4975,6 +4977,14 @@ pub mod tests {
 
         preview_over_threshold(&mut app);
         assert_eq!(action_row_messages(&app), names(&["BackToEditDraft"]));
+
+        // On Paint the same blocker points at Step 4, where it is resolved.
+        app.session.selected_step_id = StepId::Paint;
+        assert_eq!(
+            action_row_messages(&app),
+            names(&["CancelAllHolds", "ClearDraftHoldStart", "SelectStep(Commits)"])
+        );
+        app.session.selected_step_id = StepId::Commits;
 
         // Nothing is offered while the repository is busy.
         app.session.activity_start(ActivityKind::Execute);

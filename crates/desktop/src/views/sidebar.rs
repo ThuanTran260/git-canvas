@@ -456,7 +456,8 @@ pub fn sidebar<'a, M: Clone + 'a>(p: SidebarProps<'a, M>) -> Element<'a, M> {
     // Scrolls only on screens too short for the whole list; the repo card stays pinned.
     let body = scrollable(column![account_row(&p), hairline(Length::Fill), step_list(&p)].spacing(12))
         .width(Length::Fill)
-        .height(Length::Fill);
+        .height(Length::Fill)
+        .style(glass::scrollable_style);
 
     column![brand, body, repo_card(&p)]
         .spacing(12)

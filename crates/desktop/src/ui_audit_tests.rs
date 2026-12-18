@@ -944,6 +944,7 @@ fn paint_controls_and_action_row_fit_the_inspector() {
     let make_row = |next_action: NextAction| {
         let (secondary, primary) = draft_action_slots(DraftActionProps {
             next_action,
+            selected_step: StepId::Commits,
             busy: false,
             clear_draft_hold: &hold_state,
             on_clear_draft_hold_start: (),
@@ -2169,6 +2170,119 @@ fn acceptance_only_inspector_and_detail_scroll_at_default_and_min_size() {
     }
 
     assert_eq!(steps_seen.into_iter().collect::<Vec<_>>(), ["step1", "step2", "step3", "step4", "step5"]);
+}
+
+/// Index just past the `(...)` group that opens at `open`, skipping string literals.
+fn close_of_group(source: &str, open: usize) -> usize {
+    let bytes = source.as_bytes();
+    let (mut depth, mut i) = (0usize, open);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Line numbers of the `scrollable(...)` calls in `source` whose builder chain does
+/// not end in the glass scrollbar style.
+fn unstyled_scrollables(source: &str) -> Vec<usize> {
+    const CALL: &str = "scrollable(";
+    const STYLE: &str = ".style(glass::scrollable_style)";
+    let mut found = Vec::new();
+    for (at, _) in source.match_indices(CALL) {
+        let before = &source[..at];
+        let line_start = before.rfind('\n').map_or(0, |n| n + 1);
+        let is_call = !before.ends_with(|c: char| c.is_alphanumeric() || c == '_')
+            && !before[line_start..].trim_start().starts_with("//")
+            && !before.ends_with("fn ");
+        if !is_call {
+            continue;
+        }
+        let mut end = close_of_group(source, at + CALL.len() - 1);
+        // Follow the builder chain: `.width(..)`, `.height(..)`, `.style(..)`.
+        loop {
+            let rest = source[end..].trim_start();
+            let Some(method) = rest.strip_prefix('.') else { break };
+            let name = method
+                .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .unwrap_or(method.len());
+            let open = source.len() - method.len() + name;
+            if !source[open..].starts_with('(') {
+                break;
+            }
+            end = close_of_group(source, open);
+        }
+        if !source[at..end].contains(STYLE) {
+            found.push(before.matches('\n').count() + 1);
+        }
+    }
+    found
+}
+
+#[test]
+fn scrollable_audit_tells_styled_from_unstyled() {
+    let styled = "let a = scrollable(content).width(Length::Fill).style(glass::scrollable_style);";
+    let bare = "let a = scrollable(container(\"(\")).width(Length::Fill);\nlet b = scrollable(x);";
+    assert!(unstyled_scrollables(styled).is_empty());
+    assert_eq!(unstyled_scrollables(bare), [1, 2]);
+    // Imports, declarations and comments are not calls.
+    assert!(unstyled_scrollables("use iced::widget::{row, scrollable};\nfn scrollable(a: u8) {}\n// scrollable(x)").is_empty());
+}
+
+/// Every scrollable wears the neutral glass scrollbar; iced's default is derived from
+/// the navy backdrop and paints a saturated blue bar.
+#[test]
+fn every_scrollable_uses_the_glass_scrollbar_style() {
+    let mut calls = 0usize;
+    let mut offenders: Vec<String> = Vec::new();
+    for (name, source) in crate_sources() {
+        if name == "ui_audit_tests.rs" {
+            continue;
+        }
+        let code = without_tests(&source);
+        calls += code.matches("scrollable(").count();
+        offenders.extend(
+            unstyled_scrollables(code)
+                .into_iter()
+                .map(|line| format!("{name}:{line}")),
+        );
+    }
+    assert!(calls >= 4, "the scan found only {calls} scrollables");
+    assert!(offenders.is_empty(), "unstyled scrollables: {offenders:?}");
+}
+
+/// Small text never takes the raw danger red: it is below 4.5:1 on a panel
+/// (`glass::readable_accent_text(role::DANGER)` is the text tint).
+#[test]
+fn no_text_is_coloured_with_the_raw_danger_role() {
+    let mut offenders: Vec<String> = Vec::new();
+    for (name, source) in crate_sources() {
+        if name == "ui_audit_tests.rs" {
+            continue;
+        }
+        for (index, line) in without_tests(&source).lines().enumerate() {
+            let line = line.trim_start();
+            if !line.starts_with("//") && line.contains(".color(role::DANGER)") {
+                offenders.push(format!("{name}:{}", index + 1));
+            }
+        }
+    }
+    assert!(offenders.is_empty(), "raw danger text: {offenders:?}");
 }
 
 /// Green marks data and success only (spec §2), so no control is painted with it.

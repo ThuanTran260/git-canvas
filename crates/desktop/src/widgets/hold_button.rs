@@ -174,7 +174,7 @@ impl<Message> HoldConfirmButton<Message> {
             }
         } else if self.ghost {
             match self.tone {
-                HoldTone::Danger => role::DANGER,
+                HoldTone::Danger => glass::readable_accent_text(role::DANGER),
                 HoldTone::Secondary => role::LABEL,
                 HoldTone::Primary => glass::accent_text(),
             }
@@ -279,13 +279,14 @@ impl<Message> HoldConfirmButton<Message> {
                     role::PRIMARY.scale_alpha(0.35),
                     text_color,
                 ),
-                // Solid accent at rest; while held the face drops to the dark track
-                // so that the fill sweeping back over it can be seen.
+                // Solid accent at rest, darker on hover; while held the face drops to
+                // the dark track so that the fill sweeping back over it can be seen.
+                // The fill carries the white label, so it is no lighter than the rest face.
                 HoldTone::Primary => (
                     if self.pressing {
                         role::HOLD_PRIMARY_TRACK
                     } else if hovered {
-                        role::PRIMARY_HOVER
+                        role::PRIMARY_FILL_HOVER
                     } else {
                         role::PRIMARY
                     },
@@ -294,7 +295,7 @@ impl<Message> HoldConfirmButton<Message> {
                     } else {
                         role::PRIMARY
                     },
-                    role::PRIMARY_HOVER,
+                    role::PRIMARY,
                     text_color,
                 ),
             }
@@ -1034,7 +1035,8 @@ mod tests {
         let (bg, border, _fill, text) = btn.palette(false);
         assert_eq!(bg, Color::TRANSPARENT);
         assert_eq!(border, role::DANGER.scale_alpha(0.40));
-        assert_eq!(text, role::DANGER);
+        // Small text takes the readable tint; border and fill keep the role colour.
+        assert_eq!(text, glass::readable_accent_text(role::DANGER));
 
         let disabled_btn = idle_button().height(28.0).ghost(true).disabled(true);
         let (dbg, dborder, _dfill, dtext) = disabled_btn.palette(false);
@@ -1174,8 +1176,10 @@ mod tests {
         let idle = idle_button().tone(HoldTone::Primary);
         let (bg, border, _, text) = idle.palette(false);
         assert_eq!((bg, border, text), (role::PRIMARY, role::PRIMARY, Color::WHITE));
-        let (bg, border, _, _) = idle.palette(true);
-        assert_eq!((bg, border), (role::PRIMARY_HOVER, role::PRIMARY_HOVER));
+        // Hovering darkens the face, so the white label keeps its contrast.
+        let (bg, border, _, text) = idle.palette(true);
+        assert_eq!((bg, border), (role::PRIMARY_FILL_HOVER, role::PRIMARY_HOVER));
+        assert!(glass::contrast_ratio(text, bg) >= 3.6, "hovered label too faint");
 
         // The pointer rests on the button while it is held, so the track under the
         // fill must differ from it in both pointer states.
@@ -1183,10 +1187,38 @@ mod tests {
         for hovered in [false, true] {
             let (bg, border, fill, text) = pressing.palette(hovered);
             assert_eq!(bg, role::HOLD_PRIMARY_TRACK);
-            assert_eq!(fill, role::PRIMARY_HOVER);
+            // The fill carries the white label, so it is no lighter than the resting face.
+            assert_eq!(fill, role::PRIMARY);
             assert_eq!(border, role::PRIMARY_HOVER);
             assert_eq!(text, Color::WHITE);
-            assert!(glass::contrast_ratio(fill, bg) >= 2.0, "progress fill is faint");
+            for (name, under) in [("fill", fill), ("track", bg)] {
+                let ratio = glass::contrast_ratio(text, under);
+                assert!(ratio >= 3.6, "white label on the {name}: {ratio:.2} < 3.6");
+            }
+            assert!(glass::contrast_ratio(fill, bg) >= 2.3, "progress fill is faint");
+        }
+    }
+
+    #[test]
+    fn hovering_a_filled_hold_never_dims_its_face() {
+        for tone in [HoldTone::Danger, HoldTone::Secondary, HoldTone::Primary] {
+            let button = idle_button().tone(tone);
+            let (rest, _, _, text) = button.palette(false);
+            let (hover, _, _, _) = button.palette(true);
+            let luminance = glass::relative_luminance;
+            match tone {
+                // Filled with a white label: darker on hover keeps the label readable.
+                HoldTone::Primary => assert!(luminance(hover) < luminance(rest), "{tone:?}"),
+                // Neutral faces light up, like the glass secondary button.
+                HoldTone::Danger | HoldTone::Secondary => {
+                    assert!(luminance(hover) >= luminance(rest), "{tone:?}: hover dims the face");
+                }
+            }
+            for (state, face) in [("rest", rest), ("hover", hover)] {
+                let ratio = glass::contrast_ratio(text, face);
+                let floor = if tone == HoldTone::Primary { 3.6 } else { 4.5 };
+                assert!(ratio >= floor, "{tone:?} {state}: label {ratio:.2} < {floor}");
+            }
         }
     }
 
@@ -1210,7 +1242,8 @@ mod tests {
             [r, g, b]
         };
         let track = rgb(role::HOLD_PRIMARY_TRACK);
-        let progress_rgb = rgb(role::PRIMARY_HOVER);
+        let progress_rgb = rgb(role::PRIMARY);
+        let border_rgb = rgb(role::PRIMARY_HOVER);
         let bg_canvas = rgb(role::BACKDROP_BASE);
 
         let pixel_rgb = |rgba: &[u8], x: u32, y: u32| -> [u8; 3] {
@@ -1283,7 +1316,7 @@ mod tests {
             for (bx, by) in [(110, 10), (110, 45), (10, 28), (209, 28)] {
                 let border_px = pixel_rgb(&rgba, bx, by);
                 assert!(
-                    near_rgb(border_px, progress_rgb),
+                    near_rgb(border_px, border_rgb),
                     "progress={progress}: expected border pixel at ({bx}, {by}), got {border_px:?}"
                 );
             }
