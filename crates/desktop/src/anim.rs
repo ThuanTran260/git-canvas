@@ -9,8 +9,8 @@ const SPINNER_PERIOD_NORMAL_SECS: f32 = 1.0;
 const SPINNER_PERIOD_REDUCED_SECS: f32 = 6.0;
 pub const SHIMMER_PERIOD_SECS: f32 = 1.4;
 const BOOT_SPLASH_FADE_SECS: f32 = 0.28;
-const DRAWER_SLIDE_SECS: f32 = 0.24;
-/// Time a left-over hold fill takes to fade away.
+/// The drawer and the modal take this long to come in, and less to leave.
+pub const OVERLAY_IN_SECS: f32 = 0.25;
 pub const OVERLAY_OUT_SECS: f32 = 0.167;
 const DRAWER_TAB_SLIDE_SECS: f32 = 0.18;
 const DRAWER_TAB_SLIDE_MAX_PX: f32 = 16.0;
@@ -42,6 +42,8 @@ pub struct AnimState {
     pub drawer_progress: f32,
     pub drawer_target: f32,
     pub drawer_content_slide: f32,
+    pub modal_progress: f32,
+    pub modal_target: f32,
     pub reduced_motion: bool,
     pub last_tick: Option<Instant>,
 }
@@ -82,6 +84,28 @@ fn remap_progress_on_flip(progress: f32, old_target: f32, new_target: f32) -> f3
     }
 }
 
+/// Points an overlay (drawer or modal) at open or closed, keeping what is on screen.
+fn aim_overlay(progress: &mut f32, target: &mut f32, open: bool, reduced_motion: bool) {
+    let new_target = if open { 1.0 } else { 0.0 };
+    if new_target != *target {
+        *progress = remap_progress_on_flip(*progress, *target, new_target);
+        *target = new_target;
+    }
+    if reduced_motion {
+        *progress = *target;
+    }
+}
+
+/// One step of an overlay: slower on the way in than on the way out.
+fn step_overlay(progress: f32, target: f32, dt: f32) -> f32 {
+    let secs = if target > 0.0 {
+        OVERLAY_IN_SECS
+    } else {
+        OVERLAY_OUT_SECS
+    };
+    step_toward(progress, target, dt / secs)
+}
+
 /// Moves `value` toward `target` by at most `step`, snapping onto `target` once within `SETTLE_EPSILON`.
 fn step_toward(value: f32, target: f32, step: f32) -> f32 {
     if (target - value).abs() <= SETTLE_EPSILON {
@@ -106,6 +130,10 @@ impl AnimState {
 
     fn drawer_moving(&self) -> bool {
         (self.drawer_target - self.drawer_progress).abs() > SETTLE_EPSILON
+    }
+
+    fn modal_moving(&self) -> bool {
+        (self.modal_target - self.modal_progress).abs() > SETTLE_EPSILON
     }
 
     fn drawer_tab_moving(&self) -> bool {
@@ -134,6 +162,7 @@ impl AnimState {
             || self.boot_splash_moving()
             || self.drawer_moving()
             || self.drawer_tab_moving()
+            || self.modal_moving()
     }
 
     pub fn tick(&mut self, now: Instant, has_running_activity: bool) {
@@ -151,6 +180,7 @@ impl AnimState {
                 self.step_boot_splash(dt);
                 self.step_drawer(dt);
                 self.step_drawer_tab(dt);
+                self.modal_progress = step_overlay(self.modal_progress, self.modal_target, dt);
             }
         }
 
@@ -272,15 +302,31 @@ impl AnimState {
 
     /// Animates the drawer open or closed. Snaps immediately when reduced motion is enabled.
     pub fn set_drawer_open(&mut self, open: bool) {
-        let new_target = if open { 1.0 } else { 0.0 };
-        if new_target != self.drawer_target {
-            self.drawer_progress =
-                remap_progress_on_flip(self.drawer_progress, self.drawer_target, new_target);
-            self.drawer_target = new_target;
-        }
-        if self.reduced_motion {
-            self.drawer_progress = self.drawer_target;
-        }
+        aim_overlay(
+            &mut self.drawer_progress,
+            &mut self.drawer_target,
+            open,
+            self.reduced_motion,
+        );
+    }
+
+    /// Animates the modal open or closed, with the drawer's reversal rule.
+    pub fn set_modal_open(&mut self, open: bool) {
+        aim_overlay(
+            &mut self.modal_progress,
+            &mut self.modal_target,
+            open,
+            self.reduced_motion,
+        );
+    }
+
+    pub fn is_modal_visible(&self) -> bool {
+        self.modal_progress > SETTLE_EPSILON
+    }
+
+    /// Returns the cubic ease-out modal progress (`0.0..=1.0`).
+    pub fn modal_eased(&self) -> f32 {
+        ease_out_cubic_toward(self.modal_progress, self.modal_target)
     }
 
     /// Starts the drawer content slide for a tab switch. Reduced motion skips the slide.
@@ -331,6 +377,7 @@ impl AnimState {
         self.boot_splash_alpha = self.boot_splash_target;
         self.drawer_progress = self.drawer_target;
         self.drawer_content_slide = 0.0;
+        self.modal_progress = self.modal_target;
         self.last_tick = None;
     }
 
@@ -380,11 +427,7 @@ impl AnimState {
     }
 
     fn step_drawer(&mut self, dt: f32) {
-        self.drawer_progress = step_toward(
-            self.drawer_progress,
-            self.drawer_target,
-            dt / DRAWER_SLIDE_SECS,
-        );
+        self.drawer_progress = step_overlay(self.drawer_progress, self.drawer_target, dt);
     }
 
     fn step_drawer_tab(&mut self, dt: f32) {
@@ -681,6 +724,62 @@ mod tests {
             assert!(cur > prev, "frame {i}: {cur} not above {prev}");
             prev = cur;
         }
+    }
+
+    /// Ticks every millisecond and returns how many it took to stop moving.
+    fn millis_to_settle(anim: &mut AnimState, from: Instant) -> u64 {
+        anim.tick(from, false);
+        for ms in 1..2000 {
+            anim.tick(from + Duration::from_millis(ms), false);
+            if !anim.is_active() {
+                return ms;
+            }
+        }
+        panic!("never settles");
+    }
+
+    #[test]
+    fn drawer_and_modal_come_in_over_250ms_and_leave_over_167ms() {
+        let opens: [fn(&mut AnimState, bool); 2] =
+            [AnimState::set_drawer_open, AnimState::set_modal_open];
+        for set_open in opens {
+            let mut anim = AnimState::default();
+            let t0 = Instant::now();
+            set_open(&mut anim, true);
+            let into = millis_to_settle(&mut anim, t0);
+            assert!((245..=252).contains(&into), "in took {into} ms");
+            set_open(&mut anim, false);
+            let out = millis_to_settle(&mut anim, t0 + Duration::from_secs(1));
+            assert!((162..=169).contains(&out), "out took {out} ms");
+        }
+    }
+
+    #[test]
+    fn modal_reversal_keeps_the_eased_value_and_long_gaps_land_on_the_target() {
+        let mut anim = AnimState::default();
+        let t0 = Instant::now();
+        anim.set_modal_open(true);
+        anim.tick(t0, false);
+        anim.tick(t0 + Duration::from_millis(64), false);
+        let before = anim.modal_eased();
+        assert!(before > 0.0 && before < 1.0, "before={before}");
+        anim.set_modal_open(false);
+        assert!((anim.modal_eased() - before).abs() <= 1e-4);
+        anim.tick(t0 + Duration::from_millis(80), false);
+        let after = anim.modal_eased();
+        assert!(after < before && after > 0.0, "{before} -> {after}");
+        anim.set_modal_open(true);
+        assert!((anim.modal_eased() - after).abs() <= 1e-4);
+        anim.tick(t0 + Duration::from_secs(60), false);
+        assert_eq!(anim.modal_eased(), 1.0);
+        assert!(!anim.is_active());
+
+        anim.set_reduced_motion(true);
+        anim.set_modal_open(false);
+        assert!(!anim.is_modal_visible() && !anim.is_active());
+        anim.set_modal_open(true);
+        assert_eq!(anim.modal_eased(), 1.0);
+        assert!(!anim.is_active());
     }
 
     #[test]

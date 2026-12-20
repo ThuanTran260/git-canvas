@@ -1214,6 +1214,8 @@ fn r3_canvas_borders_are_symmetric_and_unclipped() {
                 on_toggle_only_empty_cells: |_| (),
                 on_toggle_reduce_weekends: |_| (),
                 on_apply: (),
+                progress: 1.0,
+                closing: false,
             })
         };
         fn find_size_bounds(node: &Node, origin: Point, target: Size) -> Option<Rectangle> {
@@ -1499,6 +1501,8 @@ fn export_round_snapshots_when_enabled() {
             on_toggle_only_empty_cells: Message::AutoFillToggleOnlyEmptyCells,
             on_toggle_reduce_weekends: Message::AutoFillToggleReduceWeekends,
             on_apply: Message::ApplyAutoFill,
+            progress: 1.0,
+            closing: false,
         });
         write_png(
             "widget_autofill_preview.png",

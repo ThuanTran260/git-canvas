@@ -6,11 +6,11 @@ use git_canvas_core::autofill::AutoFillConfig;
 use git_canvas_core::calendar::{get_range_for_year, YearOption};
 use git_canvas_core::models::DayContribution;
 use iced::widget::{
-    button, canvas, center, checkbox, column, container, mouse_area, opaque, row, slider, space,
-    text, text_input, Stack,
+    canvas, center, checkbox, column, container, mouse_area, opaque, row, slider, space, text,
+    text_input, Stack,
 };
 use iced::{
-    mouse, Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer,
+    mouse, Alignment, Background, Color, Element, Length, Point, Rectangle, Renderer,
     Size, Theme,
 };
 
@@ -18,6 +18,9 @@ use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::theme::{self, role, radii};
 use crate::views::steps::{banner, input_style};
+use crate::widgets::overlay::{inert, reveal};
+use crate::widgets::pressable::{pressable, ButtonKind};
+use crate::widgets::selection_bar::{selection_list, Axis};
 
 pub const MODAL_WIDTH_PX: f32 = 576.0;
 const PREVIEW_COLS: usize = 20;
@@ -554,6 +557,10 @@ pub struct AutoFillModalProps<'a, Message> {
     pub on_toggle_only_empty_cells: fn(bool) -> Message,
     pub on_toggle_reduce_weekends: fn(bool) -> Message,
     pub on_apply: Message,
+    /// How far the modal has come in, `0.0..=1.0`.
+    pub progress: f32,
+    /// On its way out: still drawn, but it takes no input.
+    pub closing: bool,
 }
 
 struct MiniHeatmapPreview {
@@ -639,7 +646,7 @@ fn mode_tab_button<'a, Message: Clone + 'a>(
     active: bool,
     on_select: fn(AutoFillMode) -> Message,
 ) -> Element<'a, Message> {
-    button(
+    pressable(
         container(
             text(mode.label())
                 .font(if active {
@@ -653,61 +660,43 @@ fn mode_tab_button<'a, Message: Clone + 'a>(
         .height(Length::Fill)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center),
+        ButtonKind::Segment,
+        Some(on_select(mode)),
     )
+    .selected(active)
     .width(Length::Fill)
     .height(Length::Fixed(30.0))
     .padding([0, 8])
-    .style(move |theme, status| {
-        if active {
-            glass::segmented_button_style(true)(theme, status)
-        } else {
-            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: Some(Background::Color(Color::TRANSPARENT)),
-                text_color: if hovered {
-                    role::LABEL
-                } else {
-                    role::SECONDARY_LABEL
-                },
-                border: Border {
-                    color: Color::TRANSPARENT,
-                    width: 1.0,
-                    radius: radii::CONTROL.into(),
-                },
-                ..button::Style::default()
-            }
-        }
-    })
-    .on_press(on_select(mode))
     .into()
 }
 
 pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
     props: AutoFillModalProps<'a, Message>,
 ) -> Element<'a, Message> {
+    let progress = props.progress.clamp(0.0, 1.0);
     let backdrop = mouse_area(
         container(space::Space::new().width(Length::Fill).height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(Background::Color(role::SCRIM.scale_alpha(0.62))),
+            .style(move |_| container::Style {
+                background: Some(Background::Color(role::SCRIM.scale_alpha(0.62 * progress))),
                 ..container::Style::default()
             }),
     )
     .on_press(props.on_close.clone());
 
-    let close_btn = button(
+    let close_btn = pressable(
         container(icons::icon(IconKind::Close, 14.0, role::SECONDARY_LABEL))
             .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center),
+        ButtonKind::Secondary,
+        Some(props.on_close.clone()),
     )
     .width(Length::Fixed(28.0))
     .height(Length::Fixed(28.0))
-    .padding(0)
-    .style(glass::secondary_button_style)
-    .on_press(props.on_close.clone());
+    .padding(0);
 
     let header = row![
         row![
@@ -724,8 +713,8 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
     ]
     .align_y(Alignment::Center);
 
-    let mode_tabs = container(
-        row(AutoFillMode::ALL
+    let mode_tabs = container(selection_list(
+        AutoFillMode::ALL
             .into_iter()
             .map(|mode| {
                 mode_tab_button(
@@ -734,10 +723,15 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
                     props.on_select_mode,
                 )
             })
-            .collect::<Vec<_>>())
-        .spacing(4)
-        .width(Length::Fill),
-    )
+            .collect(),
+        AutoFillMode::ALL
+            .iter()
+            .position(|mode| *mode == props.state.mode),
+        Axis::Horizontal,
+        4.0,
+        crate::motion::reduced_motion(),
+        glass::segment_bar(),
+    ))
     .padding(3)
     .width(Length::Fill)
     .style(glass::sub_card_style);
@@ -891,7 +885,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
         .spacing(12)
         .align_y(Alignment::Center);
 
-    let cancel_btn = button(
+    let cancel_btn = pressable(
         container(
             text("Hủy")
                 .font(theme::UI_FONT_SEMIBOLD)
@@ -899,13 +893,13 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
         )
         .height(Length::Fill)
         .align_y(Alignment::Center),
+        ButtonKind::Secondary,
+        Some(props.on_close),
     )
     .height(Length::Fixed(32.0))
-    .padding([0, 14])
-    .style(glass::secondary_button_style)
-    .on_press(props.on_close);
+    .padding([0, 14]);
 
-    let mut apply_btn = button(
+    let apply_btn = pressable(
         row![
             icons::icon(IconKind::Check, 14.0, Color::WHITE),
             text("Áp dụng vào nháp")
@@ -915,13 +909,11 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
         .spacing(6)
         .height(Length::Fill)
         .align_y(Alignment::Center),
+        ButtonKind::Primary,
+        (!props.busy).then_some(props.on_apply),
     )
     .height(Length::Fixed(32.0))
-    .padding([0, 14])
-    .style(glass::primary_button_style);
-    if !props.busy {
-        apply_btn = apply_btn.on_press(props.on_apply);
-    }
+    .padding([0, 14]);
 
     let footer = row![
         text("Chỉ lưu vào nháp, chưa tạo commit")
@@ -966,10 +958,15 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
         .width(Length::Fill)
         .height(Length::Fill)
         .push(backdrop)
-        .push(center(modal_card).width(Length::Fill).height(Length::Fill));
+        .push(
+            center(reveal(modal_card, progress, role::SURFACE_SOLID, radii::PANEL))
+                .width(Length::Fill)
+                .height(Length::Fill),
+        );
 
-    // No mouse button or wheel event may reach the workspace underneath.
-    opaque(overlay)
+    // No mouse button or wheel event may reach the workspace underneath, until the modal
+    // is on its way out.
+    inert(opaque(overlay), props.closing)
 }
 
 #[cfg(test)]
@@ -995,6 +992,10 @@ mod tests {
 
     /// The open modal over a layer that reports every press as `Under`.
     fn open_modal(state: &AutoFillModalState) -> Element<'_, TestMsg> {
+        modal_at(state, 1.0, false)
+    }
+
+    fn modal_at(state: &AutoFillModalState, progress: f32, closing: bool) -> Element<'_, TestMsg> {
         let under = mouse_area(space::Space::new().width(Length::Fill).height(Length::Fill))
             .on_press(TestMsg::Under)
             .on_right_press(TestMsg::Under)
@@ -1021,6 +1022,8 @@ mod tests {
                 on_toggle_only_empty_cells: TestMsg::ToggleOnlyEmpty,
                 on_toggle_reduce_weekends: TestMsg::ToggleWeekend,
                 on_apply: TestMsg::Apply,
+                progress,
+                closing,
             }))
             .into()
     }
@@ -1035,6 +1038,85 @@ mod tests {
             Point::new(20.0, 20.0),
             Point::new((SIZE.width - MODAL_WIDTH_PX) / 2.0 + 6.0, 400.0),
         ]
+    }
+
+    #[test]
+    fn a_closing_modal_takes_no_input_and_what_is_under_it_does_at_once() {
+        let state = test_state();
+        for at in backdrop_and_card() {
+            for button in overlay_harness::BUTTONS {
+                let messages =
+                    overlay_harness::press(modal_at(&state, 0.9, true), SIZE, at, button);
+                assert_eq!(messages, vec![TestMsg::Under], "{button:?} at {at:?}");
+            }
+            let wheel = overlay_harness::scroll(modal_at(&state, 0.9, true), SIZE, at);
+            assert_eq!(wheel, vec![TestMsg::Under], "wheel at {at:?}");
+        }
+        let everywhere = overlay_harness::grid(220..780, 150..650);
+        let messages = overlay_harness::click_each(modal_at(&state, 0.9, true), SIZE, everywhere);
+        assert!(messages.iter().all(|m| *m == TestMsg::Under), "{messages:?}");
+    }
+
+    #[test]
+    fn a_half_open_modal_is_half_unfolded_over_a_half_dark_scrim() {
+        use crate::widgets::test_rig::{distance, Rig};
+
+        crate::motion::set_reduced_motion(false);
+        let state = test_state();
+        let shot = |progress: f32| {
+            let mut rig = Rig::new(SIZE.width, SIZE.height);
+            rig.frame(0, modal_at(&state, progress, false))
+        };
+        let (closed, half, open) = (shot(0.001), shot(0.5), shot(1.0));
+        let root = overlay_harness::layout(open_modal(&state), SIZE);
+        let card = root.children()[1].children()[1].children()[0].bounds();
+        // The card's own left rim.
+        let x = card.x as u32;
+        let (top, middle) = (card.y as u32 + 14, card.center_y() as u32);
+        assert!(distance(open.pixel(x, top), half.pixel(x, top)) > 6, "the top is not unfolded yet");
+        assert!(distance(half.pixel(x, middle), closed.pixel(x, middle)) > 6, "the middle is drawn");
+        let scrim = |shot: &crate::widgets::test_rig::Shot| shot.pixel(20, 20)[2];
+        assert!(scrim(&open) < scrim(&half) && scrim(&half) < scrim(&closed));
+    }
+
+    #[test]
+    fn the_mode_segments_share_one_sliding_bar() {
+        use crate::widgets::test_rig::Rig;
+
+        crate::motion::set_reduced_motion(false);
+        let mut state = test_state();
+        let mut rig = Rig::new(SIZE.width, SIZE.height);
+        let root = overlay_harness::layout(open_modal(&state), SIZE);
+        let body = &root.children()[1].children()[1].children()[0].children()[0];
+        let tabs = &body.children()[1];
+        let card = root.children()[1].children()[1].children()[0].bounds();
+        let row = tabs.children()[0].bounds();
+        let y = (card.y + body.bounds().y + tabs.bounds().y + row.y + 4.0) as u32;
+        // The accent along the top of the segment row: where the bar is.
+        let accent = |shot: &crate::widgets::test_rig::Shot| -> Vec<u32> {
+            (0..SIZE.width as u32)
+                .filter(|x| {
+                    let [r, g, b] = shot.pixel(*x, y);
+                    b > 180 && r < 80 && g < 160
+                })
+                .collect()
+        };
+        let before = accent(&rig.frame(0, open_modal(&state)));
+        assert!(!before.is_empty());
+        state.mode = AutoFillMode::Streak;
+        rig.frame(1000, open_modal(&state));
+        rig.frame(1016, open_modal(&state));
+        let mid = accent(&rig.frame(1080, open_modal(&state)));
+        rig.frame(3000, open_modal(&state));
+        let after = accent(&rig.frame(3016, open_modal(&state)));
+        let start = |xs: &[u32]| xs.first().copied().expect("a bar");
+        assert!(
+            start(&before) < start(&mid) && start(&mid) < start(&after),
+            "{} {} {}",
+            start(&before),
+            start(&mid),
+            start(&after)
+        );
     }
 
     #[test]

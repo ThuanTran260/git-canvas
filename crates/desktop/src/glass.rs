@@ -585,6 +585,7 @@ pub fn repo_card_style(open: bool) -> impl Fn(&Theme, button::Status) -> button:
 }
 
 /// Segmented control button: the selected segment carries the accent.
+#[cfg(test)]
 pub fn segmented_button_style(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |theme, status| match (selected, status) {
         (true, button::Status::Disabled) => accent_button(button::Status::Active),

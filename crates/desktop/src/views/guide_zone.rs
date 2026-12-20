@@ -15,6 +15,8 @@ use crate::anim::AnimState;
 use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::theme::{self, radii, role};
+use crate::widgets::overlay::inert;
+use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::widgets::selection_bar::{selection_list, Axis};
 use crate::views::target_repo_card::{target_repo_card, TargetRepoCardProps};
 
@@ -174,7 +176,8 @@ pub fn drawer_overlay<'a, Message: Clone + 'a>(
             .height(Length::Fill),
     );
 
-    Some(blocking)
+    // On its way out it is still drawn, but clicks go to what is under it.
+    Some(inert(blocking, props.anim.drawer_target == 0.0))
 }
 
 /// Segmented `Repo đích` / `Hướng dẫn` tabs and the close button.
@@ -204,17 +207,17 @@ fn drawer_header<'a, Message: Clone + 'a>(
         }
     });
 
-    let close = button(
+    let close = pressable(
         row![
             icons::icon(IconKind::Close, 12.0, role::SECONDARY_LABEL),
             text("Đóng").size(12),
         ]
         .spacing(5)
         .align_y(Alignment::Center),
+        ButtonKind::Secondary,
+        Some(props.on_close.clone()),
     )
-    .padding([5, 10])
-    .style(glass::secondary_button_style)
-    .on_press(props.on_close.clone());
+    .padding([5, 10]);
 
     row![tabs, space::horizontal(), close]
         .align_y(Alignment::Center)
@@ -234,7 +237,11 @@ fn drawer_tab_button<'a, Message: Clone + 'a>(
     props: &DrawerOverlayProps<'a, Message>,
 ) -> Element<'a, Message> {
     let selected = props.active_tab == tab;
-    button(text(label).size(12))
+    pressable(
+        text(label).size(12),
+        ButtonKind::Segment,
+        Some((props.on_select_tab)(tab)),
+    )
         .padding([5, 12])
         .style(move |_theme, status| {
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -266,7 +273,6 @@ fn drawer_tab_button<'a, Message: Clone + 'a>(
                 }
             }
         })
-        .on_press((props.on_select_tab)(tab))
         .into()
 }
 
@@ -1060,6 +1066,37 @@ mod tests {
         );
         assert!(messages.contains(&TestMsg::SelectTab(DrawerTab::Repo)), "got {messages:?}");
         assert!(!messages.contains(&TestMsg::Under), "got {messages:?}");
+    }
+
+    #[test]
+    fn a_closing_drawer_is_still_drawn_but_takes_no_clicks() {
+        let anim = AnimState {
+            drawer_progress: 0.9,
+            drawer_target: 0.0,
+            ..AnimState::default()
+        };
+        assert!(drawer_overlay(props(&anim, DrawerTab::Repo)).is_some());
+        let panel = Point::new(SIZE.width - 40.0, 400.0);
+        let backdrop = Point::new(100.0, 400.0);
+        for at in [panel, backdrop] {
+            let messages = overlay_harness::click_each(
+                drawer_over_under(&anim, DrawerTab::Repo),
+                SIZE,
+                [at],
+            );
+            assert_eq!(messages, vec![TestMsg::Under], "at {at:?}");
+            let wheel =
+                overlay_harness::scroll(drawer_over_under(&anim, DrawerTab::Repo), SIZE, at);
+            assert_eq!(wheel, vec![TestMsg::Under], "wheel at {at:?}");
+        }
+        // Nothing on the header row is pressed through the layer either.
+        let header = overlay_harness::grid(700..1000, 4..70);
+        let messages = overlay_harness::click_each(
+            drawer_over_under(&anim, DrawerTab::Repo),
+            SIZE,
+            header,
+        );
+        assert!(messages.iter().all(|m| *m == TestMsg::Under), "{messages:?}");
     }
 
     #[test]

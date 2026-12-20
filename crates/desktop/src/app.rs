@@ -35,7 +35,7 @@ use git_canvas_core::workflow::{
 };
 use iced::widget::{
     column, container, image, opaque, operation, responsive, row, scrollable, text, text_editor,
-    Stack,
+    Stack, space,
 };
 use iced::{Alignment, Background, Element, Length, Padding, Point, Size, Subscription, Task};
 
@@ -437,6 +437,8 @@ pub struct App {
     pub focused_date: Option<String>,
     pub autofill_modal: AutoFillModalState,
     pub autofill_preview_cache: Option<AutoFillPlan>,
+    /// The preview the modal showed when it was closed, drawn while it leaves.
+    pub autofill_leaving_preview: Option<AutoFillPlan>,
     pub year_label_cache: String,
     pub repo_label_cache: String,
     pub clear_draft_hold: HoldConfirmState,
@@ -634,6 +636,7 @@ impl App {
             focused_date,
             autofill_modal: AutoFillModalState::default(),
             autofill_preview_cache: None,
+            autofill_leaving_preview: None,
             year_label_cache: year_option.label(),
             repo_label_cache: "Chưa có repo".to_string(),
             clear_draft_hold: HoldConfirmState::new(CLEAR_DRAFT_HOLD_DURATION),
@@ -1378,6 +1381,9 @@ impl App {
     }
 
     fn refresh_autofill_preview(&mut self) {
+        if !self.autofill_modal.open && self.autofill_preview_cache.is_some() {
+            self.autofill_leaving_preview = self.autofill_preview_cache.take();
+        }
         self.autofill_preview_cache = if self.autofill_modal.open {
             compute_autofill_preview_and_draft(
                 &self.autofill_modal,
@@ -1535,6 +1541,7 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let step = self.session.selected_step_id;
         let task = self.handle_message(message);
+        self.anim.set_modal_open(self.autofill_modal.open);
         if self.session.selected_step_id == step {
             return task;
         }
@@ -3575,12 +3582,20 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill)
             .push(workspace);
-        if self.autofill_modal.open {
+        // Each layer keeps its place in the stack whether or not it shows anything: the
+        // widgets in the layers after it keep their state.
+        let absent = || space::Space::new().width(Length::Fill).height(Length::Fill);
+        let open = self.autofill_modal.open;
+        if open || self.anim.is_modal_visible() {
             root = root.push(autofill_modal_overlay(AutoFillModalProps {
                 state: &self.autofill_modal,
                 busy: self.session.is_repo_busy(),
                 year_label: &self.year_label_cache,
-                preview_plan: self.autofill_preview_cache.as_ref(),
+                preview_plan: if open {
+                    self.autofill_preview_cache.as_ref()
+                } else {
+                    self.autofill_leaving_preview.as_ref()
+                },
                 on_close: Message::CloseAutoFillModal,
                 on_absorb_click: Message::AutoFillModalAbsorbClick,
                 on_select_mode: Message::AutoFillSelectMode,
@@ -3593,15 +3608,20 @@ impl App {
                 on_toggle_only_empty_cells: Message::AutoFillToggleOnlyEmptyCells,
                 on_toggle_reduce_weekends: Message::AutoFillToggleReduceWeekends,
                 on_apply: Message::ApplyAutoFill,
+                progress: self.anim.modal_eased(),
+                closing: !open,
             }));
+        } else {
+            root = root.push(absent());
         }
         // Pushed only while visible: its `opaque` backdrop swallows clicks even at alpha 0.
         if self.anim.is_boot_splash_visible() {
             root = root.push(self.view_boot_overlay(&target_meta, is_git_repo));
+        } else {
+            root = root.push(absent());
         }
-        if self.toasts.has_active() {
-            root = root.push(toast_stack(&self.toasts, Message::DismissToast));
-        }
+        // Always there: a toast that has left the stack still has to fade out.
+        root = root.push(toast_stack(&self.toasts, Message::DismissToast));
         root.into()
     }
 }
@@ -4090,6 +4110,27 @@ pub mod tests {
         assert!(app.stage_activity().is_none(), "sync has the heatmap overlay instead");
         app.session.activity_start(ActivityKind::Preview);
         assert_eq!(app.stage_activity(), Some(ActivityKind::Preview));
+    }
+
+    #[test]
+    fn closing_the_modal_keeps_it_drawn_until_it_is_gone() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SelectStep(StepId::Paint));
+        tick_frames(&mut app, 50);
+        let _ = app.update(Message::OpenAutoFillModal);
+        assert!(app.needs_animation_frames());
+        assert!(app.anim.modal_eased() < 1.0);
+        tick_frames(&mut app, 25);
+        assert_eq!(app.anim.modal_eased(), 1.0);
+
+        let _ = app.update(Message::CloseAutoFillModal);
+        assert!(!app.autofill_modal.open);
+        assert!(app.anim.is_modal_visible(), "still drawn");
+        assert!(app.autofill_leaving_preview.is_some(), "it leaves with its preview");
+        assert!(app.needs_animation_frames());
+        tick_frames(&mut app, 25);
+        assert!(!app.anim.is_modal_visible());
+        assert!(!app.needs_animation_frames());
     }
 
     #[test]

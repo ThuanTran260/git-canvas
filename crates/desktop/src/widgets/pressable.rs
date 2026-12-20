@@ -226,6 +226,13 @@ impl<'a, Message> Pressable<'a, Message> {
         self
     }
 
+    /// How much of the button is seen, `0.0..=1.0`: for one that is itself fading in or out.
+    /// Applied as it is drawn, so it never lags behind what fades around it.
+    pub fn opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity.clamp(0.0, 1.0);
+        self
+    }
+
     pub fn on_press(mut self, message: Message) -> Self {
         self.on_press = Some(message);
         self
