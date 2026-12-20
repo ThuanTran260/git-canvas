@@ -1180,7 +1180,8 @@ impl App {
             .as_ref()
             .and_then(BootStatus::of_account)
             .or_else(|| {
-                (self.boot_fetch_dispatched && self.sync_error.is_some())
+                (self.boot_fetch_dispatched
+                    && self.sync_error.as_deref().is_some_and(boot::is_connection_failure))
                     .then(|| BootStatus::FetchFailed(self.year_option.label()))
             })
     }
@@ -1208,6 +1209,9 @@ impl App {
             self.spawn_wave(middle, boot::ARRIVAL_STRENGTH);
         } else {
             self.anim.skip_boot_splash();
+        }
+        if let Some(error) = self.boot_screen.held_toast.take() {
+            self.toasts.push(ToastKind::Error, error, Instant::now());
         }
         // A year-switch cascade that landed in the same update already reveals the grid.
         if self.sync_result.is_some() && !self.cell_fx.live_kinds().contains(&FxKind::Cascade) {
@@ -2173,7 +2177,11 @@ impl App {
                         self.session.activity_end(ActivityKind::Sync, false);
                         self.cascade_pending_year = None;
                         self.sync_error = Some(err.clone());
-                        self.toasts.push(ToastKind::Error, err, Instant::now());
+                        if self.boot_screen_up() {
+                            self.boot_screen.held_toast = Some(err);
+                        } else {
+                            self.toasts.push(ToastKind::Error, err, Instant::now());
+                        }
                     }
                 }
                 let follow_up = if std::mem::take(&mut self.year_refetch_pending) {
@@ -2831,6 +2839,8 @@ impl App {
                 if !self.boot_takes_enter() {
                     return Task::none();
                 }
+                // Whatever the retry finds is what there is to say.
+                self.boot_screen.held_toast = None;
                 if matches!(self.boot_screen.status, BootStatus::FetchFailed(_)) {
                     return self.refetch_selected_year();
                 }
@@ -3629,16 +3639,13 @@ pub mod tests {
         app.apply_today(mid_year);
     }
 
-    /// A booted app whose startup has finished (config failed, no gh login), that has gone
-    /// past the boot screen and whose fade is over, so nothing animates and the selected step is still Sync.
+    /// A booted app whose startup has finished (config failed, no gh login) and whose
+    /// splash has faded out, so nothing animates and the selected step is still Sync.
     pub fn settled_boot_app() -> App {
         let (mut app, _) = App::boot(test_services());
         pin_mid_year(&mut app);
         let _ = app.update(Message::RepoConfigLoaded(Err("io err".to_string())));
         let _ = app.update(Message::AccountStatusLoaded(gh_account(None)));
-        let _ = app.update(Message::BootEnter);
-        // The arrival wave runs on the real clock, so it would still be there.
-        app.waves = WaveField::new();
         tick_frames(&mut app, 25);
         assert!(!app.needs_animation_frames(), "boot settled");
         app
@@ -3880,10 +3887,8 @@ pub mod tests {
             0,
         ))));
         assert!(app.is_boot_pending(), "still waiting on the gh account");
-        let _ = app.update(Message::AccountStatusLoaded(gh_account(Some("me"))));
-        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("me", &[]))));
-        // Past the fade and the reveal of the cells.
-        tick_frames(&mut app, 100);
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(None)));
+        tick_frames(&mut app, 25);
 
         assert!(!app.is_boot_pending());
         assert!(!app.anim.is_boot_splash_visible());
@@ -3894,8 +3899,7 @@ pub mod tests {
     fn boot_splash_dismisses_even_when_config_load_fails() {
         let (mut app, _) = App::boot(test_services());
         let _ = app.update(Message::RepoConfigLoaded(Err("io err".to_string())));
-        let _ = app.update(Message::AccountStatusLoaded(gh_account(Some("me"))));
-        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("me", &[]))));
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(None)));
         assert!(app.boot_splash_dismissed);
         assert_eq!(app.anim.boot_splash_target, 0.0);
         assert_eq!(app.config_error.as_deref(), Some("io err"));
@@ -3929,7 +3933,6 @@ pub mod tests {
             0,
         ))));
         let _ = app.update(Message::AccountStatusLoaded(gh_account(None)));
-        let _ = app.update(Message::BootEnter);
         tick_frames(&mut app, 25);
         assert!(!app.is_boot_pending(), "boot settled");
         let _ = app.update(Message::SetAuthMode(AuthMode::Public));
@@ -4322,7 +4325,6 @@ pub mod tests {
 
         let _ = app.update(Message::RepoConfigLoaded(Err("io err".to_string())));
         let _ = app.update(Message::AccountStatusLoaded(gh_account(None)));
-        let _ = app.update(Message::BootEnter);
         tick_frames(&mut app, 25);
         let messages = overlay_harness::click_each(app.view(), size, sidebar());
         assert!(

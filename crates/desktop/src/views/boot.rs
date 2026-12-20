@@ -56,8 +56,6 @@ pub enum BootStatus {
     Config,
     /// The boot fetch of this year (or range) is running.
     Loading(String),
-    GhMissing,
-    SignedOut,
     Offline,
     FetchFailed(String),
 }
@@ -68,37 +66,40 @@ impl BootStatus {
             Self::Connecting => "Đang kết nối GitHub…".to_string(),
             Self::Config => "Đang đọc cấu hình…".to_string(),
             Self::Loading(year) => format!("Đang tải biểu đồ {year}…"),
-            Self::GhMissing => "GitHub CLI (gh) chưa được cài đặt.".to_string(),
-            Self::SignedOut => "Chưa đăng nhập GitHub.".to_string(),
             Self::Offline => "Không kết nối được GitHub.".to_string(),
             Self::FetchFailed(year) => format!("Không tải được biểu đồ {year}."),
         }
     }
 
     pub fn failed(&self) -> bool {
-        matches!(
-            self,
-            Self::GhMissing | Self::SignedOut | Self::Offline | Self::FetchFailed(_)
-        )
+        matches!(self, Self::Offline | Self::FetchFailed(_))
     }
 
-    /// What is wrong with the account; `None` when it is signed in. `gh` reports a missing or
-    /// refused login in its own words; anything else kept it from reaching GitHub.
+    /// `Offline` when the account could not be checked for want of a connection. A missing or
+    /// signed-out `gh` is no failure: Public and PAT work without it.
     pub fn of_account(account: &GitHubAccountStatus) -> Option<Self> {
-        if account.authenticated {
-            return None;
-        }
-        if !account.gh_installed {
-            return Some(Self::GhMissing);
-        }
-        let signed_out = account.error.as_deref().is_none_or(|error| {
-            let error = error.to_lowercase();
-            ["gh auth login", "not logged", "http 401", "bad credentials"]
-                .iter()
-                .any(|sign| error.contains(sign))
-        });
-        Some(if signed_out { Self::SignedOut } else { Self::Offline })
+        let lost = account.error.as_deref().is_some_and(is_connection_failure);
+        (!account.authenticated && lost).then_some(Self::Offline)
     }
+}
+
+/// True when `error` is one `gh` (or its Go network stack) gives for a lost connection. In
+/// doubt it is not one, and the app opens.
+pub fn is_connection_failure(error: &str) -> bool {
+    let error = error.to_lowercase();
+    [
+        "error connecting to",
+        "check your internet connection",
+        "dial tcp",
+        "read tcp",
+        "proxyconnect",
+        "tls handshake timeout",
+        "no such host",
+        "network is unreachable",
+        "i/o timeout",
+    ]
+    .iter()
+    .any(|sign| error.contains(sign))
 }
 
 /// The boot screen's own state. Whether it is up, and how far it has faded, is
@@ -112,6 +113,8 @@ pub struct BootScreen {
     /// Something failed once, so the way into the app stays offered, retries included.
     offers_entry: bool,
     last_pulse: Option<Instant>,
+    /// The toast of a failed boot fetch, held while the status line says the same.
+    pub held_toast: Option<String>,
 }
 
 impl BootScreen {
@@ -376,8 +379,13 @@ mod tests {
         let _ = app.update(Message::SyncCompleted(Ok(sample_sync("me", &[]))));
     }
 
+    fn fetch_fails_with(app: &mut App, error: &str) {
+        let _ = app.update(Message::SyncCompleted(Err(error.to_string())));
+    }
+
+    /// The boot fetch lost its connection.
     fn fetch_failed(app: &mut App) {
-        let _ = app.update(Message::SyncCompleted(Err("HTTP 502".to_string())));
+        fetch_fails_with(app, OFFLINE);
     }
 
     /// A frame every 16 ms from `t0 + from` to `t0 + to`.
@@ -476,22 +484,18 @@ mod tests {
     }
 
     #[test]
-    fn each_failure_is_named() {
-        for (error, installed, line) in [
-            (OFFLINE, true, "Không kết nối được GitHub."),
-            (SIGNED_OUT, true, "Chưa đăng nhập GitHub."),
-            ("gh: Bad credentials (HTTP 401)", true, "Chưa đăng nhập GitHub."),
-            ("GitHub CLI (gh) chưa được cài đặt.", false, "GitHub CLI (gh) chưa được cài đặt."),
+    fn a_lost_connection_holds_the_screen_and_is_named() {
+        for error in [
+            OFFLINE,
+            "Get \"https://api.github.com/user\": dial tcp 140.82.112.6:443: connectex: timed out",
+            "Get \"https://api.github.com/user\": proxyconnect tcp: dial tcp [::1]:8080: refused",
+            "Get \"https://api.github.com/user\": net/http: TLS handshake timeout",
         ] {
             let (mut app, _) = waiting();
             config_loaded(&mut app);
-            let account = GitHubAccountStatus {
-                gh_installed: installed,
-                error: Some(error.to_string()),
-                ..gh_account(None)
-            };
-            let _ = app.update(Message::AccountStatusLoaded(account));
-            assert!(says(&app, line), "{error:?}: {:?}", app.boot_screen.status);
+            account_error(&mut app, error);
+            assert!(says(&app, "Không kết nối được GitHub."), "{error:?}");
+            assert!(says(&app, "Thử lại") && says(&app, "Vào app"), "{error:?}");
         }
         let (mut app, _) = waiting();
         config_loaded(&mut app);
@@ -499,6 +503,80 @@ mod tests {
         fetch_failed(&mut app);
         let line = format!("Không tải được biểu đồ {}.", app.today.year());
         assert!(says(&app, &line), "{:?}", app.boot_screen.status);
+    }
+
+    /// Public and PAT work without `gh`, and an answer that may not be about the connection
+    /// is not treated as one.
+    #[test]
+    fn without_a_clear_connection_failure_the_app_opens_by_itself() {
+        for (error, installed) in [
+            (Some(SIGNED_OUT), true),
+            (Some("gh: Bad credentials (HTTP 401)"), true),
+            (Some("GitHub CLI (gh) chưa được cài đặt."), false),
+            (Some("Lệnh gh vượt quá thời gian chờ (15 giây)."), true),
+            (Some("gh: API rate limit exceeded (HTTP 403)"), true),
+            (None, true),
+        ] {
+            let account = GitHubAccountStatus {
+                gh_installed: installed,
+                error: error.map(str::to_string),
+                ..gh_account(None)
+            };
+            let (mut app, t0) = waiting();
+            config_loaded(&mut app);
+            let _ = app.update(Message::AccountStatusLoaded(account.clone()));
+            assert_eq!(app.anim.boot_splash_target, 0.0, "{error:?}: fading out");
+            assert!(app.anim.is_boot_splash_visible(), "{error:?}");
+            frames(&mut app, t0, 336, 700);
+            assert!(!app.anim.is_boot_splash_visible(), "{error:?}");
+
+            let mut app = booting();
+            config_loaded(&mut app);
+            let _ = app.update(Message::AccountStatusLoaded(account));
+            assert!(!app.anim.is_boot_splash_visible(), "{error:?}: at once when quick");
+        }
+    }
+
+    #[test]
+    fn a_boot_fetch_that_fails_for_another_reason_goes_in_and_says_so_there() {
+        let (mut app, _) = waiting();
+        config_loaded(&mut app);
+        signed_in(&mut app);
+        fetch_fails_with(&mut app, "gh: HTTP 502");
+        assert_eq!(app.anim.boot_splash_target, 0.0);
+        assert_eq!(messages(&app), ["gh: HTTP 502"]);
+    }
+
+    fn messages(app: &App) -> Vec<&str> {
+        app.toasts.items().iter().map(|toast| toast.message.as_str()).collect()
+    }
+
+    #[test]
+    fn the_failed_fetch_is_not_said_twice_its_toast_waits_for_the_app() {
+        // Failing before the config is read: the screen is up all along.
+        for config_first in [true, false] {
+            let (mut app, _) = waiting();
+            if config_first {
+                config_loaded(&mut app);
+            }
+            signed_in(&mut app);
+            fetch_failed(&mut app);
+            assert!(messages(&app).is_empty(), "held back: {:?}", messages(&app));
+            if !config_first {
+                config_loaded(&mut app);
+            }
+            let _ = app.update(Message::BootEnter);
+            assert_eq!(messages(&app), [OFFLINE], "shown in the app");
+        }
+
+        // A retry that succeeds leaves nothing to say about the old failure.
+        let (mut app, _) = waiting();
+        config_loaded(&mut app);
+        signed_in(&mut app);
+        fetch_failed(&mut app);
+        let _ = app.update(Message::BootRetry);
+        fetched(&mut app);
+        assert!(!messages(&app).contains(&OFFLINE), "{:?}", messages(&app));
     }
 
     // ---- errors: retry and a way in ---------------------------------------------------
