@@ -2,9 +2,10 @@
 
 use git_canvas_core::models::{AuthMode, GitHubAccountStatus};
 use git_canvas_core::workflow::{StepId, TargetRepoMeta};
-use iced::widget::{button, column, container, image, row, scrollable, space, text, tooltip};
+use iced::widget::{column, container, image, row, scrollable, space, text, tooltip};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
+use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::theme::{radii, role, space as layout_space, type_scale, TextStyle};
@@ -347,10 +348,10 @@ fn source_row<'a, M: Clone + 'a>(
             styled(trailing, type_scale::CAPTION2, color).wrapping(text::Wrapping::None),
         );
     }
-    button(content)
+    pressable(content, ButtonKind::Row, None)
         .width(Length::Fill)
         .padding([(layout_space::ROW_MIN_H - GLYPH_SIZE) / 2.0, 8.0])
-        .style(glass::source_row_style(selected))
+        .selected(selected)
         .on_press_maybe(on_press)
         .into()
 }
@@ -463,7 +464,7 @@ fn repo_card<'a, M: Clone + 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
         }));
     }
 
-    button(card)
+    pressable(card, ButtonKind::Secondary, None)
         .width(Length::Fill)
         .padding(10)
         .style(glass::repo_card_style(p.drawer_open(DrawerTab::Repo)))
@@ -516,11 +517,11 @@ fn rail_button<'a, M: Clone + 'a>(
     on_press: Option<M>,
 ) -> Element<'a, M> {
     with_tip(
-        button(container(mark).center(Length::Fill))
+        pressable(container(mark).center(Length::Fill), ButtonKind::Row, None)
             .width(Length::Fixed(RAIL_BUTTON_W))
             .height(Length::Fixed(RAIL_BUTTON_H))
             .padding(0)
-            .style(glass::source_row_style(selected))
+            .selected(selected)
             .on_press_maybe(on_press),
         tip,
     )

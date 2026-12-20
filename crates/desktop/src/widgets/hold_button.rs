@@ -9,11 +9,15 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::mouse;
 use iced::widget::{canvas, container, row, text};
 use iced::{
-    Alignment, Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, Vector,
+    window, Alignment, Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme,
+    Vector,
 };
 
+use crate::anim::OVERLAY_OUT_SECS;
 use crate::glass;
 use crate::icons::{self, IconKind};
+use crate::motion::{self, Fade, FrameClock, Mix, FADE_SECS};
+use crate::widgets::pressable::{dipped_bounds, mix_color, Dip};
 use crate::theme::{role, radii, tokens, UI_FONT, UI_FONT_MEDIUM, UI_FONT_SEMIBOLD};
 
 #[derive(Debug, Clone)]
@@ -315,7 +319,6 @@ fn make_overlay<'a, Message: 'a>(
     let label: Element<'a, Message> = text(caption)
         .size(font_size)
         .font(font)
-        .color(text_color)
         .wrapping(text::Wrapping::None)
         .into();
 
@@ -342,6 +345,8 @@ fn make_overlay<'a, Message: 'a>(
 struct HoldConfirmWidget<'a, Message> {
     width: Length,
     height: f32,
+    /// The label's colour before the canvas has a fade of its own.
+    text_color: Color,
     bg_canvas: Element<'a, Message>,
     active_overlay: Element<'a, Message>,
     inactive_overlay: Element<'a, Message>,
@@ -432,6 +437,13 @@ impl<Message> Widget<Message, Theme, Renderer> for HoldConfirmWidget<'_, Message
             );
         }
         if let Some(overlay_layout) = children.next() {
+            // The label fades with the face the canvas draws.
+            let text_color = tree.children[0]
+                .state
+                .downcast_ref::<HoldCanvasState>()
+                .look
+                .map_or(self.text_color, |look| look.value().text);
+            let style = &renderer::Style { text_color };
             self.active_overlay.as_widget().draw(
                 &tree.children[1],
                 renderer,
@@ -579,6 +591,7 @@ pub fn hold_confirm_button<'a, Message: Clone + 'a>(
     Element::new(HoldConfirmWidget {
         width,
         height,
+        text_color,
         bg_canvas,
         active_overlay,
         inactive_overlay,
@@ -730,6 +743,99 @@ pub struct HoldCanvasState {
     pressing: bool,
     cache: canvas::Cache,
     last_key: RefCell<Option<HoldDrawKey>>,
+    /// The colours on their way to the palette's; `None` before the first redraw.
+    look: Option<Fade<HoldLook>>,
+    /// Whether the last redraw was under the pointer.
+    hovered: bool,
+    dip: Dip,
+    /// The fill a release or a finished hold leaves behind: how far it was, and how much of it
+    /// is still seen. Only the look: the hold itself is over.
+    trail: Option<(f32, Fade<f32>)>,
+    clock: FrameClock,
+}
+
+/// The colours of a hold button at one moment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HoldLook {
+    background: Color,
+    border: Color,
+    fill: Color,
+    text: Color,
+    /// 1 for a raised glass face, 0 for a flat one.
+    sheen: f32,
+}
+
+impl Mix for HoldLook {
+    fn mix(a: Self, b: Self, t: f32) -> Self {
+        Self {
+            background: mix_color(a.background, b.background, t),
+            border: mix_color(a.border, b.border, t),
+            fill: mix_color(a.fill, b.fill, t),
+            text: mix_color(a.text, b.text, t),
+            sheen: f32::mix(a.sheen, b.sheen, t),
+        }
+    }
+}
+
+impl<Message> HoldConfirmButton<Message> {
+    fn look(&self, hovered: bool) -> HoldLook {
+        let (background, border, fill, text) = self.palette(hovered);
+        HoldLook {
+            background,
+            border,
+            fill,
+            text,
+            sheen: if self.ghost || self.disabled { 0.0 } else { 1.0 },
+        }
+    }
+
+    /// One redraw: moves the colours, the dip and a left-over fill; true while any still moves.
+    fn animate(&self, state: &mut HoldCanvasState, now: Instant, over: bool) -> bool {
+        state.hovered = over && !self.disabled;
+        let target = self.look(state.hovered);
+        let shown = |state: &HoldCanvasState| {
+            (
+                state.look.map(|look| look.value()),
+                state.dip.amount(),
+                state.trail.map(|(_, alpha)| alpha.value()),
+            )
+        };
+        let before = shown(state);
+        let reduced = motion::reduced_motion();
+        let dt = state.clock.dt(now);
+
+        let look = state.look.get_or_insert_with(|| Fade::new(target));
+        look.aim(target);
+        if reduced {
+            look.snap();
+        } else {
+            look.step(dt, FADE_SECS);
+        }
+        let mut moving = !look.is_settled();
+
+        state.dip.advance(self.pressing && !self.disabled, dt);
+        moving |= !state.dip.is_settled();
+
+        if reduced {
+            state.trail = None;
+        } else if self.pressing && self.progress > 0.0 {
+            state.trail = Some((self.progress, Fade::new(1.0)));
+        } else if let Some((_, alpha)) = &mut state.trail {
+            alpha.aim(0.0);
+            alpha.step(dt, OVERLAY_OUT_SECS);
+            if alpha.is_settled() {
+                state.trail = None;
+            } else {
+                moving = true;
+            }
+        }
+
+        if shown(state) != before {
+            state.cache.clear();
+        }
+        state.clock.mark(now, moving);
+        moving
+    }
 }
 
 impl<Message: Clone> canvas::Program<Message> for HoldConfirmButton<Message> {
@@ -743,6 +849,19 @@ impl<Message: Clone> canvas::Program<Message> for HoldConfirmButton<Message> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
+        let over = cursor.is_over(bounds);
+        if let canvas::Event::Window(window::Event::RedrawRequested(now)) = event {
+            return self
+                .animate(state, *now, over)
+                .then(canvas::Action::request_redraw);
+        }
+        if state.look.is_some()
+            && matches!(event, canvas::Event::Mouse(mouse::Event::CursorMoved { .. }))
+            && state.hovered != (over && !self.disabled)
+            && (over || !(state.pressing || self.pressing))
+        {
+            return Some(canvas::Action::request_redraw());
+        }
         match event {
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if !self.disabled && cursor.is_over(bounds) {
@@ -795,39 +914,50 @@ impl<Message: Clone> canvas::Program<Message> for HoldConfirmButton<Message> {
         }
 
         vec![state.cache.draw(renderer, bounds.size(), |frame| {
-            let (bg_color, border_color, fill_color, text_color) = self.palette(hovered);
+            let look = state
+                .look
+                .map_or_else(|| self.look(hovered), |fade| fade.value());
+            let text_color = look.text;
 
             let radius = radii::CONTROL;
-            let clamped = self.progress.clamp(0.0, 1.0);
-            let progress_fill = if self.pressing && clamped > 0.0 {
+            // Held, the surface dips; the label below keeps its place.
+            let surface = dipped_bounds(Rectangle::with_size(bounds.size()), state.dip.amount());
+            let filled = if self.pressing && self.progress > 0.0 {
+                Some((self.progress, look.fill))
+            } else {
+                state
+                    .trail
+                    .map(|(progress, alpha)| (progress, look.fill.scale_alpha(alpha.value())))
+            };
+            let progress_fill = filled.and_then(|(progress, color)| {
                 let inner_rect = Rectangle::new(
                     Point::new(1.0, 1.0),
                     Size::new(
-                        (bounds.width - 2.0).max(0.0),
-                        (bounds.height - 2.0).max(0.0),
+                        (surface.width - 2.0).max(0.0),
+                        (surface.height - 2.0).max(0.0),
                     ),
                 );
-                if inner_rect.width > 0.0 && inner_rect.height > 0.0 {
-                    let fill_w = (inner_rect.width * clamped).max(1.0).min(inner_rect.width);
+                (inner_rect.width > 0.0 && inner_rect.height > 0.0).then(|| {
+                    let fill_w = (inner_rect.width * progress.clamp(0.0, 1.0))
+                        .max(1.0)
+                        .min(inner_rect.width);
                     let inner_radius = (radius - 1.0).max(0.0);
-                    Some((rounded_progress_path(inner_rect, fill_w, inner_radius), fill_color))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+                    (rounded_progress_path(inner_rect, fill_w, inner_radius), color)
+                })
+            });
 
-            glass::paint_hold_glass_frame(
-                frame,
-                bounds.size(),
-                radius,
-                self.ghost,
-                self.disabled,
-                bg_color,
-                border_color,
-                progress_fill,
-            );
+            frame.with_save(|frame| {
+                frame.translate(Vector::new(surface.x, surface.y));
+                glass::paint_hold_glass_frame(
+                    frame,
+                    surface.size(),
+                    radius,
+                    look.sheen,
+                    look.background,
+                    look.border,
+                    progress_fill,
+                );
+            });
 
             if self.draw_label {
                 let caption = if self.pressing {
@@ -1220,6 +1350,87 @@ mod tests {
                 assert!(ratio >= floor, "{tone:?} {state}: label {ratio:.2} < {floor}");
             }
         }
+    }
+
+    use crate::widgets::test_rig::{distance, Rig};
+
+    fn hold_view<'a>(state: &HoldConfirmState, tone: HoldTone, disabled: bool) -> Element<'a, TestMsg> {
+        let button = HoldConfirmButton::new(state, "", "", TestMsg::Start, TestMsg::Cancel)
+            .tone(tone)
+            .disabled(disabled);
+        container(hold_confirm_button(button, Length::Fixed(200.0)))
+            .padding(10)
+            .into()
+    }
+
+    fn hold_rig() -> Rig {
+        crate::motion::set_reduced_motion(false);
+        Rig::new(220.0, 56.0)
+    }
+
+    fn rgb(c: Color) -> [u8; 3] {
+        let [r, g, b, _] = c.into_rgba8();
+        [r, g, b]
+    }
+
+    #[test]
+    fn a_hold_button_fades_on_hover_and_from_disabled_to_enabled() {
+        let idle = HoldConfirmState::new(Duration::from_millis(1100));
+        let mut rig = hold_rig();
+        let view = || hold_view(&idle, HoldTone::Primary, false);
+        let rest = rig.frame(0, view());
+        assert!(!rest.asks);
+        rig.point(100.0, 28.0);
+        rig.frame(1000, view());
+        let half = rig.frame(1032, view());
+        assert!(half.asks);
+        assert!(distance(half.pixel(20, 28), rgb(role::PRIMARY)) > 4);
+        assert!(distance(half.pixel(20, 28), rgb(role::PRIMARY_FILL_HOVER)) > 2);
+        let end = rig.frame(1200, view());
+        assert!(!end.asks);
+        assert!(distance(end.pixel(20, 28), rgb(role::PRIMARY_FILL_HOVER)) <= 2);
+
+        let mut rig = hold_rig();
+        let off = rig.frame(0, hold_view(&idle, HoldTone::Primary, true)).pixel(20, 28);
+        rig.frame(1000, view());
+        let half = rig.frame(1032, view()).pixel(20, 28);
+        let on = rig.frame(1200, view()).pixel(20, 28);
+        assert!(distance(half, off) > 4 && distance(half, on) > 4, "{off:?} {half:?} {on:?}");
+    }
+
+    #[test]
+    fn a_released_hold_fades_its_fill_instead_of_dropping_it() {
+        let mut holding = HoldConfirmState::new(Duration::from_millis(1100));
+        holding.start(Instant::now());
+        holding.progress = 0.6;
+        let idle = HoldConfirmState::new(Duration::from_millis(1100));
+        let mut rig = hold_rig();
+        let held = rig.frame(0, hold_view(&holding, HoldTone::Danger, false)).pixel(40, 28);
+        let first = rig.frame(16, hold_view(&idle, HoldTone::Danger, false));
+        assert!(first.asks);
+        let first = first.pixel(40, 28);
+        let half = rig.frame(64, hold_view(&idle, HoldTone::Danger, false)).pixel(40, 28);
+        let end = rig.frame(600, hold_view(&idle, HoldTone::Danger, false));
+        assert!(!end.asks);
+        let face = end.pixel(40, 28);
+        assert!(
+            distance(first, held) < distance(first, face),
+            "the fill does not vanish at once: {held:?} {first:?} {face:?}"
+        );
+        assert!(distance(half, face) > 4 && distance(half, held) > 4, "{held:?} {half:?} {face:?}");
+    }
+
+    #[test]
+    fn a_hold_button_jumps_under_reduced_motion() {
+        let idle = HoldConfirmState::new(Duration::from_millis(1100));
+        let mut rig = hold_rig();
+        rig.frame(0, hold_view(&idle, HoldTone::Primary, false));
+        crate::motion::set_reduced_motion(true);
+        rig.point(100.0, 28.0);
+        let now = rig.frame(1000, hold_view(&idle, HoldTone::Primary, false));
+        assert!(!now.asks);
+        assert!(distance(now.pixel(20, 28), rgb(role::PRIMARY_FILL_HOVER)) <= 2);
+        crate::motion::set_reduced_motion(false);
     }
 
     fn pressing_button() -> HoldConfirmButton<TestMsg> {

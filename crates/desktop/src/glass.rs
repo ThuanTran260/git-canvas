@@ -797,19 +797,18 @@ pub fn paint_hold_glass_frame(
     frame: &mut canvas::Frame,
     bounds_size: Size,
     radius: f32,
-    ghost: bool,
-    disabled: bool,
+    sheen: f32,
     bg_color: Color,
     border_color: Color,
     progress_fill: Option<(canvas::Path, Color)>,
 ) {
     let outer = canvas::Path::rounded_rectangle(Point::ORIGIN, bounds_size, radius.into());
     if bg_color.a > 0.0 {
-        if ghost || disabled {
+        if sheen <= 0.0 {
             frame.fill(&outer, bg_color);
         } else {
-            let top_sheen = blend_color(bg_color, Color::WHITE, 0.10);
-            let bottom_shade = blend_color(bg_color, Color::BLACK, 0.08);
+            let top_sheen = blend_color(bg_color, Color::WHITE, 0.10 * sheen);
+            let bottom_shade = blend_color(bg_color, Color::BLACK, 0.08 * sheen);
             let glass_fill = canvas_vertical_gradient(
                 bounds_size.height,
                 &[
@@ -824,17 +823,17 @@ pub fn paint_hold_glass_frame(
     }
 
     if let Some((fill_path, fill_color)) = progress_fill {
-        if ghost || disabled {
+        if sheen <= 0.0 {
             frame.fill(&fill_path, fill_color);
         } else {
-            let top_sheen = blend_color(fill_color, Color::WHITE, 0.14);
+            let top_sheen = blend_color(fill_color, Color::WHITE, 0.14 * sheen);
             let progress_grad = canvas_vertical_gradient(
                 bounds_size.height,
                 &[
                     (0.0, top_sheen),
                     (0.28, fill_color),
                     (0.65, fill_color),
-                    (1.0, blend_color(fill_color, Color::BLACK, 0.08)),
+                    (1.0, blend_color(fill_color, Color::BLACK, 0.08 * sheen)),
                 ],
             );
             frame.fill(&fill_path, progress_grad);

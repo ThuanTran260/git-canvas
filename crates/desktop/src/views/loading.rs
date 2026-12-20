@@ -4,14 +4,13 @@
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
-use iced::widget::{
-    button, canvas, center, column, container, opaque, row, space, text, Stack,
-};
+use iced::widget::{canvas, center, column, container, opaque, row, space, text, Stack};
 use iced::{
     mouse, Alignment, Background, Border, Color, Element, Length, Padding, Point, Radians,
     Rectangle, Renderer, Size, Theme,
 };
 
+use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::anim;
 use crate::glass;
 use crate::icons::{self, IconKind};
@@ -625,7 +624,7 @@ pub fn boot_sync_checklist_card<'a, Message: Clone + 'a>(
     .padding([2, 8])
     .style(glass::pill_style(role::PRIMARY));
 
-    let mut retry_btn = button(
+    let mut retry_btn = pressable(
         row![
             icons::icon(IconKind::Refresh, 13.0, role::SECONDARY_LABEL),
             text("Thử lại kết nối")
@@ -635,10 +634,11 @@ pub fn boot_sync_checklist_card<'a, Message: Clone + 'a>(
         .spacing(6)
         .height(Length::Fill)
         .align_y(Alignment::Center),
+        ButtonKind::Secondary,
+        None,
     )
     .height(Length::Fixed(28.0))
-    .padding([0, 12])
-    .style(glass::secondary_button_style);
+    .padding([0, 12]);
     if can_retry {
         retry_btn = retry_btn.on_press(on_retry);
     }

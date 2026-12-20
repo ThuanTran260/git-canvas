@@ -3,9 +3,10 @@ use git_canvas_core::models::{
     AuthMode, ContributionsResponse, ContributionsSource, GitHubAccountStatus,
 };
 use git_canvas_core::workflow::StepId;
-use iced::widget::{button, column, container, pick_list, row, text, text_input};
+use iced::widget::{column, container, pick_list, row, text, text_input};
 use iced::{Alignment, Element, Length};
 
+use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::glass;
 use crate::theme::{self, role};
 use crate::views::inspector::ACTION_H;
@@ -171,15 +172,16 @@ pub fn sync_primary<'a, Message: Clone + 'a>(
         "Tải lại biểu đồ"
     };
     let can_submit = can_submit(&props);
-    let mut fetch_btn = button(
+    let mut fetch_btn = pressable(
         container(text(label).font(theme::UI_FONT_SEMIBOLD).size(12))
             .center_x(Length::Fill)
             .center_y(Length::Fill),
+        ButtonKind::Primary,
+        None,
     )
     .padding([0, 8])
     .width(Length::Fill)
-    .height(Length::Fixed(ACTION_H))
-    .style(glass::primary_button_style);
+    .height(Length::Fixed(ACTION_H));
     if can_submit {
         fetch_btn = fetch_btn.on_press(props.on_submit_fetch);
     }
@@ -205,9 +207,9 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
     let mut mode_buttons: Vec<Element<'a, Message>> = Vec::new();
     for (mode, label) in modes {
         let active = props.auth_mode == mode;
-        let mut btn = button(text(label).size(12))
+        let mut btn = pressable(text(label).size(12), ButtonKind::Segment, None)
             .padding([6, 11])
-            .style(glass::bar_segment_style(active));
+            .selected(active);
         if !props.sync_loading {
             btn = btn.on_press((props.on_set_auth_mode)(mode));
         }
@@ -232,9 +234,8 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
     } else {
         "Làm mới gh"
     };
-    let mut refresh_btn = button(text(refresh_label).size(12))
-        .padding([6, 11])
-        .style(glass::secondary_button_style);
+    let mut refresh_btn = pressable(text(refresh_label).size(12), ButtonKind::Secondary, None)
+        .padding([6, 11]);
     if !(props.sync_loading || props.account_loading) {
         refresh_btn = refresh_btn.on_press(props.on_refresh_gh);
     }
@@ -330,10 +331,9 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
 
     if props.matched_sync.is_some() {
         blocks.push(
-            button(text("Tiếp sang Bước 2 →").size(12))
+            pressable(text("Tiếp sang Bước 2 →").size(12), ButtonKind::Secondary, None)
                 .padding([7, 12])
                 .width(Length::Fill)
-                .style(glass::secondary_button_style)
                 .on_press((props.on_select_step)(StepId::Repo))
                 .into(),
         );

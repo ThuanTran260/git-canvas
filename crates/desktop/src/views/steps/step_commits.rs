@@ -2,11 +2,10 @@ use git_canvas_core::draft::{is_batch_pushed, validate_schedule};
 use git_canvas_core::git::unsafe_repo_config_message;
 use git_canvas_core::models::{PlannedCommit, PreviewResponse, RepoStatus};
 use git_canvas_core::workflow::StepId;
-use iced::widget::{
-    button, checkbox, column, container, row, space, text, text_editor, text_input,
-};
+use iced::widget::{checkbox, column, container, row, space, text, text_editor, text_input};
 use iced::{Alignment, Border, Element, Length};
 
+use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::theme::{self, role, radii, tokens};
@@ -264,9 +263,8 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
             schedule_block = schedule_block.push(banner(err.clone(), role::DANGER));
         }
 
-        let mut save_schedule_btn = button(text("Lưu khung giờ & message").size(12))
-            .padding([7, 13])
-            .style(glass::primary_button_style);
+        let mut save_schedule_btn = pressable(text("Lưu khung giờ & message").size(12), ButtonKind::Primary, None)
+            .padding([7, 13]);
         if props.config_loaded && !props.busy && schedule_validation.is_ok() {
             save_schedule_btn = save_schedule_btn.on_press(props.on_save_schedule);
         }
@@ -406,7 +404,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
     );
 
     let stagger = props.stagger;
-    let mut reload_preview_btn = button(
+    let mut reload_preview_btn = pressable(
         row![
             icons::icon(IconKind::Refresh, 14.0, role::SECONDARY_LABEL),
             text("Tải lại preview")
@@ -416,11 +414,12 @@ pub fn step_commits<'a, Message: Clone + 'a>(
         .spacing(6)
         .height(Length::Fill)
         .align_y(Alignment::Center),
+        ButtonKind::Secondary,
+        None,
     )
     .width(Length::Fill)
     .height(Length::Fixed(28.0))
-    .padding([0, 12])
-    .style(glass::secondary_button_style);
+    .padding([0, 12]);
     if gating.can_preview {
         reload_preview_btn = reload_preview_btn.on_press(props.on_generate_preview);
     }
@@ -430,7 +429,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
     } else {
         IconKind::ChevronDown
     };
-    let schedule_toggle_btn = button(
+    let schedule_toggle_btn = pressable(
         row![
             icons::icon(IconKind::Schedule, 14.0, role::SECONDARY_LABEL),
             text(format!(
@@ -444,11 +443,12 @@ pub fn step_commits<'a, Message: Clone + 'a>(
         .spacing(6)
         .height(Length::Fill)
         .align_y(Alignment::Center),
+        ButtonKind::Secondary,
+        None,
     )
     .width(Length::Fill)
     .height(Length::Fixed(28.0))
     .padding([0, 12])
-    .style(glass::secondary_button_style)
     .on_press(props.on_toggle_schedule);
 
     let undo_btn = hold_confirm_button(
@@ -496,10 +496,9 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                         .size(12)
                         .color(role::WARNING)
                         .wrapping(text::Wrapping::WordOrGlyph),
-                    button(text("Mở Bước 2 →").size(11))
+                    pressable(text("Mở Bước 2 →").size(11), ButtonKind::Secondary, None)
                         .padding([4, 10])
                         .width(Length::Fill)
-                        .style(glass::secondary_button_style)
                         .on_press((props.on_select_step)(StepId::Repo)),
                 ]
                 .spacing(8),
@@ -514,10 +513,9 @@ pub fn step_commits<'a, Message: Clone + 'a>(
     if props.status_unconfirmed {
         let (reload_label, reload_enabled) =
             reload_status_button_state(props.busy, props.reloading_status);
-        let mut reload_btn = button(text(reload_label).size(11))
+        let mut reload_btn = pressable(text(reload_label).size(11), ButtonKind::Secondary, None)
             .padding([5, 10])
-            .width(Length::Fill)
-            .style(glass::secondary_button_style);
+            .width(Length::Fill);
         if reload_enabled {
             reload_btn = reload_btn.on_press(props.on_reload_status);
         }

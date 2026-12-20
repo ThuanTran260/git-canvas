@@ -93,6 +93,105 @@ impl Spring {
     }
 }
 
+/// Seconds a control takes to fade from one look to the next.
+pub const FADE_SECS: f32 = 0.083;
+
+/// Two looks that can be blended; `t` runs from `a` (0) to `b` (1).
+pub trait Mix: Copy + PartialEq {
+    fn mix(a: Self, b: Self, t: f32) -> Self;
+}
+
+impl Mix for f32 {
+    fn mix(a: Self, b: Self, t: f32) -> Self {
+        a + (b - a) * t
+    }
+}
+
+thread_local! {
+    static REDUCED_MOTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tells the widgets of this thread (the one that builds and drives the view) whether motion is
+/// reduced. The app sets it each time it builds the view.
+pub fn set_reduced_motion(reduced: bool) {
+    REDUCED_MOTION.with(|flag| flag.set(reduced));
+}
+
+/// True when widgets must jump to their end state.
+pub fn reduced_motion() -> bool {
+    REDUCED_MOTION.with(std::cell::Cell::get)
+}
+
+/// What a widget shows while it blends towards a new look. A new target starts from what is
+/// on screen, so motion reversed half way never jumps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fade<T: Mix> {
+    from: T,
+    to: T,
+    /// Share of the way from `from` to `to`, `0.0..=1.0`.
+    progress: f32,
+}
+
+impl<T: Mix> Fade<T> {
+    /// At rest on `value`.
+    pub fn new(value: T) -> Self {
+        Self { from: value, to: value, progress: 1.0 }
+    }
+
+    pub fn value(&self) -> T {
+        if self.progress >= 1.0 {
+            self.to
+        } else {
+            let left = 1.0 - self.progress;
+            T::mix(self.from, self.to, 1.0 - left * left)
+        }
+    }
+
+    /// Heads for `target`, starting from what is shown now.
+    pub fn aim(&mut self, target: T) {
+        if target != self.to {
+            self.from = self.value();
+            self.to = target;
+            self.progress = 0.0;
+        }
+    }
+
+    pub fn snap(&mut self) {
+        self.progress = 1.0;
+    }
+
+    /// Advances by `dt` seconds of a fade that lasts `secs`; a long `dt` lands on the target.
+    pub fn step(&mut self, dt: f32, secs: f32) {
+        if dt.is_finite() && dt > 0.0 {
+            self.progress = (self.progress + dt / secs).min(1.0);
+        }
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.progress >= 1.0
+    }
+}
+
+/// The time between the frames of one moving widget. It starts over after a rest, so the first
+/// frame of a motion moves nothing and the next one moves by one frame's worth.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FrameClock {
+    last: Option<Instant>,
+}
+
+impl FrameClock {
+    /// Seconds since the previous moving frame.
+    pub fn dt(&self, now: Instant) -> f32 {
+        self.last
+            .map_or(0.0, |before| now.saturating_duration_since(before).as_secs_f32())
+    }
+
+    /// Remembers this frame while still moving, and forgets it once at rest.
+    pub fn mark(&mut self, now: Instant, moving: bool) {
+        self.last = moving.then_some(now);
+    }
+}
+
 /// The selection bar as drawn: its extent along the list and how far each side narrows.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BarShape {

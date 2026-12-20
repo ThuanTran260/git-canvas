@@ -1,10 +1,11 @@
 //! Center hero: the year's headline, the year segmented control and the heatmap.
 
-use iced::widget::{button, column, container, pick_list, row, space, text};
+use iced::widget::{column, container, pick_list, row, space, text};
 use iced::{Alignment, Border, Element, Length};
 
 use git_canvas_core::calendar::YearOption;
 
+use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::glass;
 use crate::theme::{radii, role, space as layout, type_scale, TextStyle};
 use crate::views::split_wrap_row;
@@ -96,13 +97,15 @@ pub fn year_control<'a, Message: Clone + 'a>(
 ) -> Element<'a, Message> {
     let (shown, overflow) = year_segments(years, MAX_YEAR_SEGMENTS);
     let segment = |label: String, active: bool| {
-        button(
+        pressable(
             container(styled(label, type_scale::CALLOUT))
                 .center_y(Length::Fill),
+            ButtonKind::Segment,
+            None,
         )
         .padding([0, 10])
         .height(Length::Fixed(layout::SEGMENT_H - 4.0))
-        .style(glass::bar_segment_style(active))
+        .selected(active)
     };
 
     let mut items: Vec<Element<'a, Message>> = Vec::new();

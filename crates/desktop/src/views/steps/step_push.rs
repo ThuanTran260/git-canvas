@@ -1,9 +1,10 @@
 use git_canvas_core::draft::is_batch_pushed;
 use git_canvas_core::models::{PushRepoResponse, RepoStatus};
 use git_canvas_core::workflow::StepId;
-use iced::widget::{button, column, container, row, space, text};
+use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Element, Length, Theme};
 
+use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::theme::{self, role};
@@ -324,10 +325,9 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
                         .size(12)
                         .color(role::WARNING)
                         .wrapping(text::Wrapping::WordOrGlyph),
-                    button(text("Tới Bước 2 →").size(11))
+                    pressable(text("Tới Bước 2 →").size(11), ButtonKind::Secondary, None)
                         .padding([5, 10])
                         .width(Length::Fill)
-                        .style(glass::secondary_button_style)
                         .on_press((props.on_select_step)(StepId::Repo)),
                 ]
                 .spacing(8),
@@ -342,10 +342,9 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
     if props.status_unconfirmed {
         let (reload_label, reload_enabled) =
             reload_status_button_state(props.busy, props.reloading_status);
-        let mut reload_btn = button(text(reload_label).size(11))
+        let mut reload_btn = pressable(text(reload_label).size(11), ButtonKind::Secondary, None)
             .padding([5, 10])
-            .width(Length::Fill)
-            .style(glass::secondary_button_style);
+            .width(Length::Fill);
         if reload_enabled {
             reload_btn = reload_btn.on_press(props.on_reload_status);
         }
@@ -392,10 +391,9 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
                         .size(12)
                         .color(role::SECONDARY_LABEL)
                         .wrapping(text::Wrapping::WordOrGlyph),
-                    button(text("Làm mới biểu đồ").size(12))
+                    pressable(text("Làm mới biểu đồ").size(12), ButtonKind::Secondary, None)
                         .padding([6, 12])
                         .width(Length::Fill)
-                        .style(glass::secondary_button_style)
                         .on_press(props.on_refetch_after_push),
                 ]
                 .spacing(6),

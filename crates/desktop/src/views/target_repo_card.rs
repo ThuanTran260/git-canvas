@@ -4,9 +4,10 @@ use git_canvas_core::gh_cli::evaluate_email_match;
 use git_canvas_core::models::{EmailMatchStatus, GitHubAccountStatus, RepoStatus};
 use git_canvas_core::services::is_allowed_external_url;
 use git_canvas_core::workflow::{RepoFocusTarget, RepoVisibility, TargetRepoMeta};
-use iced::widget::{button, canvas, column, container, row, space, text};
+use iced::widget::{canvas, column, container, row, space, text};
 use iced::{Alignment, Border, Color, Element, Length, Point, Rectangle, Size, Theme};
 
+use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::anim::{self, AnimState};
 use crate::glass;
 use crate::icons::{self, IconKind};
@@ -290,9 +291,8 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
                 text("Chọn hoặc khởi tạo một git repository riêng để chứa commit đóng góp.")
                     .size(12)
                     .color(role::SECONDARY_LABEL),
-                button(text("Chọn ở Bước 2 →").size(12))
+                pressable(text("Chọn ở Bước 2 →").size(12), ButtonKind::Primary, None)
                     .padding([6, 11])
-                    .style(glass::primary_button_style)
                     .on_press(focus_repo_msg),
             ]
             .spacing(8),
@@ -373,9 +373,8 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
         };
 
         let mut remote_actions = row![
-            button(text("Đổi").size(11))
+            pressable(text("Đổi").size(11), ButtonKind::Secondary, None)
                 .padding([4, 8])
-                .style(glass::secondary_button_style)
                 .on_press((props.on_focus_repo)(RepoFocusTarget::Origin)),
         ]
         .spacing(6)
@@ -383,9 +382,8 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
 
         if let Some(web_url) = safe_github_open_url(props.meta) {
             remote_actions = remote_actions.push(
-                button(text("Mở trên GitHub ↗").size(11))
+                pressable(text("Mở trên GitHub ↗").size(11), ButtonKind::Secondary, None)
                     .padding([4, 9])
-                    .style(glass::secondary_button_style)
                     .on_press((props.on_open_external_url)(web_url.to_string())),
             );
         }
@@ -417,9 +415,8 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
                 .size(12)
                 .color(role::WARNING)
                 .width(Length::Fill),
-            button(text("Gắn Origin").size(11))
+            pressable(text("Gắn Origin").size(11), ButtonKind::Primary, None)
                 .padding([4, 9])
-                .style(glass::primary_button_style)
                 .on_press((props.on_focus_repo)(RepoFocusTarget::Origin)),
         ]
         .spacing(8)

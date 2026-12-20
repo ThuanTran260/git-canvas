@@ -42,7 +42,7 @@ use iced::{Alignment, Background, Element, Length, Padding, Point, Size, Subscri
 use crate::anim::AnimState;
 use crate::cell_fx::{CellFx, CellKey, FxKind, PaintOrigin};
 use crate::glass::{self, glass_panel, glass_panel_fit};
-use crate::motion::WaveField;
+use crate::motion::{self, WaveField};
 use crate::pending::PendingPush;
 use crate::theme::{self, radii, role};
 use crate::views::autofill_modal::{
@@ -3497,6 +3497,7 @@ impl App {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
+        motion::set_reduced_motion(self.anim.reduced_motion);
         let target_meta = resolve_target_repo_meta(self.repo_status.as_ref(), &self.repos);
         let is_git_repo = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
         let ahead_count = self.repo_status.as_ref().map_or(0, |s| s.ahead_count);

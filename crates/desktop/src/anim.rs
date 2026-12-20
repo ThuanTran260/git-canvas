@@ -10,6 +10,8 @@ const SPINNER_PERIOD_REDUCED_SECS: f32 = 6.0;
 pub const SHIMMER_PERIOD_SECS: f32 = 1.4;
 const BOOT_SPLASH_FADE_SECS: f32 = 0.28;
 const DRAWER_SLIDE_SECS: f32 = 0.24;
+/// Time a left-over hold fill takes to fade away.
+pub const OVERLAY_OUT_SECS: f32 = 0.167;
 const DRAWER_TAB_SLIDE_SECS: f32 = 0.18;
 const DRAWER_TAB_SLIDE_MAX_PX: f32 = 16.0;
 

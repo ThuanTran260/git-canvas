@@ -7,9 +7,10 @@ use git_canvas_core::models::{
     EmailMatchStatus, GitHubAccountStatus, GitHubRepoSummary, RepoStatus,
 };
 use git_canvas_core::workflow::{RepoFocusTarget, StepId};
-use iced::widget::{button, column, container, pick_list, row, text, text_input};
+use iced::widget::{column, container, pick_list, row, text, text_input};
 use iced::{Element, Font, Length};
 
+use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::glass;
 use crate::theme::{self, role};
 use crate::views::inspector::ACTION_H;
@@ -280,15 +281,16 @@ pub fn repo_primary<'a, Message: Clone + 'a>(
             Some((props.on_select_step)(StepId::Paint)),
         ),
     };
-    let mut btn = button(
+    let mut btn = pressable(
         container(text(label).font(theme::UI_FONT_SEMIBOLD).size(12))
             .center_x(Length::Fill)
             .center_y(Length::Fill),
+        ButtonKind::Primary,
+        None,
     )
     .padding([0, 8])
     .width(Length::Fill)
-    .height(Length::Fixed(ACTION_H))
-    .style(glass::primary_button_style);
+    .height(Length::Fixed(ACTION_H));
     if let Some(message) = on_press {
         btn = btn.on_press(message);
     }
@@ -300,10 +302,9 @@ fn wide_button<'a, Message: Clone + 'a>(
     label: &'a str,
     on_press: Option<Message>,
 ) -> Element<'a, Message> {
-    let mut btn = button(text(label).size(12).width(Length::Fill).center())
+    let mut btn = pressable(text(label).size(12).width(Length::Fill).center(), ButtonKind::Secondary, None)
         .padding([6, 11])
-        .width(Length::Fill)
-        .style(glass::secondary_button_style);
+        .width(Length::Fill);
     if let Some(message) = on_press {
         btn = btn.on_press(message);
     }

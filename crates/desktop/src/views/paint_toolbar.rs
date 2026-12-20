@@ -1,13 +1,21 @@
 use iced::widget::{
     button, checkbox, column, container, mouse_area, opaque, row, slider, space, stack, text,
 };
-use iced::{Alignment, Background, Border, Color, Element, Length};
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::widget::{tree, Tree, Widget};
+use iced::advanced::{mouse, renderer, Clipboard, Shell};
+use iced::{
+    window, Alignment, Background, Border, Color, Element, Event, Length, Rectangle, Renderer,
+    Size, Theme,
+};
 
 use git_canvas_core::draft::MAX_PLANNED_COUNT;
 use git_canvas_core::workflow::StepId;
 
+use crate::widgets::pressable::{pressable, ButtonKind, Pressable};
 use crate::glass;
 use crate::icons::{self, IconKind};
+use crate::motion::{self, Fade, FrameClock, FADE_SECS};
 use crate::theme::{self, role, type_scale};
 use crate::views::inspector::{action_row, ACTION_H};
 use crate::widgets::hold_button::{
@@ -196,8 +204,21 @@ pub struct DraftActionProps<'a, Message> {
 }
 
 /// One preset swatch (0 = erase, 1..=4 = shades); the selected one gets an inner ring.
+/// The ring fades in while the face shrinks away from it to leave a canvas-coloured gap.
+struct Swatch<'a, Message> {
+    index: usize,
+    selected: bool,
+    mark: Element<'a, Message>,
+}
+
+#[derive(Default)]
+struct SwatchState {
+    /// 0 bare, 1 ringed; `None` before the first redraw.
+    ringed: Option<Fade<f32>>,
+    clock: FrameClock,
+}
+
 fn swatch<'a, Message: 'a>(index: usize, selected: bool) -> Element<'a, Message> {
-    let fill = role::HEAT[index];
     let mark: Element<'a, Message> = if index == 0 {
         text("×")
             .font(theme::UI_FONT_MEDIUM)
@@ -207,58 +228,154 @@ fn swatch<'a, Message: 'a>(index: usize, selected: bool) -> Element<'a, Message>
     } else {
         space::Space::new().into()
     };
-    // A selected swatch shrinks its face to leave a canvas-coloured gap inside the ring.
-    let ring = selected.then_some(if index == 0 {
-        role::PRIMARY
-    } else {
-        role::LABEL
-    });
-    let (inset, face_radius) = match ring {
-        Some(_) => (RING_WIDTH + RING_GAP, (SWATCH_RADIUS - 1.5).max(1.5)),
-        None => (0.0, SWATCH_RADIUS),
-    };
-    let face = container(mark)
-        .center(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(fill)),
+    Element::new(Swatch {
+        index,
+        selected,
+        mark: container(mark)
+            .center_x(Length::Fixed(SWATCH_SIZE))
+            .center_y(Length::Fixed(SWATCH_SIZE))
+            .into(),
+    })
+}
+
+impl<Message> Widget<Message, Theme, Renderer> for Swatch<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<SwatchState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(SwatchState::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.mark)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.mark));
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(SWATCH_SIZE), Length::Fixed(SWATCH_SIZE))
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.mark
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        _layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _renderer: &Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        _viewport: &Rectangle,
+    ) {
+        let Event::Window(window::Event::RedrawRequested(now)) = event else {
+            return;
+        };
+        let state = tree.state.downcast_mut::<SwatchState>();
+        let target = f32::from(u8::from(self.selected));
+        let ringed = state.ringed.get_or_insert_with(|| Fade::new(target));
+        ringed.aim(target);
+        if motion::reduced_motion() {
+            ringed.snap();
+        } else {
+            ringed.step(state.clock.dt(*now), FADE_SECS);
+        }
+        let moving = !ringed.is_settled();
+        state.clock.mark(*now, moving);
+        if moving {
+            shell.request_redraw();
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+
+        let bounds = layout.bounds();
+        let t = tree
+            .state
+            .downcast_ref::<SwatchState>()
+            .ringed
+            .map_or_else(|| f32::from(u8::from(self.selected)), |fade| fade.value());
+        let quad = |bounds, color: Color, width, radius: f32| renderer::Quad {
+            bounds,
             border: Border {
-                color: if index == 0 && !selected {
-                    role::BORDER_SOLID
-                } else {
-                    Color::TRANSPARENT
-                },
-                width: if index == 0 && !selected { 1.0 } else { 0.0 },
-                radius: face_radius.into(),
+                color,
+                width,
+                radius: radius.into(),
             },
-            ..container::Style::default()
-        });
-    container(face)
-        .width(Length::Fixed(SWATCH_SIZE))
-        .height(Length::Fixed(SWATCH_SIZE))
-        .padding(inset)
-        .style(move |_| match ring {
-            Some(color) => container::Style {
-                background: Some(Background::Color(role::BACKDROP_BASE)),
-                border: Border {
-                    color,
-                    width: RING_WIDTH,
-                    radius: SWATCH_RADIUS.into(),
-                },
-                ..container::Style::default()
-            },
-            None => container::Style::default(),
-        })
-        .into()
+            ..renderer::Quad::default()
+        };
+        if t > 0.0 {
+            let ring = if self.index == 0 {
+                role::PRIMARY
+            } else {
+                role::LABEL
+            };
+            renderer.fill_quad(
+                quad(bounds, ring.scale_alpha(t), RING_WIDTH, SWATCH_RADIUS),
+                Background::Color(role::BACKDROP_BASE.scale_alpha(t)),
+            );
+        }
+        let ringed_radius = (SWATCH_RADIUS - 1.5).max(1.5);
+        let (rim, rim_width) = if self.index == 0 && t < 1.0 {
+            (role::BORDER_SOLID.scale_alpha(1.0 - t), 1.0)
+        } else {
+            (Color::TRANSPARENT, 0.0)
+        };
+        renderer.fill_quad(
+            quad(
+                bounds.shrink((RING_WIDTH + RING_GAP) * t),
+                rim,
+                rim_width,
+                SWATCH_RADIUS + (ringed_radius - SWATCH_RADIUS) * t,
+            ),
+            Background::Color(role::HEAT[self.index]),
+        );
+        self.mark.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
 }
 
 /// A button label centred on a full-width action row slot.
 fn slot_button<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
-) -> button::Button<'a, Message> {
-    button(
+    kind: ButtonKind,
+) -> Pressable<'a, Message> {
+    pressable(
         container(content)
             .center_x(Length::Fill)
             .center_y(Length::Fill),
+        kind,
+        None,
     )
     .padding([0, 4])
     .width(Length::Fill)
@@ -291,7 +408,7 @@ fn next_cta<'a, Message: Clone + 'a>(
         slot_label(label).into()
     };
 
-    let mut btn = slot_button(inner).style(glass::primary_button_style);
+    let mut btn = slot_button(inner, ButtonKind::Primary);
     if !busy {
         btn = btn.on_press(on_press);
     }
@@ -318,7 +435,7 @@ fn back_to_edit_button<'a, Message: Clone + 'a>(
     on_press: Message,
     busy: bool,
 ) -> Element<'a, Message> {
-    let mut btn = slot_button(slot_label("← Sửa nháp")).style(glass::secondary_button_style);
+    let mut btn = slot_button(slot_label("← Sửa nháp"), ButtonKind::Secondary);
     if !busy {
         btn = btn.on_press(on_press);
     }
@@ -338,7 +455,7 @@ pub fn brush_controls<'a, Message: Clone + 'a>(props: BrushProps<Message>) -> El
 
     let mut swatches = row![].spacing(4).align_y(Alignment::Center);
     for (index, value) in preset_values.into_iter().enumerate() {
-        let mut btn = button(swatch(index, active == Some(index)))
+        let mut btn = pressable(swatch(index, active == Some(index)), ButtonKind::Secondary, None)
             .padding(0)
             .style(|_, _| button::Style::default());
         if !props.busy {
@@ -398,7 +515,7 @@ pub fn brush_controls<'a, Message: Clone + 'a>(props: BrushProps<Message>) -> El
             Some(move |_| toggle_msg.clone())
         });
 
-    let mut autofill_btn = slot_button(slot_label("Auto-fill…")).style(glass::secondary_button_style);
+    let mut autofill_btn = slot_button(slot_label("Auto-fill…"), ButtonKind::Secondary);
     if props.autofill_enabled {
         autofill_btn = autofill_btn.on_press(props.on_open_autofill);
     }
@@ -467,7 +584,7 @@ fn draft_action_slots<'a, Message: Clone + 'a>(
                 ExecuteBlocker::NeedLargeBatchConfirm { .. }
                 | ExecuteBlocker::NeedReloadStatus => on_paint.then_some(StepId::Commits),
             };
-            let mut guard_btn = slot_button(slot_label(label)).style(glass::guard_button_style);
+            let mut guard_btn = slot_button(slot_label(label), ButtonKind::Guard);
             if !props.busy {
                 if let Some(step) = target_step {
                     guard_btn = guard_btn.on_press((props.on_select_step)(step));
