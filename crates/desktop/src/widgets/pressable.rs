@@ -406,15 +406,14 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Pressable<'_, Message>
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
             | Event::Touch(touch::Event::FingerLifted { .. }) => {
-                if let Some(message) = &self.on_press {
-                    if state.pressed {
-                        state.pressed = false;
-                        if cursor.is_over(bounds) {
-                            motion::note_action(motion::window_point(bounds.center()));
-                            shell.publish(message.clone());
-                        }
-                        shell.capture_event();
+                // Let go even when disabled, or the press would outlast the button's return.
+                let was_pressed = std::mem::take(&mut state.pressed);
+                if let Some(message) = self.on_press.as_ref().filter(|_| was_pressed) {
+                    if cursor.is_over(bounds) {
+                        motion::note_action(motion::window_point(bounds.center()));
+                        shell.publish(message.clone());
                     }
+                    shell.capture_event();
                 }
             }
             Event::Touch(touch::Event::FingerLost { .. }) => state.pressed = false,
@@ -723,6 +722,20 @@ mod tests {
         rig.point(140.0, 10.0);
         let (messages, _) = rig.send(primary(), &[left(mouse::Event::ButtonReleased)]);
         assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn a_button_disabled_while_held_does_not_stay_pressed() {
+        let mut rig = rig();
+        rig.point(INSIDE.0, INSIDE.1);
+        rig.frame(0, primary());
+        rig.send(primary(), &[left(mouse::Event::ButtonPressed)]);
+        let disabled = view(ButtonKind::Primary, None);
+        let (messages, _) = rig.send(disabled, &[left(mouse::Event::ButtonReleased)]);
+        assert!(messages.is_empty());
+        // Enabled again: a release without a press of its own is not a click.
+        let (messages, _) = rig.send(primary(), &[left(mouse::Event::ButtonReleased)]);
+        assert!(messages.is_empty(), "{messages:?}");
     }
 
     #[test]
