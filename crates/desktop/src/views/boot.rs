@@ -18,6 +18,9 @@ use crate::widgets::pressable::{pressable, ButtonKind};
 
 /// A start faster than this goes straight to the app: the boot screen never flashes.
 pub const GRACE: Duration = Duration::from_millis(300);
+/// A wait this long offers the way into the app: a network that swallows packets must not
+/// hold the owner here.
+pub const ENTRY_AFTER: Duration = Duration::from_secs(5);
 /// Time between two quiet waves from the mark while the app waits.
 pub const PULSE_EVERY: Duration = Duration::from_millis(1500);
 pub const PULSE_STRENGTH: f32 = 0.3;
@@ -110,7 +113,8 @@ pub struct BootScreen {
     first_frame: Option<Instant>,
     /// The middle is on screen: the start took longer than `GRACE`, or it failed.
     shown: bool,
-    /// Something failed once, so the way into the app stays offered, retries included.
+    /// Something failed once or the wait dragged on; the way into the app then stays
+    /// offered, retries included.
     offers_entry: bool,
     last_pulse: Option<Instant>,
     /// The toast of a failed boot fetch, held while the status line says the same.
@@ -137,7 +141,9 @@ impl BootScreen {
     /// One frame of waiting at `now`; true when a quiet wave is due.
     pub fn wait(&mut self, now: Instant) -> bool {
         let first = *self.first_frame.get_or_insert(now);
-        self.shown |= now.saturating_duration_since(first) >= GRACE;
+        let waited = now.saturating_duration_since(first);
+        self.shown |= waited >= GRACE;
+        self.offers_entry |= waited >= ENTRY_AFTER;
         let due = self.shown
             && self
                 .last_pulse
@@ -577,6 +583,56 @@ mod tests {
         let _ = app.update(Message::BootRetry);
         fetched(&mut app);
         assert!(!messages(&app).contains(&OFFLINE), "{:?}", messages(&app));
+    }
+
+    // ---- a wait that drags on ---------------------------------------------------------
+
+    #[test]
+    fn a_long_wait_offers_the_way_in_after_five_seconds() {
+        let (mut app, t0) = waiting();
+        frames(&mut app, t0, 336, 4900);
+        assert!(!says(&app, "Vào app"), "not yet at 4.9 s");
+        assert!(app.needs_animation_frames(), "the offer is still to come");
+        frames(&mut app, t0, 5000, 5000);
+        assert!(says(&app, "Vào app"));
+        assert!(says(&app, "Đang kết nối GitHub…"), "the line stays");
+        assert!(!says(&app, "Thử lại") && !app.boot_takes_enter(), "nothing has failed");
+        let messages = click(&app, middle_of(&app, "Vào app"));
+        assert!(matches!(messages[..], [Message::BootEnter]), "{messages:?}");
+    }
+
+    /// Into the app from a wait that has dragged on, the account still being checked.
+    fn gone_in_while_loading() -> App {
+        let (mut app, t0) = waiting();
+        config_loaded(&mut app);
+        frames(&mut app, t0, 336, 5000);
+        let _ = app.update(Message::BootEnter);
+        assert_eq!(app.anim.boot_splash_target, 0.0);
+        app
+    }
+
+    #[test]
+    fn a_late_good_result_after_going_in_is_applied() {
+        let mut app = gone_in_while_loading();
+        signed_in(&mut app);
+        assert!(app.sync_loading, "the boot fetch still starts");
+        fetched(&mut app);
+        assert!(!app.sync_loading && app.sync_result.is_some());
+        assert_eq!(app.anim.boot_splash_target, 0.0);
+        assert!(
+            messages(&app).iter().any(|message| message.starts_with("Đã đồng bộ")),
+            "{:?}",
+            messages(&app)
+        );
+    }
+
+    #[test]
+    fn a_late_failure_after_going_in_shows_its_toast() {
+        let mut app = gone_in_while_loading();
+        signed_in(&mut app);
+        fetch_failed(&mut app);
+        assert_eq!(messages(&app), [OFFLINE]);
+        assert_eq!(app.anim.boot_splash_target, 0.0, "the screen does not come back");
     }
 
     // ---- errors: retry and a way in ---------------------------------------------------
