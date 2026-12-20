@@ -246,6 +246,8 @@ pub enum Message {
     ToggleReducedMotion,
     /// "Nền chuyển động": the glass drifts or stands still.
     ToggleMotionBackground,
+    /// The background look at the machine's adapters. With no real GPU the glass stands still.
+    AdaptersProbed { software_only: bool },
     ToggleDrawer(DrawerTab),
     SelectDrawerTab(DrawerTab),
     CloseDrawer,
@@ -355,6 +357,9 @@ pub struct App {
     pub waves: WaveField,
     /// Whether the glass drifts. Lasts for the session, like reduced motion.
     pub motion_background: bool,
+    /// Only a software adapter (see `probe_adapters_task`): no drift, waves or pointer light
+    /// for this session.
+    pub software_gpu: bool,
     pub window_focused: bool,
     pub window_minimized: bool,
     pub window_size: Size,
@@ -552,6 +557,7 @@ impl App {
             Self::load_account_task(&services, false),
             Self::load_repos_task(&services, 0, false),
             Self::measure_monitor_task(),
+            Self::probe_adapters_task(std::env::var_os("ICED_BACKEND")),
         ]);
 
         let app = Self {
@@ -562,6 +568,7 @@ impl App {
             window_scale: 1.0,
             waves: WaveField::new(),
             motion_background: true,
+            software_gpu: false,
             window_focused: true,
             window_minimized: false,
             window_size: DEFAULT_WINDOW_SIZE,
@@ -637,6 +644,24 @@ impl App {
             toasts: ToastStack::default(),
         };
         (app, startup_task)
+    }
+
+    /// Looks for a real GPU off the UI thread: enumerating the adapters takes about 150 ms, and
+    /// the window does not wait for it. An explicit `ICED_BACKEND` is the user's choice, so
+    /// then nothing is probed.
+    fn probe_adapters_task(explicit_backend: Option<std::ffi::OsString>) -> Task<Message> {
+        if explicit_backend.is_some() {
+            return Task::none();
+        }
+        Task::perform(
+            async {
+                // A probe that panicked says nothing: go on as with a real GPU.
+                tokio::task::spawn_blocking(crate::views::glass_gpu::machine_has_only_software_adapters)
+                    .await
+                    .unwrap_or(false)
+            },
+            |software_only| Message::AdaptersProbed { software_only },
+        )
     }
 
     fn measure_monitor_task() -> Task<Message> {
@@ -1439,9 +1464,11 @@ impl App {
             || !self.cell_fx.is_empty()
     }
 
-    /// Drift runs: the switch is on and the window is focused, visible and not in reduced motion.
+    /// Drift runs: there is a GPU, the switch is on and the window is focused, visible and not in
+    /// reduced motion.
     pub fn drift_running(&self) -> bool {
         self.motion_background
+            && !self.software_gpu
             && self.window_focused
             && !self.window_minimized
             && !self.anim.reduced_motion
@@ -1459,7 +1486,8 @@ impl App {
     /// `AnimationTick` has pruned it yet: nothing may keep the surface awake after the last
     /// wave is over, and without a tick nothing prunes.
     pub fn surface_needs_frames_at(&self, now: Instant) -> bool {
-        !self.window_minimized
+        !self.software_gpu
+            && !self.window_minimized
             && !self.anim.reduced_motion
             && (self.drift_running() || self.waves.waves(now).next().is_some())
     }
@@ -1471,14 +1499,14 @@ impl App {
             waves: Some(&self.waves),
             awake: self.surface_needs_frames_at(now),
             drift: self.drift_running(),
-            pointer_light: !self.window_minimized && !self.anim.reduced_motion,
+            pointer_light: !self.software_gpu && !self.window_minimized && !self.anim.reduced_motion,
         }
     }
 
     /// Starts a wave of `strength` at `origin` (window coordinates); false when refused
-    /// (reduced motion, minimised, or the wave limits of `WaveField::spawn`).
+    /// (no real GPU, reduced motion, minimised, or the wave limits of `WaveField::spawn`).
     pub fn spawn_wave(&mut self, origin: Point, strength: f32) -> bool {
-        if self.window_minimized {
+        if self.software_gpu || self.window_minimized {
             return false;
         }
         let now = self.fx_spawn_now();
@@ -1545,7 +1573,16 @@ impl App {
             }
             Message::ToggleMotionBackground => {
                 self.heatmap_focus_active = false;
-                self.motion_background = !self.motion_background;
+                // The switch is locked without a real GPU.
+                if !self.software_gpu {
+                    self.motion_background = !self.motion_background;
+                }
+            }
+            Message::AdaptersProbed { software_only } => {
+                if software_only {
+                    self.software_gpu = true;
+                    self.waves.clear();
+                }
             }
             Message::ToggleDrawer(tab) => {
                 self.heatmap_focus_active = false;
@@ -3516,6 +3553,7 @@ impl App {
             on_close: Message::CloseDrawer,
             on_toggle_reduced_motion: Message::ToggleReducedMotion,
             motion_background: self.motion_background,
+            motion_background_available: !self.software_gpu,
             on_toggle_motion_background: Message::ToggleMotionBackground,
             on_focus_repo: Message::FocusRepoStep,
             on_open_external_url: Message::OpenExternalUrl,
@@ -3695,6 +3733,43 @@ pub mod tests {
     }
 
     #[test]
+    fn a_software_only_answer_stops_every_surface_frame_for_the_session() {
+        let mut app = settled_boot_app();
+        assert!(app.spawn_wave(Point::new(600.0, 400.0), 1.0));
+        let _ = app.update(Message::AdaptersProbed { software_only: true });
+        assert!(app.waves.is_empty(), "the wave in flight is dropped");
+        assert!(!app.drift_running());
+        assert!(!app.surface_needs_frames());
+        let input = app.surface_input();
+        assert!(!input.awake && !input.drift && !input.pointer_light);
+        // Nothing brings it back: not a wave, not the switch, not focus or a restore.
+        assert!(!app.spawn_wave(Point::new(600.0, 400.0), 1.0));
+        let _ = app.update(Message::ToggleMotionBackground);
+        let _ = app.update(Message::ToggleMotionBackground);
+        let _ = app.update(Message::WindowFocused);
+        let _ = app.update(Message::WindowResized(Size::new(1360.0, 860.0)));
+        assert!(!app.surface_needs_frames());
+    }
+
+    #[test]
+    fn a_real_gpu_answer_changes_nothing() {
+        let mut app = settled_boot_app();
+        assert!(app.spawn_wave(Point::new(600.0, 400.0), 1.0));
+        let _ = app.update(Message::AdaptersProbed { software_only: false });
+        assert!(!app.waves.is_empty());
+        assert!(app.surface_needs_frames());
+        let input = app.surface_input();
+        assert!(input.awake && input.drift && input.pointer_light);
+        assert!(app.spawn_wave(Point::new(600.0, 400.0), 1.0));
+    }
+
+    #[test]
+    fn an_explicit_iced_backend_starts_no_adapter_probe() {
+        assert_eq!(App::probe_adapters_task(Some("tiny-skia".into())).units(), 0);
+        assert_eq!(App::probe_adapters_task(None).units(), 1);
+    }
+
+    #[test]
     fn minimising_and_reduced_motion_drop_every_wave_and_none_start_after() {
         let mut app = settled_boot_app();
         app.spawn_wave(Point::new(600.0, 400.0), 1.0);
@@ -3814,7 +3889,8 @@ pub mod tests {
     #[test]
     fn boot_queries_the_monitor_alongside_the_startup_loads() {
         let (_, task) = App::boot(test_services());
-        assert_eq!(task.units(), 4, "config, account, repos and monitor");
+        let probe = App::probe_adapters_task(std::env::var_os("ICED_BACKEND")).units();
+        assert_eq!(task.units(), 4 + probe, "config, account, repos, monitor and the adapters");
     }
 
     #[test]

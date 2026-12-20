@@ -98,6 +98,8 @@ pub struct DrawerOverlayProps<'a, Message> {
     pub on_toggle_reduced_motion: Message,
     /// "Nền chuyển động": whether the glass drifts.
     pub motion_background: bool,
+    /// False without a real GPU: the glass stands still and the switch is locked.
+    pub motion_background_available: bool,
     pub on_toggle_motion_background: Message,
     pub on_focus_repo: fn(RepoFocusTarget) -> Message,
     pub on_open_external_url: fn(String) -> Message,
@@ -314,16 +316,22 @@ fn guide_tab<'a, Message: Clone + 'a>(props: &DrawerOverlayProps<'a, Message>) -
             switch_row(
                 IconKind::MagicWand,
                 "Nền chuyển động",
-                "Cho kính trôi chậm; tắt để nền đứng yên",
-                props.motion_background,
-                props.on_toggle_motion_background.clone(),
+                if props.motion_background_available {
+                    "Cho kính trôi chậm; tắt để nền đứng yên"
+                } else {
+                    "Cần card đồ họa; máy này dùng nền tĩnh"
+                },
+                props.motion_background && props.motion_background_available,
+                props
+                    .motion_background_available
+                    .then(|| props.on_toggle_motion_background.clone()),
             ),
             switch_row(
                 IconKind::ReducedMotion,
                 "Giảm chuyển động",
                 "Tắt hiệu ứng trượt, mờ dần và đếm số",
                 props.anim.reduced_motion,
-                props.on_toggle_reduced_motion.clone(),
+                Some(props.on_toggle_reduced_motion.clone()),
             ),
         ]
         .spacing(8),
@@ -483,7 +491,8 @@ fn switch_row<'a, Message: Clone + 'a>(
     title: &'static str,
     detail: &'static str,
     enabled: bool,
-    on_toggle: Message,
+    // `None` locks the switch.
+    on_toggle: Option<Message>,
 ) -> Element<'a, Message> {
     let labels = column![
         text(title).size(13).color(role::LABEL),
@@ -498,7 +507,7 @@ fn switch_row<'a, Message: Clone + 'a>(
             labels,
             toggler(enabled)
                 .size(18)
-                .on_toggle(move |_| on_toggle.clone()),
+                .on_toggle_maybe(on_toggle.map(|message| move |_| message.clone())),
         ]
         .spacing(10)
         .align_y(Alignment::Center),
@@ -856,6 +865,7 @@ mod tests {
             on_close: TestMsg::Close,
             on_toggle_reduced_motion: TestMsg::ToggleReducedMotion,
             motion_background: true,
+            motion_background_available: true,
             on_toggle_motion_background: TestMsg::ToggleMotionBackground,
             on_focus_repo: |_| TestMsg::Focus,
             on_open_external_url: |_| TestMsg::Url,
@@ -947,6 +957,24 @@ mod tests {
         );
         assert!(messages.contains(&TestMsg::ToggleReducedMotion), "got {messages:?}");
         assert!(!messages.contains(&TestMsg::Under), "got {messages:?}");
+    }
+
+    #[test]
+    fn without_a_real_gpu_the_motion_background_switch_does_not_toggle() {
+        let anim = anim_at(1.0);
+        let footer = overlay_harness::grid(650..1000, 640..800);
+        let unavailable = DrawerOverlayProps {
+            motion_background_available: false,
+            ..props(&anim, DrawerTab::Guide)
+        };
+        let under = mouse_area(space::Space::new().width(Length::Fill).height(Length::Fill))
+            .on_press(TestMsg::Under);
+        let layers = Stack::new()
+            .push(under)
+            .push(drawer_overlay(unavailable).expect("the drawer is open"));
+        let messages = overlay_harness::click_each(layers.into(), SIZE, footer);
+        assert!(!messages.contains(&TestMsg::ToggleMotionBackground), "got {messages:?}");
+        assert!(messages.contains(&TestMsg::ToggleReducedMotion), "got {messages:?}");
     }
 
     #[test]

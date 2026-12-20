@@ -150,33 +150,6 @@ fn run_and_report_startup_error<E: std::fmt::Display>(
     result
 }
 
-/// A machine with no real GPU may offer a software adapter (Microsoft Basic Render Driver):
-/// iced_wgpu does not refuse it (`iced_wgpu-0.14.0/src/window/compositor.rs:84-94` asks for
-/// `force_fallback_adapter: false`, and wgpu-core `instance.rs` ranks a CPU adapter last but
-/// still picks it when it is the only one), and a full-window shader on it would load the CPU.
-/// Then the app asks for tiny-skia, which draws the static glass. An explicit `ICED_BACKEND`
-/// is left alone.
-///
-/// Looking at the adapters takes about 150 ms (it creates a D3D12 device per adapter), so it
-/// runs on a thread beside `build_app_services` and `prefer_tiny_skia_without_a_gpu` waits for
-/// it, before iced starts and while no other thread of ours is running.
-fn start_gpu_probe() -> Option<std::thread::JoinHandle<bool>> {
-    if std::env::var_os("ICED_BACKEND").is_some() {
-        return None;
-    }
-    std::thread::Builder::new()
-        .name("gpu-probe".into())
-        .spawn(views::glass_gpu::machine_has_only_software_adapters)
-        .ok()
-}
-
-fn prefer_tiny_skia_without_a_gpu(probe: Option<std::thread::JoinHandle<bool>>) {
-    // A probe that panicked says nothing: leave the choice to iced.
-    if probe.and_then(|probe| probe.join().ok()) == Some(true) {
-        std::env::set_var("ICED_BACKEND", "tiny-skia");
-    }
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     run_and_report_startup_error(run, show_startup_error_dialog)
 }
@@ -196,11 +169,8 @@ fn run(
         return Ok(());
     }
     *instance_guard = Some(instance);
-    let gpu_probe = start_gpu_probe();
 
-    let services = build_app_services().map_err(std::io::Error::other);
-    prefer_tiny_skia_without_a_gpu(gpu_probe);
-    let services = services?;
+    let services = build_app_services().map_err(std::io::Error::other)?;
 
     let window = app::window_plan(None);
     let builder = theme::BUNDLED_FONTS.into_iter().fold(

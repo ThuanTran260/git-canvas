@@ -62,12 +62,43 @@ fn wall_px(p: vec2<f32>, soft: f32) -> vec3<f32> {
     return wall(p.x / u.a.x, p.y / u.a.y, soft);
 }
 
-// Frosted wallpaper: softer edges plus three taps across the blur radius (no blur pass).
+// The static image repeats its edge pixels past the window; so does this.
+fn inside(p: vec2<f32>) -> vec2<f32> {
+    return clamp(p, vec2<f32>(2.0), u.a.xy - vec2<f32>(2.0));
+}
+
+// Frosted wallpaper. The static image blurs for real; here a column of taps across the same
+// Gaussian does it, with the ribbon edges widened for the blur along the row.
 fn frost(p: vec2<f32>) -> vec3<f32> {
-    let dv = FROST_BLUR * u.a.z / u.a.y;
-    let x = p.x / u.a.x;
-    let v = p.y / u.a.y;
-    return (wall(x, v - dv, 3.0) + 2.0 * wall(x, v, 3.0) + wall(x, v + dv, 3.0)) * 0.25;
+    let q = inside(p);
+    let d = FROST_STEP * FROST_SIGMA * u.a.z;
+    var sum = vec3<f32>(0.0);
+    var weights = 0.0;
+    for (var i = -FROST_REACH; i <= FROST_REACH; i++) {
+        let k = f32(i);
+        let w = exp(-0.5 * k * k * FROST_STEP * FROST_STEP);
+        sum += wall_px(inside(q + vec2<f32>(0.0, k * d)), FROST_SOFT) * w;
+        weights += w;
+    }
+    return sum / weights;
+}
+
+// The wallpaper seen through the curved rim: the static image blurs it a little, so a grid of
+// sixteen taps does here.
+fn lens_view(p: vec2<f32>) -> vec3<f32> {
+    let q = inside(p);
+    var at = array<f32, 4>(-LENS_OUTER, -LENS_INNER, LENS_INNER, LENS_OUTER);
+    var sum = vec3<f32>(0.0);
+    var weights = 0.0;
+    for (var i = 0; i < 4; i++) {
+        for (var j = 0; j < 4; j++) {
+            let o = vec2<f32>(at[i], at[j]);
+            let w = exp(-0.5 * dot(o, o));
+            sum += wall_px(inside(q + o * LENS_SIGMA * u.a.z), LENS_SOFT) * w;
+            weights += w;
+        }
+    }
+    return sum / weights;
 }
 
 fn luminance(c: vec3<f32>) -> f32 {
@@ -101,8 +132,8 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let p = frag.xy;
     let scale = u.a.z;
 
-    // A wave is water: a crest with a trough just before and just behind it, a faint second
-    // ring in its wake and a thin specular line on the crest. `x` is the distance to the front
+    // A wave is water: a crest with a shallow trough just before it and a deep blue one behind,
+    // a faint second ring in its wake and a thin specular line on the crest. `x` is the distance to the front
     // in wave widths (positive ahead of it). The bodies of the panels get colour and darkness
     // only (their luminance is capped below); the gaps and the rims get the light.
     var disp = vec2<f32>(0.0);
@@ -116,15 +147,18 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             let d = length(o);
             let x = (d - w.z) / (WAVE_WIDTH * scale);
             let a = pow(w.w, WAVE_RESPONSE);
-            let ahead = x - WAVE_AHEAD_AT;
+            let ahead = (x - WAVE_AHEAD_AT) / WAVE_AHEAD_HALF;
+            let bump = max(1.0 - ahead * ahead, 0.0);
             let behind = x - WAVE_BEHIND_AT;
             let ring = x + WAVE_RING_AT;
             lift += (exp(-x * x * select(WAVE_CREST_BEHIND_SHARP, WAVE_CREST_AHEAD_SHARP, x > 0.0)) + WAVE_RING_LIFT * exp(-ring * ring * WAVE_RING_SHARP)) * a;
-            dark += (exp(-ahead * ahead * WAVE_AHEAD_SHARP) + exp(-behind * behind * WAVE_BEHIND_SHARP)) * a;
+            dark += (WAVE_AHEAD_DARK * bump * bump + exp(-behind * behind * WAVE_BEHIND_SHARP)) * a;
             line += exp(-x * x * WAVE_LINE_SHARP) * a;
             disp += o / max(d, 1.0) * (-x * exp(-x * x * WAVE_BEND_SHARP)) * (a * WAVE_BEND * scale * WAVE_BEND_NORM);
         }
     }
+    // Crossing troughs do not add up past one.
+    dark = min(dark, 1.0);
     let sp = p + disp;
 
     // Light that follows the pointer, strongest on the rims it comes near.
@@ -169,7 +203,9 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         body += WAVE_BODY_TINT * lift;
         body += POINTER_BODY_TINT * near * POINTER_BODY_LIFT;
         // ... and this cap, after every addition, is what keeps text readable.
-        let over = luminance(body) / MAX_BODY_LUMINANCE;
+        // A trough takes the brightest bodies a little further down: deep blue water keeps
+        // little red and green, which the faint text over it needs.
+        let over = luminance(body) / (MAX_BODY_LUMINANCE * (1.0 - WAVE_TROUGH_CAP * dark));
         if (over > 1.0) {
             body = body / sqrt(over);
         }
@@ -177,17 +213,17 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         var glass = body;
         if (depth < LENS_W) {
             let bend = pow(1.0 - depth / LENS_W, 2.0);
-            let seen = wall_px(sp + nrm * LENS_SHIFT * bend * scale, 1.0);
+            let seen = lens_view(sp + nrm * LENS_SHIFT * bend * scale);
             glass = mix(body, seen, 0.85 * bend);
             let facing = dot(nrm, LIGHT);
             var lit = 0.20 + 0.30 * facing * facing;
             if (facing >= 0.0) {
                 lit = 0.26 + 0.62 * facing * facing;
             }
-            let line = clamp(1.5 - depth, 0.0, 1.0);
+            let edge = clamp(1.5 - depth, 0.0, 1.0);
             let glw = pow(max(1.0 - depth / 6.0, 0.0), 2.0) * 0.20;
             let along = 1.0 - 0.45 * clamp((p.x - crect.x) / crect.z, 0.0, 1.0);
-            let amount = lit * (line + glw) * along + (lift * WAVE_RIM_LIGHT + line * WAVE_RIM_LINE + near * POINTER_RIM_LIGHT) * bend;
+            let amount = lit * (edge + glw) * along + (lift * WAVE_RIM_LIGHT + line * WAVE_RIM_LINE + near * POINTER_RIM_LIGHT) * bend;
             glass = mix(glass, vec3<f32>(1.0), clamp(amount, 0.0, 1.0));
         }
         color = mix(color, glass, clamp(0.5 - cover.x, 0.0, 1.0));

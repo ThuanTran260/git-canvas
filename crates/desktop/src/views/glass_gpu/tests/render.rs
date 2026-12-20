@@ -389,3 +389,95 @@ fn the_shader_agrees_with_the_cpu_copy_under_drift_and_the_pointer_light() {
     eprintln!("{lit} pixels under the light, largest shader/cpu difference {worst:.2} of 255");
     assert!(lit > 20);
 }
+
+/// With no wave and no pointer light, at drift 0, the shader draws the static glass of
+/// `glass_scene.rs`, which is what the tiny-skia renderer shows, rims included: at least 99.9 %
+/// of the pixels are within 3 of 255 and none is more than 8 apart. No pixel is left out. (The
+/// static image blurs for real and the shader takes a handful of taps.)
+#[test]
+fn at_rest_the_shader_draws_the_static_glass_rims_included() {
+    let gpu = gpu_or_skip!();
+    let shown = rest_frame(&gpu);
+    let still = Image { px: crate::views::glass_scene::render(iced::Size::new(W, H), 1.0, &panels()) };
+    still.save("static.png");
+    let (mut bodies, mut rims, mut gaps) = (vec![], vec![], vec![]);
+    for y in 0..H {
+        for x in 0..W {
+            let inside = depth(x, y);
+            let d = largest_channel_diff(&shown, &still, x, y);
+            if inside < 0.0 {
+                gaps.push(d);
+            } else if inside < LENS_W + 4.0 {
+                rims.push(d);
+            } else {
+                bodies.push(d);
+            }
+        }
+    }
+    let over = |zone: &[u8]| zone.iter().filter(|&&d| d > 3).count();
+    let counts = [over(&bodies), over(&rims), over(&gaps)];
+    let share = counts.iter().sum::<usize>() as f32 / (W * H) as f32;
+    let (bodies, rims, gaps) = (stats(bodies), stats(rims), stats(gaps));
+    eprintln!("static glass vs shader, 0 of {} pixels left out", W * H);
+    eprintln!("   bodies {bodies:?}\n   rims {rims:?}\n   gaps {gaps:?}");
+    eprintln!("   pixels more than 3 apart (bodies, rims, gaps): {counts:?}");
+    assert!(share <= 0.001, "{:.3} % of the pixels are more than 3 of 255 apart", share * 100.0);
+    for (name, zone) in [("bodies", &bodies), ("rims", &rims), ("gaps", &gaps)] {
+        assert!(zone.max <= 8, "{name}: largest difference {} of 255", zone.max);
+    }
+}
+
+/// The luminance-weighted value of an 8-bit pixel.
+fn weighted(p: [u8; 4]) -> f32 {
+    0.2126 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[2])
+}
+
+/// Water has no dark outline: inside panel bodies the troughs never take a pixel under 55 % of
+/// its resting value, and ahead of the crest the luminance changes by at most 3 of 255 from one
+/// pixel to the next.
+#[test]
+fn in_the_bodies_the_troughs_stay_soft() {
+    let gpu = gpu_or_skip!();
+    let rest = rest_frame(&gpu);
+    let body = |x: u32, y: u32| depth(x, y) > LENS_W;
+    let mut crossing = waves_at(1.0, 350);
+    let t0 = Instant::now();
+    let mut field = WaveField::new();
+    assert!(field.spawn(t0, Point::new(1000.0, 700.0), 1.0, WINDOW));
+    crossing.extend(field.waves(t0 + Duration::from_millis(300)));
+    let mut cases: Vec<(String, Vec<Wave>)> = [150, 250, 300, 400, 450, 600, 800]
+        .into_iter()
+        .map(|ms| (format!("one wave at {ms} ms"), waves_at(1.0, ms)))
+        .collect();
+    cases.push(("two waves crossing".into(), crossing));
+    let (mut darkest, mut steepest) = (f32::INFINITY, 0.0_f32);
+    for (name, waves) in cases {
+        let shown = gpu.render(&frame_of(waves.clone()));
+        let (mut ratio, mut step) = (f32::INFINITY, 0.0_f32);
+        for y in 0..H - 1 {
+            for x in 0..W - 1 {
+                if !body(x, y) {
+                    continue;
+                }
+                let here = weighted(shown.at(x, y));
+                ratio = ratio.min(here / weighted(rest.at(x, y)));
+                let ahead = waves.iter().any(|w| {
+                    let off = (x as f32 + 0.5 - w.origin.x).hypot(y as f32 + 0.5 - w.origin.y) - w.front;
+                    off > 0.0 && off < 1.3 * WAVE_WIDTH
+                });
+                if ahead {
+                    for (nx, ny) in [(x + 1, y), (x, y + 1)] {
+                        if body(nx, ny) {
+                            step = step.max((weighted(shown.at(nx, ny)) - here).abs());
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("{name}: darkest body pixel {ratio:.2} of rest, largest step ahead of the crest {step:.2}");
+        darkest = darkest.min(ratio);
+        steepest = steepest.max(step);
+    }
+    assert!(darkest >= 0.55, "a body pixel falls to {darkest:.2} of its resting value");
+    assert!(steepest <= 3.0, "luminance steps by {steepest:.2} between two pixels ahead of the crest");
+}

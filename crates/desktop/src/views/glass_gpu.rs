@@ -18,8 +18,7 @@ use iced_wgpu::wgpu;
 use crate::motion::{Spring, Wave, WaveField, MAX_WAVES, WAVE_WIDTH};
 use crate::theme::radii;
 use crate::views::glass_scene::{
-    FROST_BLUR, GLASS_TINT, GLASS_TINT_AMOUNT, LENS_SHIFT, LENS_W, LIGHT, MAX_BODY_LUMINANCE,
-    RIBBONS, SATURATION, SHADOW_ALPHA, SHADOW_BLUR, SHADOW_DROP, SKY_BOTTOM, SKY_TOP,
+    GLASS_TINT, GLASS_TINT_AMOUNT, LENS_SHIFT, LENS_W, LIGHT, MAX_BODY_LUMINANCE, RIBBONS, SATURATION, SHADOW_ALPHA, SHADOW_BLUR, SHADOW_DROP, SKY_BOTTOM, SKY_TOP,
 };
 
 /// Panels the shader draws; the shell has at most six.
@@ -46,24 +45,27 @@ const POINTER_RADIUS: f32 = 150.0;
 /// The light's spring is softer than the selection bar's: it trails the pointer a little.
 const POINTER_STIFFNESS: f32 = 170.0;
 const POINTER_FADE_STIFFNESS: f32 = 90.0;
-/// A wave is water: a crest with a trough just before and just behind it, a faint ring in
+/// A wave is water: a crest with a shallow trough just before it and a deep one behind, a faint ring in
 /// its wake and a thin specular line on the crest. Distances are in `WAVE_WIDTH`s from the
 /// front, positive ahead of it (`x` below). The shader and the CPU copy in the tests read the
 /// same numbers.
 ///
 /// How far the wave bends what is seen through it, px at the steepest point.
-const WAVE_BEND: f32 = 30.0;
+const WAVE_BEND: f32 = 32.0;
 /// Bend profile `-x * exp(-sharp * x^2)`: it is gone one width from the front.
 const WAVE_BEND_SHARP: f32 = 7.0;
 /// The amplitude is shaped by `amplitude ^ response`, so a weak wave still shows.
 const WAVE_RESPONSE: f32 = 0.85;
 /// Crest `exp(-sharp * x^2)`: it falls off quickly ahead of the front and slowly behind it.
-const WAVE_CREST_AHEAD_SHARP: f32 = 7.0;
+const WAVE_CREST_AHEAD_SHARP: f32 = 6.0;
 const WAVE_CREST_BEHIND_SHARP: f32 = 2.2;
-/// Troughs `exp(-sharp * (x - at)^2)`: a narrow one just ahead of the crest, so that nothing
-/// reaches past the band, and a broad one behind it.
-const WAVE_AHEAD_AT: f32 = 0.42;
-const WAVE_AHEAD_SHARP: f32 = 40.0;
+/// Troughs. Ahead of the crest a shallow bump `(1 - ((x - at) / half)^2)^2`, which starts and
+/// ends smoothly and ends inside the band, so it draws no outline round the ring; behind it a
+/// broad, deeper one `exp(-sharp * (x - at)^2)`. Where troughs cross they stop at a depth of 1.
+const WAVE_AHEAD_AT: f32 = 0.5;
+const WAVE_AHEAD_HALF: f32 = 0.49;
+/// The trough ahead as a share of the one behind.
+const WAVE_AHEAD_DARK: f32 = 0.35;
 const WAVE_BEHIND_AT: f32 = -0.6;
 const WAVE_BEHIND_SHARP: f32 = 2.3;
 /// The faint second ring in the wake.
@@ -72,18 +74,35 @@ const WAVE_RING_SHARP: f32 = 5.0;
 const WAVE_RING_LIFT: f32 = 0.22;
 /// Specular line `exp(-sharp * x^2)`.
 const WAVE_LINE_SHARP: f32 = 30.0;
-/// Panel bodies: darkness in the troughs (`exp(-dark * depth)`) and the crest's colour. The
+/// Panel bodies: darkness in the troughs (`exp(-dark * depth)` per channel, so the water goes
+/// deep blue and not black) and the crest's colour. The
 /// tint is mostly blue and green, which carry little of the luminance, and the shader's cap on
 /// the body's luminance comes after both, so no wave can take text below its floor.
-const WAVE_BODY_DARK: f32 = 1.35;
-const WAVE_BODY_TINT: [f32; 3] = [0.03, 0.20, 0.50];
+const WAVE_BODY_DARK: [f32; 3] = [1.1, 0.8, 0.25];
+const WAVE_BODY_TINT: [f32; 3] = [0.04, 0.22, 0.55];
+/// The share of the body's luminance cap a full trough takes away, so that text keeps its floor
+/// over deep blue water.
+const WAVE_TROUGH_CAP: f32 = 0.2;
 /// Gaps between panels have no text: they are lit more freely, with the specular line.
-const WAVE_GAP_DARK: f32 = 0.6;
+const WAVE_GAP_DARK: [f32; 3] = [0.8, 0.55, 0.12];
 const WAVE_GAP_TINT: [f32; 3] = [0.05, 0.32, 0.50];
 const WAVE_GAP_LINE: f32 = 0.30;
 /// On the rims (no text either): the crest's light and the specular line.
 const WAVE_RIM_LIGHT: f32 = 0.45;
 const WAVE_RIM_LINE: f32 = 0.50;
+/// The frosted body: `2 * FROST_REACH + 1` taps down a column, `FROST_STEP` standard deviations
+/// apart, across a Gaussian of `FROST_SIGMA` px (the static glass's three box blurs), with the
+/// ribbon edges `FROST_SOFT` times as wide. Fitted until the two images are within 3 of 255.
+const FROST_SIGMA: f32 = 31.0;
+const FROST_STEP: f32 = 0.7;
+const FROST_REACH: i32 = 4;
+const FROST_SOFT: f32 = 1.45;
+/// The wallpaper seen through the rim: a 4x4 grid at `±LENS_INNER` and `±LENS_OUTER` standard
+/// deviations of a Gaussian of `LENS_SIGMA` px (x, y), fitted the same way.
+const LENS_SIGMA: [f32; 2] = [8.0, 5.7];
+const LENS_INNER: f32 = 0.5;
+const LENS_OUTER: f32 = 1.55;
+const LENS_SOFT: f32 = 1.1;
 /// Colour of the specular line in the gaps.
 const WAVE_LINE_TINT: [f32; 3] = [0.55, 0.85, 1.0];
 /// The wallpaper's drift: how far a ribbon's edge breathes (a share of the window height),
@@ -179,16 +198,18 @@ fn prelude() -> String {
         "const SKY_TOP = {};\nconst SKY_BOTTOM = {};\nconst GLASS_TINT = {};\n\
          const GLASS_TINT_AMOUNT = {:?};\nconst SATURATION = {:?};\n\
          const MAX_BODY_LUMINANCE = {:?};\nconst LENS_W = {:?};\nconst LENS_SHIFT = {:?};\n\
-         const FROST_BLUR = {:?};\nconst SHADOW_BLUR = {:?};\nconst SHADOW_ALPHA = {:?};\n\
+         const FROST_SIGMA = {:?};\nconst FROST_STEP = {:?};\nconst FROST_REACH = {};\n\
+         const FROST_SOFT = {:?};\nconst LENS_SIGMA = vec2<f32>({:?}, {:?});\n\
+         const LENS_INNER = {:?};\nconst LENS_OUTER = {:?};\nconst LENS_SOFT = {:?};\nconst SHADOW_BLUR = {:?};\nconst SHADOW_ALPHA = {:?};\n\
          const SHADOW_DROP = {:?};\nconst LIGHT = vec2<f32>({:?}, {:?});\n\
          const PANEL_RADIUS = {:?};\nconst WAVE_WIDTH = {:?};\nconst WAVE_BEND = {:?};\n\
          const WAVE_BEND_SHARP = {:?};\nconst WAVE_BEND_NORM = {:?};\n\
          const WAVE_RESPONSE = {:?};\nconst WAVE_CREST_AHEAD_SHARP = {:?};\nconst WAVE_CREST_BEHIND_SHARP = {:?};\n\
-         const WAVE_AHEAD_AT = {:?};\nconst WAVE_AHEAD_SHARP = {:?};\n\
+         const WAVE_AHEAD_AT = {:?};\nconst WAVE_AHEAD_HALF = {:?};\nconst WAVE_AHEAD_DARK = {:?};\n\
          const WAVE_BEHIND_AT = {:?};\nconst WAVE_BEHIND_SHARP = {:?};\n\
          const WAVE_RING_AT = {:?};\nconst WAVE_RING_SHARP = {:?};\nconst WAVE_RING_LIFT = {:?};\n\
-         const WAVE_LINE_SHARP = {:?};\nconst WAVE_BODY_DARK = {:?};\nconst WAVE_BODY_TINT = {};\n\
-         const WAVE_GAP_DARK = {:?};\nconst WAVE_GAP_TINT = {};\nconst WAVE_GAP_LINE = {:?};\n\
+         const WAVE_LINE_SHARP = {:?};\nconst WAVE_BODY_DARK = {};\nconst WAVE_BODY_TINT = {};\nconst WAVE_TROUGH_CAP = {:?};\n\
+         const WAVE_GAP_DARK = {};\nconst WAVE_GAP_TINT = {};\nconst WAVE_GAP_LINE = {:?};\n\
          const WAVE_RIM_LIGHT = {:?};\nconst WAVE_RIM_LINE = {:?};\n\
          const WAVE_LINE_TINT = {};\nconst DRIFT_BREATHE = {:?};\nconst DRIFT_BREATHE_RATE = {:?};\n\
          const RIBBON_PHASE_STEP = {:?};\nconst DRIFT_CRAWL = {:?};\nconst DRIFT_CRAWL_STEP = {:?};\n\
@@ -202,7 +223,15 @@ fn prelude() -> String {
         MAX_BODY_LUMINANCE,
         LENS_W,
         LENS_SHIFT,
-        FROST_BLUR,
+        FROST_SIGMA,
+        FROST_STEP,
+        FROST_REACH,
+        FROST_SOFT,
+        LENS_SIGMA[0],
+        LENS_SIGMA[1],
+        LENS_INNER,
+        LENS_OUTER,
+        LENS_SOFT,
         SHADOW_BLUR,
         SHADOW_ALPHA,
         SHADOW_DROP,
@@ -217,16 +246,18 @@ fn prelude() -> String {
         WAVE_CREST_AHEAD_SHARP,
         WAVE_CREST_BEHIND_SHARP,
         WAVE_AHEAD_AT,
-        WAVE_AHEAD_SHARP,
+        WAVE_AHEAD_HALF,
+        WAVE_AHEAD_DARK,
         WAVE_BEHIND_AT,
         WAVE_BEHIND_SHARP,
         WAVE_RING_AT,
         WAVE_RING_SHARP,
         WAVE_RING_LIFT,
         WAVE_LINE_SHARP,
-        WAVE_BODY_DARK,
+        v3(WAVE_BODY_DARK),
         v3(WAVE_BODY_TINT),
-        WAVE_GAP_DARK,
+        WAVE_TROUGH_CAP,
+        v3(WAVE_GAP_DARK),
         v3(WAVE_GAP_TINT),
         WAVE_GAP_LINE,
         WAVE_RIM_LIGHT,
@@ -496,8 +527,8 @@ impl SurfaceState {
 
 /// Whether the machine offers nothing but a software adapter (or none): iced_wgpu 0.14 asks
 /// for `force_fallback_adapter: false` and wgpu-core ranks a CPU adapter last, but still
-/// picks it when it is the only one, and a full-window shader on it would load the CPU. The
-/// app then asks iced for tiny-skia instead.
+/// picks it when it is the only one, and a full-window shader redrawn for drift and waves on
+/// it would load the CPU. The app then keeps the glass still (`App::probe_adapters_task`).
 pub fn only_software(types: impl IntoIterator<Item = wgpu::DeviceType>) -> bool {
     types.into_iter().all(|kind| kind == wgpu::DeviceType::Cpu)
 }
@@ -817,7 +848,9 @@ mod tests {
         let shape = -x * (-x * x * WAVE_BEND_SHARP).exp() * a * WAVE_BEND * wave_bend_norm();
         WaveTerms {
             lift: (g(0.0, if x > 0.0 { WAVE_CREST_AHEAD_SHARP } else { WAVE_CREST_BEHIND_SHARP }) + WAVE_RING_LIFT * g(-WAVE_RING_AT, WAVE_RING_SHARP)) * a,
-            dark: (g(WAVE_AHEAD_AT, WAVE_AHEAD_SHARP) + g(WAVE_BEHIND_AT, WAVE_BEHIND_SHARP)) * a,
+            dark: (WAVE_AHEAD_DARK * (1.0 - ((x - WAVE_AHEAD_AT) / WAVE_AHEAD_HALF).powi(2)).max(0.0).powi(2)
+                + g(WAVE_BEHIND_AT, WAVE_BEHIND_SHARP))
+                * a,
             line: g(0.0, WAVE_LINE_SHARP) * a,
             bend: [dir[0] * shape, dir[1] * shape],
         }
@@ -841,19 +874,28 @@ mod tests {
     /// The glass body of the shader at window fractions `(x, v)` for the wave terms `wave` and
     /// a pointer `near`; `(x, v)` is already the sample moved by the wave's bend.
     pub(super) fn body_colour(x: f32, v: f32, t: f32, wave: WaveTerms, near: f32, scale_px: f32) -> Rgb {
-        let dv = FROST_BLUR * scale_px / 860.0;
-        let f = |dy: f32| wall(x, v + dy, 3.0, t);
-        let frost: Rgb = [0, 1, 2].map(|i| (f(-dv)[i] + 2.0 * f(0.0)[i] + f(dv)[i]) * 0.25);
+        let dv = FROST_STEP * FROST_SIGMA * scale_px / 860.0;
+        let (side, edge) = (2.0 / 1360.0, 2.0 / 860.0);
+        let (x, v) = (x.clamp(side, 1.0 - side), v.clamp(edge, 1.0 - edge));
+        let mut frost: Rgb = [0.0; 3];
+        let mut weights = 0.0;
+        for k in -FROST_REACH..=FROST_REACH {
+            let k = k as f32;
+            let w = (-0.5 * k * k * FROST_STEP * FROST_STEP).exp();
+            let tap = wall(x, (v + k * dv).clamp(edge, 1.0 - edge), FROST_SOFT, t);
+            frost = [0, 1, 2].map(|i| frost[i] + tap[i] * w);
+            weights += w;
+        }
+        let frost: Rgb = frost.map(|c| c / weights);
         let grey = (frost[0] + frost[1] + frost[2]) / 3.0;
         let mut body = frost.map(|c| (grey + (c - grey) * SATURATION).clamp(0.0, 1.0));
         body = mix(body, GLASS_TINT, GLASS_TINT_AMOUNT);
-        let darker = (-wave.dark * WAVE_BODY_DARK).exp();
-        body = body.map(|c| c * darker);
         for i in 0..3 {
+            body[i] *= (-wave.dark.min(1.0) * WAVE_BODY_DARK[i]).exp();
             body[i] += WAVE_BODY_TINT[i] * wave.lift;
             body[i] += POINTER_BODY_TINT[i] * near * POINTER_BODY_LIFT;
         }
-        let over = luminance(body) / MAX_BODY_LUMINANCE;
+        let over = luminance(body) / (MAX_BODY_LUMINANCE * (1.0 - WAVE_TROUGH_CAP * wave.dark.min(1.0)));
         if over > 1.0 {
             body = body.map(|c| c / over.sqrt());
         }
@@ -895,7 +937,18 @@ mod tests {
         // sample bent by a wave.
         for t in [0.0, 7.0, 19.0, 40.0, 83.0, 160.0, 311.0, 1000.0] {
             for (crests, troughs, near) in
-                [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (2.0, 0.0, 0.0), (2.0, 2.0, 1.0), (6.0, 6.0, 1.0)]
+                [
+                    (0.0, 0.0, 0.0),
+                    (1.0, 0.0, 0.0),
+                    (0.0, 1.0, 0.0),
+                    (0.25, 1.0, 0.0),
+                    (0.5, 1.0, 0.0),
+                    (0.75, 1.0, 0.0),
+                    (1.0, 1.0, 0.0),
+                    (2.0, 0.0, 0.0),
+                    (2.0, 2.0, 1.0),
+                    (6.0, 6.0, 1.0),
+                ]
             {
                 let wave = WaveTerms { lift: one.lift * crests, dark: one.dark * troughs, ..Default::default() };
                 for bend in [0.0, 0.025] {
