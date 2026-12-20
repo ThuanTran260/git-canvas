@@ -1,6 +1,6 @@
 use iced::font::Weight;
-use iced::widget::{button, checkbox, container, slider};
-use iced::{color, Background, Border, Color, Font, Theme};
+use iced::widget::{checkbox, slider};
+use iced::{Background, Border, Color, Font, Theme};
 
 pub const BUNDLED_FONTS: [&[u8]; 5] = [
     include_bytes!("../assets/fonts/Inter-Regular.ttf"),
@@ -25,6 +25,24 @@ pub const MONO_FONT_MEDIUM: Font = Font {
     ..Font::with_name("JetBrains Mono")
 };
 
+/// A tiny-skia renderer in the shape of the app's renderer (a fallback enum once the GPU
+/// renderer is compiled in), for tests that draw without a window.
+#[cfg(test)]
+pub fn test_renderer(font_size: f32) -> iced::Renderer {
+    register_bundled_fonts_for_test();
+    iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(UI_FONT, iced::Pixels(font_size)))
+}
+
+/// The tiny-skia renderer inside a [`test_renderer`], for what only it can do (screenshots,
+/// layers, drawing into a pixmap).
+#[cfg(test)]
+pub fn skia(renderer: &mut iced::Renderer) -> &mut iced_tiny_skia::Renderer {
+    match renderer {
+        iced::Renderer::Secondary(renderer) => renderer,
+        iced::Renderer::Primary(_) => panic!("tests draw with tiny-skia"),
+    }
+}
+
 #[cfg(test)]
 pub fn register_bundled_fonts_for_test() {
     use std::borrow::Cow;
@@ -40,54 +58,141 @@ pub fn register_bundled_fonts_for_test() {
     });
 }
 
-pub mod colors {
+/// Colour roles of the dark palette; code refers to these names, never raw hex.
+pub mod role {
     use iced::{color, Color};
 
-    pub const BG_CANVAS: Color = color!(0x0d1117);
-    pub const BG_SURFACE: Color = color!(0x161b22);
-    pub const BG_ELEVATED: Color = color!(0x21262d);
-    pub const BORDER: Color = color!(0x30363d);
-    pub const TEXT_PRIMARY: Color = color!(0xe6edf3);
-    pub const TEXT_MUTED: Color = color!(0x8b949e);
-    pub const ACCENT_GREEN: Color = color!(0x39d353);
-    pub const ACCENT_GREEN_DIM: Color = color!(0x238636);
-    pub const PRIMARY_HOVER: Color = color!(0x2ea043);
-    pub const ACCENT_BLUE: Color = color!(0x58a6ff);
-    pub const WARNING: Color = color!(0xd29922);
-    pub const DANGER: Color = color!(0xf85149);
+    pub const PRIMARY: Color = color!(0x0a84ff);
+    /// Lighter tint of the accent for text, rims and marks on dark surfaces. A fill
+    /// that carries a white label uses `PRIMARY_FILL_HOVER` instead.
+    pub const PRIMARY_HOVER: Color = color!(0x409cff);
+    /// Hover/pressed fill of the primary button and the selected segment: darker than
+    /// `PRIMARY`, so the white label never loses contrast as the pointer arrives.
+    pub const PRIMARY_FILL_HOVER: Color = color!(0x0071e3);
+    pub const SUCCESS: Color = color!(0x30d158);
+    pub const WARNING: Color = color!(0xffb340);
+    pub const DANGER: Color = color!(0xff453a);
 
-    pub const HEATMAP_L0: Color = color!(0x161b22);
-    pub const HEATMAP_L1: Color = color!(0x0e4429);
-    pub const HEATMAP_L2: Color = color!(0x006d32);
-    pub const HEATMAP_L3: Color = color!(0x26a641);
-    pub const HEATMAP_L4: Color = color!(0x39d353);
+    pub const LABEL: Color = color!(0xffffff, 0.95);
+    pub const SECONDARY_LABEL: Color = color!(0xebebf5, 0.62);
+    // 0.41 is the lowest alpha that keeps 3:1 over a panel on `BACKDROP_BASE` (spec: 0.38).
+    pub const TERTIARY_LABEL: Color = color!(0xebebf5, 0.41);
+    pub const SEPARATOR: Color = color!(0xffffff, 0.08);
 
-    pub const HEATMAP_LEVELS: [Color; 5] = [
-        HEATMAP_L0,
-        HEATMAP_L1,
-        HEATMAP_L2,
-        HEATMAP_L3,
-        HEATMAP_L4,
+    pub const GLASS_FILL_TOP: Color = color!(0xffffff, 0.12);
+    pub const GLASS_FILL_BOTTOM: Color = color!(0xffffff, 0.075);
+    pub const GLASS_EDGE: Color = color!(0xffffff, 0.16);
+    pub const GLASS_HIGHLIGHT: Color = color!(0xffffff, 0.22);
+    pub const INSET_FILL: Color = color!(0x000000, 0.22);
+
+    pub const BACKDROP_BASE: Color = color!(0x0f1d3a);
+    /// The soft shade behind the middle of the boot screen.
+    pub const BOOT_SHADE: Color = color!(0x050e26);
+    /// A word to press that stands on the bare wallpaper.
+    pub const BOOT_LINK: Color = color!(0x8cc4ff);
+
+    /// Drop shadow of floating overlays; column panels cast none.
+    pub const SHADOW: Color = color!(0x000000, 0.45);
+    /// Dim layer under the drawer and the modal; the alpha is set where it is drawn.
+    pub const SCRIM: Color = color!(0x000000);
+
+    // Opaque stand-ins for the glass roles composited over `BACKDROP_BASE`, for
+    // surfaces that must not let what is under them show through.
+    pub const SURFACE_SOLID: Color = color!(0x212e49);
+    pub const CONTROL_SOLID: Color = color!(0x2c3852);
+    pub const BORDER_SOLID: Color = color!(0x35415a);
+
+    /// Hover washes of the filled hold buttons.
+    pub const HOLD_DANGER_HOVER: Color = color!(0x493a4f);
+    pub const HOLD_SECONDARY_HOVER: Color = color!(0x39445c);
+    /// Face of the filled primary hold while it is held, under the progress fill.
+    pub const HOLD_PRIMARY_TRACK: Color = color!(0x0b4b92);
+
+    /// Highlight of each contribution level in the cell effects.
+    pub const FX_LIGHT: [Color; 5] = [
+        color!(0x8b949e),
+        color!(0x2ea043),
+        color!(0x3fb950),
+        color!(0x56d364),
+        color!(0x7ee787),
     ];
+    pub const FX_PLUS: Color = color!(0x7ee787);
+    pub const FX_MINUS: Color = color!(0xff7b72);
+
+    /// The app mark drawn on the boot splash.
+    pub const LOGO_TILE: Color = color!(0x0d1117);
+    pub const LOGO_EDGE: Color = color!(0x30363d);
+    pub const LOGO_CELLS: [Color; 5] = [
+        color!(0x161b22),
+        color!(0x216e39),
+        color!(0x30a14e),
+        color!(0x40c463),
+        color!(0x56d364),
+    ];
+
+    /// Contribution levels 0..=4; green stays reserved for data.
+    pub const HEAT: [Color; 5] = [
+        color!(0xffffff, 0.07),
+        color!(0x0f5a37),
+        color!(0x178a4a),
+        color!(0x25b35c),
+        color!(0x3ee07a),
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextStyle {
+    pub size: f32,
+    pub font: Font,
+}
+
+/// Type scale; hierarchy comes from size and weight only.
+pub mod type_scale {
+    use super::{TextStyle, UI_FONT, UI_FONT_MEDIUM, UI_FONT_SEMIBOLD};
+
+    const fn style(size: f32, font: iced::Font) -> TextStyle {
+        TextStyle { size, font }
+    }
+
+    // SemiBold is the heaviest bundled Inter face.
+    pub const TITLE: TextStyle = style(28.0, UI_FONT_SEMIBOLD);
+    #[allow(dead_code)] // Spec token without a user yet.
+    pub const TITLE2: TextStyle = style(20.0, UI_FONT_SEMIBOLD);
+    pub const HEADLINE: TextStyle = style(15.0, UI_FONT_SEMIBOLD);
+    pub const BODY: TextStyle = style(13.0, UI_FONT);
+    pub const CALLOUT: TextStyle = style(13.0, UI_FONT_MEDIUM);
+    pub const CAPTION: TextStyle = style(12.0, UI_FONT);
+    pub const CAPTION2: TextStyle = style(11.0, UI_FONT_MEDIUM);
+}
+
+/// Layout sizes on an 8 px grid with 4 px subdivisions.
+pub mod space {
+    pub const WINDOW_PAD: f32 = 12.0;
+    pub const COLUMN_GAP: f32 = 12.0;
+    pub const PANEL_PAD: f32 = 16.0;
+    pub const ROW_MIN_H: f32 = 36.0;
+    #[allow(dead_code)] // Spec token without a user yet.
+    pub const CONTROL_H: f32 = 30.0;
+    pub const SEGMENT_H: f32 = 28.0;
 }
 
 pub mod radii {
     pub const CELL: f32 = 3.0;
-    pub const CONTROL: f32 = 6.0;
-    pub const CARD: f32 = 10.0;
+    pub const CONTROL: f32 = 9.0;
+    pub const GROUP: f32 = 11.0;
+    pub const PANEL: f32 = 18.0;
     pub const PILL: f32 = 999.0;
-}
-
-pub mod spacing {
-    pub const CANVAS_X: f32 = 18.0;
 }
 
 pub mod tokens {
     pub const PILL_BORDER_ALPHA: f32 = 0.40;
-    #[allow(dead_code)]
     pub const BANNER_BORDER_ALPHA: f32 = 0.45;
     pub const HOVER_BORDER_ALPHA: f32 = 0.60;
     pub const DISABLED_BORDER_ALPHA: f32 = 0.25;
+    /// White thumb of a scrollbar at rest, hovered and dragged.
+    pub const SCROLLER_ALPHA: f32 = 0.20;
+    pub const SCROLLER_HOVER_ALPHA: f32 = 0.34;
+    pub const SCROLLER_DRAG_ALPHA: f32 = 0.46;
 }
 
 /// Insets `rect` by half of `stroke_width` on every side so a centered canvas
@@ -112,149 +217,16 @@ pub fn inset_rect_for_stroke(
 
 pub fn dark_theme() -> Theme {
     Theme::custom(
-        "GitHub Dark",
+        "Glass Dark",
         iced::theme::Palette {
-            background: colors::BG_CANVAS,
-            text: colors::TEXT_PRIMARY,
-            primary: colors::ACCENT_BLUE,
-            success: colors::ACCENT_GREEN_DIM,
-            warning: colors::WARNING,
-            danger: colors::DANGER,
+            background: role::BACKDROP_BASE,
+            text: role::LABEL,
+            primary: role::PRIMARY,
+            success: role::SUCCESS,
+            warning: role::WARNING,
+            danger: role::DANGER,
         },
     )
-}
-
-pub fn card_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(colors::BG_SURFACE)),
-        text_color: Some(colors::TEXT_PRIMARY),
-        border: Border {
-            color: colors::BORDER,
-            width: 1.0,
-            radius: radii::CARD.into(),
-        },
-        snap: true,
-        ..container::Style::default()
-    }
-}
-
-pub fn primary_button_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let base = button::Style {
-        background: Some(Background::Color(colors::ACCENT_GREEN_DIM)),
-        text_color: Color::WHITE,
-        border: Border {
-            color: colors::ACCENT_GREEN,
-            width: 1.0,
-            radius: radii::CONTROL.into(),
-        },
-        snap: true,
-        ..button::Style::default()
-    };
-
-    match status {
-        button::Status::Active => base,
-        button::Status::Hovered => button::Style {
-            background: Some(Background::Color(colors::PRIMARY_HOVER)),
-            ..base
-        },
-        button::Status::Pressed => button::Style {
-            background: Some(Background::Color(color!(0x1f6f30))),
-            ..base
-        },
-        button::Status::Disabled => button::Style {
-            background: Some(Background::Color(colors::BG_ELEVATED)),
-            text_color: colors::TEXT_MUTED,
-            border: Border {
-                color: colors::BORDER,
-                width: 1.0,
-                radius: radii::CONTROL.into(),
-            },
-            ..base
-        },
-    }
-}
-
-pub fn secondary_button_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let base = button::Style {
-        background: Some(Background::Color(colors::BG_ELEVATED)),
-        text_color: colors::TEXT_PRIMARY,
-        border: Border {
-            color: colors::BORDER,
-            width: 1.0,
-            radius: radii::CONTROL.into(),
-        },
-        snap: true,
-        ..button::Style::default()
-    };
-
-    match status {
-        button::Status::Active => base,
-        button::Status::Hovered => button::Style {
-            background: Some(Background::Color(color!(0x30363d))),
-            border: Border {
-                color: colors::TEXT_MUTED,
-                ..base.border
-            },
-            ..base
-        },
-        button::Status::Pressed => button::Style {
-            background: Some(Background::Color(colors::BG_SURFACE)),
-            ..base
-        },
-        button::Status::Disabled => button::Style {
-            background: Some(Background::Color(colors::BG_SURFACE)),
-            text_color: colors::TEXT_MUTED,
-            ..base
-        },
-    }
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn ghost_danger_button_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let base_border = Border {
-        color: colors::DANGER.scale_alpha(tokens::PILL_BORDER_ALPHA),
-        width: 1.0,
-        radius: radii::CONTROL.into(),
-    };
-    match status {
-        button::Status::Active => button::Style {
-            background: Some(Background::Color(Color::TRANSPARENT)),
-            text_color: colors::DANGER,
-            border: base_border,
-            snap: true,
-            ..button::Style::default()
-        },
-        button::Status::Hovered => button::Style {
-            background: Some(Background::Color(colors::DANGER.scale_alpha(0.10))),
-            text_color: colors::DANGER,
-            border: Border {
-                color: colors::DANGER.scale_alpha(tokens::HOVER_BORDER_ALPHA),
-                ..base_border
-            },
-            snap: true,
-            ..button::Style::default()
-        },
-        button::Status::Pressed => button::Style {
-            background: Some(Background::Color(colors::DANGER.scale_alpha(0.18))),
-            text_color: colors::DANGER,
-            border: Border {
-                color: colors::DANGER.scale_alpha(0.75),
-                ..base_border
-            },
-            snap: true,
-            ..button::Style::default()
-        },
-        button::Status::Disabled => button::Style {
-            background: Some(Background::Color(Color::TRANSPARENT)),
-            text_color: colors::DANGER.scale_alpha(0.50),
-            border: Border {
-                color: colors::DANGER.scale_alpha(tokens::DISABLED_BORDER_ALPHA),
-                ..base_border
-            },
-            snap: true,
-            ..button::Style::default()
-        },
-    }
 }
 
 pub fn github_slider_style(_theme: &Theme, status: slider::Status) -> slider::Style {
@@ -266,8 +238,8 @@ pub fn github_slider_style(_theme: &Theme, status: slider::Status) -> slider::St
     slider::Style {
         rail: slider::Rail {
             backgrounds: (
-                Background::Color(colors::ACCENT_BLUE),
-                Background::Color(colors::BORDER),
+                Background::Color(role::PRIMARY),
+                Background::Color(role::BORDER_SOLID),
             ),
             width: 4.0,
             border: Border {
@@ -278,9 +250,9 @@ pub fn github_slider_style(_theme: &Theme, status: slider::Status) -> slider::St
         },
         handle: slider::Handle {
             shape: slider::HandleShape::Circle { radius },
-            background: Background::Color(colors::ACCENT_BLUE),
+            background: Background::Color(role::PRIMARY),
             border_width: 2.0,
-            border_color: colors::BG_CANVAS,
+            border_color: role::BACKDROP_BASE,
         },
     }
 }
@@ -288,35 +260,35 @@ pub fn github_slider_style(_theme: &Theme, status: slider::Status) -> slider::St
 pub fn github_checkbox_style(_theme: &Theme, status: checkbox::Status) -> checkbox::Style {
     let (bg, border_color, icon_color, text_color) = match status {
         checkbox::Status::Active { is_checked: false } => (
-            colors::BG_CANVAS,
-            colors::BORDER,
-            colors::BG_CANVAS,
-            colors::TEXT_PRIMARY,
+            role::BACKDROP_BASE,
+            role::BORDER_SOLID,
+            role::BACKDROP_BASE,
+            role::LABEL,
         ),
         checkbox::Status::Hovered { is_checked: false } => (
-            colors::BG_CANVAS,
-            colors::TEXT_MUTED,
-            colors::BG_CANVAS,
-            colors::TEXT_PRIMARY,
+            role::BACKDROP_BASE,
+            role::SECONDARY_LABEL,
+            role::BACKDROP_BASE,
+            role::LABEL,
         ),
         checkbox::Status::Active { is_checked: true }
         | checkbox::Status::Hovered { is_checked: true } => (
-            colors::ACCENT_BLUE,
-            colors::ACCENT_BLUE,
-            colors::BG_CANVAS,
-            colors::TEXT_PRIMARY,
+            role::PRIMARY,
+            role::PRIMARY,
+            role::BACKDROP_BASE,
+            role::LABEL,
         ),
         checkbox::Status::Disabled { is_checked: false } => (
-            colors::BG_SURFACE,
-            colors::BORDER,
-            colors::TEXT_MUTED,
-            colors::TEXT_MUTED,
+            role::SURFACE_SOLID,
+            role::BORDER_SOLID,
+            role::SECONDARY_LABEL,
+            role::SECONDARY_LABEL,
         ),
         checkbox::Status::Disabled { is_checked: true } => (
-            colors::ACCENT_BLUE.scale_alpha(0.45),
-            colors::ACCENT_BLUE.scale_alpha(0.45),
-            colors::BG_CANVAS,
-            colors::TEXT_MUTED,
+            role::PRIMARY.scale_alpha(0.45),
+            role::PRIMARY.scale_alpha(0.45),
+            role::BACKDROP_BASE,
+            role::SECONDARY_LABEL,
         ),
     };
 
@@ -335,35 +307,35 @@ pub fn github_checkbox_style(_theme: &Theme, status: checkbox::Status) -> checkb
 pub fn warning_confirm_checkbox_style(_theme: &Theme, status: checkbox::Status) -> checkbox::Style {
     let (bg, border_color, icon_color, text_color) = match status {
         checkbox::Status::Active { is_checked: false } => (
-            colors::BG_SURFACE,
-            colors::WARNING,
+            role::SURFACE_SOLID,
+            role::WARNING,
             Color::WHITE,
-            colors::TEXT_PRIMARY,
+            role::LABEL,
         ),
         checkbox::Status::Hovered { is_checked: false } => (
-            colors::BG_ELEVATED,
-            colors::WARNING,
+            role::CONTROL_SOLID,
+            role::WARNING,
             Color::WHITE,
-            colors::TEXT_PRIMARY,
+            role::LABEL,
         ),
         checkbox::Status::Active { is_checked: true }
         | checkbox::Status::Hovered { is_checked: true } => (
-            colors::ACCENT_GREEN_DIM,
-            colors::ACCENT_GREEN,
-            Color::WHITE,
-            colors::TEXT_PRIMARY,
+            role::WARNING,
+            role::WARNING,
+            role::BACKDROP_BASE,
+            role::LABEL,
         ),
         checkbox::Status::Disabled { is_checked: false } => (
-            colors::BG_SURFACE,
-            colors::WARNING.scale_alpha(0.40),
-            colors::TEXT_MUTED,
-            colors::TEXT_MUTED,
+            role::SURFACE_SOLID,
+            role::WARNING.scale_alpha(0.40),
+            role::SECONDARY_LABEL,
+            role::SECONDARY_LABEL,
         ),
         checkbox::Status::Disabled { is_checked: true } => (
-            colors::ACCENT_GREEN_DIM.scale_alpha(0.45),
-            colors::ACCENT_GREEN.scale_alpha(0.45),
+            role::WARNING.scale_alpha(0.45),
+            role::WARNING.scale_alpha(0.45),
             Color::WHITE,
-            colors::TEXT_MUTED,
+            role::SECONDARY_LABEL,
         ),
     };
 
@@ -381,29 +353,248 @@ pub fn warning_confirm_checkbox_style(_theme: &Theme, status: checkbox::Status) 
 
 #[cfg(test)]
 mod tests {
+    use iced::color;
+
     use super::*;
+    use crate::glass;
 
     #[test]
-    fn dark_theme_uses_github_dark_tokens() {
+    fn dark_theme_is_glass_dark_built_from_roles() {
         let theme = dark_theme();
+        assert_eq!(theme.to_string(), "Glass Dark");
         let palette = theme.palette();
-        assert_eq!(palette.background, colors::BG_CANVAS);
-        assert_eq!(palette.text, colors::TEXT_PRIMARY);
-        assert_eq!(palette.primary, colors::ACCENT_BLUE);
-        assert_eq!(palette.danger, colors::DANGER);
+        assert_eq!(palette.background, role::BACKDROP_BASE);
+        assert_eq!(palette.text, role::LABEL);
+        assert_eq!(palette.primary, role::PRIMARY);
+        assert_eq!(palette.success, role::SUCCESS);
+        assert_eq!(palette.warning, role::WARNING);
+        assert_eq!(palette.danger, role::DANGER);
+    }
+
+    #[test]
+    fn role_tokens_match_spec_values() {
+        for (name, token, spec) in [
+            ("primary", role::PRIMARY, color!(0x0a84ff)),
+            ("primary_hover", role::PRIMARY_HOVER, color!(0x409cff)),
+            ("primary_fill_hover", role::PRIMARY_FILL_HOVER, color!(0x0071e3)),
+            ("success", role::SUCCESS, color!(0x30d158)),
+            ("warning", role::WARNING, color!(0xffb340)),
+            ("danger", role::DANGER, color!(0xff453a)),
+            ("label", role::LABEL, color!(0xffffff, 0.95)),
+            ("secondary_label", role::SECONDARY_LABEL, color!(0xebebf5, 0.62)),
+            // 0.41, not the spec's 0.38: see the token.
+            ("tertiary_label", role::TERTIARY_LABEL, color!(0xebebf5, 0.41)),
+            ("separator", role::SEPARATOR, color!(0xffffff, 0.08)),
+            ("glass_fill_top", role::GLASS_FILL_TOP, color!(0xffffff, 0.12)),
+            ("glass_fill_bottom", role::GLASS_FILL_BOTTOM, color!(0xffffff, 0.075)),
+            ("glass_edge", role::GLASS_EDGE, color!(0xffffff, 0.16)),
+            ("glass_highlight", role::GLASS_HIGHLIGHT, color!(0xffffff, 0.22)),
+            ("inset_fill", role::INSET_FILL, color!(0x000000, 0.22)),
+            ("backdrop_base", role::BACKDROP_BASE, color!(0x0f1d3a)),
+            ("heat_0", role::HEAT[0], color!(0xffffff, 0.07)),
+            ("heat_1", role::HEAT[1], color!(0x0f5a37)),
+            ("heat_2", role::HEAT[2], color!(0x178a4a)),
+            ("heat_3", role::HEAT[3], color!(0x25b35c)),
+            ("heat_4", role::HEAT[4], color!(0x3ee07a)),
+        ] {
+            assert_eq!(token, spec, "{name}");
+        }
+    }
+
+    #[test]
+    fn solid_surfaces_equal_glass_roles_over_backdrop() {
+        for (name, solid, glass_role) in [
+            ("SURFACE_SOLID", role::SURFACE_SOLID, role::GLASS_FILL_BOTTOM),
+            ("CONTROL_SOLID", role::CONTROL_SOLID, role::GLASS_FILL_TOP),
+            ("BORDER_SOLID", role::BORDER_SOLID, role::GLASS_EDGE),
+        ] {
+            let exact = glass::composite_over(glass_role, role::BACKDROP_BASE);
+            assert_eq!(
+                solid.into_rgba8(),
+                exact.into_rgba8(),
+                "{name} drifted from its role composite"
+            );
+        }
+    }
+
+    #[test]
+    fn labels_meet_contrast_floor_over_darkest_panel() {
+        // The spec sets the floor over the darkest backdrop point; the glow washes are
+        // guarded where their peak strength is chosen.
+        let panel = glass::composite_over(role::GLASS_FILL_TOP, role::BACKDROP_BASE);
+        for (fg, floor) in [
+            (role::LABEL, 4.5),
+            (role::SECONDARY_LABEL, 4.5),
+            (role::TERTIARY_LABEL, 3.0),
+        ] {
+            let text = glass::composite_over(fg, panel);
+            let ratio = glass::contrast_ratio(text, panel);
+            assert!(ratio >= floor, "{fg:?}: {ratio:.2} < {floor}");
+        }
+    }
+
+    #[test]
+    fn type_scale_matches_spec() {
+        for (style, size, font) in [
+            (type_scale::TITLE, 28.0, UI_FONT_SEMIBOLD),
+            (type_scale::TITLE2, 20.0, UI_FONT_SEMIBOLD),
+            (type_scale::HEADLINE, 15.0, UI_FONT_SEMIBOLD),
+            (type_scale::BODY, 13.0, UI_FONT),
+            (type_scale::CALLOUT, 13.0, UI_FONT_MEDIUM),
+            (type_scale::CAPTION, 12.0, UI_FONT),
+            (type_scale::CAPTION2, 11.0, UI_FONT_MEDIUM),
+        ] {
+            assert_eq!(style.size, size);
+            assert_eq!(style.font, font);
+        }
+    }
+
+    #[test]
+    fn spacing_and_radii_match_spec() {
+        assert_eq!(
+            [
+                space::WINDOW_PAD,
+                space::COLUMN_GAP,
+                space::PANEL_PAD,
+                space::ROW_MIN_H,
+                space::CONTROL_H,
+                space::SEGMENT_H,
+            ],
+            [12.0, 12.0, 16.0, 36.0, 30.0, 28.0]
+        );
+        assert_eq!(
+            [
+                radii::CELL,
+                radii::CONTROL,
+                radii::GROUP,
+                radii::PANEL,
+                radii::PILL,
+            ],
+            [3.0, 9.0, 11.0, 18.0, 999.0]
+        );
     }
 
     #[test]
     fn bundled_fonts_have_valid_ttf_headers_and_register_cleanly() {
         assert_eq!(BUNDLED_FONTS.len(), 5);
+        let mut total_bytes = 0usize;
         for bytes in BUNDLED_FONTS {
-            assert!(bytes.len() > 100_000, "unexpected small font asset");
+            assert!(
+                bytes.len() > 10_000 && bytes.len() < 150_000,
+                "unexpected subsetted font asset size: {} bytes",
+                bytes.len()
+            );
             assert_eq!(&bytes[..4], &[0x00, 0x01, 0x00, 0x00]);
+            total_bytes += bytes.len();
         }
+        assert!(
+            total_bytes < 400_000,
+            "total bundled font size {total_bytes} exceeded 400,000 byte budget"
+        );
         register_bundled_fonts_for_test();
         assert_eq!(UI_FONT_MEDIUM.weight, Weight::Medium);
         assert_eq!(UI_FONT_SEMIBOLD.weight, Weight::Semibold);
         assert_eq!(MONO_FONT_MEDIUM.weight, Weight::Medium);
+    }
+
+    #[test]
+    fn bundled_fonts_cover_ascii_vietnamese_and_ui_symbols() {
+        use iced_tiny_skia::graphics::text::cosmic_text::{
+            self, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Weight as CosmicWeight,
+        };
+
+        // Build a strictly isolated FontSystem containing ONLY the 5 bundled fonts so no
+        // OS system font fallback can hide a missing glyph.
+        let mut db = cosmic_text::fontdb::Database::new();
+        for bytes in BUNDLED_FONTS {
+            db.load_font_data(bytes.to_vec());
+        }
+        assert_eq!(
+            db.faces().count(),
+            BUNDLED_FONTS.len(),
+            "isolated db must contain only the 5 bundled font faces"
+        );
+        let mut system = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+
+        let inter_weights: Vec<u16> = system
+            .db()
+            .faces()
+            .filter(|face| {
+                face.families
+                    .iter()
+                    .any(|(name, _)| name == "Inter")
+            })
+            .map(|face| face.weight.0)
+            .collect();
+        assert!(inter_weights.contains(&400), "missing Inter Regular: {inter_weights:?}");
+        assert!(inter_weights.contains(&500), "missing Inter Medium: {inter_weights:?}");
+        assert!(inter_weights.contains(&600), "missing Inter SemiBold: {inter_weights:?}");
+
+        let mono_weights: Vec<u16> = system
+            .db()
+            .faces()
+            .filter(|face| {
+                face.families
+                    .iter()
+                    .any(|(name, _)| name == "JetBrains Mono")
+            })
+            .map(|face| face.weight.0)
+            .collect();
+        assert!(mono_weights.contains(&400), "missing JetBrains Mono Regular: {mono_weights:?}");
+        assert!(
+            mono_weights.iter().any(|&w| w > 400),
+            "missing JetBrains Mono Medium: {mono_weights:?}"
+        );
+
+        let ascii: String = (0x21u8..=0x7Eu8).map(char::from).collect();
+        let vn_nfc = "Tiếng Việt: Ăă Ââ Đđ Êê Ôô Ơơ Ưư àáảãạ ằắẳẵặ ầấẩẫậ èéẻẽẹ ềếểễệ ìíỉĩị òóỏõọ ồốổỗộ ờớởỡợ ùúủũụ ừứửữự ỳýỷỹỵ ₫";
+        let vn_nfd = "Tie\u{0302}\u{0301}ng Vie\u{0323}\u{0302}t: A\u{0306}a\u{0306} A\u{0302}a\u{0302} Đđ E\u{0302}e\u{0302} O\u{0302}o\u{0302} O\u{031B}o\u{031B} U\u{031B}u\u{031B} a\u{0300}a\u{0301}a\u{0309}a\u{0303}a\u{0323} o\u{031B}\u{0300}o\u{031B}\u{0301}u\u{031B}\u{0309}u\u{031B}\u{0303}y\u{0323}";
+        let ui_symbols = "°±·×–—…←↑→↓↗✓";
+
+        let samples = [
+            ("ascii", ascii.as_str()),
+            ("vn_nfc", vn_nfc),
+            ("vn_nfd", vn_nfd),
+            ("ui_symbols", ui_symbols),
+        ];
+
+        let variants = [
+            ("Inter", CosmicWeight::NORMAL),
+            ("Inter", CosmicWeight::MEDIUM),
+            ("Inter", CosmicWeight::SEMIBOLD),
+            ("JetBrains Mono", CosmicWeight::NORMAL),
+            ("JetBrains Mono", CosmicWeight::MEDIUM),
+        ];
+
+        for (family, weight) in variants {
+            for (label, text) in samples {
+                let mut buffer = Buffer::new(&mut system, Metrics::new(14.0, 20.0));
+                buffer.set_text(
+                    &mut system,
+                    text,
+                    &Attrs::new().family(Family::Name(family)).weight(weight),
+                    Shaping::Advanced,
+                    None,
+                );
+                buffer.shape_until_scroll(&mut system, false);
+
+                let mut glyph_count = 0usize;
+                for run in buffer.layout_runs() {
+                    for glyph in run.glyphs {
+                        glyph_count += 1;
+                        assert_ne!(
+                            glyph.glyph_id, 0,
+                            "missing glyph (.notdef) for {family} ({weight:?}) in {label} at byte {:?}",
+                            text.get(glyph.start..glyph.end)
+                        );
+                    }
+                }
+                assert!(
+                    glyph_count > 0,
+                    "expected shaped glyphs for {family} ({weight:?}) in {label}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -423,38 +614,22 @@ mod tests {
         );
 
         let cb_unchecked = github_checkbox_style(&theme, checkbox::Status::Active { is_checked: false });
-        assert_eq!(cb_unchecked.background, Background::Color(colors::BG_CANVAS));
-        assert_eq!(cb_unchecked.border.color, colors::BORDER);
+        assert_eq!(cb_unchecked.background, Background::Color(role::BACKDROP_BASE));
+        assert_eq!(cb_unchecked.border.color, role::BORDER_SOLID);
         let cb_checked = github_checkbox_style(&theme, checkbox::Status::Active { is_checked: true });
-        assert_eq!(cb_checked.background, Background::Color(colors::ACCENT_BLUE));
-        assert_eq!(cb_checked.icon_color, colors::BG_CANVAS);
+        assert_eq!(cb_checked.background, Background::Color(role::PRIMARY));
+        assert_eq!(cb_checked.icon_color, role::BACKDROP_BASE);
 
         let warn_unchecked =
             warning_confirm_checkbox_style(&theme, checkbox::Status::Active { is_checked: false });
-        assert_eq!(warn_unchecked.background, Background::Color(colors::BG_SURFACE));
-        assert_eq!(warn_unchecked.border.color, colors::WARNING);
+        assert_eq!(warn_unchecked.background, Background::Color(role::SURFACE_SOLID));
+        assert_eq!(warn_unchecked.border.color, role::WARNING);
         let warn_checked =
             warning_confirm_checkbox_style(&theme, checkbox::Status::Active { is_checked: true });
-        assert_eq!(
-            warn_checked.background,
-            Background::Color(colors::ACCENT_GREEN_DIM)
-        );
-        assert_eq!(warn_checked.border.color, colors::ACCENT_GREEN);
-
-        let ghost_idle = ghost_danger_button_style(&theme, button::Status::Active);
-        assert_eq!(ghost_idle.background, Some(Background::Color(Color::TRANSPARENT)));
-        assert_eq!(ghost_idle.text_color, colors::DANGER);
-        assert_eq!(ghost_idle.border.color, colors::DANGER.scale_alpha(0.40));
-        let ghost_hover = ghost_danger_button_style(&theme, button::Status::Hovered);
-        assert_eq!(ghost_hover.background, Some(Background::Color(colors::DANGER.scale_alpha(0.10))));
-        assert_eq!(ghost_hover.border.color, colors::DANGER.scale_alpha(0.60));
-        let ghost_pressed = ghost_danger_button_style(&theme, button::Status::Pressed);
-        assert_eq!(ghost_pressed.background, Some(Background::Color(colors::DANGER.scale_alpha(0.18))));
-        assert_eq!(ghost_pressed.border.color, colors::DANGER.scale_alpha(0.75));
-        let ghost_disabled = ghost_danger_button_style(&theme, button::Status::Disabled);
-        assert_eq!(ghost_disabled.background, Some(Background::Color(Color::TRANSPARENT)));
-        assert_eq!(ghost_disabled.text_color, colors::DANGER.scale_alpha(0.50));
-        assert_eq!(ghost_disabled.border.color, colors::DANGER.scale_alpha(0.25));
+        assert_eq!(warn_checked.background, Background::Color(role::WARNING));
+        assert_eq!(warn_checked.border.color, role::WARNING);
+        // A white check is unreadable on amber.
+        assert!(glass::contrast_ratio(warn_checked.icon_color, role::WARNING) >= 4.5);
     }
 
     #[test]
@@ -463,7 +638,7 @@ mod tests {
         let (pos, size, radius) = inset_rect_for_stroke(rect, radii::CONTROL, 1.0);
         assert_eq!(pos, iced::Point::new(0.5, 0.5));
         assert_eq!(size, iced::Size::new(139.0, 27.0));
-        assert_eq!(radius, 5.5);
+        assert_eq!(radius, 8.5);
 
         let tiny = iced::Rectangle::new(iced::Point::new(4.0, 6.0), iced::Size::new(0.5, 0.5));
         let (t_pos, t_size, t_rad) = inset_rect_for_stroke(tiny, 0.2, 2.0);
@@ -471,7 +646,6 @@ mod tests {
         assert_eq!(t_size, iced::Size::ZERO);
         assert_eq!(t_rad, 0.0);
 
-        assert!(card_style(&dark_theme()).snap);
         assert_eq!(tokens::PILL_BORDER_ALPHA, 0.40);
         assert_eq!(tokens::BANNER_BORDER_ALPHA, 0.45);
     }

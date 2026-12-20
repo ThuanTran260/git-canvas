@@ -1,0 +1,116 @@
+//! Real widgets with their real styles, drawn frame after frame by tiny-skia, so a test can
+//! read the pixels a transition produced.
+
+use std::time::{Duration, Instant};
+
+use iced::advanced::renderer::{Headless as _, Style};
+use iced::{mouse, window, Color, Element, Event, Point, Rectangle, Size};
+use iced_runtime::user_interface::{Cache, State, UserInterface};
+
+use crate::theme::{self, role};
+
+pub struct Shot {
+    rgba: Vec<u8>,
+    width: u32,
+    /// Whether this frame asked for another one.
+    pub asks: bool,
+}
+
+impl Shot {
+    pub fn pixel(&self, x: u32, y: u32) -> [u8; 3] {
+        let at = ((y * self.width + x) * 4) as usize;
+        [self.rgba[at], self.rgba[at + 1], self.rgba[at + 2]]
+    }
+
+    pub fn pixels(&self) -> &[u8] {
+        &self.rgba
+    }
+}
+
+/// How far two colours are apart, as the largest channel difference.
+pub fn distance(a: [u8; 3], b: [u8; 3]) -> u8 {
+    a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).max().unwrap_or(0)
+}
+
+pub struct Rig {
+    renderer: iced::Renderer,
+    cache: Cache,
+    t0: Instant,
+    pub size: Size,
+    pub cursor: mouse::Cursor,
+}
+
+impl Rig {
+    pub fn new(width: f32, height: f32) -> Self {
+        Self {
+            renderer: theme::test_renderer(13.0),
+            cache: Cache::new(),
+            t0: Instant::now(),
+            size: Size::new(width, height),
+            cursor: mouse::Cursor::Unavailable,
+        }
+    }
+
+    pub fn point(&mut self, x: f32, y: f32) {
+        self.cursor = mouse::Cursor::Available(Point::new(x, y));
+    }
+
+    pub fn leave(&mut self) {
+        self.cursor = mouse::Cursor::Unavailable;
+    }
+
+    /// Sends `events` to the view, as the runtime would; returns what was published and
+    /// whether a redraw was asked for.
+    pub fn send<M>(&mut self, view: Element<'_, M>, events: &[Event]) -> (Vec<M>, bool) {
+        let cache = std::mem::take(&mut self.cache);
+        let mut ui = UserInterface::build(view, self.size, cache, &mut self.renderer);
+        let mut messages = Vec::new();
+        let (state, _) = ui.update(
+            events,
+            self.cursor,
+            &mut self.renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        self.cache = ui.into_cache();
+        let asks = match state {
+            State::Outdated => true,
+            State::Updated { redraw_request, .. } => redraw_request != window::RedrawRequest::Wait,
+        };
+        (messages, asks)
+    }
+
+    /// One redraw at `ms` after the start: the view is built anew, updated and drawn.
+    pub fn frame<M>(&mut self, ms: u64, view: Element<'_, M>) -> Shot {
+        let now = self.t0 + Duration::from_millis(ms);
+        let cache = std::mem::take(&mut self.cache);
+        let mut ui = UserInterface::build(view, self.size, cache, &mut self.renderer);
+        let mut messages = Vec::new();
+        let (state, _) = ui.update(
+            &[Event::Window(window::Event::RedrawRequested(now))],
+            self.cursor,
+            &mut self.renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        let asks = match state {
+            State::Outdated => true,
+            State::Updated { redraw_request, .. } => redraw_request != window::RedrawRequest::Wait,
+        };
+        iced::advanced::Renderer::reset(&mut self.renderer, Rectangle::with_size(self.size));
+        ui.draw(
+            &mut self.renderer,
+            &theme::dark_theme(),
+            &Style { text_color: role::LABEL },
+            self.cursor,
+        );
+        self.cache = ui.into_cache();
+        let width = self.size.width as u32;
+        let rgba = theme::skia(&mut self.renderer).screenshot(
+            Size::new(width, self.size.height as u32),
+            1.0,
+            Color { a: 1.0, ..role::BACKDROP_BASE },
+        );
+        Shot { rgba, width, asks }
+    }
+}

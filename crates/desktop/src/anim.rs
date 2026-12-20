@@ -3,14 +3,15 @@ use std::time::Instant;
 use git_canvas_core::workflow::Direction;
 
 const SETTLE_EPSILON: f32 = 0.002;
-const SPRING_OMEGA: f32 = 24.0;
 const COUNTER_LERP_RATE: f32 = 26.0;
 const PUSH_GLOW_DURATION_SECS: f32 = 1.0;
 const SPINNER_PERIOD_NORMAL_SECS: f32 = 1.0;
 const SPINNER_PERIOD_REDUCED_SECS: f32 = 6.0;
 pub const SHIMMER_PERIOD_SECS: f32 = 1.4;
-const BOOT_SPLASH_FADE_SECS: f32 = 0.28;
-const DRAWER_SLIDE_SECS: f32 = 0.24;
+const BOOT_SPLASH_FADE_SECS: f32 = 0.25;
+/// The drawer and the modal take this long to come in, and less to leave.
+pub const OVERLAY_IN_SECS: f32 = 0.25;
+pub const OVERLAY_OUT_SECS: f32 = 0.167;
 const DRAWER_TAB_SLIDE_SECS: f32 = 0.18;
 const DRAWER_TAB_SLIDE_MAX_PX: f32 = 16.0;
 
@@ -25,9 +26,6 @@ pub const STAGE_MAX_BLOCKS: usize = 8;
 
 #[derive(Debug, Clone, Default)]
 pub struct AnimState {
-    pub ring_pos: f32,
-    pub ring_target: f32,
-    pub ring_vel: f32,
     /// Seconds since the current step transition started; `None` once every block has settled.
     pub stage_elapsed: Option<f32>,
     /// `+1.0` when blocks enter from the right (forward), `-1.0` from the left (backward).
@@ -44,6 +42,8 @@ pub struct AnimState {
     pub drawer_progress: f32,
     pub drawer_target: f32,
     pub drawer_content_slide: f32,
+    pub modal_progress: f32,
+    pub modal_target: f32,
     pub reduced_motion: bool,
     pub last_tick: Option<Instant>,
 }
@@ -84,6 +84,28 @@ fn remap_progress_on_flip(progress: f32, old_target: f32, new_target: f32) -> f3
     }
 }
 
+/// Points an overlay (drawer or modal) at open or closed, keeping what is on screen.
+fn aim_overlay(progress: &mut f32, target: &mut f32, open: bool, reduced_motion: bool) {
+    let new_target = if open { 1.0 } else { 0.0 };
+    if new_target != *target {
+        *progress = remap_progress_on_flip(*progress, *target, new_target);
+        *target = new_target;
+    }
+    if reduced_motion {
+        *progress = *target;
+    }
+}
+
+/// One step of an overlay: slower on the way in than on the way out.
+fn step_overlay(progress: f32, target: f32, dt: f32) -> f32 {
+    let secs = if target > 0.0 {
+        OVERLAY_IN_SECS
+    } else {
+        OVERLAY_OUT_SECS
+    };
+    step_toward(progress, target, dt / secs)
+}
+
 /// Moves `value` toward `target` by at most `step`, snapping onto `target` once within `SETTLE_EPSILON`.
 fn step_toward(value: f32, target: f32, step: f32) -> f32 {
     if (target - value).abs() <= SETTLE_EPSILON {
@@ -110,13 +132,12 @@ impl AnimState {
         (self.drawer_target - self.drawer_progress).abs() > SETTLE_EPSILON
     }
 
-    fn drawer_tab_moving(&self) -> bool {
-        self.drawer_content_slide.abs() > SETTLE_EPSILON
+    fn modal_moving(&self) -> bool {
+        (self.modal_target - self.modal_progress).abs() > SETTLE_EPSILON
     }
 
-    fn ring_moving(&self) -> bool {
-        (self.ring_target - self.ring_pos).abs() > SETTLE_EPSILON
-            || self.ring_vel.abs() > SETTLE_EPSILON
+    fn drawer_tab_moving(&self) -> bool {
+        self.drawer_content_slide.abs() > SETTLE_EPSILON
     }
 
     fn commits_moving(&self) -> bool {
@@ -131,17 +152,17 @@ impl AnimState {
         self.push_glow > SETTLE_EPSILON
     }
 
-    /// Returns `true` only while spring, stagger, counter, one-shot glow, boot splash, or drawer transitions are in flight.
+    /// Returns `true` only while stagger, counter, one-shot glow, boot splash, or drawer transitions are in flight.
     /// When `false` (and no background spinner/hold is running), no frame subscription is attached.
     pub fn is_active(&self) -> bool {
-        self.ring_moving()
-            || self.is_stage_staggering()
+        self.is_stage_staggering()
             || self.commits_moving()
             || self.ahead_moving()
             || self.glow_moving()
             || self.boot_splash_moving()
             || self.drawer_moving()
             || self.drawer_tab_moving()
+            || self.modal_moving()
     }
 
     pub fn tick(&mut self, now: Instant, has_running_activity: bool) {
@@ -153,13 +174,13 @@ impl AnimState {
             if self.reduced_motion {
                 self.snap_all();
             } else {
-                self.step_spring(dt);
                 self.step_stage(dt);
                 self.step_counters(dt);
                 self.step_glow(dt);
                 self.step_boot_splash(dt);
                 self.step_drawer(dt);
                 self.step_drawer_tab(dt);
+                self.modal_progress = step_overlay(self.modal_progress, self.modal_target, dt);
             }
         }
 
@@ -192,12 +213,8 @@ impl AnimState {
         }
     }
 
-    pub fn start_stage_transition(&mut self, target_step_idx: usize, direction: Direction) {
-        let target = target_step_idx.min(4) as f32;
-        self.ring_target = target;
+    pub fn start_stage_transition(&mut self, direction: Direction) {
         if self.reduced_motion {
-            self.ring_pos = target;
-            self.ring_vel = 0.0;
             self.stage_elapsed = None;
         } else {
             self.stage_elapsed = Some(0.0);
@@ -278,22 +295,46 @@ impl AnimState {
     /// The splash only ever fades out, so its progress is not remapped on reversal (there is no reverse path).
     pub fn dismiss_boot_splash(&mut self) {
         self.boot_splash_target = 0.0;
+        // The screen may have rested for minutes on an error: that time is not part of the fade.
+        self.last_tick = None;
         if self.reduced_motion {
             self.boot_splash_alpha = self.boot_splash_target;
         }
     }
 
+    /// Takes the boot screen away with no fade, for a start too quick to have shown it.
+    pub fn skip_boot_splash(&mut self) {
+        self.dismiss_boot_splash();
+        self.boot_splash_alpha = 0.0;
+    }
+
     /// Animates the drawer open or closed. Snaps immediately when reduced motion is enabled.
     pub fn set_drawer_open(&mut self, open: bool) {
-        let new_target = if open { 1.0 } else { 0.0 };
-        if new_target != self.drawer_target {
-            self.drawer_progress =
-                remap_progress_on_flip(self.drawer_progress, self.drawer_target, new_target);
-            self.drawer_target = new_target;
-        }
-        if self.reduced_motion {
-            self.drawer_progress = self.drawer_target;
-        }
+        aim_overlay(
+            &mut self.drawer_progress,
+            &mut self.drawer_target,
+            open,
+            self.reduced_motion,
+        );
+    }
+
+    /// Animates the modal open or closed, with the drawer's reversal rule.
+    pub fn set_modal_open(&mut self, open: bool) {
+        aim_overlay(
+            &mut self.modal_progress,
+            &mut self.modal_target,
+            open,
+            self.reduced_motion,
+        );
+    }
+
+    pub fn is_modal_visible(&self) -> bool {
+        self.modal_progress > SETTLE_EPSILON
+    }
+
+    /// Returns the cubic ease-out modal progress (`0.0..=1.0`).
+    pub fn modal_eased(&self) -> f32 {
+        ease_out_cubic_toward(self.modal_progress, self.modal_target)
     }
 
     /// Starts the drawer content slide for a tab switch. Reduced motion skips the slide.
@@ -336,8 +377,6 @@ impl AnimState {
     }
 
     fn snap_all(&mut self) {
-        self.ring_pos = self.ring_target;
-        self.ring_vel = 0.0;
         self.stage_elapsed = None;
         self.commits_anim = self.commits_target;
         self.ahead_anim = self.ahead_target;
@@ -346,30 +385,8 @@ impl AnimState {
         self.boot_splash_alpha = self.boot_splash_target;
         self.drawer_progress = self.drawer_target;
         self.drawer_content_slide = 0.0;
+        self.modal_progress = self.modal_target;
         self.last_tick = None;
-    }
-
-    fn step_spring(&mut self, dt: f32) {
-        if !self.ring_moving() {
-            self.ring_pos = self.ring_target;
-            self.ring_vel = 0.0;
-            return;
-        }
-
-        // Closed-form critically damped spring integration (unconditionally stable for any dt).
-        let delta = self.ring_pos - self.ring_target;
-        let coeff = self.ring_vel + SPRING_OMEGA * delta;
-        let exp = (-SPRING_OMEGA * dt).exp();
-        let next_delta = (delta + coeff * dt) * exp;
-        let next_vel = (self.ring_vel - coeff * SPRING_OMEGA * dt) * exp;
-
-        self.ring_pos = self.ring_target + next_delta;
-        self.ring_vel = next_vel;
-
-        if !self.ring_moving() {
-            self.ring_pos = self.ring_target;
-            self.ring_vel = 0.0;
-        }
     }
 
     fn step_stage(&mut self, dt: f32) {
@@ -418,11 +435,7 @@ impl AnimState {
     }
 
     fn step_drawer(&mut self, dt: f32) {
-        self.drawer_progress = step_toward(
-            self.drawer_progress,
-            self.drawer_target,
-            dt / DRAWER_SLIDE_SECS,
-        );
+        self.drawer_progress = step_overlay(self.drawer_progress, self.drawer_target, dt);
     }
 
     fn step_drawer_tab(&mut self, dt: f32) {
@@ -450,7 +463,7 @@ mod tests {
     fn stage_blocks_stagger_then_settle() {
         let mut anim = AnimState::default();
         let t0 = Instant::now();
-        anim.start_stage_transition(2, Direction::Forward);
+        anim.start_stage_transition(Direction::Forward);
         assert!(anim.is_active());
         assert!(anim.is_stage_staggering());
 
@@ -467,11 +480,6 @@ mod tests {
             anim.tick(t0 + Duration::from_millis(i * 16), false);
         }
 
-        assert!(
-            (anim.ring_pos - 2.0).abs() <= SETTLE_EPSILON,
-            "ring_pos={}",
-            anim.ring_pos
-        );
         for block in 0..STAGE_MAX_BLOCKS + 2 {
             assert_eq!(anim.stage_block_offset_px(block), 0.0, "block {block}");
             assert_eq!(anim.stage_block_alpha(block), 1.0, "block {block}");
@@ -484,7 +492,7 @@ mod tests {
     #[test]
     fn stage_blocks_backward_are_negative_then_settle() {
         let mut anim = AnimState::default();
-        anim.start_stage_transition(0, Direction::Backward);
+        anim.start_stage_transition(Direction::Backward);
         assert!(anim.is_stage_staggering());
         assert!(anim.stage_block_offset_px(0) < 0.0);
 
@@ -500,7 +508,6 @@ mod tests {
             anim.tick(t0 + Duration::from_millis(i * 16), false);
         }
 
-        assert_eq!(anim.ring_pos, 0.0);
         for block in 0..STAGE_MAX_BLOCKS + 2 {
             assert_eq!(anim.stage_block_offset_px(block), 0.0, "block {block}");
             assert_eq!(anim.stage_block_alpha(block), 1.0, "block {block}");
@@ -534,8 +541,7 @@ mod tests {
         let mut anim = AnimState::default();
         anim.set_reduced_motion(true);
 
-        anim.start_stage_transition(3, Direction::Backward);
-        assert!((anim.ring_pos - 3.0).abs() <= f32::EPSILON);
+        anim.start_stage_transition(Direction::Backward);
         assert!(!anim.is_stage_staggering());
         assert_eq!(anim.stage_block_offset_px(0), 0.0);
         assert!(!anim.is_active());
@@ -728,6 +734,62 @@ mod tests {
         }
     }
 
+    /// Ticks every millisecond and returns how many it took to stop moving.
+    fn millis_to_settle(anim: &mut AnimState, from: Instant) -> u64 {
+        anim.tick(from, false);
+        for ms in 1..2000 {
+            anim.tick(from + Duration::from_millis(ms), false);
+            if !anim.is_active() {
+                return ms;
+            }
+        }
+        panic!("never settles");
+    }
+
+    #[test]
+    fn drawer_and_modal_come_in_over_250ms_and_leave_over_167ms() {
+        let opens: [fn(&mut AnimState, bool); 2] =
+            [AnimState::set_drawer_open, AnimState::set_modal_open];
+        for set_open in opens {
+            let mut anim = AnimState::default();
+            let t0 = Instant::now();
+            set_open(&mut anim, true);
+            let into = millis_to_settle(&mut anim, t0);
+            assert!((245..=252).contains(&into), "in took {into} ms");
+            set_open(&mut anim, false);
+            let out = millis_to_settle(&mut anim, t0 + Duration::from_secs(1));
+            assert!((162..=169).contains(&out), "out took {out} ms");
+        }
+    }
+
+    #[test]
+    fn modal_reversal_keeps_the_eased_value_and_long_gaps_land_on_the_target() {
+        let mut anim = AnimState::default();
+        let t0 = Instant::now();
+        anim.set_modal_open(true);
+        anim.tick(t0, false);
+        anim.tick(t0 + Duration::from_millis(64), false);
+        let before = anim.modal_eased();
+        assert!(before > 0.0 && before < 1.0, "before={before}");
+        anim.set_modal_open(false);
+        assert!((anim.modal_eased() - before).abs() <= 1e-4);
+        anim.tick(t0 + Duration::from_millis(80), false);
+        let after = anim.modal_eased();
+        assert!(after < before && after > 0.0, "{before} -> {after}");
+        anim.set_modal_open(true);
+        assert!((anim.modal_eased() - after).abs() <= 1e-4);
+        anim.tick(t0 + Duration::from_secs(60), false);
+        assert_eq!(anim.modal_eased(), 1.0);
+        assert!(!anim.is_active());
+
+        anim.set_reduced_motion(true);
+        anim.set_modal_open(false);
+        assert!(!anim.is_modal_visible() && !anim.is_active());
+        anim.set_modal_open(true);
+        assert_eq!(anim.modal_eased(), 1.0);
+        assert!(!anim.is_active());
+    }
+
     #[test]
     fn easing_curves_hit_endpoints_and_monotonicity() {
         assert_eq!(ease_in_out_sine(-0.5), 0.0);
@@ -776,23 +838,5 @@ mod tests {
         anim.tick(t0 + Duration::from_millis(2000), true);
         anim.tick(t0 + Duration::from_millis(2700), true);
         assert_eq!(anim.shimmer_phase, 0.0);
-    }
-
-    #[test]
-    fn spring_settles_across_full_four_step_jump_within_38_frames() {
-        let mut anim = AnimState::default();
-        let t0 = Instant::now();
-        anim.start_stage_transition(4, Direction::Forward);
-
-        for i in 0..=38 {
-            anim.tick(t0 + Duration::from_millis(i * 16), false);
-        }
-
-        assert!(
-            (anim.ring_pos - 4.0).abs() <= SETTLE_EPSILON,
-            "ring_pos={}",
-            anim.ring_pos
-        );
-        assert!(!anim.is_active());
     }
 }

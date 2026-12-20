@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{Datelike, Duration, NaiveDate};
@@ -5,17 +6,22 @@ use git_canvas_core::autofill::AutoFillConfig;
 use git_canvas_core::calendar::{get_range_for_year, YearOption};
 use git_canvas_core::models::DayContribution;
 use iced::widget::{
-    button, canvas, center, checkbox, column, container, mouse_area, opaque, row, slider, space,
-    svg, text, text_input, Stack,
+    canvas, center, checkbox, column, container, mouse_area, opaque, row, slider, space, text,
+    text_input, Stack,
 };
 use iced::{
     mouse, Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer,
-    Shadow, Size, Theme, Vector,
+    Size, Theme,
 };
 
-use crate::icons;
-use crate::theme::{self, colors, radii};
+use crate::glass;
+use crate::icons::{self, IconKind};
+use crate::theme::{self, role, radii};
 use crate::views::steps::{banner, input_style};
+use crate::widgets::overlay::{inert, reveal};
+use crate::widgets::wave_link::acted;
+use crate::widgets::pressable::{pressable, ButtonKind};
+use crate::widgets::selection_bar::{selection_list, Axis};
 
 pub const MODAL_WIDTH_PX: f32 = 576.0;
 const PREVIEW_COLS: usize = 20;
@@ -552,58 +558,87 @@ pub struct AutoFillModalProps<'a, Message> {
     pub on_toggle_only_empty_cells: fn(bool) -> Message,
     pub on_toggle_reduce_weekends: fn(bool) -> Message,
     pub on_apply: Message,
+    /// How far the modal has come in, `0.0..=1.0`.
+    pub progress: f32,
+    /// On its way out: still drawn, but it takes no input.
+    pub closing: bool,
 }
 
 struct MiniHeatmapPreview {
     grid: [[u8; PREVIEW_ROWS]; PREVIEW_COLS],
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct MiniHeatmapKey {
+    grid: [[u8; PREVIEW_ROWS]; PREVIEW_COLS],
+    width_bits: u32,
+    height_bits: u32,
+}
+
+#[derive(Default)]
+struct MiniHeatmapCacheState {
+    cache: canvas::Cache,
+    last_key: RefCell<Option<MiniHeatmapKey>>,
+}
+
 impl<Message> canvas::Program<Message> for MiniHeatmapPreview {
-    type State = ();
+    type State = MiniHeatmapCacheState;
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let step = PREVIEW_CELL_PX + PREVIEW_GAP_PX;
-        let cell_size = Size::new(PREVIEW_CELL_PX, PREVIEW_CELL_PX);
-
-        for (c, col) in self.grid.iter().enumerate() {
-            for (r, &level) in col.iter().enumerate() {
-                let x = c as f32 * step;
-                let y = r as f32 * step;
-                let rect = Rectangle::new(Point::new(x, y), cell_size);
-                let fill_path = canvas::Path::rounded_rectangle(
-                    rect.position(),
-                    rect.size(),
-                    radii::CELL.into(),
-                );
-                let fill = colors::HEATMAP_LEVELS[usize::from(level.min(4))];
-                frame.fill(&fill_path, fill);
-                if level == 0 {
-                    let (stroke_pos, stroke_size, stroke_radius) =
-                        theme::inset_rect_for_stroke(rect, radii::CELL, 1.0);
-                    let stroke_path = canvas::Path::rounded_rectangle(
-                        stroke_pos,
-                        stroke_size,
-                        stroke_radius.into(),
-                    );
-                    frame.stroke(
-                        &stroke_path,
-                        canvas::Stroke::default()
-                            .with_color(colors::BORDER.scale_alpha(0.40))
-                            .with_width(1.0),
-                    );
-                }
+        let key = MiniHeatmapKey {
+            grid: self.grid,
+            width_bits: bounds.width.to_bits(),
+            height_bits: bounds.height.to_bits(),
+        };
+        {
+            let mut last = state.last_key.borrow_mut();
+            if last.as_ref() != Some(&key) {
+                state.cache.clear();
+                *last = Some(key);
             }
         }
 
-        vec![frame.into_geometry()]
+        vec![state.cache.draw(renderer, bounds.size(), |frame| {
+            let step = PREVIEW_CELL_PX + PREVIEW_GAP_PX;
+            let cell_size = Size::new(PREVIEW_CELL_PX, PREVIEW_CELL_PX);
+
+            for (c, col) in self.grid.iter().enumerate() {
+                for (r, &level) in col.iter().enumerate() {
+                    let x = c as f32 * step;
+                    let y = r as f32 * step;
+                    let rect = Rectangle::new(Point::new(x, y), cell_size);
+                    let fill_path = canvas::Path::rounded_rectangle(
+                        rect.position(),
+                        rect.size(),
+                        radii::CELL.into(),
+                    );
+                    let fill = role::HEAT[usize::from(level.min(4))];
+                    frame.fill(&fill_path, fill);
+                    if level == 0 {
+                        let (stroke_pos, stroke_size, stroke_radius) =
+                            theme::inset_rect_for_stroke(rect, radii::CELL, 1.0);
+                        let stroke_path = canvas::Path::rounded_rectangle(
+                            stroke_pos,
+                            stroke_size,
+                            stroke_radius.into(),
+                        );
+                        frame.stroke(
+                            &stroke_path,
+                            canvas::Stroke::default()
+                                .with_color(role::BORDER_SOLID.scale_alpha(0.40))
+                                .with_width(1.0),
+                        );
+                    }
+                }
+            }
+        })]
     }
 }
 
@@ -612,7 +647,7 @@ fn mode_tab_button<'a, Message: Clone + 'a>(
     active: bool,
     on_select: fn(AutoFillMode) -> Message,
 ) -> Element<'a, Message> {
-    button(
+    pressable(
         container(
             text(mode.label())
                 .font(if active {
@@ -626,90 +661,51 @@ fn mode_tab_button<'a, Message: Clone + 'a>(
         .height(Length::Fill)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center),
+        ButtonKind::Segment,
+        Some(on_select(mode)),
     )
+    .selected(active)
     .width(Length::Fill)
     .height(Length::Fixed(30.0))
     .padding([0, 8])
-    .style(move |_theme, status| {
-        if active {
-            button::Style {
-                background: Some(Background::Color(colors::BG_ELEVATED)),
-                text_color: colors::ACCENT_BLUE,
-                border: Border {
-                    color: colors::ACCENT_BLUE,
-                    width: 1.0,
-                    radius: radii::CONTROL.into(),
-                },
-                ..button::Style::default()
-            }
-        } else {
-            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: Some(Background::Color(Color::TRANSPARENT)),
-                text_color: if hovered {
-                    colors::TEXT_PRIMARY
-                } else {
-                    colors::TEXT_MUTED
-                },
-                border: Border {
-                    color: Color::TRANSPARENT,
-                    width: 1.0,
-                    radius: radii::CONTROL.into(),
-                },
-                ..button::Style::default()
-            }
-        }
-    })
-    .on_press(on_select(mode))
     .into()
 }
 
 pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
     props: AutoFillModalProps<'a, Message>,
 ) -> Element<'a, Message> {
+    let progress = props.progress.clamp(0.0, 1.0);
     let backdrop = mouse_area(
         container(space::Space::new().width(Length::Fill).height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgba8(0, 0, 0, 0.62))),
+            .style(move |_| container::Style {
+                background: Some(Background::Color(role::SCRIM.scale_alpha(0.62 * progress))),
                 ..container::Style::default()
             }),
     )
     .on_press(props.on_close.clone());
 
-    let close_btn = button(
-        container(
-            svg(icons::close_handle())
-                .width(14)
-                .height(14)
-                .style(|_, _| svg::Style {
-                    color: Some(colors::TEXT_MUTED),
-                }),
-        )
-        .width(Length::Fill)
+    let close_btn = pressable(
+        container(icons::icon(IconKind::Close, 14.0, role::SECONDARY_LABEL))
+            .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center),
+        ButtonKind::Secondary,
+        Some(props.on_close.clone()),
     )
     .width(Length::Fixed(28.0))
     .height(Length::Fixed(28.0))
-    .padding(0)
-    .style(theme::secondary_button_style)
-    .on_press(props.on_close.clone());
+    .padding(0);
 
     let header = row![
         row![
-            svg(icons::magic_wand_handle())
-                .width(16)
-                .height(16)
-                .style(|_, _| svg::Style {
-                    color: Some(colors::ACCENT_BLUE),
-                }),
+            icons::icon(IconKind::MagicWand, 16.0, role::PRIMARY),
             text("Auto-fill biểu đồ đóng góp")
                 .font(theme::UI_FONT_SEMIBOLD)
                 .size(15)
-                .color(colors::TEXT_PRIMARY),
+                .color(role::LABEL),
         ]
         .spacing(8)
         .align_y(Alignment::Center),
@@ -718,8 +714,8 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
     ]
     .align_y(Alignment::Center);
 
-    let mode_tabs = container(
-        row(AutoFillMode::ALL
+    let mode_tabs = container(selection_list(
+        AutoFillMode::ALL
             .into_iter()
             .map(|mode| {
                 mode_tab_button(
@@ -728,22 +724,18 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
                     props.on_select_mode,
                 )
             })
-            .collect::<Vec<_>>())
-        .spacing(4)
-        .width(Length::Fill),
-    )
+            .collect(),
+        AutoFillMode::ALL
+            .iter()
+            .position(|mode| *mode == props.state.mode),
+        Axis::Horizontal,
+        4.0,
+        crate::motion::reduced_motion(),
+        glass::segment_bar(),
+    ))
     .padding(3)
     .width(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(Background::Color(colors::BG_CANVAS)),
-        border: Border {
-            color: colors::BORDER,
-            width: 1.0,
-            radius: radii::CONTROL.into(),
-        },
-        snap: true,
-        ..container::Style::default()
-    });
+    .style(glass::sub_card_style);
 
     let (preview_grid, projected_added) = match props.preview_plan {
         Some(plan) => (plan.preview_grid, plan.projected_added_commits),
@@ -760,12 +752,12 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
             row![
                 text("Xem trước mẫu tô (20 tuần mẫu)")
                     .size(12)
-                    .color(colors::TEXT_MUTED),
+                    .color(role::SECONDARY_LABEL),
                 space::horizontal(),
                 text(format!("Dự kiến: +{projected_added} commits"))
-                    .font(theme::MONO_FONT_MEDIUM)
+                    .font(theme::UI_FONT_MEDIUM)
                     .size(11)
-                    .color(colors::ACCENT_BLUE),
+                    .color(glass::accent_text()),
             ]
             .align_y(Alignment::Center),
             container(
@@ -781,16 +773,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
     )
     .padding(12)
     .width(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(Background::Color(colors::BG_CANVAS)),
-        border: Border {
-            color: colors::BORDER,
-            width: 1.0,
-            radius: radii::CONTROL.into(),
-        },
-        snap: true,
-        ..container::Style::default()
-    });
+    .style(glass::sub_card_style);
 
     let density_val = props
         .state
@@ -806,37 +789,37 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
                 text("Mật độ phủ ô")
                     .font(theme::UI_FONT_MEDIUM)
                     .size(12)
-                    .color(colors::TEXT_PRIMARY),
+                    .color(role::LABEL),
                 space::horizontal(),
                 text(format!("{density_val}%"))
-                    .font(theme::MONO_FONT_MEDIUM)
+                    .font(theme::UI_FONT_MEDIUM)
                     .size(11)
-                    .color(colors::ACCENT_BLUE),
+                    .color(glass::accent_text()),
             ]
             .align_y(Alignment::Center),
             slider(0..=100u8, density_val, props.on_density_slider_change)
                 .width(Length::Fill)
                 .style(theme::github_slider_style),
             row![
-                text("Cường độ:").size(12).color(colors::TEXT_MUTED),
+                text("Cường độ:").size(12).color(role::SECONDARY_LABEL),
                 text_input("1", &props.state.min_commits)
                     .on_input(props.on_min_commits_change)
                     .padding([4, 6])
                     .size(11)
-                    .font(theme::MONO_FONT)
+                    .font(theme::UI_FONT)
                     .width(Length::Fixed(40.0))
                     .style(input_style),
-                text("–").size(12).color(colors::TEXT_MUTED),
+                text("–").size(12).color(role::SECONDARY_LABEL),
                 text_input("5", &props.state.max_commits)
                     .on_input(props.on_max_commits_change)
                     .padding([4, 6])
                     .size(11)
-                    .font(theme::MONO_FONT)
+                    .font(theme::UI_FONT)
                     .width(Length::Fixed(40.0))
                     .style(input_style),
                 text("commit/ô")
                     .size(12)
-                    .color(colors::TEXT_MUTED)
+                    .color(role::SECONDARY_LABEL)
                     .wrapping(text::Wrapping::None),
             ]
             .spacing(5)
@@ -846,23 +829,14 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
     )
     .padding(12)
     .width(Length::FillPortion(1))
-    .style(|_| container::Style {
-        background: Some(Background::Color(colors::BG_CANVAS)),
-        border: Border {
-            color: colors::BORDER,
-            width: 1.0,
-            radius: radii::CONTROL.into(),
-        },
-        snap: true,
-        ..container::Style::default()
-    });
+    .style(glass::sub_card_style);
 
     let right_card = container(
         column![
             text("Khoảng ngày áp dụng")
                 .font(theme::UI_FONT_MEDIUM)
                 .size(12)
-                .color(colors::TEXT_PRIMARY),
+                .color(role::LABEL),
             row![
                 text_input("2026-01-01", &props.state.from_date)
                     .on_input(props.on_from_date_change)
@@ -871,7 +845,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
                     .font(theme::MONO_FONT_MEDIUM)
                     .width(Length::Fill)
                     .style(input_style),
-                text("→").size(12).color(colors::TEXT_MUTED),
+                text("→").size(12).color(role::SECONDARY_LABEL),
                 text_input("2026-12-31", &props.state.to_date)
                     .on_input(props.on_to_date_change)
                     .padding([5, 8])
@@ -884,44 +858,41 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
             .align_y(Alignment::Center),
             text(format!("Năm đang chọn: {}", props.year_label))
                 .size(12)
-                .color(colors::TEXT_MUTED),
+                .color(role::SECONDARY_LABEL),
         ]
         .spacing(10),
     )
     .padding(12)
     .width(Length::FillPortion(1))
-    .style(|_| container::Style {
-        background: Some(Background::Color(colors::BG_CANVAS)),
-        border: Border {
-            color: colors::BORDER,
-            width: 1.0,
-            radius: radii::CONTROL.into(),
-        },
-        snap: true,
-        ..container::Style::default()
-    });
+    .style(glass::sub_card_style);
 
     let cards_row = row![left_card, right_card].spacing(10).width(Length::Fill);
 
-    let only_empty_toggle = checkbox(props.state.only_empty_cells)
-        .label("Chỉ tô ô trống (giữ nguyên commit cũ)")
-        .size(15)
-        .text_size(12)
-        .style(theme::github_checkbox_style)
-        .on_toggle(props.on_toggle_only_empty_cells);
+    let only_empty_toggle = acted(
+        checkbox(props.state.only_empty_cells)
+            .label("Chỉ tô ô trống (giữ nguyên commit cũ)")
+            .size(15)
+            .text_size(12)
+            .style(theme::github_checkbox_style)
+            .on_toggle(props.on_toggle_only_empty_cells),
+        Border::default(),
+    );
 
-    let weekend_toggle = checkbox(props.state.reduce_weekends)
-        .label("Giảm mật độ cuối tuần")
-        .size(15)
-        .text_size(12)
-        .style(theme::github_checkbox_style)
-        .on_toggle(props.on_toggle_reduce_weekends);
+    let weekend_toggle = acted(
+        checkbox(props.state.reduce_weekends)
+            .label("Giảm mật độ cuối tuần")
+            .size(15)
+            .text_size(12)
+            .style(theme::github_checkbox_style)
+            .on_toggle(props.on_toggle_reduce_weekends),
+        Border::default(),
+    );
 
     let checkboxes_row = row![only_empty_toggle, space::horizontal(), weekend_toggle]
         .spacing(12)
         .align_y(Alignment::Center);
 
-    let cancel_btn = button(
+    let cancel_btn = pressable(
         container(
             text("Hủy")
                 .font(theme::UI_FONT_SEMIBOLD)
@@ -929,20 +900,15 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
         )
         .height(Length::Fill)
         .align_y(Alignment::Center),
+        ButtonKind::Secondary,
+        Some(props.on_close),
     )
     .height(Length::Fixed(32.0))
-    .padding([0, 14])
-    .style(theme::secondary_button_style)
-    .on_press(props.on_close);
+    .padding([0, 14]);
 
-    let mut apply_btn = button(
+    let apply_btn = pressable(
         row![
-            svg(icons::check_handle())
-                .width(14)
-                .height(14)
-                .style(|_, _| svg::Style {
-                    color: Some(Color::WHITE),
-                }),
+            icons::icon(IconKind::Check, 14.0, Color::WHITE),
             text("Áp dụng vào nháp")
                 .font(theme::UI_FONT_SEMIBOLD)
                 .size(12),
@@ -950,18 +916,16 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
         .spacing(6)
         .height(Length::Fill)
         .align_y(Alignment::Center),
+        ButtonKind::Primary,
+        (!props.busy).then_some(props.on_apply),
     )
     .height(Length::Fixed(32.0))
-    .padding([0, 14])
-    .style(theme::primary_button_style);
-    if !props.busy {
-        apply_btn = apply_btn.on_press(props.on_apply);
-    }
+    .padding([0, 14]);
 
     let footer = row![
         text("Chỉ lưu vào nháp, chưa tạo commit")
             .size(12)
-            .color(colors::TEXT_MUTED),
+            .color(role::SECONDARY_LABEL),
         space::horizontal(),
         cancel_btn,
         apply_btn,
@@ -979,46 +943,38 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
             .on_input(props.on_pixel_text_change)
             .padding([7, 10])
             .size(12)
-            .font(theme::MONO_FONT)
+            .font(theme::UI_FONT)
             .style(input_style),
         );
     }
     body = body.push(preview_card).push(cards_row).push(checkboxes_row);
     if let Some(err) = props.state.validation_error.as_deref() {
-        body = body.push(banner(err, colors::DANGER));
+        body = body.push(banner(err, role::DANGER));
     }
     body = body.push(footer);
 
-    let modal_card = mouse_area(
+    let modal_card = mouse_area(reveal(
         container(body)
             .padding(18)
-            .width(Length::Fixed(MODAL_WIDTH_PX))
-            .style(|_| container::Style {
-                background: Some(Background::Color(colors::BG_SURFACE)),
-                text_color: Some(colors::TEXT_PRIMARY),
-                border: Border {
-                    color: colors::BORDER,
-                    width: 1.0,
-                    radius: radii::CARD.into(),
-                },
-                snap: true,
-                shadow: Shadow {
-                    color: Color::from_rgba8(0, 0, 0, 0.65),
-                    offset: Vector::new(0.0, 12.0),
-                    blur_radius: 28.0,
-                },
-            }),
-    )
+            .width(Length::Fixed(MODAL_WIDTH_PX)),
+        progress,
+        glass::modal_card_style,
+    ))
     .on_press(props.on_absorb_click);
 
     let overlay = Stack::new()
         .width(Length::Fill)
         .height(Length::Fill)
         .push(backdrop)
-        .push(center(modal_card).width(Length::Fill).height(Length::Fill));
+        .push(
+            center(modal_card)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        );
 
-    // No mouse button or wheel event may reach the workspace underneath.
-    opaque(overlay)
+    // No mouse button or wheel event may reach the workspace underneath. On its way out the
+    // modal does nothing with them either, but still swallows them.
+    inert(opaque(overlay), props.closing)
 }
 
 #[cfg(test)]
@@ -1044,10 +1000,15 @@ mod tests {
 
     /// The open modal over a layer that reports every press as `Under`.
     fn open_modal(state: &AutoFillModalState) -> Element<'_, TestMsg> {
+        modal_at(state, 1.0, false)
+    }
+
+    fn modal_at(state: &AutoFillModalState, progress: f32, closing: bool) -> Element<'_, TestMsg> {
         let under = mouse_area(space::Space::new().width(Length::Fill).height(Length::Fill))
             .on_press(TestMsg::Under)
             .on_right_press(TestMsg::Under)
-            .on_middle_press(TestMsg::Under);
+            .on_middle_press(TestMsg::Under)
+            .on_scroll(|_| TestMsg::Under);
         Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
@@ -1069,6 +1030,8 @@ mod tests {
                 on_toggle_only_empty_cells: TestMsg::ToggleOnlyEmpty,
                 on_toggle_reduce_weekends: TestMsg::ToggleWeekend,
                 on_apply: TestMsg::Apply,
+                progress,
+                closing,
             }))
             .into()
     }
@@ -1083,6 +1046,88 @@ mod tests {
             Point::new(20.0, 20.0),
             Point::new((SIZE.width - MODAL_WIDTH_PX) / 2.0 + 6.0, 400.0),
         ]
+    }
+
+    #[test]
+    fn a_closing_modal_swallows_clicks_and_the_wheel() {
+        let state = test_state();
+        for at in backdrop_and_card() {
+            for button in overlay_harness::BUTTONS {
+                let messages =
+                    overlay_harness::press(modal_at(&state, 0.9, true), SIZE, at, button);
+                assert_eq!(messages, vec![], "{button:?} at {at:?}");
+            }
+            let wheel = overlay_harness::scroll(modal_at(&state, 0.9, true), SIZE, at);
+            assert_eq!(wheel, vec![], "wheel at {at:?}");
+        }
+        let everywhere = overlay_harness::grid(220..780, 150..650);
+        let messages = overlay_harness::click_each(modal_at(&state, 0.9, true), SIZE, everywhere);
+        assert_eq!(messages, vec![]);
+    }
+
+    #[test]
+    fn a_half_open_modal_is_a_whole_panel_over_a_half_dark_scrim() {
+        use crate::widgets::test_rig::{distance, Rig};
+
+        crate::motion::set_reduced_motion(false);
+        let state = test_state();
+        let shot = |progress: f32| {
+            let mut rig = Rig::new(SIZE.width, SIZE.height);
+            rig.frame(0, modal_at(&state, progress, false))
+        };
+        let (closed, half, open) = (shot(0.001), shot(0.5), shot(1.0));
+        let root = overlay_harness::layout(open_modal(&state), SIZE);
+        let card = root.children()[1].children()[1].children()[0].bounds();
+        let middle = card.center_y() as u32;
+        // The blank padding inside the left edge is panel half way; the edge itself is not yet.
+        let (edge, inside) = (card.x as u32 + 2, card.x as u32 + 12);
+        assert!(distance(half.pixel(inside, middle), closed.pixel(inside, middle)) > 6);
+        assert!(distance(open.pixel(edge, middle), half.pixel(edge, middle)) > 6, "still growing");
+        // The top of the panel is there too: nothing unfolds from the middle.
+        let top = card.y as u32 + 12;
+        assert!(distance(half.pixel(card.center_x() as u32, top), closed.pixel(card.center_x() as u32, top)) > 6);
+        let scrim = |shot: &crate::widgets::test_rig::Shot| shot.pixel(20, 20)[2];
+        assert!(scrim(&open) < scrim(&half) && scrim(&half) < scrim(&closed));
+    }
+
+    #[test]
+    fn the_mode_segments_share_one_sliding_bar() {
+        use crate::widgets::test_rig::Rig;
+
+        crate::motion::set_reduced_motion(false);
+        let mut state = test_state();
+        let mut rig = Rig::new(SIZE.width, SIZE.height);
+        let root = overlay_harness::layout(open_modal(&state), SIZE);
+        let body = &root.children()[1].children()[1].children()[0].children()[0];
+        let tabs = &body.children()[1];
+        let card = root.children()[1].children()[1].children()[0].bounds();
+        let row = tabs.children()[0].bounds();
+        let y = (card.y + body.bounds().y + tabs.bounds().y + row.y + 4.0) as u32;
+        // The accent along the top of the segment row: where the bar is.
+        let accent = |shot: &crate::widgets::test_rig::Shot| -> Vec<u32> {
+            (0..SIZE.width as u32)
+                .filter(|x| {
+                    let [r, g, b] = shot.pixel(*x, y);
+                    b > 180 && r < 80 && g < 160
+                })
+                .collect()
+        };
+        let before = accent(&rig.frame(0, open_modal(&state)));
+        assert!(!before.is_empty());
+        state.mode = AutoFillMode::Streak;
+        rig.frame(1000, open_modal(&state));
+        rig.frame(1016, open_modal(&state));
+        let mid = accent(&rig.frame(1080, open_modal(&state)));
+        rig.frame(3000, open_modal(&state));
+        let after = accent(&rig.frame(3016, open_modal(&state)));
+        let start = |xs: &[u32]| xs.first().copied().expect("a bar");
+        assert!(
+            start(&before) < start(&mid) && start(&mid) < start(&after),
+            "{} {} {}",
+            start(&before),
+            start(&mid),
+            start(&after)
+        );
     }
 
     #[test]
@@ -1107,6 +1152,16 @@ mod tests {
         assert_eq!(on_backdrop, vec![TestMsg::Close]);
         let on_card = overlay_harness::click_each(open_modal(&state), SIZE, [card]);
         assert_eq!(on_card, vec![TestMsg::Absorb]);
+    }
+
+    #[test]
+    fn autofill_modal_swallows_the_wheel() {
+        let state = test_state();
+        // The card, then the dimmed backdrop beside it.
+        for at in [Point::new(500.0, 400.0), Point::new(40.0, 400.0)] {
+            let messages = overlay_harness::scroll(open_modal(&state), SIZE, at);
+            assert!(!messages.contains(&TestMsg::Under), "at {at:?}: {messages:?}");
+        }
     }
 
     #[test]

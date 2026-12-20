@@ -16,9 +16,9 @@ use git_canvas_core::draft::{
 use git_canvas_core::gh_cli::evaluate_email_match;
 use git_canvas_core::git::SAFE_BATCH_WARNING_THRESHOLD;
 use git_canvas_core::models::{
-    AuthMode, BatchRecord, ConfigAndStatusResponse, ContributionsResponse, DayContribution,
-    EmailMatchStatus, ExecuteResponse, GitHubAccountStatus, GitHubRepoSummary, PickFolderResponse,
-    PreviewResponse, PushRepoResponse, RepoStatus, ToolConfig, UndoResponse,
+    AuthMode, BatchRecord, CommitEntryInput, ConfigAndStatusResponse, ContributionsResponse,
+    DayContribution, EmailMatchStatus, ExecuteResponse, GitHubAccountStatus, GitHubRepoSummary,
+    PickFolderResponse, PreviewResponse, PushRepoResponse, RepoStatus, ToolConfig, UndoResponse,
 };
 use git_canvas_core::services::{
     commits_execute_service, commits_preview_service, commits_undo_service, fetch_avatar_bytes,
@@ -29,56 +29,118 @@ use git_canvas_core::services::{
 };
 use git_canvas_core::storage::DEFAULT_TEMPLATES;
 use git_canvas_core::workflow::{
-    activity_label, compute_workflow_state, is_repo_ready, resolve_target_repo_meta, ActivityKind,
-    ComputedWorkflow, Direction, RepoFocusTarget, StepId, StepState, TargetRepoMeta,
+    activity_label, compute_workflow_state, is_repo_ready, node_visual, resolve_target_repo_meta,
+    ActivityKind, ComputedWorkflow, Direction, NodeVisual, RepoFocusTarget, StepId, StepState,
     WorkflowInput, WorkflowSession,
 };
 use iced::widget::{
-    button, column, container, image, opaque, operation, row, scrollable, space, text,
-    text_editor, Stack,
+    column, container, image, operation, responsive, scrollable, text, text_editor, Stack, space,
 };
-use iced::{Alignment, Background, Border, Element, Length, Padding, Subscription, Task};
+use iced::{Element, Length, Point, Size, Subscription, Task};
 
 use crate::anim::AnimState;
 use crate::cell_fx::{CellFx, CellKey, FxKind, PaintOrigin};
+use crate::glass::{self, glass_panel, glass_panel_fit};
+use crate::widgets::wave_link::wave_scope;
+use crate::motion::{self, WaveField};
 use crate::pending::PendingPush;
-use crate::theme::{self, colors, radii, tokens};
+use crate::theme::{self, radii, role};
 use crate::views::autofill_modal::{
     autofill_modal_overlay, compute_autofill_preview_and_draft, default_modal_state,
     AutoFillModalProps, AutoFillModalState, AutoFillMode, AutoFillPlan,
 };
-use crate::views::guide_zone::{drawer_overlay_below_header, DrawerOverlayProps, DrawerTab};
+use crate::views::guide_zone::{drawer_overlay, DrawerOverlayProps, DrawerTab, DRAWER_WIDTH_PX};
+use crate::views::hero::{hero, HeroProps};
+use crate::views::inspector::{action_row, inspector, scrolling_body};
+use crate::views::boot::{self, BootScreen, BootStatus};
 use crate::views::loading::{
-    activity_status_strip, boot_heatmap_overlay, boot_sync_checklist_card, boot_sync_steps,
-    boot_toolbar_skeleton, boot_year_skeletons, heatmap_loading_overlay, preview_skeleton,
-    top_shimmer_bar,
+    activity_status_strip, heatmap_loading_overlay, preview_skeleton, top_shimmer_bar,
 };
 use crate::views::paint_toolbar::{
-    paint_toolbar, resolve_next_action, step_brush_count, NextActionInput, PaintToolbarProps,
-    MAX_BRUSH_COUNT, MIN_BRUSH_COUNT,
+    draft_action_row, resolve_next_action, step_brush_count, BrushProps, DraftActionProps,
+    NextAction, NextActionInput, MAX_BRUSH_COUNT, MIN_BRUSH_COUNT,
 };
-use crate::views::slim_header::{
-    repo_chip_label, slim_header, RepoChipTone, SlimHeaderProps,
+use crate::views::glass_gpu::SurfaceInput;
+use crate::views::shell::three_column;
+use crate::views::sidebar::{
+    authenticated_login, icon_rail, repo_chip_label, sidebar, RepoChipTone,
+    SidebarProps, StepGlyph, StepRow,
 };
-use crate::views::split_wrap_row;
-use crate::views::steps::step_commits::{step_commits, StepCommitsProps};
-use crate::views::steps::step_paint::{step_paint, StepPaintProps};
-use crate::views::steps::step_push::{can_push_now, passed_check_count, step_push, StepPushProps};
+use crate::views::steps::step_commits::{commits_detail, step_commits, StepCommitsProps};
+use crate::views::steps::step_paint::{draft_list, step_paint, StepPaintProps};
+use crate::views::steps::step_push::{
+    can_push_now, push_detail, push_hold_button, step_push, StepPushProps,
+};
 use crate::views::steps::step_repo::{
-    focus_target_id, step_repo, RepoPickOption, StepRepoProps,
+    focus_target_id, repo_detail, repo_primary, step_repo, RepoPickOption, StepRepoProps,
 };
 use crate::views::steps::Stagger;
-use crate::views::steps::step_sync::{step_sync, StepSyncProps, YearChoice};
+use crate::views::steps::step_sync::{
+    step_sync, sync_detail, sync_primary, StepSyncProps, YearChoice,
+};
 use crate::widgets::heatmap::{
-    find_cell_coords, heatmap_canvas, FxView, HeatmapCaches, HeatmapCanvas,
+    find_cell_coords, heatmap_canvas, heatmap_fitted_height, FxView, HeatmapCaches, HeatmapCanvas,
 };
 use crate::widgets::hold_button::HoldConfirmState;
-use crate::widgets::timeline::progress_timeline;
+use crate::widgets::timeline::step_badge_display;
 use crate::widgets::toast::{toast_stack, ToastKind, ToastStack};
 
-const YEAR_COLUMN_WIDTH: f32 = 72.0;
+const DEFAULT_WINDOW_SIZE: Size = Size::new(1360.0, 860.0);
+const MIN_WINDOW_SIZE: Size = Size::new(1120.0, 720.0);
+/// Share of the monitor the window may take.
+const MONITOR_FIT_RATIO: f32 = 0.9;
+/// Logical pixels kept free around the client area: side borders, and the title bar plus taskbar.
+const WIDTH_RESERVE: f32 = 32.0;
+const HEIGHT_RESERVE: f32 = 96.0;
 
-/// One button of the year list beside the heatmap.
+/// Logical height of the Windows taskbar and of a native title bar.
+const TASKBAR_HEIGHT: f32 = 48.0;
+const TITLE_BAR_HEIGHT: f32 = 31.0;
+
+/// Window dimensions, in logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowPlan {
+    pub size: Size,
+    pub min_size: Size,
+}
+
+/// The default window, shrunk per axis on monitors too small to hold it.
+pub fn window_plan(monitor: Option<Size>) -> WindowPlan {
+    let size = monitor.map_or(DEFAULT_WINDOW_SIZE, |monitor| {
+        Size::new(
+            DEFAULT_WINDOW_SIZE
+                .width
+                .min(monitor.width * MONITOR_FIT_RATIO)
+                .min(monitor.width - WIDTH_RESERVE),
+            DEFAULT_WINDOW_SIZE
+                .height
+                .min(monitor.height * MONITOR_FIT_RATIO)
+                .min(monitor.height - HEIGHT_RESERVE),
+        )
+    });
+    let min_size = Size::new(
+        MIN_WINDOW_SIZE.width.min(size.width),
+        MIN_WINDOW_SIZE.height.min(size.height),
+    );
+    WindowPlan { size, min_size }
+}
+
+/// Centres a window of inner `size`, title bar included, in the area above the taskbar.
+fn window_position(monitor: Size, size: Size) -> Point {
+    let free_height = monitor.height - TASKBAR_HEIGHT - TITLE_BAR_HEIGHT - size.height;
+    Point::new(
+        ((monitor.width - size.width) / 2.0).max(0.0),
+        (free_height / 2.0).max(0.0),
+    )
+}
+
+/// Where the window opens. The OS default cascades every launch further down, until the
+/// action row sits below the taskbar.
+pub fn initial_window_position(size: Size, monitor: Size) -> Point {
+    window_position(monitor, size)
+}
+
+/// One year offered by the hero's year control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct YearEntry {
     option: YearOption,
@@ -86,102 +148,114 @@ struct YearEntry {
     enabled: bool,
 }
 
-fn year_button_style(active: bool) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
-    move |_theme, status| {
-        if active {
-            button::Style {
-                background: Some(Background::Color(colors::BG_ELEVATED)),
-                text_color: colors::ACCENT_BLUE,
-                border: Border {
-                    color: colors::ACCENT_BLUE,
-                    width: 1.0,
-                    radius: radii::CONTROL.into(),
-                },
-                ..button::Style::default()
-            }
-        } else {
-            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: Some(Background::Color(if hovered {
-                    colors::BG_ELEVATED
-                } else {
-                    colors::BG_CANVAS
-                })),
-                text_color: if hovered {
-                    colors::TEXT_PRIMARY
-                } else {
-                    colors::TEXT_MUTED
-                },
-                border: Border {
-                    color: colors::BORDER,
-                    width: 1.0,
-                    radius: radii::CONTROL.into(),
-                },
-                ..button::Style::default()
-            }
-        }
-    }
-}
-
-/// The heatmap with the year list in a column to its right.
-fn heatmap_with_year_list<'a>(
-    heatmap: Element<'a, Message>,
-    years: &[YearEntry],
-) -> Element<'a, Message> {
-    // Fixed width: `Column::push` widens a `Shrink` column to `Fill` for `Fill` buttons,
-    // which would split the row 50/50 with the heatmap.
-    // Top padding aligns the 26px year pills with the heatmap cells below the month labels.
-    let mut year_list = column![]
-        .spacing(5)
-        .padding(Padding {
-            top: 18.0,
-            ..Padding::ZERO
-        })
-        .width(Length::Fixed(YEAR_COLUMN_WIDTH));
-    for entry in years {
-        let mut btn = button(
-            container(
-                text(entry.option.label())
-                    .font(theme::MONO_FONT_MEDIUM)
-                    .size(11),
-            )
-            .center(Length::Fill),
-        )
-        .padding([0, 8])
-        .width(Length::Fill)
-        .height(Length::Fixed(26.0))
-        .style(year_button_style(entry.active));
-        if entry.enabled {
-            btn = btn.on_press(Message::SelectYear(YearChoice {
-                option: entry.option,
-            }));
-        }
-        year_list = year_list.push(btn);
-    }
-    row![container(heatmap).width(Length::Fill), year_list]
-        .spacing(12)
-        .padding([0, 16])
-        .into()
-}
-
 const CLEAR_DRAFT_HOLD_DURATION: Duration = Duration::from_millis(900);
 const UNDO_HOLD_DURATION: Duration = Duration::from_millis(900);
 const ACTION_HOLD_DURATION: Duration = Duration::from_millis(1100);
-/// Top padding of the main layout; the drawer layer starts this far down so its header gap
-/// lines up with the header row.
-const MAIN_PADDING_Y: f32 = 12.0;
-const MAIN_PADDING_X: f32 = 18.0;
+
+const AVATAR_MAX_DIM: u32 = 36;
+const MAX_AVATAR_DECODE_DIM: u32 = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedAvatar {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+fn avatar_decode_limits() -> ::image::Limits {
+    let mut limits = ::image::Limits::default();
+    limits.max_image_width = Some(MAX_AVATAR_DECODE_DIM);
+    limits.max_image_height = Some(MAX_AVATAR_DECODE_DIM);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits
+}
+
+fn open_avatar_reader(bytes: &[u8]) -> Result<::image::ImageReader<std::io::Cursor<&[u8]>>, String> {
+    let mut reader = ::image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|err| format!("Không thể đọc định dạng avatar: {err}"))?;
+    reader.limits(avatar_decode_limits());
+    Ok(reader)
+}
+
+fn decode_and_downscale_avatar(bytes: &[u8]) -> Result<DecodedAvatar, String> {
+    if bytes.is_empty() {
+        return Err("Avatar payload is empty.".to_string());
+    }
+
+    let header_reader = open_avatar_reader(bytes)?;
+    let (w, h) = header_reader
+        .into_dimensions()
+        .map_err(|err| format!("Không thể đọc kích thước avatar: {err}"))?;
+    if w == 0 || h == 0 {
+        return Err("Avatar image has zero dimensions.".to_string());
+    }
+    if w > MAX_AVATAR_DECODE_DIM || h > MAX_AVATAR_DECODE_DIM {
+        return Err(format!(
+            "Avatar dimensions ({w}x{h}) exceed maximum ({MAX_AVATAR_DECODE_DIM}px)."
+        ));
+    }
+    // Guard extreme aspect ratios before resize_to_fill upscales the shorter side to 36px.
+    if w.max(h) > AVATAR_MAX_DIM {
+        let min_dim = w.min(h);
+        let scaled_max = (u64::from(w.max(h)) * u64::from(AVATAR_MAX_DIM)) / u64::from(min_dim);
+        if scaled_max > u64::from(MAX_AVATAR_DECODE_DIM) {
+            return Err(format!(
+                "Avatar aspect ratio ({w}x{h}) is too extreme to downscale safely."
+            ));
+        }
+    }
+
+    let decode_reader = open_avatar_reader(bytes)?;
+    let img = decode_reader
+        .decode()
+        .map_err(|err| format!("Không thể giải mã avatar: {err}"))?;
+    let (dw, dh) = (img.width(), img.height());
+    if dw == 0 || dh == 0 || dw > MAX_AVATAR_DECODE_DIM || dh > MAX_AVATAR_DECODE_DIM {
+        return Err("Avatar image has invalid decoded dimensions.".to_string());
+    }
+    let resized = if dw.max(dh) > AVATAR_MAX_DIM {
+        img.resize_to_fill(
+            AVATAR_MAX_DIM,
+            AVATAR_MAX_DIM,
+            ::image::imageops::FilterType::Triangle,
+        )
+    } else {
+        img
+    };
+    let rgba = resized.into_rgba8();
+    let (rw, rh) = rgba.dimensions();
+    if rw == 0 || rh == 0 {
+        return Err("Decoded avatar has zero dimensions.".to_string());
+    }
+    Ok(DecodedAvatar {
+        width: rw,
+        height: rh,
+        rgba: rgba.into_raw(),
+    })
+}
 
 #[derive(Debug, Clone)]
 pub enum Message {
     SelectStep(StepId),
     FocusRepoStep(RepoFocusTarget),
     ToggleReducedMotion,
+    /// "Nền chuyển động": the glass drifts or stands still.
+    ToggleMotionBackground,
+    /// The background look at the machine's adapters. With no real GPU the glass stands still.
+    AdaptersProbed { software_only: bool },
     ToggleDrawer(DrawerTab),
     SelectDrawerTab(DrawerTab),
     CloseDrawer,
     WindowFocused,
+    WindowUnfocused,
+    /// The logical size of the window; a window with no area is minimised.
+    WindowResized(Size),
+    WindowOpened(iced::window::Id),
+    WindowRescaled(f32),
     CloseRequested(iced::window::Id),
+    /// The logical size of the monitor the window opened on.
+    MonitorMeasured(Option<Size>),
     HeatmapPaint(String, PaintOrigin),
     HeatmapErase(String),
     HeatmapFocusDate(String),
@@ -208,7 +282,7 @@ pub enum Message {
     SetAuthMode(AuthMode),
     RefreshGhAccount,
     AccountStatusLoaded(GitHubAccountStatus),
-    AvatarBytesLoaded(String, Result<Vec<u8>, String>),
+    AvatarDecoded(String, Result<DecodedAvatar, String>),
     SyncUsernameInput(String),
     PatInput(String),
     SelectYear(YearChoice),
@@ -266,6 +340,10 @@ pub enum Message {
     EscapePressed,
     DismissToast(u64),
     AnimationTick(Instant),
+    /// "Thử lại" on the boot screen.
+    BootRetry,
+    /// "Vào app" on the boot screen.
+    BootEnter,
 }
 
 pub struct App {
@@ -273,6 +351,18 @@ pub struct App {
     pub session: WorkflowSession,
     pub anim: AnimState,
     pub today: NaiveDate,
+    /// Display scale of the window, at which the glass panels are rendered.
+    pub window_scale: f32,
+    /// Waves of the moving glass in flight, evaluated by the shell at each frame's own time.
+    pub waves: WaveField,
+    /// Whether the glass drifts. Lasts for the session, like reduced motion.
+    pub motion_background: bool,
+    /// Only a software adapter (see `probe_adapters_task`): no drift, waves or pointer light
+    /// for this session.
+    pub software_gpu: bool,
+    pub window_focused: bool,
+    pub window_minimized: bool,
+    pub window_size: Size,
     pub year_option: YearOption,
     pub auth_mode: AuthMode,
     pub sync_username_input: String,
@@ -286,8 +376,9 @@ pub struct App {
     pub identity_touched: bool,
     pub user_interacted_sync: bool,
     pub boot_fetch_dispatched: bool,
-    /// Startup finished once; the boot splash never comes back after this.
+    /// Startup finished once. The boot screen may still be up then, on a failure.
     pub boot_splash_dismissed: bool,
+    pub boot_screen: BootScreen,
     pub account_status: Option<GitHubAccountStatus>,
     pub avatar_url_loaded: Option<String>,
     pub avatar_handle: Option<image::Handle>,
@@ -347,6 +438,8 @@ pub struct App {
     pub focused_date: Option<String>,
     pub autofill_modal: AutoFillModalState,
     pub autofill_preview_cache: Option<AutoFillPlan>,
+    /// The preview the modal showed when it was closed, drawn while it leaves.
+    pub autofill_leaving_preview: Option<AutoFillPlan>,
     pub year_label_cache: String,
     pub repo_label_cache: String,
     pub clear_draft_hold: HoldConfirmState,
@@ -356,6 +449,82 @@ pub struct App {
     /// The tab the drawer shows while it slides closed, and the one it last opened on.
     pub last_drawer_tab: DrawerTab,
     pub toasts: ToastStack,
+    /// Where the interactions that reach the moving glass happened.
+    links: WaveLinks,
+}
+
+/// Strength of the wave each interaction starts (spec section 5).
+const PRESS_WAVE: f32 = 0.15;
+/// A step, drawer or modal change.
+const CHANGE_WAVE: f32 = 0.35;
+/// Painting by drag or wheel.
+const STROKE_WAVE: f32 = 0.55;
+/// One cell painted, or a push that went through.
+const FULL_WAVE: f32 = 1.0;
+/// Drag and wheel waves start at least this far apart: three a second, spread out.
+const STROKE_GAP: Duration = Duration::from_millis(333);
+
+/// Window positions the app remembers between an action and the wave it leads to.
+#[derive(Debug, Default)]
+struct WaveLinks {
+    /// Where the person acted for the message being handled.
+    acted_at: Option<Point>,
+    /// The hold button being held.
+    hold: Option<Point>,
+    /// The push button, until the push answers.
+    push: Option<Point>,
+    /// When the last paint wave started.
+    stroke: Option<Instant>,
+}
+
+/// Whether a message is the person's own doing. Only these may take the place a widget noted,
+/// and only these can start a wave through `App::link_wave`. The focus and absorb messages
+/// come along with a press on something else, so they are not.
+fn from_the_person(message: &Message) -> bool {
+    !matches!(
+        message,
+        Message::AnimationTick(_)
+            | Message::AdaptersProbed { .. }
+            | Message::WindowFocused
+            | Message::WindowUnfocused
+            | Message::WindowResized(_)
+            | Message::WindowOpened(_)
+            | Message::WindowRescaled(_)
+            | Message::CloseRequested(_)
+            | Message::MonitorMeasured(_)
+            | Message::AccountStatusLoaded(_)
+            | Message::AvatarDecoded(..)
+            | Message::SyncCompleted(_)
+            | Message::RepoConfigLoaded(_)
+            | Message::FolderPicked(_)
+            | Message::RepoConfigUpdated(_)
+            | Message::RepoStatusUpdated(_)
+            | Message::ReposLoaded(..)
+            | Message::ScheduleSaved(_)
+            | Message::PreviewCompleted(_)
+            | Message::ExecuteCommitsCompleted(_)
+            | Message::UndoCommitsCompleted(_)
+            | Message::ReloadRepoStatusCompleted { .. }
+            | Message::PushCompleted(_)
+            | Message::CancelAllHolds
+            | Message::HeatmapFocusDate(_)
+            | Message::HeatmapBlur
+            | Message::AutoFillModalAbsorbClick
+    )
+}
+
+/// Messages whose handler starts the wave itself, or rightly none: paint, erase and the start
+/// of a hold (which has done nothing yet).
+fn makes_its_own_wave(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::HeatmapPaint(..)
+            | Message::HeatmapErase(_)
+            | Message::HeatmapAdjustCell(..)
+            | Message::UndoHoldStart
+            | Message::ClearDraftHoldStart
+            | Message::ActionHoldStart
+    )
 }
 
 fn normalize_repo_path_str(p: &str) -> String {
@@ -373,11 +542,14 @@ fn normalize_repo_path_str(p: &str) -> String {
     }
 }
 
-fn authenticated_login(account: Option<&GitHubAccountStatus>) -> Option<&str> {
-    account
-        .filter(|a| a.authenticated)
-        .and_then(|a| a.login.as_deref())
-        .filter(|login| !login.is_empty())
+fn step_label(step: StepId) -> &'static str {
+    match step {
+        StepId::Sync => "Đồng bộ GitHub",
+        StepId::Repo => "Repo đích",
+        StepId::Paint => "Tô biểu đồ",
+        StepId::Commits => "Tạo commit",
+        StepId::Push => "Push lên GitHub",
+    }
 }
 
 fn same_repo_path(a: &str, b: &str) -> bool {
@@ -403,16 +575,40 @@ fn active_overlay_or_hold_event(
     }
 }
 
-fn window_focus_event(
+fn window_event(
     event: iced::Event,
     _status: iced::event::Status,
-    _window: iced::window::Id,
+    window: iced::window::Id,
 ) -> Option<Message> {
     match event {
         iced::Event::Window(iced::window::Event::Focused) => Some(Message::WindowFocused),
+        iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::WindowUnfocused),
+        iced::Event::Window(iced::window::Event::Resized(size)) => {
+            Some(Message::WindowResized(size))
+        }
+        iced::Event::Window(iced::window::Event::Opened { .. }) => {
+            Some(Message::WindowOpened(window))
+        }
+        iced::Event::Window(iced::window::Event::Rescaled(scale)) => {
+            Some(Message::WindowRescaled(scale))
+        }
         _ => None,
     }
 }
+
+/// Panel padding around a vertical scrollable, whose gutter is part of the right padding.
+fn scrolling_panel_body(content: Element<'_, Message>) -> container::Container<'_, Message> {
+    scrolling_body(
+        content,
+        theme::space::PANEL_PAD,
+        theme::space::PANEL_PAD,
+        Some(DETAIL_SCROLL_ID),
+    )
+}
+
+/// The center column's detail scrollable. It is one widget for every step, so its
+/// offset is reset when the step changes.
+const DETAIL_SCROLL_ID: &str = "detail-scroll";
 
 impl App {
     pub fn boot(services: Arc<AppServices>) -> (Self, Task<Message>) {
@@ -439,6 +635,8 @@ impl App {
             Self::load_config_task(&services),
             Self::load_account_task(&services, false),
             Self::load_repos_task(&services, 0, false),
+            Self::measure_monitor_task(),
+            Self::probe_adapters_task(std::env::var_os("ICED_BACKEND")),
         ]);
 
         let app = Self {
@@ -446,6 +644,13 @@ impl App {
             session: WorkflowSession::default(),
             anim: AnimState::for_boot(),
             today,
+            window_scale: 1.0,
+            waves: WaveField::new(),
+            motion_background: true,
+            software_gpu: false,
+            window_focused: true,
+            window_minimized: false,
+            window_size: DEFAULT_WINDOW_SIZE,
             year_option,
             auth_mode: AuthMode::Gh,
             sync_username_input: String::new(),
@@ -459,6 +664,7 @@ impl App {
             user_interacted_sync: false,
             boot_fetch_dispatched: false,
             boot_splash_dismissed: false,
+            boot_screen: BootScreen::default(),
             account_status: None,
             avatar_url_loaded: None,
             avatar_handle: None,
@@ -508,6 +714,7 @@ impl App {
             focused_date,
             autofill_modal: AutoFillModalState::default(),
             autofill_preview_cache: None,
+            autofill_leaving_preview: None,
             year_label_cache: year_option.label(),
             repo_label_cache: "Chưa có repo".to_string(),
             clear_draft_hold: HoldConfirmState::new(CLEAR_DRAFT_HOLD_DURATION),
@@ -516,8 +723,51 @@ impl App {
             active_drawer: None,
             last_drawer_tab: DrawerTab::Repo,
             toasts: ToastStack::default(),
+            links: WaveLinks::default(),
         };
         (app, startup_task)
+    }
+
+    /// Looks for a real GPU off the UI thread: enumerating the adapters takes about 150 ms, and
+    /// the window does not wait for it. An explicit `ICED_BACKEND` is the user's choice, so
+    /// then nothing is probed.
+    fn probe_adapters_task(explicit_backend: Option<std::ffi::OsString>) -> Task<Message> {
+        if explicit_backend.is_some() {
+            return Task::none();
+        }
+        Task::perform(
+            async {
+                // A probe that panicked says nothing: go on as with a real GPU.
+                tokio::task::spawn_blocking(crate::views::glass_gpu::machine_has_only_software_adapters)
+                    .await
+                    .unwrap_or(false)
+            },
+            |software_only| Message::AdaptersProbed { software_only },
+        )
+    }
+
+    fn measure_monitor_task() -> Task<Message> {
+        iced::window::latest()
+            .and_then(iced::window::monitor_size)
+            .map(Message::MonitorMeasured)
+    }
+
+    fn fit_window_task(monitor: Option<Size>) -> Task<Message> {
+        let Some(monitor) = monitor else {
+            return Task::none();
+        };
+        let plan = window_plan(Some(monitor));
+        if plan == window_plan(None) {
+            return Task::none();
+        }
+        let position = window_position(monitor, plan.size);
+        iced::window::latest().and_then(move |id| {
+            // Lower the minimum first, or the OS refuses to shrink below the old one.
+            iced::window::set_min_size(id, Some(plan.min_size))
+                .chain(iced::window::resize(id, plan.size))
+                // The OS placed the window for its old size, possibly past the taskbar.
+                .chain(iced::window::move_to(id, position))
+        })
     }
 
     fn load_config_task(services: &Arc<AppServices>) -> Task<Message> {
@@ -713,6 +963,22 @@ impl App {
             .unwrap_or_else(|| self.schedule_templates_editor.text())
     }
 
+    /// Selects `step`, sliding the stage when it changes.
+    fn show_step(&mut self, step: StepId) {
+        let prev_step = self.session.selected_step_id;
+        self.session.select_step(step);
+        if step != prev_step {
+            self.anim.start_stage_transition(self.session.direction);
+        }
+    }
+
+    /// A heatmap stroke brings up the Paint step, so the brush is on screen.
+    fn show_paint_step(&mut self) {
+        if self.session.selected_step_id != StepId::Paint {
+            self.show_step(StepId::Paint);
+        }
+    }
+
     fn invalidate_preview(&mut self) {
         self.preview = None;
         self.confirmed_large_batch = None;
@@ -731,7 +997,7 @@ impl App {
         )
     }
 
-    /// Years offered in the heatmap card's year list, newest first. A selected year that
+    /// Years offered by the hero's year control, newest first. A selected year that
     /// has scrolled out of the list (app left open over New Year) is appended so the
     /// selection stays visible.
     fn year_entries(&self) -> Vec<YearEntry> {
@@ -802,11 +1068,6 @@ impl App {
             .as_ref()
             .filter(|b| b.repo_path == self.bound_repo_path())
             .map(|b| b.commit_count)
-    }
-
-    /// The Step 4 "Đã tạo +n" figure; hidden once that batch has been pushed.
-    fn created_this_session(&self) -> Option<u32> {
-        self.created_batch_count().filter(|_| !self.just_pushed)
     }
 
     fn preview_matches_inputs(&self) -> bool {
@@ -885,7 +1146,7 @@ impl App {
         self.repo_status.as_ref().is_some_and(is_repo_ready)
     }
 
-    /// Header status dot: Blocked on a hard Git problem, Ready when the repo can be used
+    /// Repo status dot: Blocked on a hard Git problem, Ready when the repo can be used
     /// (has a remote and no email mismatch), Attention otherwise.
     fn repo_chip_tone(&self) -> RepoChipTone {
         let Some(status) = self.repo_status.as_ref() else {
@@ -964,13 +1225,76 @@ impl App {
             && !self.sync_loading
         {
             self.boot_splash_dismissed = true;
+        }
+        // A failure keeps the boot screen up, to be retried or left by hand.
+        if self.boot_splash_dismissed
+            && self.boot_screen_up()
+            && !self.boot_waiting()
+            && self.boot_failure().is_none()
+        {
+            self.leave_boot_screen();
+        }
+    }
+
+    /// The boot screen is up: it covers the app and takes every click and key.
+    fn boot_screen_up(&self) -> bool {
+        self.anim.boot_splash_target > 0.0
+    }
+
+    /// The boot screen is up with something still loading, a retry included.
+    fn boot_waiting(&self) -> bool {
+        self.boot_screen_up()
+            && (self.config_loading || self.account_loading || self.sync_loading)
+    }
+
+    /// Enter on the boot screen means "Thử lại".
+    pub fn boot_takes_enter(&self) -> bool {
+        self.boot_screen_up() && self.boot_screen.status.failed()
+    }
+
+    /// What keeps the app from starting as it should: the account, or the boot fetch.
+    fn boot_failure(&self) -> Option<BootStatus> {
+        self.account_status
+            .as_ref()
+            .and_then(BootStatus::of_account)
+            .or_else(|| {
+                (self.boot_fetch_dispatched
+                    && self.sync_error.as_deref().is_some_and(boot::is_connection_failure))
+                    .then(|| BootStatus::FetchFailed(self.year_option.label()))
+            })
+    }
+
+    /// What the boot screen's status line should say now.
+    fn boot_status(&self) -> BootStatus {
+        if self.account_loading {
+            BootStatus::Connecting
+        } else if self.sync_loading {
+            BootStatus::Loading(self.year_option.label())
+        } else if self.config_loading {
+            BootStatus::Config
+        } else {
+            // With nothing wrong the screen is leaving: its last line fades with it.
+            self.boot_failure()
+                .unwrap_or_else(|| self.boot_screen.status.clone())
+        }
+    }
+
+    /// Fades the app in over the boot screen, or shows it at once when the screen never did.
+    fn leave_boot_screen(&mut self) {
+        if self.boot_screen.is_shown() {
             self.anim.dismiss_boot_splash();
-            // A year-switch cascade that landed in the same update already reveals the grid.
-            if self.sync_result.is_some()
-                && !self.cell_fx.live_kinds().contains(&FxKind::Cascade)
-            {
-                self.spawn_cascade_now();
-            }
+            let middle = Point::new(self.window_size.width / 2.0, self.window_size.height / 2.0);
+            self.spawn_wave(middle, boot::ARRIVAL_STRENGTH);
+        } else {
+            self.anim.skip_boot_splash();
+        }
+        if let Some(error) = self.boot_screen.held_toast.take() {
+            self.toasts.push(ToastKind::Error, error, Instant::now());
+        }
+        // A year-switch cascade that landed in the same update already reveals the grid.
+        if self.sync_result.is_some() && !self.cell_fx.live_kinds().contains(&FxKind::Cascade) {
+            let now = self.fx_spawn_now();
+            self.cell_fx.spawn_sweep(now, self.heatmap_grid.weeks.len());
         }
     }
 
@@ -1032,26 +1356,39 @@ impl App {
         )
     }
 
+    /// The brush as the Paint step's inspector shows it.
+    fn brush_props(&self) -> BrushProps<Message> {
+        let (level_counts, brush_level, exceeds_max) = self.toolbar_levels();
+        let busy = self.session.is_repo_busy();
+        BrushProps {
+            brush_count: self.brush_count,
+            level_counts,
+            brush_level,
+            exceeds_max,
+            only_empty_cells: self.only_empty_cells,
+            busy,
+            autofill_enabled: !(busy || self.current_lock().lock_unverified),
+            on_select_brush: Message::SetBrushCount,
+            on_step_brush: Message::StepBrushCount,
+            on_set_brush: Message::SetBrushCount,
+            on_toggle_only_empty: Message::ToggleOnlyEmptyCells,
+            on_open_autofill: Message::OpenAutoFillModal,
+        }
+    }
+
     /// Step 3 summary figures, taken from the draft cells that would really be committed.
     fn step_paint_props(&self) -> StepPaintProps<Message> {
         let lock = self.current_lock();
-        let planned_entries = visible_plan_from(
-            &self.draft_counts,
-            &self.effective_locked_dates(),
-            self.year_option,
-            self.today,
-        );
+        let planned_entries = self.planned_entries();
         let counts = planned_entries
             .iter()
             .map(|e| u32::try_from(e.count.max(0)).unwrap_or(u32::MAX));
         StepPaintProps {
+            brush: self.brush_props(),
             planned_commit_total: counts.clone().fold(0u32, u32::saturating_add),
             planned_day_count: planned_entries.len(),
             max_cell_count: counts.max().unwrap_or(0),
             lock_unverified: lock.lock_unverified,
-            busy: self.session.is_repo_busy(),
-            on_open_autofill: Message::OpenAutoFillModal,
-            on_select_step: Message::SelectStep,
             stagger: Stagger::from_anim(&self.anim),
         }
     }
@@ -1186,6 +1523,9 @@ impl App {
     }
 
     fn refresh_autofill_preview(&mut self) {
+        if !self.autofill_modal.open && self.autofill_preview_cache.is_some() {
+            self.autofill_leaving_preview = self.autofill_preview_cache.take();
+        }
         self.autofill_preview_cache = if self.autofill_modal.open {
             compute_autofill_preview_and_draft(
                 &self.autofill_modal,
@@ -1266,36 +1606,161 @@ impl App {
 
     pub fn needs_animation_frames(&self) -> bool {
         self.anim.is_active()
-            || self.is_boot_pending()
+            || self.boot_waiting()
             || self.session.running_activity().is_some()
             || self.is_any_holding()
-            || self.toasts.has_expiring()
             || !self.cell_fx.is_empty()
+    }
+
+    /// Drift runs: there is a GPU, the switch is on and the window is focused, visible and not in
+    /// reduced motion.
+    pub fn drift_running(&self) -> bool {
+        self.motion_background
+            && !self.software_gpu
+            && self.window_focused
+            && !self.window_minimized
+            && !self.anim.reduced_motion
+    }
+
+    /// The moving glass may ask for frames: it drifts, or a wave is in flight. The shell asks
+    /// for them itself on every redraw, so this is not part of `needs_animation_frames`, which
+    /// drives the `AnimationTick` messages and a view rebuild per frame.
+    #[cfg(test)]
+    pub fn surface_needs_frames(&self) -> bool {
+        self.surface_needs_frames_at(Instant::now())
+    }
+
+    /// `surface_needs_frames` at `now`. A wave is asked by its own age, not by whether
+    /// `AnimationTick` has pruned it yet: nothing may keep the surface awake after the last
+    /// wave is over, and without a tick nothing prunes.
+    pub fn surface_needs_frames_at(&self, now: Instant) -> bool {
+        !self.software_gpu
+            && !self.window_minimized
+            && !self.anim.reduced_motion
+            && (self.drift_running() || self.waves.waves(now).next().is_some())
+    }
+
+    /// What the shell needs to know about the moving glass.
+    pub fn surface_input(&self) -> SurfaceInput<'_> {
+        let now = Instant::now();
+        SurfaceInput {
+            waves: Some(&self.waves),
+            awake: self.surface_needs_frames_at(now),
+            drift: self.drift_running(),
+            pointer_light: !self.software_gpu && !self.window_minimized && !self.anim.reduced_motion,
+            cover: if self.anim.is_boot_splash_visible() {
+                self.anim.boot_splash_eased()
+            } else {
+                0.0
+            },
+            blocked: self.boot_screen_up(),
+        }
+    }
+
+    /// Starts a wave of `strength` at `origin` (window coordinates); false when refused
+    /// (no real GPU, reduced motion, minimised, or the wave limits of `WaveField::spawn`).
+    pub fn spawn_wave(&mut self, origin: Point, strength: f32) -> bool {
+        if self.software_gpu || self.window_minimized {
+            return false;
+        }
+        let now = self.fx_spawn_now();
+        self.waves.spawn(now, origin, strength, self.window_size)
+    }
+
+    /// The wave of a paint stroke (drag or wheel), if the last one is far enough back.
+    fn stroke_wave(&mut self) {
+        let Some(at) = self.links.acted_at else {
+            return;
+        };
+        let now = Instant::now();
+        if self
+            .links
+            .stroke
+            .is_none_or(|last| now.saturating_duration_since(last) >= STROKE_GAP)
+            && self.spawn_wave(at, STROKE_WAVE)
+        {
+            self.links.stroke = Some(now);
+        }
+    }
+
+    /// The press wave of a hold that did its work.
+    fn hold_wave(&mut self) {
+        if let Some(at) = self.links.hold.take() {
+            self.spawn_wave(at, PRESS_WAVE);
+        }
+    }
+
+    /// The wave for what the person just did: from where they acted, stronger when it changed
+    /// the step or opened or closed an overlay. From the keyboard there is no such place, so
+    /// an overlay's wave starts at its opening edge and nothing else starts one.
+    fn link_wave(&mut self, step: StepId, drawer: bool, modal: bool) {
+        let drawer_moved = self.active_drawer.is_some() != drawer;
+        let modal_moved = self.autofill_modal.open != modal;
+        let changed = self.session.selected_step_id != step || drawer_moved || modal_moved;
+        let Size { width, height } = self.window_size;
+        let edge = if drawer_moved {
+            Some(Point::new(width - DRAWER_WIDTH_PX, height / 2.0))
+        } else {
+            modal_moved.then(|| Point::new(width / 2.0, height / 2.0))
+        };
+        if let Some(at) = self.links.acted_at.or(edge) {
+            self.spawn_wave(at, if changed { CHANGE_WAVE } else { PRESS_WAVE });
+        }
+    }
+
+    pub fn needs_toast_expiry_ticks(&self) -> bool {
+        self.toasts.has_expiring()
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = Vec::with_capacity(4);
-        subs.push(iced::event::listen_with(window_focus_event));
+        subs.push(iced::event::listen_with(window_event));
         subs.push(iced::window::close_requests().map(Message::CloseRequested));
         if self.needs_animation_frames() {
             subs.push(iced::window::frames().map(Message::AnimationTick));
+        } else if self.needs_toast_expiry_ticks() {
+            subs.push(iced::time::every(Duration::from_millis(250)).map(Message::AnimationTick));
         }
         if self.is_any_holding() || self.active_drawer.is_some() || self.autofill_modal.open {
             subs.push(iced::event::listen_with(active_overlay_or_hold_event));
+        }
+        if self.boot_takes_enter() {
+            subs.push(iced::event::listen_with(boot::key_event));
         }
         Subscription::batch(subs)
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let step = self.session.selected_step_id;
+        let drawer = self.active_drawer.is_some();
+        let modal = self.autofill_modal.open;
+        let person = from_the_person(&message);
+        let link = person && !makes_its_own_wave(&message);
+        self.links.acted_at = person.then(motion::take_action).flatten();
+        let task = self.handle_message(message);
+        self.anim.set_modal_open(self.autofill_modal.open);
+        if link {
+            self.link_wave(step, drawer, modal);
+        }
+        if self.boot_screen_up() {
+            let status = self.boot_status();
+            self.boot_screen.say(status);
+        }
+        if self.session.selected_step_id == step {
+            return task;
+        }
+        // Every step shares one detail scrollable: each opens at its top.
+        Task::batch([
+            task,
+            operation::snap_to(DETAIL_SCROLL_ID, scrollable::RelativeOffset::START),
+        ])
+    }
+
+    fn handle_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::SelectStep(step) => {
                 self.heatmap_focus_active = false;
-                let prev_step = self.session.selected_step_id;
-                self.session.select_step(step);
-                if step != prev_step {
-                    self.anim
-                        .start_stage_transition(step.index(), self.session.direction);
-                }
+                self.show_step(step);
             }
             Message::FocusRepoStep(target) => {
                 self.heatmap_focus_active = false;
@@ -1307,7 +1772,7 @@ impl App {
                 }
                 if prev_step != StepId::Repo {
                     self.anim
-                        .start_stage_transition(StepId::Repo.index(), self.session.direction);
+                        .start_stage_transition(self.session.direction);
                 }
                 return operation::focus(focus_target_id(target));
             }
@@ -1315,6 +1780,20 @@ impl App {
                 self.heatmap_focus_active = false;
                 self.anim.set_reduced_motion(!self.anim.reduced_motion);
                 self.cell_fx.set_reduced_motion(self.anim.reduced_motion);
+                self.waves.set_reduced_motion(self.anim.reduced_motion);
+            }
+            Message::ToggleMotionBackground => {
+                self.heatmap_focus_active = false;
+                // The switch is locked without a real GPU.
+                if !self.software_gpu {
+                    self.motion_background = !self.motion_background;
+                }
+            }
+            Message::AdaptersProbed { software_only } => {
+                if software_only {
+                    self.software_gpu = true;
+                    self.waves.clear();
+                }
             }
             Message::ToggleDrawer(tab) => {
                 self.heatmap_focus_active = false;
@@ -1339,8 +1818,24 @@ impl App {
                 self.heatmap_focus_active = false;
                 self.close_drawer();
             }
+            Message::WindowOpened(id) => {
+                return iced::window::scale_factor(id).map(Message::WindowRescaled);
+            }
+            Message::WindowRescaled(scale) => self.window_scale = scale,
             Message::WindowFocused => {
+                self.window_focused = true;
                 self.apply_today(chrono::Local::now().date_naive());
+            }
+            Message::WindowUnfocused => self.window_focused = false,
+            Message::WindowResized(size) => {
+                let minimized = size.width < 1.0 || size.height < 1.0;
+                if minimized {
+                    // Old waves must not wait for the window to come back.
+                    self.waves.clear();
+                } else {
+                    self.window_size = size;
+                }
+                self.window_minimized = minimized;
             }
             Message::CloseRequested(id) => {
                 // Quitting mid-operation can leave commits without undo history or kill a push.
@@ -1355,6 +1850,7 @@ impl App {
                 }
             }
             Message::HeatmapPaint(date, origin) => {
+                self.show_paint_step();
                 self.heatmap_focus_active = true;
                 self.focused_date = Some(date.clone());
                 let brush = self.brush_count.clamp(MIN_BRUSH_COUNT, MAX_BRUSH_COUNT);
@@ -1371,10 +1867,18 @@ impl App {
                         let new_level = self.cell_level(cell);
                         let now = self.fx_spawn_now();
                         self.cell_fx.spawn_paint(now, cell, old_level, new_level, origin);
+                        if origin == PaintOrigin::Drag {
+                            self.stroke_wave();
+                        } else if let Some(at) = self.links.acted_at {
+                            // One cell painted: the wave runs the whole window from it.
+                            self.spawn_wave(at, FULL_WAVE);
+                            self.links.stroke = Some(now);
+                        }
                     }
                 }
             }
             Message::HeatmapErase(date) => {
+                self.show_paint_step();
                 self.heatmap_focus_active = true;
                 self.focused_date = Some(date.clone());
                 let before = self.visible_cell(&date);
@@ -1397,6 +1901,7 @@ impl App {
             }
             Message::HeatmapAdjustCell(date, delta) => {
                 // Wheel adjust leaves keyboard focus alone: the cursor, not focus, picks the cell.
+                self.show_paint_step();
                 let before = self.visible_cell(&date);
                 if !self.session.is_repo_busy() && adjust_cell(&mut self.draft_counts, &date, delta)
                 {
@@ -1406,6 +1911,7 @@ impl App {
                         let new_level = self.cell_level(cell);
                         let now = self.fx_spawn_now();
                         self.cell_fx.spawn_adjust(now, cell, old_level, new_level, delta);
+                        self.stroke_wave();
                     }
                 }
             }
@@ -1558,9 +2064,9 @@ impl App {
                         } else {
                             self.draft_counts = plan.next_draft;
                             self.invalidate_preview();
-                            self.rebuild_heatmap_grid();
                             self.autofill_modal.open = false;
                             self.autofill_modal.validation_error = None;
+                            self.rebuild_heatmap_grid();
                             self.toasts.push(
                                 ToastKind::Success,
                                 "Đã áp dụng Auto-fill lên biểu đồ nháp.",
@@ -1647,10 +2153,18 @@ impl App {
                         let client = self.services.http_client.clone();
                         tasks.push(Task::perform(
                             async move {
-                                let res = fetch_avatar_bytes(&client, &url_owned).await;
+                                let res = match fetch_avatar_bytes(&client, &url_owned).await {
+                                    Ok(bytes) => tokio::task::spawn_blocking(move || {
+                                        decode_and_downscale_avatar(&bytes)
+                                    })
+                                    .await
+                                    .map_err(|err| format!("Avatar decode task failed: {err}"))
+                                    .and_then(|inner| inner),
+                                    Err(err) => Err(err),
+                                };
                                 (url_owned, res)
                             },
-                            |(url, res)| Message::AvatarBytesLoaded(url, res),
+                            |(url, res)| Message::AvatarDecoded(url, res),
                         ));
                     }
                 }
@@ -1680,11 +2194,15 @@ impl App {
                     return Task::batch(tasks);
                 }
             }
-            Message::AvatarBytesLoaded(url, Ok(bytes)) => {
+            Message::AvatarDecoded(url, Ok(avatar)) => {
                 self.avatar_url_loaded = Some(url);
-                self.avatar_handle = Some(image::Handle::from_bytes(bytes));
+                self.avatar_handle = Some(image::Handle::from_rgba(
+                    avatar.width,
+                    avatar.height,
+                    avatar.rgba,
+                ));
             }
-            Message::AvatarBytesLoaded(_, Err(_)) => {}
+            Message::AvatarDecoded(_, Err(_)) => {}
             Message::SyncUsernameInput(val) => {
                 self.heatmap_focus_active = false;
                 self.identity_touched = true;
@@ -1784,7 +2302,11 @@ impl App {
                         self.session.activity_end(ActivityKind::Sync, false);
                         self.cascade_pending_year = None;
                         self.sync_error = Some(err.clone());
-                        self.toasts.push(ToastKind::Error, err, Instant::now());
+                        if self.boot_screen_up() {
+                            self.boot_screen.held_toast = Some(err);
+                        } else {
+                            self.toasts.push(ToastKind::Error, err, Instant::now());
+                        }
                     }
                 }
                 let follow_up = if std::mem::take(&mut self.year_refetch_pending) {
@@ -2159,7 +2681,7 @@ impl App {
                 self.session.select_step(StepId::Commits);
                 if prev_step != StepId::Commits {
                     self.anim
-                        .start_stage_transition(StepId::Commits.index(), self.session.direction);
+                        .start_stage_transition(self.session.direction);
                 }
                 if !self.session.is_repo_busy()
                     && (self.preview.is_none() || !self.preview_matches_inputs())
@@ -2174,7 +2696,7 @@ impl App {
                 self.session.select_step(StepId::Paint);
                 if prev_step != StepId::Paint {
                     self.anim
-                        .start_stage_transition(StepId::Paint.index(), Direction::Backward);
+                        .start_stage_transition(Direction::Backward);
                 }
             }
             Message::PreviewCompleted(result) => match result {
@@ -2262,10 +2784,7 @@ impl App {
                     let prev_step = self.session.selected_step_id;
                     self.session.advance_after_execute();
                     if self.session.selected_step_id != prev_step {
-                        self.anim.start_stage_transition(
-                            self.session.selected_step_id.index(),
-                            Direction::Forward,
-                        );
+                        self.anim.start_stage_transition(Direction::Forward);
                     }
                     self.toasts.push(
                         ToastKind::Success,
@@ -2293,6 +2812,7 @@ impl App {
                     self.clear_draft_hold.cancel();
                     self.action_hold.cancel();
                     self.undo_hold.start(Instant::now());
+                    self.links.hold = self.links.acted_at;
                 }
             }
             Message::UndoCommitsCompleted(result) => match result {
@@ -2370,6 +2890,12 @@ impl App {
                     self.anim
                         .set_repo_counters(resp.status.total_commit_count, resp.status.ahead_count);
                     self.anim.trigger_push_glow();
+                    let middle = Point::new(
+                        self.window_size.width / 2.0,
+                        self.window_size.height / 2.0,
+                    );
+                    let at = self.links.push.take().unwrap_or(middle);
+                    self.spawn_wave(at, FULL_WAVE);
                     self.repo_status = Some(resp.status.clone());
                     self.sync_repo_label();
                     let pushed: Vec<(CellKey, u8)> = self
@@ -2399,7 +2925,7 @@ impl App {
                 self.session.select_step(StepId::Sync);
                 if prev_step != StepId::Sync {
                     self.anim
-                        .start_stage_transition(StepId::Sync.index(), self.session.direction);
+                        .start_stage_transition(self.session.direction);
                 }
                 let username = self.effective_username().trim().to_string();
                 let pat_ready =
@@ -2416,6 +2942,7 @@ impl App {
                     self.undo_hold.cancel();
                     self.action_hold.cancel();
                     self.clear_draft_hold.start(Instant::now());
+                    self.links.hold = self.links.acted_at;
                 }
             }
             Message::ActionHoldStart => {
@@ -2424,6 +2951,7 @@ impl App {
                     self.clear_draft_hold.cancel();
                     self.undo_hold.cancel();
                     self.action_hold.start(Instant::now());
+                    self.links.hold = self.links.acted_at;
                 }
             }
             Message::CancelAllHolds => {
@@ -2436,12 +2964,31 @@ impl App {
                 self.autofill_modal.open = false;
                 self.refresh_autofill_preview();
             }
+            Message::MonitorMeasured(monitor) => return Self::fit_window_task(monitor),
             Message::DismissToast(id) => {
                 self.heatmap_focus_active = false;
                 self.toasts.dismiss(id);
             }
+            Message::BootRetry => {
+                if !self.boot_takes_enter() {
+                    return Task::none();
+                }
+                // Whatever the retry finds is what there is to say.
+                self.boot_screen.held_toast = None;
+                if matches!(self.boot_screen.status, BootStatus::FetchFailed(_)) {
+                    return self.refetch_selected_year();
+                }
+                self.account_loading = true;
+                return Self::load_account_task(&self.services, true);
+            }
+            Message::BootEnter => {
+                if self.boot_screen_up() && self.boot_screen.offers_entry() {
+                    self.leave_boot_screen();
+                }
+            }
             Message::AnimationTick(now) => {
                 self.fx_now = now;
+                self.waves.prune(now);
                 self.cell_fx.prune(now);
                 let mut tasks = Vec::new();
                 if self.clear_draft_hold.advance(now) && !self.year_draft_is_empty() {
@@ -2474,6 +3021,7 @@ impl App {
                         "Đã xóa toàn bộ ô nháp của năm đang xem.",
                         now,
                     );
+                    self.hold_wave();
                 }
                 if self.undo_hold.advance(now) {
                     let can_undo = self
@@ -2485,6 +3033,7 @@ impl App {
                                 && !is_batch_pushed(Some(s))
                         });
                     if !self.session.is_repo_busy() && !self.status_unconfirmed && can_undo {
+                        self.hold_wave();
                         self.session.activity_start(ActivityKind::Undo);
                         let services = Arc::clone(&self.services);
                         let repo_path = self.bound_repo_path().to_string();
@@ -2498,6 +3047,8 @@ impl App {
                     if !self.session.is_repo_busy()
                         && can_push_now(self.repo_status.as_ref(), self.status_unconfirmed)
                     {
+                        self.links.push = self.links.hold;
+                        self.hold_wave();
                         self.session.activity_start(ActivityKind::Push);
                         let services = Arc::clone(&self.services);
                         let repo_path = self.bound_repo_path().to_string();
@@ -2514,6 +3065,9 @@ impl App {
                     }
                 }
                 self.toasts.tick(now);
+                if self.boot_waiting() && self.boot_screen.wait(now) {
+                    self.spawn_wave(boot::mark_center(self.window_size), boot::PULSE_STRENGTH);
+                }
                 // The boot splash spinner keeps turning while startup is pending.
                 let has_running_activity =
                     self.session.running_activity().is_some() || self.is_boot_pending();
@@ -2526,146 +3080,213 @@ impl App {
         Task::none()
     }
 
-    fn view_contributor_zone(&self, matched_sync_username: Option<&str>) -> Element<'_, Message> {
-        let mut legend = row![text("Ít").size(11).color(colors::TEXT_MUTED)]
-            .spacing(4)
-            .align_y(Alignment::Center);
-        for level_color in colors::HEATMAP_LEVELS {
-            legend = legend.push(
-                container(space::Space::new().width(11).height(11)).style(move |_| {
-                    container::Style {
-                        background: Some(iced::Background::Color(level_color)),
-                        border: Border {
-                            color: colors::BORDER,
-                            width: 1.0,
-                            radius: radii::CELL.into(),
-                        },
-                        snap: true,
-                        ..container::Style::default()
-                    }
-                }),
-            );
+    /// The heatmap as the canvas draws it, built anew for every layout pass.
+    fn heatmap_program(&self) -> HeatmapCanvas<'_, Message> {
+        HeatmapCanvas {
+            grid: &self.heatmap_grid,
+            grid_revision: self.grid_revision,
+            only_empty_cells: self.only_empty_cells,
+            busy: self.session.is_repo_busy(),
+            focus_active: self.heatmap_focus_active,
+            focused_date: self.focused_date.as_deref(),
+            caches: &self.heatmap_caches,
+            fx: Some(FxView {
+                fx: &self.cell_fx,
+                now: self.fx_now,
+            }),
+            pending_dates: &self.pending_dates,
+            on_paint: Box::new(Message::HeatmapPaint),
+            on_erase: Box::new(Message::HeatmapErase),
+            on_focus_date: Box::new(Message::HeatmapFocusDate),
+            on_blur: Box::new(|| Message::HeatmapBlur),
+            on_adjust_cell: Box::new(Message::HeatmapAdjustCell),
+            on_step_brush: Box::new(Message::StepBrushCount),
         }
-        legend = legend.push(text("Nhiều").size(11).color(colors::TEXT_MUTED));
+    }
 
-        let sync_badge = match matched_sync_username {
-            Some(user) => format!("@{} · {}", user, self.year_option.label()),
-            None => format!("Chưa đồng bộ · {}", self.year_option.label()),
+    /// Draft and local-commit counters shown beside the legend.
+    fn heatmap_badges<'a>(&self) -> Vec<Element<'a, Message>> {
+        let badge = |label: String, accent| -> Element<'a, Message> {
+            container(
+                text(label)
+                    .font(theme::UI_FONT_MEDIUM)
+                    .size(11)
+                    .color(crate::glass::readable_accent_text(accent)),
+            )
+            .padding([2, 8])
+            .style(glass::pill_style(accent))
+            .into()
         };
-
-        let mut header_right = row![text(sync_badge)
-            .font(theme::MONO_FONT_MEDIUM)
-            .size(11)
-            .color(colors::TEXT_MUTED)
-            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)]
-        .spacing(10)
-        .align_y(Alignment::Center);
-        let has_matching_preview = self.preview.is_some() && self.preview_matches_inputs();
+        let mut badges = Vec::new();
         if self.heatmap_grid.total_planned > 0 {
             let draft_exceeds_safe = self.heatmap_grid.total_planned
                 > SAFE_BATCH_WARNING_THRESHOLD as u32
                 || self
                     .preview
                     .as_ref()
-                    .filter(|_| has_matching_preview)
+                    .filter(|_| self.preview_matches_inputs())
                     .is_some_and(|p| p.exceeds_safe_threshold);
-            let draft_accent = if draft_exceeds_safe {
-                colors::WARNING
+            let accent = if draft_exceeds_safe {
+                role::WARNING
             } else {
-                colors::ACCENT_BLUE
+                role::PRIMARY
             };
-            header_right = header_right.push(
-                container(
-                    text(format!("Nháp: {} commit", self.heatmap_grid.total_planned))
-                        .font(theme::MONO_FONT_MEDIUM)
-                        .size(11)
-                        .color(draft_accent),
-                )
-                .padding([2, 8])
-                .style(move |_| container::Style {
-                    background: Some(iced::Background::Color(draft_accent.scale_alpha(0.15))),
-                    border: Border {
-                        color: draft_accent.scale_alpha(tokens::PILL_BORDER_ALPHA),
-                        width: 1.0,
-                        radius: radii::PILL.into(),
-                    },
-                    snap: true,
-                    ..container::Style::default()
-                }),
-            );
+            badges.push(badge(
+                format!("Nháp: {} commit", self.heatmap_grid.total_planned),
+                accent,
+            ));
         }
         let pending_total = self
             .pending_push
             .pending_total_between(&self.heatmap_grid.range_start, &self.heatmap_grid.range_end);
         if pending_total > 0 {
-            header_right = header_right.push(
-                container(
-                    text(format!("Local: {pending_total} commit chờ push"))
-                        .font(theme::MONO_FONT_MEDIUM)
-                        .size(11)
-                        .color(colors::ACCENT_GREEN),
-                )
-                .padding([2, 8])
-                .style(|_| container::Style {
-                    background: Some(iced::Background::Color(
-                        colors::ACCENT_GREEN.scale_alpha(0.14),
-                    )),
-                    border: Border {
-                        color: colors::ACCENT_GREEN.scale_alpha(tokens::PILL_BORDER_ALPHA),
-                        width: 1.0,
-                        radius: radii::PILL.into(),
-                    },
-                    snap: true,
-                    ..container::Style::default()
-                }),
-            );
+            badges.push(badge(
+                format!("Local: {pending_total} commit chờ push"),
+                role::SUCCESS,
+            ));
         }
-        let header_right = header_right.push(legend).wrap().vertical_spacing(6);
-        let header_row = split_wrap_row(
-            text("Contribution Heatmap")
-                .font(theme::UI_FONT_SEMIBOLD)
-                .size(16)
-                .color(colors::TEXT_PRIMARY),
-            header_right,
-            10.0,
-            6.0,
-        );
+        badges
+    }
 
-        let heatmap_view = heatmap_canvas(
-            HeatmapCanvas {
-                grid: &self.heatmap_grid,
-                grid_revision: self.grid_revision,
-                only_empty_cells: self.only_empty_cells,
-                busy: self.session.is_repo_busy(),
-                focus_active: self.heatmap_focus_active,
-                focused_date: self.focused_date.as_deref(),
-                caches: &self.heatmap_caches,
-                fx: Some(FxView {
-                    fx: &self.cell_fx,
-                    now: self.fx_now,
-                }),
-                pending_dates: &self.pending_dates,
-                on_paint: Box::new(Message::HeatmapPaint),
-                on_erase: Box::new(Message::HeatmapErase),
-                on_focus_date: Box::new(Message::HeatmapFocusDate),
-                on_blur: Box::new(|| Message::HeatmapBlur),
-                on_adjust_cell: Box::new(Message::HeatmapAdjustCell),
-                on_step_brush: Box::new(Message::StepBrushCount),
-            },
-            168.0,
-        );
-        let mut heatmap_view = Stack::new().width(Length::Fill).push(heatmap_view);
-        // The boot fetch is covered by the splash; later year loads get a local overlay.
+    /// Headline, year control, heatmap and legend.
+    fn view_hero(&self) -> Element<'_, Message> {
+        let weeks = self.heatmap_grid.weeks.len();
+        let heatmap = responsive(move |size| {
+            heatmap_canvas(
+                self.heatmap_program(),
+                heatmap_fitted_height(size.width, weeks),
+            )
+        })
+        .height(Length::Shrink);
+        let mut heatmap = Stack::new().width(Length::Fill).push(heatmap);
+        // The boot fetch is covered by the boot screen; later year loads get a local overlay.
         if self.boot_splash_dismissed && self.sync_loading {
-            heatmap_view = heatmap_view.push(heatmap_loading_overlay(
+            heatmap = heatmap.push(heatmap_loading_overlay(
                 self.anim.spinner_phase,
                 self.anim.reduced_motion,
                 self.year_option.label(),
             ));
         }
 
-        let (level_counts, brush_level, exceeds_max) = self.toolbar_levels();
-        let ahead = self.repo_status.as_ref().map_or(0, |s| s.ahead_count);
+        let draft_cells = self
+            .heatmap_grid
+            .weeks
+            .iter()
+            .flatten()
+            .filter(|cell| cell.in_range && cell.planned_count > 0)
+            .count();
+        let entries = self.year_entries();
+        hero(HeroProps {
+            total: self
+                .matched_sync()
+                .map(|sync| u64::from(sync.total_contributions)),
+            year_label: self.year_option.label(),
+            draft_cells,
+            years: entries
+                .iter()
+                .map(|entry| YearChoice {
+                    option: entry.option,
+                })
+                .collect(),
+            selected_year: YearChoice {
+                option: self.year_option,
+            },
+            years_enabled: entries.iter().all(|entry| entry.enabled),
+            on_select_year: Message::SelectYear,
+            reduced_motion: self.anim.reduced_motion,
+            heatmap: heatmap.into(),
+            badges: self.heatmap_badges(),
+        })
+    }
+
+    fn step_sync_props(&self) -> StepSyncProps<'_, Message> {
+        StepSyncProps {
+            auth_mode: self.auth_mode,
+            username_input: self.effective_username(),
+            username_locked: self.gh_login().is_some(),
+            pat_input: &self.pat_input,
+            year_option: self.year_option,
+            current_year: self.today.year(),
+            sync_loading: self.sync_loading,
+            account_loading: self.account_loading,
+            config_loading: self.config_loading,
+            spinner_phase: self.anim.spinner_phase,
+            reduced_motion: self.anim.reduced_motion,
+            repo_label: &self.repo_label_cache,
+            account: self.account_status.as_ref(),
+            matched_sync: self.matched_sync(),
+            sync_error: self.sync_error.as_deref(),
+            on_set_auth_mode: Message::SetAuthMode,
+            on_refresh_gh: Message::RefreshGhAccount,
+            on_username_input: Message::SyncUsernameInput,
+            on_pat_input: Message::PatInput,
+            on_select_year: Message::SelectYear,
+            on_submit_fetch: Message::SubmitFetch,
+            on_select_step: Message::SelectStep,
+            stagger: Stagger::from_anim(&self.anim),
+        }
+    }
+
+    fn step_commits_props(&self) -> StepCommitsProps<'_, Message> {
+        let lock = self.current_lock();
+        let planned_entries = self.planned_entries();
+        let planned_commit_total: u32 = planned_entries
+            .iter()
+            .map(|e| u32::try_from(e.count.max(0)).unwrap_or(u32::MAX))
+            .fold(0u32, u32::saturating_add);
+        let (saved_start_hour, saved_end_hour, saved_templates) = self.saved_schedule_defaults();
+
+        StepCommitsProps {
+            config_loaded: self.config_loaded,
+            busy: self.session.is_repo_busy(),
+            status_unconfirmed: self.status_unconfirmed,
+            reloading_status: self.reloading_status,
+            repo_ready: self.repo_ready(),
+            email_mismatch: self.email_mismatch(),
+            lock_unverified: lock.lock_unverified,
+            planned_entries_empty: planned_entries.is_empty(),
+            planned_commit_total,
+            repo_status: self.repo_status.as_ref(),
+            preview: self.preview.as_ref(),
+            confirmed_large_batch: self.is_large_batch_confirmed_now(),
+            undo_hold: &self.undo_hold,
+            ahead_count: self.repo_status.as_ref().map_or(0, |s| s.ahead_count),
+            schedule_expanded: self.schedule_expanded,
+            saved_start_hour,
+            saved_end_hour,
+            saved_template_count: saved_templates.len(),
+            schedule_start_text: self.current_schedule_start(),
+            schedule_end_text: self.current_schedule_end(),
+            schedule_templates_text: self.current_schedule_templates(),
+            schedule_templates_editor: &self.schedule_templates_editor,
+            on_select_step: Message::SelectStep,
+            on_reload_status: Message::ReloadRepoStatus,
+            on_generate_preview: Message::GeneratePreview,
+            on_toggle_large_batch_confirm: Message::ToggleLargeBatchConfirm,
+            on_undo_hold_start: Message::UndoHoldStart,
+            on_undo_hold_cancel: Message::CancelAllHolds,
+            on_toggle_schedule: Message::ToggleScheduleSettings,
+            on_schedule_start_input: Message::ScheduleStartInput,
+            on_schedule_end_input: Message::ScheduleEndInput,
+            on_schedule_templates_action: Message::ScheduleTemplatesAction,
+            on_save_schedule: Message::SaveSchedule,
+            stagger: Stagger::from_anim(&self.anim),
+        }
+    }
+
+    /// The draft as it would be committed for the viewed year.
+    fn planned_entries(&self) -> Vec<CommitEntryInput> {
+        visible_plan_from(
+            &self.draft_counts,
+            &self.effective_locked_dates(),
+            self.year_option,
+            self.today,
+        )
+    }
+
+    /// The draft flow's next step, from the draft, its preview, the guards and the step.
+    fn next_action(&self) -> NextAction {
+        let has_matching_preview = self.preview.is_some() && self.preview_matches_inputs();
         let (preview_total, exceeds_safe_threshold, safe_threshold) = match self.preview.as_ref() {
             Some(p) if has_matching_preview => (
                 u32::try_from(p.total_commits).unwrap_or(u32::MAX),
@@ -2674,544 +3295,344 @@ impl App {
             ),
             _ => (0, false, SAFE_BATCH_WARNING_THRESHOLD),
         };
-        let toolbar = paint_toolbar(PaintToolbarProps {
-            brush_count: self.brush_count,
-            level_counts,
-            brush_level,
-            exceeds_max,
-            only_empty_cells: self.only_empty_cells,
-            busy: self.session.is_repo_busy(),
-            next_action: resolve_next_action(NextActionInput {
-                planned_commit_total: self.heatmap_grid.total_planned,
-                has_matching_preview,
-                preview_total,
-                exceeds_safe_threshold,
-                safe_threshold,
-                confirmed_large_batch: self.is_large_batch_confirmed_now(),
-                repo_ready: self.repo_ready(),
-                status_unconfirmed: self.status_unconfirmed,
-                lock_unverified: self.current_lock().lock_unverified,
-                ahead_count: ahead,
-                can_push: can_push_now(self.repo_status.as_ref(), self.status_unconfirmed),
-                selected_step_id: self.session.selected_step_id,
-            }),
-            clear_draft_hold: &self.clear_draft_hold,
-            on_select_brush: Box::new(Message::SetBrushCount),
-            on_step_brush: Box::new(Message::StepBrushCount),
-            on_set_brush: Box::new(Message::SetBrushCount),
-            on_toggle_only_empty: Message::ToggleOnlyEmptyCells,
-            on_clear_draft_hold_start: Message::ClearDraftHoldStart,
-            on_clear_draft_hold_cancel: Message::CancelAllHolds,
-            on_open_autofill: Message::OpenAutoFillModal,
-            on_proceed_to_commits: Message::ProceedToCommitsFromDraft,
-            on_back_to_edit_draft: Message::BackToEditDraft,
-            on_execute_commits: Message::ExecuteCommits,
-            on_go_to_push: Message::SelectStep(StepId::Push),
-            on_select_step: Message::SelectStep,
-        });
-
-        container(
-            column![
-                container(header_row).padding([12, 16]),
-                heatmap_with_year_list(heatmap_view.into(), &self.year_entries()),
-                toolbar,
-            ]
-            .spacing(6)
-            .width(Length::Fill),
-        )
-        .width(Length::Fill)
-        .clip(true)
-        .style(theme::card_style)
-        .into()
+        resolve_next_action(NextActionInput {
+            planned_commit_total: self.heatmap_grid.total_planned,
+            has_matching_preview,
+            preview_total,
+            exceeds_safe_threshold,
+            safe_threshold,
+            confirmed_large_batch: self.is_large_batch_confirmed_now(),
+            repo_ready: self.repo_ready(),
+            status_unconfirmed: self.status_unconfirmed,
+            lock_unverified: self.current_lock().lock_unverified,
+            ahead_count: self.repo_status.as_ref().map_or(0, |s| s.ahead_count),
+            can_push: can_push_now(self.repo_status.as_ref(), self.status_unconfirmed),
+        })
     }
 
-    fn view_stage_card(&self, computed_wf: &ComputedWorkflow) -> Element<'_, Message> {
+    /// The panel under the hero: the selected step's lists and tables. Controls stay in
+    /// the inspector.
+    fn view_detail_area(&self) -> Element<'_, Message> {
+        let stagger = Stagger::from_anim(&self.anim);
+        let (title, content) = match self.session.selected_step_id {
+            StepId::Sync => (
+                Some("Chi tiết đồng bộ".to_string()),
+                sync_detail(self.step_sync_props()),
+            ),
+            StepId::Repo => (
+                Some("Chi tiết repository".to_string()),
+                repo_detail(self.repo_status.as_ref()),
+            ),
+            StepId::Paint => {
+                let entries = self.planned_entries();
+                (
+                    Some(format!("Ô đang tô nháp · {} ngày", entries.len())),
+                    draft_list(entries),
+                )
+            }
+            StepId::Commits => {
+                let mut content = commits_detail(self.step_commits_props());
+                if self.stage_activity() == Some(ActivityKind::Preview) {
+                    content.insert(0, preview_skeleton());
+                }
+                (Some("Danh sách dry-run".to_string()), content)
+            }
+            // The checklist carries its own title.
+            StepId::Push => (
+                None,
+                push_detail(self.repo_status.as_ref(), self.just_pushed),
+            ),
+        };
+
+        let title = title.map(|title| {
+            text(title)
+                .font(theme::type_scale::HEADLINE.font)
+                .size(theme::type_scale::HEADLINE.size)
+                .color(role::LABEL.scale_alpha(stagger.alpha(0)))
+                .into()
+        });
+        let blocks = column(
+            title
+                .into_iter()
+                .chain(content)
+                .enumerate()
+                .map(|(block, content)| stagger.block(block, content)),
+        )
+        .spacing(10)
+        .width(Length::Fill);
+
+        scrolling_panel_body(blocks.into()).into()
+    }
+
+    fn step_repo_props(&self) -> StepRepoProps<'_, Message> {
+        let step2_done = self
+            .compute_workflow()
+            .steps
+            .get(StepId::Repo.index())
+            .is_some_and(|s| s.state == StepState::Done);
+        StepRepoProps {
+            config_loaded: self.config_loaded,
+            config_loading: self.config_loading,
+            config_error: self.config_error.as_deref(),
+            busy: self.session.is_repo_busy(),
+            bound_repo_path: self.bound_repo_path(),
+            repo_path_draft: self.repo_path_draft.as_deref(),
+            author_name_draft: self.author_name_draft.as_deref(),
+            author_email_draft: self.author_email_draft.as_deref(),
+            remote_url_draft: self.remote_url_draft.as_deref(),
+            editing_origin: self.editing_origin,
+            repo_status: self.repo_status.as_ref(),
+            account: self.account_status.as_ref(),
+            repos: &self.repos,
+            repos_loading: self.repos_loading,
+            repos_error: self.repos_error.as_deref(),
+            step2_done,
+            on_retry_config: Message::RetryLoadConfig,
+            on_repo_path_input: Message::RepoPathInput,
+            on_pick_folder: Message::PickRepoFolder,
+            on_bind_repo: Message::BindRepoPath,
+            on_init_repo: Message::InitDedicatedRepo,
+            on_author_name_input: Message::AuthorNameInput,
+            on_author_email_input: Message::AuthorEmailInput,
+            on_use_noreply: Message::UseNoreplyEmail,
+            on_save_author: Message::SaveLocalAuthor,
+            on_remote_url_input: Message::RemoteUrlInput,
+            on_start_edit_origin: Message::StartEditOrigin,
+            on_cancel_edit_origin: Message::CancelEditOrigin,
+            on_save_origin: Message::SaveOrigin,
+            on_select_gh_repo: Message::SelectGhRepo,
+            on_refresh_repos: Message::RefreshGhRepos,
+            on_select_step: Message::SelectStep,
+            stagger: Stagger::from_anim(&self.anim),
+        }
+    }
+
+    /// The buttons pinned under the inspector for the selected step.
+    fn view_action_row(&self) -> Element<'_, Message> {
+        let busy = self.session.is_repo_busy();
+        let (secondary, primary) = match self.session.selected_step_id {
+            StepId::Sync => (None, sync_primary(self.step_sync_props())),
+            StepId::Repo => (None, repo_primary(self.step_repo_props())),
+            StepId::Paint | StepId::Commits => return draft_action_row(DraftActionProps {
+                next_action: self.next_action(),
+                selected_step: self.session.selected_step_id,
+                busy,
+                clear_draft_hold: &self.clear_draft_hold,
+                on_clear_draft_hold_start: Message::ClearDraftHoldStart,
+                on_clear_draft_hold_cancel: Message::CancelAllHolds,
+                on_proceed_to_commits: Message::ProceedToCommitsFromDraft,
+                on_back_to_edit_draft: Message::BackToEditDraft,
+                on_execute_commits: Message::ExecuteCommits,
+                on_go_to_push: Message::SelectStep(StepId::Push),
+                on_select_step: Message::SelectStep,
+            }),
+            StepId::Push => {
+                let can_push =
+                    can_push_now(self.repo_status.as_ref(), self.status_unconfirmed);
+                (
+                    None,
+                    push_hold_button(
+                        &self.action_hold,
+                        Message::ActionHoldStart,
+                        Message::CancelAllHolds,
+                        busy || !can_push,
+                    ),
+                )
+            }
+        };
+        action_row(secondary, primary)
+    }
+
+    /// The right column: the selected step's controls over its action row.
+    fn view_inspector(&self) -> Element<'_, Message> {
         let step = self.session.selected_step_id;
-        let lock = self.current_lock();
         let stagger = Stagger::from_anim(&self.anim);
 
-        let inner: Element<'_, Message> = match step {
-            StepId::Sync => step_sync(StepSyncProps {
-                auth_mode: self.auth_mode,
-                username_input: self.effective_username(),
-                username_locked: self.gh_login().is_some(),
-                pat_input: &self.pat_input,
-                year_option: self.year_option,
-                current_year: self.today.year(),
-                sync_loading: self.sync_loading,
-                account_loading: self.account_loading,
-                config_loading: self.config_loading,
-                spinner_phase: self.anim.spinner_phase,
-                reduced_motion: self.anim.reduced_motion,
-                repo_label: &self.repo_label_cache,
-                account: self.account_status.as_ref(),
-                matched_sync: lock.matched_sync,
-                sync_error: self.sync_error.as_deref(),
-                on_set_auth_mode: Message::SetAuthMode,
-                on_refresh_gh: Message::RefreshGhAccount,
-                on_username_input: Message::SyncUsernameInput,
-                on_pat_input: Message::PatInput,
-                on_select_year: Message::SelectYear,
-                on_submit_fetch: Message::SubmitFetch,
-                on_select_step: Message::SelectStep,
-                stagger,
-            }),
-            StepId::Repo => {
-                let step2_done = computed_wf
-                    .steps
-                    .get(StepId::Repo.index())
-                    .is_some_and(|s| s.state == StepState::Done);
-                step_repo(StepRepoProps {
-                    config_loaded: self.config_loaded,
-                    config_loading: self.config_loading,
-                    config_error: self.config_error.as_deref(),
-                    busy: self.session.is_repo_busy(),
-                    bound_repo_path: self.bound_repo_path(),
-                    repo_path_draft: self.repo_path_draft.as_deref(),
-                    author_name_draft: self.author_name_draft.as_deref(),
-                    author_email_draft: self.author_email_draft.as_deref(),
-                    remote_url_draft: self.remote_url_draft.as_deref(),
-                    editing_origin: self.editing_origin,
-                    repo_status: self.repo_status.as_ref(),
-                    account: self.account_status.as_ref(),
-                    repos: &self.repos,
-                    repos_loading: self.repos_loading,
-                    repos_error: self.repos_error.as_deref(),
-                    step2_done,
-                    on_retry_config: Message::RetryLoadConfig,
-                    on_repo_path_input: Message::RepoPathInput,
-                    on_pick_folder: Message::PickRepoFolder,
-                    on_bind_repo: Message::BindRepoPath,
-                    on_init_repo: Message::InitDedicatedRepo,
-                    on_author_name_input: Message::AuthorNameInput,
-                    on_author_email_input: Message::AuthorEmailInput,
-                    on_use_noreply: Message::UseNoreplyEmail,
-                    on_save_author: Message::SaveLocalAuthor,
-                    on_remote_url_input: Message::RemoteUrlInput,
-                    on_start_edit_origin: Message::StartEditOrigin,
-                    on_cancel_edit_origin: Message::CancelEditOrigin,
-                    on_save_origin: Message::SaveOrigin,
-                    on_select_gh_repo: Message::SelectGhRepo,
-                    on_refresh_repos: Message::RefreshGhRepos,
-                    on_select_step: Message::SelectStep,
-                    stagger,
-                })
-            }
-            StepId::Paint => step_paint(self.step_paint_props()),
-            StepId::Commits => {
-                let planned_entries = visible_plan_from(
-                    &self.draft_counts,
-                    &self.effective_locked_dates(),
-                    self.year_option,
-                    self.today,
-                );
-                let planned_commit_total: u32 = planned_entries
-                    .iter()
-                    .map(|e| u32::try_from(e.count.max(0)).unwrap_or(u32::MAX))
-                    .fold(0u32, u32::saturating_add);
-                let (saved_start_hour, saved_end_hour, saved_templates) =
-                    self.saved_schedule_defaults();
-
-                step_commits(StepCommitsProps {
-                    config_loaded: self.config_loaded,
+        let (title, help, inner): (_, _, Element<'_, Message>) = match step {
+            StepId::Sync => (
+                "Bước 1 — Đồng bộ GitHub",
+                "Chọn nguồn, tài khoản và năm cần đọc.",
+                step_sync(self.step_sync_props()),
+            ),
+            StepId::Repo => (
+                "Bước 2 — Repo đích & Email",
+                "Chọn repo riêng, author local và remote origin.",
+                step_repo(self.step_repo_props()),
+            ),
+            StepId::Paint => (
+                "Bước 3 — Tô & Auto-fill",
+                "Chọn cọ rồi tô trên biểu đồ, hoặc dùng Auto-fill.",
+                step_paint(self.step_paint_props()),
+            ),
+            StepId::Commits => (
+                "Bước 4 — Xem trước & kiểm tra",
+                "Kiểm tra danh sách dry-run trước khi tạo commit cục bộ.",
+                step_commits(self.step_commits_props()),
+            ),
+            StepId::Push => (
+                "Bước 5 — Push lên GitHub",
+                "Giữ nút 1.1 giây để xác nhận push an toàn (không dùng force).",
+                step_push(StepPushProps {
                     busy: self.session.is_repo_busy(),
                     status_unconfirmed: self.status_unconfirmed,
                     reloading_status: self.reloading_status,
-                    repo_ready: self.repo_ready(),
-                    email_mismatch: self.email_mismatch(),
-                    lock_unverified: lock.lock_unverified,
-                    planned_entries_empty: planned_entries.is_empty(),
-                    planned_commit_total,
                     repo_status: self.repo_status.as_ref(),
-                    preview: self.preview.as_ref(),
-                    confirmed_large_batch: self.is_large_batch_confirmed_now(),
-                    undo_hold: &self.undo_hold,
-                    ahead_count: self.repo_status.as_ref().map_or(0, |s| s.ahead_count),
-                    created_this_session: self.created_this_session(),
-                    passed_checks: passed_check_count(self.repo_status.as_ref(), self.just_pushed),
-                    can_push: can_push_now(self.repo_status.as_ref(), self.status_unconfirmed),
-                    action_hold: &self.action_hold,
-                    on_action_hold_start: Message::ActionHoldStart,
-                    on_action_hold_cancel: Message::CancelAllHolds,
-                    schedule_expanded: self.schedule_expanded,
-                    saved_start_hour,
-                    saved_end_hour,
-                    saved_template_count: saved_templates.len(),
-                    schedule_start_text: self.current_schedule_start(),
-                    schedule_end_text: self.current_schedule_end(),
-                    schedule_templates_text: self.current_schedule_templates(),
-                    schedule_templates_editor: &self.schedule_templates_editor,
+                    just_pushed: self.just_pushed,
+                    last_push_summary: self.last_push_summary.as_ref(),
                     on_select_step: Message::SelectStep,
+                    on_refetch_after_push: Message::RefetchAfterPush,
                     on_reload_status: Message::ReloadRepoStatus,
-                    on_generate_preview: Message::GeneratePreview,
-                    on_toggle_large_batch_confirm: Message::ToggleLargeBatchConfirm,
-                    on_undo_hold_start: Message::UndoHoldStart,
-                    on_undo_hold_cancel: Message::CancelAllHolds,
-                    on_toggle_schedule: Message::ToggleScheduleSettings,
-                    on_schedule_start_input: Message::ScheduleStartInput,
-                    on_schedule_end_input: Message::ScheduleEndInput,
-                    on_schedule_templates_action: Message::ScheduleTemplatesAction,
-                    on_save_schedule: Message::SaveSchedule,
                     stagger,
-                })
-            }
-            StepId::Push => step_push(StepPushProps {
-                busy: self.session.is_repo_busy(),
-                status_unconfirmed: self.status_unconfirmed,
-                reloading_status: self.reloading_status,
-                repo_status: self.repo_status.as_ref(),
-                just_pushed: self.just_pushed,
-                last_push_summary: self.last_push_summary.as_ref(),
-                action_hold: &self.action_hold,
-                on_action_hold_start: Message::ActionHoldStart,
-                on_action_hold_cancel: Message::CancelAllHolds,
-                on_select_step: Message::SelectStep,
-                on_refetch_after_push: Message::RefetchAfterPush,
-                on_reload_status: Message::ReloadRepoStatus,
-                stagger,
-            }),
+                }),
+            ),
         };
 
         let active_stage = self.stage_activity();
         let inner: Element<'_, Message> = match active_stage {
-            Some(kind) => {
-                let mut with_strip = column![activity_status_strip(
+            Some(kind) => column![
+                activity_status_strip(
                     activity_label(kind),
                     self.anim.spinner_phase,
                     self.anim.reduced_motion,
-                )]
-                .spacing(10)
-                .width(Length::Fill);
-                if kind == ActivityKind::Preview {
-                    with_strip = with_strip.push(preview_skeleton());
-                }
-                with_strip.push(inner).into()
-            }
+                ),
+                inner,
+            ]
+            .spacing(10)
+            .width(Length::Fill)
+            .into(),
             None => inner,
         };
-
-        let stage_viewport = container(
-            container(
-                scrollable(
-                    container(inner)
-                        .padding(Padding {
-                            top: 0.0,
-                            right: 12.0,
-                            bottom: 0.0,
-                            left: 0.0,
-                        })
-                        .width(Length::Fill),
-                )
-                .width(Length::Fill),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .clip(true);
-
-        let stage_body = container(stage_viewport)
-            .padding(Padding {
-                top: 14.0,
-                right: 6.0,
-                bottom: 14.0,
-                left: 18.0,
-            })
-            .width(Length::Fill)
-            .height(Length::Fill);
 
         let mut card_stack = Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
-            .push(stage_body);
+            .push(inspector(title, help, inner, self.view_action_row()));
         if let Some(kind) = active_stage {
             let accent = if kind == ActivityKind::Push {
-                colors::ACCENT_GREEN
+                role::SUCCESS
             } else {
-                colors::ACCENT_BLUE
+                role::PRIMARY
             };
-            card_stack = card_stack.push(top_shimmer_bar(
-                self.anim.shimmer_phase,
-                self.anim.reduced_motion,
-                accent,
-            ));
+            // Inset so the bar stays inside the panel's rounded corners.
+            card_stack = card_stack.push(
+                container(top_shimmer_bar(
+                    self.anim.shimmer_phase,
+                    self.anim.reduced_motion,
+                    accent,
+                ))
+                .padding([0.0, radii::PANEL]),
+            );
         }
 
-        container(card_stack)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .clip(true)
-            .style(theme::card_style)
-            .into()
+        card_stack.into()
     }
 
-    fn view_left_column(&self, matched_sync_username: Option<&str>) -> Element<'_, Message> {
-        let computed_wf = self.compute_workflow();
-        let warning_step = self
-            .preview
+    /// The step held back by the >500 commit guard, until the user confirms the batch.
+    fn warning_step(&self) -> Option<StepId> {
+        self.preview
             .as_ref()
             .filter(|_| self.preview_matches_inputs())
             .is_some_and(|p| p.exceeds_safe_threshold && !self.is_large_batch_confirmed_now())
-            .then_some(StepId::Commits);
-
-        let contributor_zone = self.view_contributor_zone(matched_sync_username);
-        let timeline_card = container(progress_timeline(
-            &computed_wf.steps,
-            &self.session,
-            &self.anim,
-            warning_step,
-            Message::SelectStep,
-        ))
-        .padding([14, 18])
-        .width(Length::Fill)
-        .style(theme::card_style);
-        let stage_card = self.view_stage_card(&computed_wf);
-
-        column![contributor_zone, timeline_card, stage_card]
-            .spacing(14)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            .then_some(StepId::Commits)
     }
 
-    fn view_boot_overlay(
-        &self,
-        target_meta: &TargetRepoMeta,
-        is_git_repo: bool,
-    ) -> Element<'_, Message> {
-        let alpha = self.anim.boot_splash_eased();
-        let boot_header = slim_header(SlimHeaderProps {
-            auth_mode: self.auth_mode,
-            account: self.account_status.as_ref(),
-            avatar_handle: self.avatar_handle.as_ref(),
-            target_meta: target_meta.clone(),
-            is_git_repo,
-            repo_chip_tone: RepoChipTone::Attention,
-            ahead_count: 0,
-            selected_step_id: StepId::Sync,
-            active_drawer: None,
-            is_syncing: true,
-            spinner_phase: self.anim.spinner_phase,
-            reduced_motion: self.anim.reduced_motion,
-            interactive_chips: false,
-            on_toggle_drawer: Message::ToggleDrawer,
-        });
-
-        let overlay_msg = if self.account_loading {
-            "Đang xác thực phiên GitHub…".to_string()
-        } else if self.sync_loading {
-            format!(
-                "Đang tải lịch sử đóng góp {} từ GitHub…",
-                self.year_option.label()
-            )
-        } else if let Some(sync) = &self.sync_result {
-            format!(
-                "Đã tải {} contributions cho @{}…",
-                sync.total_contributions, sync.username
-            )
-        } else {
-            "Đang chuẩn bị dữ liệu biểu đồ…".to_string()
-        };
-
-        let boot_heatmap_card = container(
-            column![
-                top_shimmer_bar(
-                    self.anim.shimmer_phase,
-                    self.anim.reduced_motion,
-                    colors::ACCENT_BLUE,
-                ),
-                container(
-                    row![
-                        text("Contribution Heatmap")
-                            .font(theme::UI_FONT_SEMIBOLD)
-                            .size(16)
-                            .color(colors::TEXT_PRIMARY)
-                            .width(Length::Fill),
-                        text("Đang đồng bộ lịch sử…")
-                            .font(theme::MONO_FONT_MEDIUM)
-                            .size(11)
-                            .color(colors::ACCENT_BLUE),
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-                )
-                .padding([12, 16]),
-                row![
-                    container(boot_heatmap_overlay(
-                        self.anim.spinner_phase,
-                        self.anim.reduced_motion,
-                        overlay_msg,
-                    ))
-                    .width(Length::Fill),
-                    boot_year_skeletons(6),
-                ]
-                .spacing(12)
-                .padding([0, 16]),
-                boot_toolbar_skeleton(self.anim.spinner_phase, self.anim.reduced_motion),
-            ]
-            .spacing(6)
-            .width(Length::Fill),
-        )
-        .width(Length::Fill)
-        .clip(true)
-        .style(theme::card_style);
-
-        let mut boot_session = WorkflowSession::new(StepId::Sync);
-        boot_session.activity_start(ActivityKind::Sync);
-        let mut boot_anim = self.anim.clone();
-        boot_anim.ring_pos = 0.0;
-        boot_anim.ring_target = 0.0;
-        let mut boot_wf = compute_workflow_state(&WorkflowInput {
-            matched_sync_username: None,
-            matched_sync_total_contributions: 0,
-            repo_status: None,
-            repo_ready: false,
-            is_repo_healthy: false,
-            account_authenticated: self
-                .account_status
-                .as_ref()
-                .is_some_and(|a| a.authenticated),
-            planned_commit_total: 0,
-            preview_total_commits: None,
-            last_created_batch_count: None,
-        });
-        for step in &mut boot_wf.steps {
-            step.badge = Some(if step.id == StepId::Sync {
-                "Đang tải…".to_string()
+    /// The five rows of the sidebar, from the same state the workflow is computed from.
+    fn step_rows(&self) -> [StepRow; 5] {
+        let workflow = self.compute_workflow();
+        let running = self.session.running_activity();
+        let warning_step = self.warning_step();
+        StepId::all().map(|id| {
+            let step = &workflow.steps[id.index()];
+            let visual = node_visual(step, running, self.session.failed_step_id);
+            let failed = visual == NodeVisual::Failed;
+            let warning = warning_step == Some(id) && visual != NodeVisual::Running;
+            let glyph = if failed || warning {
+                StepGlyph::Warning
+            } else if self.session.selected_step_id == id || visual == NodeVisual::Running {
+                StepGlyph::Active
+            } else if visual == NodeVisual::Done {
+                StepGlyph::Done
             } else {
-                "Chờ".to_string()
-            });
-        }
-        let boot_timeline_card = container(progress_timeline(
-            &boot_wf.steps,
-            &boot_session,
-            &boot_anim,
-            None,
-            |_| Message::AutoFillModalAbsorbClick,
-        ))
-        .padding([14, 18])
-        .width(Length::Fill)
-        .style(theme::card_style);
-
-        let repo_label = repo_chip_label(target_meta, is_git_repo);
-        let login = authenticated_login(self.account_status.as_ref()).or_else(|| {
-            let trimmed = self.sync_username_input.trim();
-            (!trimmed.is_empty()).then_some(trimmed)
-        });
-        let year_label = self.year_option.label();
-        let (steps, progress_pct) = boot_sync_steps(
-            self.config_loading,
-            self.account_loading,
-            self.sync_loading,
-            login,
-            &year_label,
-            &repo_label,
-        );
-        let loading = self.config_loading || self.account_loading || self.sync_loading;
-        let retry_msg = if !self.config_loaded {
-            Message::RetryLoadConfig
-        } else if self
-            .account_status
-            .as_ref()
-            .is_none_or(|a| !a.authenticated)
-        {
-            Message::RefreshGhAccount
-        } else {
-            Message::SubmitFetch
-        };
-        let boot_checklist_card = container(boot_sync_checklist_card(
-            progress_pct,
-            steps,
-            self.anim.spinner_phase,
-            self.anim.reduced_motion,
-            !loading,
-            retry_msg,
-        ))
-        .padding([14, 18])
-        .width(Length::Fill)
-        .height(Length::Shrink)
-        .style(theme::card_style);
-
-        let main_col = container(
-            scrollable(
-                container(
-                    column![boot_heatmap_card, boot_timeline_card, boot_checklist_card]
-                        .spacing(14)
-                        .width(Length::Fill),
-                )
-                .padding(Padding {
-                    top: 0.0,
-                    right: 12.0,
-                    bottom: 0.0,
-                    left: 0.0,
+                StepGlyph::Number(id.as_u8())
+            };
+            let trailing = if failed {
+                Some("Lỗi".to_string())
+            } else if id == StepId::Sync {
+                // Its badge is the username, which the account row shows in full.
+                None
+            } else {
+                step_badge_display(step, visual, warning).filter(|badge| {
+                    // "OK" and "✓" say nothing the done mark does not.
+                    !(glyph == StepGlyph::Done && matches!(badge.as_str(), "OK" | "✓"))
                 })
-                .width(Length::Fill),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .padding(Padding {
-            top: MAIN_PADDING_Y,
-            right: (MAIN_PADDING_X - 12.0).max(0.0),
-            bottom: MAIN_PADDING_Y,
-            left: MAIN_PADDING_X,
+            };
+            StepRow {
+                id,
+                label: step_label(id),
+                glyph,
+                trailing,
+            }
         })
-        .width(Length::Fill)
-        .height(Length::Fill);
+    }
 
-        let shell = container(
-            column![boot_header, main_col]
-                .spacing(0)
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
+    /// The hero panel over the detail panel.
+    fn view_center_column(&self) -> Element<'_, Message> {
+        column![
+            glass_panel_fit(self.view_hero()),
+            glass_panel(self.view_detail_area()),
+        ]
+        .spacing(theme::space::COLUMN_GAP)
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(colors::BG_CANVAS.scale_alpha(alpha))),
-            text_color: Some(colors::TEXT_PRIMARY.scale_alpha(alpha)),
-            ..container::Style::default()
-        });
-
-        opaque(shell)
+        .into()
     }
 
     pub fn view(&self) -> Element<'_, Message> {
+        motion::set_reduced_motion(self.anim.reduced_motion);
         let target_meta = resolve_target_repo_meta(self.repo_status.as_ref(), &self.repos);
         let is_git_repo = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
         let ahead_count = self.repo_status.as_ref().map_or(0, |s| s.ahead_count);
         let repo_chip_tone = self.repo_chip_tone();
-        let matched_sync_username = self.matched_sync().map(|s| s.username.as_str());
 
-        let header = slim_header(SlimHeaderProps {
+        let steps = self.step_rows();
+        let sidebar_props = || SidebarProps {
             auth_mode: self.auth_mode,
             account: self.account_status.as_ref(),
+            synced_user: self.matched_sync().map(|sync| sync.username.as_str()),
             avatar_handle: self.avatar_handle.as_ref(),
             target_meta: target_meta.clone(),
             is_git_repo,
             repo_chip_tone,
             ahead_count,
+            branch: self
+                .repo_status
+                .as_ref()
+                .filter(|status| status.is_git_repo)
+                .and_then(|status| status.branch.as_deref()),
             selected_step_id: self.session.selected_step_id,
             active_drawer: self.active_drawer,
             is_syncing: self.sync_loading || self.is_boot_pending(),
             spinner_phase: self.anim.spinner_phase,
             reduced_motion: self.anim.reduced_motion,
-            interactive_chips: !self.anim.is_boot_splash_visible(),
+            interactive_chips: !self.boot_screen_up(),
             on_toggle_drawer: Message::ToggleDrawer,
-        });
-        let left_column = self.view_left_column(matched_sync_username);
-
-        let main_layout = container(left_column)
-            .padding([MAIN_PADDING_Y, MAIN_PADDING_X])
-            .width(Length::Fill)
-            .height(Length::Fill);
+            on_select_step: Message::SelectStep,
+            steps: steps.clone(),
+        };
+        let shell = three_column(
+            glass_panel(sidebar(sidebar_props())),
+            glass_panel(icon_rail(sidebar_props())),
+            self.view_center_column(),
+            glass_panel(self.view_inspector()),
+            self.window_scale,
+            self.surface_input(),
+        );
 
         let mut content_stack = Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
-            .push(main_layout);
-        let drawer = drawer_overlay_below_header(DrawerOverlayProps {
+            .push(shell);
+        let drawer = drawer_overlay(DrawerOverlayProps {
             // While sliding closed the drawer keeps showing the tab it was closed on.
             active_tab: self.active_drawer.unwrap_or(self.last_drawer_tab),
             selected_step_id: self.session.selected_step_id,
@@ -3223,6 +3644,9 @@ impl App {
             on_select_tab: Message::SelectDrawerTab,
             on_close: Message::CloseDrawer,
             on_toggle_reduced_motion: Message::ToggleReducedMotion,
+            motion_background: self.motion_background,
+            motion_background_available: !self.software_gpu,
+            on_toggle_motion_background: Message::ToggleMotionBackground,
             on_focus_repo: Message::FocusRepoStep,
             on_open_external_url: Message::OpenExternalUrl,
         });
@@ -3230,17 +3654,11 @@ impl App {
             content_stack = content_stack.push(drawer);
         }
 
-        let workspace = container(
-            column![header, content_stack]
-                .spacing(0)
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
+        let workspace = container(content_stack)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(|_| container::Style {
-            background: Some(iced::Background::Color(colors::BG_CANVAS)),
-            text_color: Some(colors::TEXT_PRIMARY),
+            text_color: Some(role::LABEL),
             ..container::Style::default()
         });
 
@@ -3248,12 +3666,20 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill)
             .push(workspace);
-        if self.autofill_modal.open {
+        // Each layer keeps its place in the stack whether or not it shows anything: the
+        // widgets in the layers after it keep their state.
+        let absent = || space::Space::new().width(Length::Fill).height(Length::Fill);
+        let open = self.autofill_modal.open;
+        if open || self.anim.is_modal_visible() {
             root = root.push(autofill_modal_overlay(AutoFillModalProps {
                 state: &self.autofill_modal,
                 busy: self.session.is_repo_busy(),
                 year_label: &self.year_label_cache,
-                preview_plan: self.autofill_preview_cache.as_ref(),
+                preview_plan: if open {
+                    self.autofill_preview_cache.as_ref()
+                } else {
+                    self.autofill_leaving_preview.as_ref()
+                },
                 on_close: Message::CloseAutoFillModal,
                 on_absorb_click: Message::AutoFillModalAbsorbClick,
                 on_select_mode: Message::AutoFillSelectMode,
@@ -3266,16 +3692,25 @@ impl App {
                 on_toggle_only_empty_cells: Message::AutoFillToggleOnlyEmptyCells,
                 on_toggle_reduce_weekends: Message::AutoFillToggleReduceWeekends,
                 on_apply: Message::ApplyAutoFill,
+                progress: self.anim.modal_eased(),
+                closing: !open,
             }));
+        } else {
+            root = root.push(absent());
         }
-        // Pushed only while visible: its `opaque` backdrop swallows clicks even at alpha 0.
+        // The wallpaper under it, and the blocked panels, are the shell's (`SurfaceInput`).
         if self.anim.is_boot_splash_visible() {
-            root = root.push(self.view_boot_overlay(&target_meta, is_git_repo));
+            root = root.push(boot::boot_screen(
+                &self.boot_screen,
+                self.anim.boot_splash_eased(),
+                self.boot_screen_up(),
+            ));
+        } else {
+            root = root.push(absent());
         }
-        if self.toasts.has_active() {
-            root = root.push(toast_stack(&self.toasts, Message::DismissToast));
-        }
-        root.into()
+        // Always there: a toast that has left the stack still has to fade out.
+        root = root.push(toast_stack(&self.toasts, Message::DismissToast));
+        wave_scope(root, &self.waves)
     }
 }
 
@@ -3352,6 +3787,380 @@ pub mod tests {
         tick_frames(&mut app, 25);
         assert!(!app.needs_animation_frames(), "boot settled");
         app
+    }
+
+    // ---- the moving glass surface --------------------------------------------------
+
+    fn after(t0: Instant, ms: u64) -> Instant {
+        t0 + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn the_surface_asks_for_frames_only_while_something_moves() {
+        let mut app = settled_boot_app();
+        // Drift on and the window focused: the surface wants frames, the app's own ticks do not.
+        assert!(app.surface_needs_frames());
+        assert!(!app.needs_animation_frames(), "drift is driven by the widget, not by messages");
+
+        let _ = app.update(Message::WindowUnfocused);
+        assert!(!app.surface_needs_frames(), "unfocused and settled");
+        let _ = app.update(Message::WindowFocused);
+        assert!(app.surface_needs_frames());
+
+        let _ = app.update(Message::WindowResized(Size::new(0.0, 0.0)));
+        assert!(!app.surface_needs_frames(), "minimised");
+        let _ = app.update(Message::WindowResized(Size::new(1360.0, 860.0)));
+        assert!(app.surface_needs_frames(), "restored");
+
+        let _ = app.update(Message::ToggleMotionBackground);
+        assert!(!app.surface_needs_frames(), "the switch is off and nothing moves");
+        let _ = app.update(Message::ToggleMotionBackground);
+        assert!(app.surface_needs_frames());
+
+        let _ = app.update(Message::ToggleReducedMotion);
+        assert!(!app.surface_needs_frames(), "reduced motion");
+        assert!(!app.drift_running());
+        let _ = app.update(Message::ToggleReducedMotion);
+        assert!(app.surface_needs_frames());
+    }
+
+    #[test]
+    fn a_wave_keeps_the_surface_awake_only_while_it_lasts_with_or_without_a_tick() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::ToggleMotionBackground);
+        let _ = app.update(Message::WindowUnfocused);
+        assert!(!app.surface_needs_frames());
+        assert!(app.spawn_wave(Point::new(600.0, 400.0), 1.0));
+        let born = app.fx_now;
+        assert!(app.surface_needs_frames_at(born + Duration::from_millis(100)), "a wave is moving, focus or not");
+        assert!(!app.drift_running());
+        // No `AnimationTick` ran, so nothing pruned the wave; it is over all the same.
+        assert!(
+            !app.surface_needs_frames_at(born + Duration::from_secs(2)),
+            "two seconds on, with no tick, the surface sleeps"
+        );
+    }
+
+    #[test]
+    fn a_software_only_answer_stops_every_surface_frame_for_the_session() {
+        let mut app = settled_boot_app();
+        assert!(app.spawn_wave(Point::new(600.0, 400.0), 1.0));
+        let _ = app.update(Message::AdaptersProbed { software_only: true });
+        assert!(app.waves.is_empty(), "the wave in flight is dropped");
+        assert!(!app.drift_running());
+        assert!(!app.surface_needs_frames());
+        let input = app.surface_input();
+        assert!(!input.awake && !input.drift && !input.pointer_light);
+        // Nothing brings it back: not a wave, not the switch, not focus or a restore.
+        assert!(!app.spawn_wave(Point::new(600.0, 400.0), 1.0));
+        let _ = app.update(Message::ToggleMotionBackground);
+        let _ = app.update(Message::ToggleMotionBackground);
+        let _ = app.update(Message::WindowFocused);
+        let _ = app.update(Message::WindowResized(Size::new(1360.0, 860.0)));
+        assert!(!app.surface_needs_frames());
+    }
+
+    #[test]
+    fn a_real_gpu_answer_changes_nothing() {
+        let mut app = settled_boot_app();
+        assert!(app.spawn_wave(Point::new(600.0, 400.0), 1.0));
+        let _ = app.update(Message::AdaptersProbed { software_only: false });
+        assert!(!app.waves.is_empty());
+        assert!(app.surface_needs_frames());
+        let input = app.surface_input();
+        assert!(input.awake && input.drift && input.pointer_light);
+        assert!(app.spawn_wave(Point::new(600.0, 400.0), 1.0));
+    }
+
+    #[test]
+    fn an_explicit_iced_backend_starts_no_adapter_probe() {
+        assert_eq!(App::probe_adapters_task(Some("tiny-skia".into())).units(), 0);
+        assert_eq!(App::probe_adapters_task(None).units(), 1);
+    }
+
+    #[test]
+    fn minimising_and_reduced_motion_drop_every_wave_and_none_start_after() {
+        let mut app = settled_boot_app();
+        app.spawn_wave(Point::new(600.0, 400.0), 1.0);
+        assert!(!app.waves.is_empty());
+        let _ = app.update(Message::WindowResized(Size::new(0.0, 0.0)));
+        assert!(app.waves.is_empty(), "no stale wave waits for the window to return");
+        app.spawn_wave(Point::new(600.0, 400.0), 1.0);
+        let _ = app.update(Message::WindowResized(Size::new(1360.0, 860.0)));
+        assert!(app.waves.is_empty(), "a wave spawned while minimised is not kept");
+
+        let _ = app.update(Message::ToggleReducedMotion);
+        app.spawn_wave(Point::new(600.0, 400.0), 1.0);
+        assert!(app.waves.is_empty(), "reduced motion refuses waves");
+    }
+
+    /// Where the tests' person acts.
+    const HERE: Point = Point::new(437.0, 291.0);
+
+    /// `message` as a widget at `HERE` would send it.
+    fn act(app: &mut App, message: Message) {
+        motion::note_action(HERE);
+        let _ = app.update(message);
+    }
+
+    /// The waves started as (origin, strength), oldest first.
+    fn waves_of(app: &App) -> Vec<(Point, f32)> {
+        app.waves.spawned()
+    }
+
+    /// The waves of one action alone: the field and its rate limit start over before it.
+    fn waves_after(app: &mut App, message: Message) -> Vec<(Point, f32)> {
+        app.waves = WaveField::new();
+        act(app, message);
+        waves_of(app)
+    }
+
+    fn editable_dates(app: &App, count: usize) -> Vec<String> {
+        let dates: Vec<String> = app
+            .heatmap_grid
+            .weeks
+            .iter()
+            .flatten()
+            .filter(|c| c.in_range && !c.locked && !c.is_future)
+            .take(count)
+            .map(|c| c.date.clone())
+            .collect();
+        assert_eq!(dates.len(), count);
+        dates
+    }
+
+    #[test]
+    fn a_painted_cell_starts_one_full_wave_from_where_it_is() {
+        let mut app = settled_boot_app();
+        let dates = editable_dates(&app, 2);
+        for (date, origin) in dates.iter().zip([PaintOrigin::Press, PaintOrigin::Keyboard]) {
+            let waves = waves_after(&mut app, Message::HeatmapPaint(date.clone(), origin));
+            assert_eq!(waves, vec![(HERE, 1.0)], "{origin:?}: one wave, none for the step it moved to");
+        }
+        // Erasing starts none.
+        assert!(waves_after(&mut app, Message::HeatmapErase(dates[0].clone())).is_empty());
+    }
+
+    #[test]
+    fn dragging_over_50_cells_paints_them_all_with_at_most_three_waves_a_second() {
+        let mut app = settled_boot_app();
+        let dates = editable_dates(&app, 52);
+        let started = Instant::now();
+        for date in &dates[..50] {
+            act(&mut app, Message::HeatmapPaint(date.clone(), PaintOrigin::Drag));
+        }
+        assert!(dates[..50].iter().all(|d| app.draft_counts.contains_key(d)), "no paint dropped");
+        let waves = waves_of(&app);
+        // One per third of a second at most, and never a fourth inside one second.
+        let allowed = 1 + (started.elapsed().as_millis() / STROKE_GAP.as_millis()) as usize;
+        assert!(!waves.is_empty() && waves.len() <= allowed, "{waves:?} in {:?}", started.elapsed());
+        assert!(waves.iter().all(|w| *w == (HERE, 0.55)), "{waves:?}");
+        // A third of a second on there is room for the next one, and no queue of old ones.
+        app.links.stroke = Instant::now().checked_sub(STROKE_GAP);
+        let before = waves.len();
+        act(&mut app, Message::HeatmapPaint(dates[50].clone(), PaintOrigin::Drag));
+        act(&mut app, Message::HeatmapPaint(dates[51].clone(), PaintOrigin::Drag));
+        assert_eq!(waves_of(&app).len(), before + 1);
+    }
+
+    #[test]
+    fn a_wheel_adjust_starts_a_stroke_wave_under_the_same_limit() {
+        let mut app = settled_boot_app();
+        let date = editable_dates(&app, 1).remove(0);
+        app.links.stroke = None;
+        assert_eq!(waves_after(&mut app, Message::HeatmapAdjustCell(date.clone(), 1)), vec![(HERE, 0.55)]);
+        // The next notch comes at once: no second wave.
+        act(&mut app, Message::HeatmapAdjustCell(date, 1));
+        assert_eq!(waves_of(&app).len(), 1);
+    }
+
+    #[test]
+    fn steps_drawer_and_modal_start_035_and_a_press_015() {
+        let mut app = synced_ready_app();
+        app.waves = WaveField::new();
+        for (message, strength) in [
+            (Message::SelectStep(StepId::Commits), 0.35),
+            (Message::SelectStep(StepId::Commits), 0.15),
+            (Message::ToggleDrawer(DrawerTab::Repo), 0.35),
+            (Message::SelectDrawerTab(DrawerTab::Guide), 0.15),
+            (Message::CloseDrawer, 0.35),
+            (Message::OpenAutoFillModal, 0.35),
+            (Message::CloseAutoFillModal, 0.35),
+            (Message::SetBrushCount(3), 0.15),
+            (Message::ToggleMotionBackground, 0.15),
+        ] {
+            let name = format!("{message:?}");
+            assert_eq!(waves_after(&mut app, message), vec![(HERE, strength)], "{name}");
+        }
+    }
+
+    #[test]
+    fn what_no_widget_placed_starts_no_wave_but_an_overlay_from_its_edge() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::SetBrushCount(3));
+        let _ = app.update(Message::SelectStep(StepId::Paint));
+        assert!(app.waves.is_empty());
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
+        app.waves = WaveField::new();
+        let _ = app.update(Message::EscapePressed);
+        let edge = Point::new(app.window_size.width - DRAWER_WIDTH_PX, app.window_size.height / 2.0);
+        assert_eq!(waves_of(&app), vec![(edge, 0.35)]);
+        app.waves = WaveField::new();
+        let _ = app.update(Message::EscapePressed);
+        assert!(app.waves.is_empty(), "Escape with nothing open");
+        // Neither a message of the machine's nor one that comes along with a press (the heatmap
+        // letting go of the focus) takes the person's place.
+        motion::note_action(HERE);
+        let _ = app.update(Message::WindowFocused);
+        let _ = app.update(Message::HeatmapBlur);
+        let _ = app.update(Message::HeatmapFocusDate("2026-01-05".to_string()));
+        assert!(app.waves.is_empty());
+        let _ = app.update(Message::SetBrushCount(2));
+        assert_eq!(waves_of(&app), vec![(HERE, 0.15)]);
+    }
+
+    #[test]
+    fn no_wave_in_reduced_motion_or_minimised() {
+        for quiet in [Message::ToggleReducedMotion, Message::WindowResized(Size::new(0.0, 0.0))] {
+            let mut app = settled_boot_app();
+            let date = editable_dates(&app, 1).remove(0);
+            let _ = app.update(quiet);
+            act(&mut app, Message::HeatmapPaint(date, PaintOrigin::Press));
+            act(&mut app, Message::SelectStep(StepId::Sync));
+            act(&mut app, Message::ToggleDrawer(DrawerTab::Guide));
+            assert!(app.waves.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_hold_starts_its_wave_only_when_it_is_done_and_a_push_that_went_through_a_full_one() {
+        let mut app = synced_ready_app();
+        app.repo_status = Some(sample_repo_status_for_app(2));
+        app.waves = WaveField::new();
+        act(&mut app, Message::ActionHoldStart);
+        assert!(app.action_hold.is_holding() && app.waves.is_empty(), "nothing has happened yet");
+        let _ = app.update(Message::CancelAllHolds);
+        assert!(app.waves.is_empty(), "let go early");
+
+        act(&mut app, Message::ActionHoldStart);
+        let _ = app.update(Message::AnimationTick(Instant::now() + Duration::from_millis(1150)));
+        assert_eq!(app.session.running_activity(), Some(ActivityKind::Push));
+        assert_eq!(waves_of(&app), vec![(HERE, 0.15)]);
+
+        app.waves = WaveField::new();
+        let _ = app.update(Message::PushCompleted(Ok(PushRepoResponse {
+            pushed_branch: "main".to_string(),
+            pushed_commit_count: 2,
+            remote_repo_label: None,
+            status: sample_repo_status_for_app(0),
+        })));
+        assert_eq!(waves_of(&app), vec![(HERE, 1.0)], "from the push button");
+
+        app.waves = WaveField::new();
+        app.session.activity_start(ActivityKind::Push);
+        let _ = app.update(Message::PushCompleted(Err("rejected".to_string())));
+        assert!(app.waves.is_empty(), "a failed push starts none");
+    }
+
+    #[test]
+    fn the_surface_input_follows_the_app_state() {
+        let mut app = settled_boot_app();
+        let input = app.surface_input();
+        assert!(input.awake && input.drift && input.pointer_light);
+        let _ = app.update(Message::ToggleReducedMotion);
+        let input = app.surface_input();
+        assert!(!input.awake && !input.drift && !input.pointer_light);
+        let _ = app.update(Message::ToggleReducedMotion);
+        let _ = app.update(Message::WindowUnfocused);
+        let input = app.surface_input();
+        assert!(!input.drift && input.pointer_light, "unfocused: no drift, the light still follows");
+    }
+
+    #[test]
+    fn window_size_is_tracked_and_waves_reach_the_far_corner() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::WindowResized(Size::new(1120.0, 720.0)));
+        assert_eq!(app.window_size, Size::new(1120.0, 720.0));
+        app.spawn_wave(Point::new(0.0, 0.0), 1.0);
+        let far = (1120.0_f32.hypot(720.0)) + 100.0;
+        let mut reached = 0.0_f32;
+        let t0 = Instant::now();
+        for ms in (0..950).step_by(10) {
+            reached = reached.max(app.waves.waves(after(t0, ms)).map(|w| w.front).fold(0.0, f32::max));
+        }
+        assert!(reached > far - 1.0, "front {reached} against the corner {far}");
+    }
+
+    #[test]
+    fn window_plan_keeps_defaults_on_1080p() {
+        let p = window_plan(Some(Size::new(1920.0, 1080.0)));
+        assert_eq!(p.size, Size::new(1360.0, 860.0));
+        assert_eq!(p.min_size, Size::new(1120.0, 720.0));
+    }
+
+    #[test]
+    fn window_plan_clamps_on_1366x768() {
+        let p = window_plan(Some(Size::new(1366.0, 768.0)));
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        assert!(near(p.size.width, 1229.4) && near(p.size.height, 672.0));
+        assert!(near(p.min_size.width, 1120.0) && near(p.min_size.height, 672.0));
+    }
+
+    #[test]
+    fn window_plan_reserves_title_bar_and_taskbar_on_1280x720() {
+        let p = window_plan(Some(Size::new(1280.0, 720.0)));
+        assert_eq!(p.size, Size::new(1152.0, 624.0));
+        assert_eq!(p.min_size, Size::new(1120.0, 624.0));
+    }
+
+    #[test]
+    fn window_position_centres_the_framed_window_above_the_taskbar() {
+        let p = window_position(Size::new(1280.0, 720.0), Size::new(1152.0, 624.0));
+        assert_eq!(p, Point::new(64.0, 8.5));
+    }
+
+    #[test]
+    fn window_position_never_goes_above_the_screen_top() {
+        let p = window_position(Size::new(1366.0, 700.0), Size::new(1229.0, 640.0));
+        assert_eq!(p, Point::new(68.5, 0.0));
+    }
+
+    #[test]
+    fn window_opens_centred_above_the_taskbar_on_1080p() {
+        let size = window_plan(None).size;
+        let monitor = Size::new(1920.0, 1080.0);
+        let p = initial_window_position(size, monitor);
+        assert_eq!(p, Point::new(280.0, 70.5));
+        assert!(p.y + TITLE_BAR_HEIGHT + size.height <= monitor.height - TASKBAR_HEIGHT);
+    }
+
+    #[test]
+    fn window_opens_on_screen_even_when_it_is_larger_than_the_monitor() {
+        let p = initial_window_position(window_plan(None).size, Size::new(1280.0, 720.0));
+        assert_eq!(p, Point::ORIGIN);
+    }
+
+    #[test]
+    fn window_plan_without_monitor_uses_defaults() {
+        assert_eq!(window_plan(None).size, Size::new(1360.0, 860.0));
+    }
+
+    #[test]
+    fn boot_queries_the_monitor_alongside_the_startup_loads() {
+        let (_, task) = App::boot(test_services());
+        let probe = App::probe_adapters_task(std::env::var_os("ICED_BACKEND")).units();
+        assert_eq!(task.units(), 4 + probe, "config, account, repos, monitor and the adapters");
+    }
+
+    #[test]
+    fn monitor_measurement_refits_the_window_only_when_it_is_too_small() {
+        let (mut app, _) = App::boot(test_services());
+        let large = app.update(Message::MonitorMeasured(Some(Size::new(1920.0, 1080.0))));
+        assert_eq!(large.units(), 0, "defaults already fit");
+        let unknown = app.update(Message::MonitorMeasured(None));
+        assert_eq!(unknown.units(), 0, "no monitor, keep the defaults");
+        let small = app.update(Message::MonitorMeasured(Some(Size::new(1366.0, 768.0))));
+        assert!(small.units() > 0, "window is resized to fit");
     }
 
     #[test]
@@ -3542,6 +4351,27 @@ pub mod tests {
     }
 
     #[test]
+    fn closing_the_modal_keeps_it_drawn_until_it_is_gone() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SelectStep(StepId::Paint));
+        tick_frames(&mut app, 50);
+        let _ = app.update(Message::OpenAutoFillModal);
+        assert!(app.needs_animation_frames());
+        assert!(app.anim.modal_eased() < 1.0);
+        tick_frames(&mut app, 25);
+        assert_eq!(app.anim.modal_eased(), 1.0);
+
+        let _ = app.update(Message::CloseAutoFillModal);
+        assert!(!app.autofill_modal.open);
+        assert!(app.anim.is_modal_visible(), "still drawn");
+        assert!(app.autofill_leaving_preview.is_some(), "it leaves with its preview");
+        assert!(app.needs_animation_frames());
+        tick_frames(&mut app, 25);
+        assert!(!app.anim.is_modal_visible());
+        assert!(!app.needs_animation_frames());
+    }
+
+    #[test]
     fn selecting_step_activates_frames_and_settles_to_idle() {
         let mut app = settled_boot_app();
         let _ = app.update(Message::SelectStep(StepId::Paint));
@@ -3571,6 +4401,7 @@ pub mod tests {
             .push(ToastKind::Error, "push failed".to_string(), Instant::now());
         assert!(app.toasts.has_active());
         assert!(!app.needs_animation_frames());
+        assert!(!app.needs_toast_expiry_ticks());
     }
 
     #[test]
@@ -3592,13 +4423,69 @@ pub mod tests {
         let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(1150)));
         assert!(!app.action_hold.is_holding());
         assert!(app.toasts.has_active());
-        assert!(app.needs_animation_frames());
+        assert!(app.needs_toast_expiry_ticks() && !app.needs_animation_frames());
 
         // Advance past 3.5s toast lifetime and 1s glow
         let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(5000)));
         assert!(!app.toasts.has_active());
         assert!(!app.anim.is_active());
+        assert!(!app.needs_toast_expiry_ticks());
         assert!(!app.needs_animation_frames());
+    }
+
+    #[test]
+    fn avatar_decode_downscales_oversized_preserves_small_and_rejects_invalid() {
+        let big_rgba = vec![0x44u8; 100 * 80 * 4];
+        let big_png = encode_rgba_png(100, 80, &big_rgba);
+        let decoded_big = decode_and_downscale_avatar(&big_png).expect("downscale oversized avatar");
+        assert_eq!(decoded_big.width, AVATAR_MAX_DIM);
+        assert_eq!(decoded_big.height, AVATAR_MAX_DIM);
+        assert_eq!(decoded_big.rgba.len(), (AVATAR_MAX_DIM * AVATAR_MAX_DIM * 4) as usize);
+
+        let small_rgba = vec![0x55u8; 24 * 18 * 4];
+        let small_png = encode_rgba_png(24, 18, &small_rgba);
+        let decoded_small = decode_and_downscale_avatar(&small_png).expect("preserve small avatar");
+        assert_eq!(decoded_small.width, 24);
+        assert_eq!(decoded_small.height, 18);
+        assert_eq!(decoded_small.rgba.len(), 24 * 18 * 4);
+
+        let wide_rgba = vec![0x66u8; 200 * 50 * 4];
+        let wide_png = encode_rgba_png(200, 50, &wide_rgba);
+        let decoded_wide = decode_and_downscale_avatar(&wide_png).expect("downscale 200x50 avatar");
+        assert_eq!(decoded_wide.width, AVATAR_MAX_DIM);
+        assert_eq!(decoded_wide.height, AVATAR_MAX_DIM);
+
+        let huge_png = encode_rgba_png(5000, 1, &vec![0x77u8; 5000 * 4]);
+        assert!(
+            decode_and_downscale_avatar(&huge_png).is_err(),
+            "dimensions above MAX_AVATAR_DECODE_DIM must be rejected"
+        );
+        let extreme_strip_png = encode_rgba_png(4096, 1, &vec![0x88u8; 4096 * 4]);
+        assert!(
+            decode_and_downscale_avatar(&extreme_strip_png).is_err(),
+            "extreme aspect ratio strip must be rejected before resize_to_fill"
+        );
+
+        assert!(decode_and_downscale_avatar(&[]).is_err());
+        assert!(decode_and_downscale_avatar(b"not-an-image").is_err());
+
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::AvatarDecoded(
+            "https://avatars.githubusercontent.com/u/1".to_string(),
+            Err("bad payload".to_string()),
+        ));
+        assert!(app.avatar_handle.is_none());
+        assert!(app.avatar_url_loaded.is_none());
+
+        let _ = app.update(Message::AvatarDecoded(
+            "https://avatars.githubusercontent.com/u/1".to_string(),
+            Ok(decoded_big),
+        ));
+        assert!(app.avatar_handle.is_some());
+        assert_eq!(
+            app.avatar_url_loaded.as_deref(),
+            Some("https://avatars.githubusercontent.com/u/1")
+        );
     }
 
     #[test]
@@ -3667,7 +4554,7 @@ pub mod tests {
     }
 
     #[test]
-    fn open_drawer_leaves_header_chips_clickable() {
+    fn open_drawer_covers_the_sidebar_and_its_tabs_still_switch() {
         use crate::views::guide_zone::overlay_harness;
 
         let mut app = settled_boot_app();
@@ -3677,19 +4564,93 @@ pub mod tests {
         assert!(app.anim.is_drawer_visible());
 
         let size = iced::Size::new(1360.0, 900.0);
-        // The whole header bar, chips included, flush at y = 0..40.
-        let header = overlay_harness::grid(600..1360, 0..40);
-        let messages = overlay_harness::click_each(app.view(), size, header);
+        // The drawer layer now spans the window: a sidebar click lands on its scrim.
+        let sidebar = overlay_harness::grid(12..244, 12..300);
+        let messages = overlay_harness::click_each(app.view(), size, sidebar);
+        assert!(!messages.is_empty());
+        assert!(
+            messages.iter().all(|m| matches!(m, Message::CloseDrawer)),
+            "got {messages:?}"
+        );
+
+        let tabs = overlay_harness::grid(900..1360, 0..60);
+        let messages = overlay_harness::click_each(app.view(), size, tabs);
         assert!(
             messages
                 .iter()
-                .any(|m| matches!(m, Message::ToggleDrawer(DrawerTab::Guide))),
+                .any(|m| matches!(m, Message::SelectDrawerTab(DrawerTab::Guide))),
             "got {messages:?}"
         );
-        assert!(
-            !messages.iter().any(|m| matches!(m, Message::CloseDrawer)),
-            "header clicks hit the backdrop: {messages:?}"
+    }
+
+    /// A double click on the dark area beside a closing layer: the second press lands where
+    /// the workspace's heatmap is, while the layer is still drawn almost whole.
+    fn double_click_beside_a_layer(open: Message, close: Message, progress: fn(&mut App) -> &mut f32) {
+        use crate::views::guide_zone::overlay_harness;
+        use iced::mouse::Button::Left;
+
+        let size = iced::Size::new(1360.0, 900.0);
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::SelectStep(StepId::Paint));
+        tick_frames(&mut app, 60);
+        let cell = overlay_harness::grid(270..390, 100..700)
+            .into_iter()
+            .find(|at| {
+                let messages = overlay_harness::press(app.view(), size, *at, Left);
+                matches!(messages[..], [Message::HeatmapPaint(..)])
+            })
+            .expect("a heatmap cell left of the layers");
+        // Without a fetched repo, auto-fill refuses to open over "only empty cells".
+        app.only_empty_cells = false;
+        let _ = app.update(open);
+        *progress(&mut app) = 1.0;
+
+        let first = overlay_harness::click_each(app.view(), size, [cell]);
+        assert_eq!(format!("{first:?}"), format!("[{close:?}]"));
+        let _ = app.update(close);
+        let second = overlay_harness::click_each(app.view(), size, [cell]);
+        assert!(second.is_empty(), "swallowed by the closing layer: {second:?}");
+
+        // Gone: the same point paints at once.
+        *progress(&mut app) = 0.0;
+        let after = overlay_harness::press(app.view(), size, cell, Left);
+        assert!(matches!(after[..], [Message::HeatmapPaint(..)]), "{after:?}");
+    }
+
+    #[test]
+    fn a_double_click_that_closes_the_drawer_paints_nothing() {
+        double_click_beside_a_layer(
+            Message::ToggleDrawer(DrawerTab::Guide),
+            Message::CloseDrawer,
+            |app| &mut app.anim.drawer_progress,
         );
+    }
+
+    #[test]
+    fn a_double_click_that_closes_the_modal_paints_nothing() {
+        double_click_beside_a_layer(
+            Message::OpenAutoFillModal,
+            Message::CloseAutoFillModal,
+            |app| &mut app.anim.modal_progress,
+        );
+    }
+
+    #[test]
+    fn rail_keeps_both_drawers_reachable_below_1280() {
+        use crate::views::guide_zone::overlay_harness;
+
+        let app = settled_boot_app();
+        let rail = overlay_harness::grid(12..76, 12..708);
+        let messages =
+            overlay_harness::click_each(app.view(), iced::Size::new(1120.0, 720.0), rail);
+        for tab in [DrawerTab::Repo, DrawerTab::Guide] {
+            assert!(
+                messages
+                    .iter()
+                    .any(|m| matches!(m, Message::ToggleDrawer(t) if *t == tab)),
+                "{tab:?} unreachable: {messages:?}"
+            );
+        }
     }
 
     #[test]
@@ -3697,15 +4658,15 @@ pub mod tests {
         use crate::views::guide_zone::overlay_harness;
 
         let size = iced::Size::new(1360.0, 900.0);
-        let header = || overlay_harness::grid(600..1360, 0..40);
+        let sidebar = || overlay_harness::grid(12..244, 12..888);
         let (mut app, _) = App::boot(test_services());
-        let messages = overlay_harness::click_each(app.view(), size, header());
+        let messages = overlay_harness::click_each(app.view(), size, sidebar());
         assert!(messages.is_empty(), "clicks reached the workspace: {messages:?}");
 
         let _ = app.update(Message::RepoConfigLoaded(Err("io err".to_string())));
         let _ = app.update(Message::AccountStatusLoaded(gh_account(None)));
         tick_frames(&mut app, 25);
-        let messages = overlay_harness::click_each(app.view(), size, header());
+        let messages = overlay_harness::click_each(app.view(), size, sidebar());
         assert!(
             messages
                 .iter()
@@ -3828,6 +4789,10 @@ pub mod tests {
         let _ = app.update(Message::ApplyAutoFill);
         assert!(!app.autofill_modal.open);
         assert!(app.heatmap_grid.total_planned > 0);
+        assert!(
+            app.autofill_preview_cache.is_none(),
+            "closing modal via ApplyAutoFill must drop autofill_preview_cache"
+        );
     }
 
     #[test]
@@ -4584,6 +5549,296 @@ pub mod tests {
         assert_eq!(app.session.running_activity(), None);
     }
 
+    /// Messages published by clicking everywhere in the inspector's action row.
+    fn action_row_clicks(app: &App) -> Vec<Message> {
+        use crate::views::guide_zone::overlay_harness;
+        overlay_harness::click_each(
+            app.view_action_row(),
+            iced::Size::new(300.0, 40.0),
+            overlay_harness::grid(0..300, 0..40),
+        )
+    }
+
+    /// Messages published by clicking everywhere above the inspector's action row.
+    fn inspector_body_clicks(app: &App) -> Vec<Message> {
+        use crate::views::guide_zone::overlay_harness;
+        overlay_harness::click_each(
+            app.view_inspector(),
+            iced::Size::new(320.0, 900.0),
+            overlay_harness::grid(0..320, 0..830),
+        )
+    }
+
+    /// The distinct messages the action row can publish, by their debug names.
+    fn action_row_messages(app: &App) -> BTreeSet<String> {
+        action_row_clicks(app)
+            .iter()
+            .map(|message| format!("{message:?}"))
+            .collect()
+    }
+
+    fn names(expected: &[&str]) -> BTreeSet<String> {
+        expected.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn push_hold_lives_in_action_row_and_is_guarded() {
+        let holds = |messages: Vec<Message>| {
+            messages
+                .iter()
+                .any(|m| matches!(m, Message::ActionHoldStart))
+        };
+        let mut app = app_on_step4_with_commits_ahead();
+        app.session.selected_step_id = StepId::Push;
+        assert!(holds(action_row_clicks(&app)));
+        assert!(!holds(inspector_body_clicks(&app)), "the hold left the body");
+
+        app.status_unconfirmed = true;
+        assert!(!holds(action_row_clicks(&app)), "unconfirmed status");
+        app.status_unconfirmed = false;
+
+        app.repo_status.as_mut().expect("status").ahead_count = 0;
+        assert!(!holds(action_row_clicks(&app)), "nothing to push");
+        app.repo_status.as_mut().expect("status").ahead_count = 2;
+
+        app.session.activity_start(ActivityKind::Preview);
+        assert!(!holds(action_row_clicks(&app)), "repository busy");
+    }
+
+    #[test]
+    fn paint_cta_states_unchanged() {
+        // Hint, then the push hand-off once commits wait locally.
+        let (mut app, date) = app_with_ready_repo_and_draft();
+        app.only_empty_cells = false;
+        app.session.selected_step_id = StepId::Paint;
+        app.draft_counts.clear();
+        app.rebuild_heatmap_grid();
+        assert_eq!(action_row_messages(&app), names(&[]));
+        app.repo_status.as_mut().expect("status").ahead_count = 2;
+        assert_eq!(action_row_messages(&app), names(&["SelectStep(Push)"]));
+
+        // A: a draft without a preview.
+        app.draft_counts.insert(date, 4);
+        app.rebuild_heatmap_grid();
+        let editing = names(&[
+            "CancelAllHolds",
+            "ClearDraftHoldStart",
+            "ProceedToCommitsFromDraft",
+        ]);
+        assert_eq!(action_row_messages(&app), editing);
+
+        // B: a matching preview, on Paint and on Commits.
+        app.preview_request_key = Some(app.current_preview_input_key());
+        app.preview = Some(sample_preview_with_commit());
+        let ready = names(&["BackToEditDraft", "ExecuteCommits"]);
+        for step in [StepId::Paint, StepId::Commits] {
+            app.session.selected_step_id = step;
+            assert_eq!(action_row_messages(&app), ready, "{step:?}");
+        }
+
+        // C: each guard keeps its own message.
+        app.status_unconfirmed = true;
+        assert_eq!(action_row_messages(&app), names(&["BackToEditDraft"]));
+        app.status_unconfirmed = false;
+
+        app.repo_status.as_mut().expect("status").is_detached_head = true;
+        assert_eq!(
+            action_row_messages(&app),
+            names(&["BackToEditDraft", "SelectStep(Repo)"])
+        );
+        app.repo_status.as_mut().expect("status").is_detached_head = false;
+
+        app.only_empty_cells = true;
+        app.sync_result = None;
+        assert_eq!(
+            action_row_messages(&app),
+            names(&["CancelAllHolds", "ClearDraftHoldStart", "SelectStep(Sync)"])
+        );
+        app.only_empty_cells = false;
+
+        preview_over_threshold(&mut app);
+        assert_eq!(action_row_messages(&app), names(&["BackToEditDraft"]));
+
+        // On Paint the same blocker points at Step 4, where it is resolved.
+        app.session.selected_step_id = StepId::Paint;
+        assert_eq!(
+            action_row_messages(&app),
+            names(&["CancelAllHolds", "ClearDraftHoldStart", "SelectStep(Commits)"])
+        );
+        app.session.selected_step_id = StepId::Commits;
+
+        // Nothing is offered while the repository is busy.
+        app.session.activity_start(ActivityKind::Execute);
+        assert_eq!(action_row_messages(&app), names(&[]));
+    }
+
+    #[test]
+    fn undo_hold_not_in_action_row() {
+        let undoes = |messages: Vec<Message>| {
+            messages
+                .iter()
+                .any(|m| matches!(m, Message::UndoHoldStart))
+        };
+        let mut app = app_on_step4_with_commits_ahead();
+        app.repo_status.as_mut().expect("status").latest_batch = Some(BatchRecord {
+            id: "b1".to_string(),
+            repo_path: r"C:\ContribFillerTests\default-repo".to_string(),
+            branch_name: "main".to_string(),
+            before_head_sha: Some("aaa".to_string()),
+            after_head_sha: "bbb".to_string(),
+            commit_count: 2,
+            created_at: "2026-01-10T10:00:00Z".to_string(),
+            first_date: "2026-01-10".to_string(),
+            last_date: "2026-01-10".to_string(),
+        });
+        for drafted in [true, false] {
+            if !drafted {
+                app.draft_counts.clear();
+                app.rebuild_heatmap_grid();
+            }
+            assert!(!undoes(action_row_clicks(&app)), "drafted: {drafted}");
+            assert!(undoes(inspector_body_clicks(&app)), "drafted: {drafted}");
+        }
+    }
+
+    #[test]
+    fn sync_action_row_reloads_the_chart() {
+        let (mut app, _) = app_with_ready_repo_and_draft();
+        app.session.selected_step_id = StepId::Sync;
+        assert_eq!(action_row_messages(&app), names(&["SubmitFetch"]));
+
+        app.sync_loading = true;
+        assert_eq!(action_row_messages(&app), names(&[]));
+    }
+
+    #[test]
+    fn repo_action_row_carries_the_step_main_action() {
+        let (mut app, _) = app_with_ready_repo_and_draft();
+        app.session.selected_step_id = StepId::Repo;
+        assert_eq!(action_row_messages(&app), names(&["SelectStep(Paint)"]));
+
+        app.editing_origin = true;
+        assert_eq!(action_row_messages(&app), names(&["SaveOrigin"]));
+
+        app.author_name_draft = Some("Someone".to_string());
+        assert_eq!(action_row_messages(&app), names(&["SaveLocalAuthor"]));
+        assert!(
+            !inspector_body_clicks(&app)
+                .iter()
+                .any(|m| matches!(m, Message::SaveLocalAuthor)),
+            "the promoted button is not repeated in the body"
+        );
+
+        app.repo_path_draft = Some(r"C:\ContribFillerTests\other".to_string());
+        assert_eq!(action_row_messages(&app), names(&["InitDedicatedRepo"]));
+    }
+
+    /// Steps 1, 2 and 5 each put one button in the row. Each label must show in full,
+    /// inside the row, in both inspector sizes (`--nocapture` prints the widths).
+    #[test]
+    fn single_button_labels_fit_the_row_in_both_inspectors() {
+        use crate::icons::IconKind;
+        use crate::views::guide_zone::overlay_harness;
+        use crate::widgets::hold_button::{hold_confirm_button, HoldConfirmButton, HoldTone};
+
+        crate::theme::register_bundled_fonts_for_test();
+        const MARGIN: f32 = 4.0;
+        let check_text = |app: &App, width: f32, label: &str| {
+            let (node, texts) = overlay_harness::layout_with_texts(
+                app.view_action_row(),
+                iced::Size::new(width, 40.0),
+            );
+            let row = node.bounds();
+            assert_eq!((row.x, row.width), (0.0, width), "{label:?} spans the row");
+            let text = texts
+                .iter()
+                .find(|(_, text)| text == label)
+                .map(|(bounds, _)| *bounds)
+                .unwrap_or_else(|| panic!("no {label:?} at {width}"));
+            assert!(text.height < 20.0, "{label:?} wraps at {width}: {text:?}");
+            eprintln!("width {width}: {label:?} text {:.1} px in row {width} px", text.width);
+            assert!(
+                text.x >= MARGIN && width - text.x - text.width >= MARGIN,
+                "{label:?} is cramped or clipped at {width}: {text:?}"
+            );
+        };
+
+        let (mut app, _) = app_with_ready_repo_and_draft();
+        for width in [288.0, 268.0] {
+            app.session.selected_step_id = StepId::Sync;
+            app.sync_loading = false;
+            check_text(&app, width, "Tải lại biểu đồ");
+            app.sync_loading = true;
+            check_text(&app, width, "Đang tải…");
+            app.sync_loading = false;
+
+            app.session.selected_step_id = StepId::Repo;
+            app.editing_origin = false;
+            app.author_name_draft = None;
+            app.repo_path_draft = None;
+            check_text(&app, width, "Tiếp sang Bước 3 →");
+            app.editing_origin = true;
+            check_text(&app, width, "Lưu Origin");
+            app.author_name_draft = Some("Someone".to_string());
+            check_text(&app, width, "Lưu Author Local");
+            app.repo_path_draft = Some(r"C:\ContribFillerTests\other".to_string());
+            check_text(&app, width, "Khởi tạo Repo mới");
+            app.editing_origin = false;
+            app.author_name_draft = None;
+            app.repo_path_draft = None;
+
+            // The push hold shows "Giữ để Push" with its icon, or the confirming label.
+            let hold = hold_confirm_button(
+                HoldConfirmButton::new(
+                    &app.action_hold,
+                    "Giữ để Push",
+                    "Đang xác nhận Push…",
+                    Message::ActionHoldStart,
+                    Message::CancelAllHolds,
+                )
+                .tone(HoldTone::Primary)
+                .height(crate::views::inspector::ACTION_H)
+                .icon(Some(IconKind::CloudUpload)),
+                iced::Length::Shrink,
+            );
+            let needed = overlay_harness::layout(hold, iced::Size::new(width, 40.0))
+                .bounds()
+                .width;
+            eprintln!("width {width}: push hold needs {needed:.1} px in row {width} px");
+            assert!(needed <= width, "the push hold needs {needed}, the row is {width}");
+        }
+    }
+
+    #[test]
+    fn paint_controls_live_in_the_inspector() {
+        use crate::views::guide_zone::overlay_harness;
+
+        let (mut app, _) = app_with_ready_repo_and_draft();
+        app.only_empty_cells = false;
+        app.session.selected_step_id = StepId::Paint;
+        let is_control = |m: &Message| {
+            matches!(
+                m,
+                Message::OpenAutoFillModal
+                    | Message::ToggleOnlyEmptyCells
+                    | Message::SetBrushCount(_)
+            )
+        };
+        let body = inspector_body_clicks(&app);
+        for expected in ["OpenAutoFillModal", "ToggleOnlyEmptyCells", "SetBrushCount"] {
+            assert!(
+                body.iter().any(|m| format!("{m:?}").starts_with(expected)),
+                "inspector is missing {expected}"
+            );
+        }
+        let hero = overlay_harness::click_each(
+            app.view_hero(),
+            iced::Size::new(760.0, 836.0),
+            overlay_harness::grid(0..760, 60..836),
+        );
+        assert!(!hero.iter().any(is_control), "controls left the center");
+    }
+
     #[test]
     fn push_error_triggers_status_recovery() {
         let (mut app, _) = app_with_ready_repo_and_draft();
@@ -4656,20 +5911,28 @@ pub mod tests {
     }
 
     #[test]
-    fn window_focus_event_maps_to_message() {
+    fn window_event_maps_to_message() {
         let id = iced::window::Id::unique();
-        let focused = window_focus_event(
+        let focused = window_event(
             iced::Event::Window(iced::window::Event::Focused),
             iced::event::Status::Ignored,
             id,
         );
         assert!(matches!(focused, Some(Message::WindowFocused)));
-        assert!(window_focus_event(
+        // Losing focus and resizing now reach the app: the moving glass stops with the first
+        // and a window with no area (minimised) with the second.
+        let unfocused = window_event(
             iced::Event::Window(iced::window::Event::Unfocused),
             iced::event::Status::Ignored,
             id,
-        )
-        .is_none());
+        );
+        assert!(matches!(unfocused, Some(Message::WindowUnfocused)));
+        let resized = window_event(
+            iced::Event::Window(iced::window::Event::Resized(Size::new(1360.0, 860.0))),
+            iced::event::Status::Ignored,
+            id,
+        );
+        assert!(matches!(resized, Some(Message::WindowResized(size)) if size == Size::new(1360.0, 860.0)));
     }
 
     fn sample_repo_summary(full_name: &str) -> GitHubRepoSummary {
@@ -4920,69 +6183,102 @@ pub mod tests {
     }
 
     fn headless_renderer() -> iced::Renderer {
-        iced_renderer::fallback::Renderer::Secondary(iced_tiny_skia::Renderer::new(
-            theme::UI_FONT,
-            iced::Pixels(16.0),
-        ))
-    }
-
-    fn year_row_with_placeholder_heatmap(app: &App) -> Element<'static, Message> {
-        let heatmap: Element<'static, Message> = container(space::Space::new())
-            .width(Length::Fill)
-            .height(Length::Fixed(168.0))
-            .into();
-        heatmap_with_year_list(heatmap, &app.year_entries())
+        crate::theme::test_renderer(16.0)
     }
 
     #[test]
-    fn year_column_leaves_the_heatmap_most_of_the_row() {
-        use iced_runtime::core::layout::Limits;
-        use iced_runtime::core::widget::Tree;
+    fn hero_heatmap_fills_the_row_at_both_window_widths() {
+        use crate::widgets::heatmap::{compute_heatmap_layout, LEFT_LABEL_WIDTH};
 
-        let (app, _) = App::boot(test_services());
-        let mut row = year_row_with_placeholder_heatmap(&app);
-        let renderer = headless_renderer();
-        let mut tree = Tree::new(row.as_widget());
-        let limits = Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 600.0));
-        let node = row.as_widget_mut().layout(&mut tree, &renderer, &limits);
-
-        let children = node.children();
-        assert_eq!(children.len(), 2, "heatmap and year column");
-        assert!(
-            children[0].size().width >= 700.0,
-            "heatmap got {}",
-            children[0].size().width
-        );
-        let buttons = children[1].children();
-        assert_eq!(buttons.len(), 6);
-        for button in buttons {
-            let width = button.size().width;
-            assert!(width > 0.0 && width <= 120.0, "year button width {width}");
+        // Center column less the panel padding, at 1360 and 1120 wide.
+        for width in [728.0, 676.0] {
+            let height = heatmap_fitted_height(width, 53);
+            let layout = compute_heatmap_layout(iced::Size::new(width, height), 53);
+            let grid_right = LEFT_LABEL_WIDTH + 53.0 * layout.pitch();
+            assert!(width - grid_right < 53.0, "{width}: grid ends at {grid_right}");
+            let grid_bottom = layout.origin_y + 7.0 * layout.pitch();
+            assert!(height - grid_bottom < 2.0, "{width}: {height} vs {grid_bottom}");
         }
     }
 
     #[test]
-    fn year_buttons_select_their_year_and_busy_ones_do_nothing() {
+    fn hero_year_segments_select_their_year_and_busy_ones_do_nothing() {
         use crate::views::guide_zone::overlay_harness;
 
         let (mut app, _) = App::boot(test_services());
-        let size = iced::Size::new(900.0, 600.0);
-        let area = overlay_harness::grid(800..900, 0..200);
+        let size = iced::Size::new(760.0, 836.0);
+        let area = overlay_harness::grid(400..760, 0..60);
 
-        let enabled = overlay_harness::click_each(
-            year_row_with_placeholder_heatmap(&app),
-            size,
-            area.clone(),
-        );
+        let enabled = overlay_harness::click_each(app.view_hero(), size, area.clone());
         assert!(
             enabled.iter().any(|m| matches!(m, Message::SelectYear(_))),
             "got {enabled:?}"
         );
 
         app.session.activity_start(ActivityKind::Preview);
-        let busy =
-            overlay_harness::click_each(year_row_with_placeholder_heatmap(&app), size, area);
+        let busy = overlay_harness::click_each(app.view_hero(), size, area);
         assert!(busy.is_empty(), "got {busy:?}");
+    }
+
+    /// Drafts 540 commits and previews them, past the safe batch threshold.
+    fn preview_over_threshold(app: &mut App) {
+        for i in 0..90i64 {
+            let day = days_ago(app, i + 50);
+            app.draft_counts.insert(day, 6);
+        }
+        app.rebuild_heatmap_grid();
+        let _ = app.update(Message::GeneratePreview);
+        let _ = app.update(Message::PreviewCompleted(Ok(PreviewResponse {
+            total_commits: 540,
+            exceeds_safe_threshold: true,
+            threshold: SAFE_BATCH_WARNING_THRESHOLD,
+            ..sample_preview_with_commit()
+        })));
+    }
+
+    #[test]
+    fn step_rows_mark_done_active_and_warning() {
+        let mut app = synced_ready_app();
+        preview_over_threshold(&mut app);
+        let _ = app.update(Message::SelectStep(StepId::Paint));
+
+        let rows = app.step_rows();
+        assert_eq!(
+            rows.each_ref().map(|r| r.label),
+            [
+                "Đồng bộ GitHub",
+                "Repo đích",
+                "Tô biểu đồ",
+                "Tạo commit",
+                "Push lên GitHub"
+            ]
+        );
+        assert_eq!(rows[0].glyph, StepGlyph::Done);
+        assert_eq!(rows[2].glyph, StepGlyph::Active);
+        assert_eq!(rows[2].trailing.as_deref(), Some("+540"));
+        assert_eq!(rows[3].glyph, StepGlyph::Warning);
+        assert_eq!(rows[3].trailing.as_deref(), Some("Cảnh báo"));
+        assert_eq!(rows[4].glyph, StepGlyph::Number(5));
+    }
+
+    #[test]
+    fn step_rows_leave_the_username_to_the_account_row() {
+        let mut app = synced_ready_app();
+        assert_eq!(app.auth_mode, AuthMode::Public);
+        assert!(app.matched_sync().is_some());
+        let _ = app.update(Message::SelectStep(StepId::Paint));
+        assert_eq!(app.step_rows()[0].trailing, None);
+    }
+
+    #[test]
+    fn step_rows_mark_a_failed_step() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SelectStep(StepId::Paint));
+        app.session.failed_step_id = Some(StepId::Push);
+
+        let rows = app.step_rows();
+        assert_eq!(rows[4].glyph, StepGlyph::Warning);
+        assert_eq!(rows[4].trailing.as_deref(), Some("Lỗi"));
     }
 
     #[test]
@@ -5318,28 +6614,120 @@ pub mod tests {
         assert_eq!(app.draft_counts.get(&d).copied(), Some(2), "draft survives a failure");
     }
 
+    /// Every text of the whole window at the default size, with where it is laid out.
+    fn window_texts(app: &App) -> Vec<(iced::Rectangle, String)> {
+        use iced_runtime::core::layout::{Layout, Limits};
+        use iced_runtime::core::widget::{Operation, Tree};
+
+        #[derive(Default)]
+        struct Texts(Vec<(iced::Rectangle, String)>);
+
+        impl Operation<()> for Texts {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+                operate(self);
+            }
+
+            fn text(&mut self, _: Option<&iced::widget::Id>, bounds: iced::Rectangle, text: &str) {
+                self.0.push((bounds, text.to_string()));
+            }
+        }
+
+        theme::register_bundled_fonts_for_test();
+        let renderer = headless_renderer();
+        let mut view = app.view();
+        let mut tree = Tree::new(view.as_widget());
+        let limits = Limits::new(iced::Size::ZERO, DEFAULT_WINDOW_SIZE);
+        let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let mut texts = Texts::default();
+        view.as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+        texts.0
+    }
+
+    /// Horizontal extent of the center column at the default window size.
+    const CENTER_X: std::ops::Range<f32> = 256.0..1016.0;
+
+    /// Whether every occurrence of `label` sits in the center column, and there is one.
+    fn only_in_center(texts: &[(iced::Rectangle, String)], label: &str) -> bool {
+        let mut found = texts.iter().filter(|(_, text)| text == label).peekable();
+        found.peek().is_some() && found.all(|(bounds, _)| CENTER_X.contains(&bounds.x))
+    }
+
+    fn open_step(app: &mut App, step: StepId) -> Vec<(iced::Rectangle, String)> {
+        let _ = app.update(Message::SelectStep(step));
+        tick_frames(app, 45);
+        window_texts(app)
+    }
+
     #[test]
-    fn created_banner_is_hidden_once_the_batch_is_pushed() {
+    fn hero_headline_shows_year_total() {
         let mut app = synced_ready_app();
-        app.session.select_step(StepId::Commits);
-        let d = days_ago(&app, 1);
-        execute_through_preview(&mut app, "b1", &d, 3);
-        assert_eq!(app.created_this_session(), Some(3));
+        let year = app.year_option.label();
+        let day = days_ago(&app, 3);
+        let mut sync = sample_sync("octocat", &[]);
+        sync.total_contributions = 1234;
+        let _ = app.update(Message::SyncUsernameInput("octocat".to_string()));
+        let _ = app.update(Message::SyncCompleted(Ok(sync)));
+        let _ = app.update(Message::HeatmapPaint(day, PaintOrigin::Press));
+        assert!(app.matched_sync().is_some(), "sample sync must match");
 
-        app.session.activity_start(ActivityKind::Push);
-        let _ = app.update(push_ok());
-        assert_eq!(app.created_this_session(), None);
+        let texts = window_texts(&app);
+        assert!(only_in_center(&texts, "1.234 contribution"), "{texts:?}");
+        let headline = texts
+            .iter()
+            .find(|(_, text)| text == "1.234 contribution")
+            .expect("headline");
+        assert!(headline.0.height >= 28.0, "headline height {}", headline.0.height);
+        let line = format!("trong năm {year} · 1 ô đang tô nháp");
+        assert!(only_in_center(&texts, &line), "{texts:?}");
+    }
 
-        // Commits made outside the app show up as ahead again: still no "Đã tạo +n".
-        let _ = app.update(Message::ReloadRepoStatus);
-        let seq = app.reload_seq;
-        let _ = app.update(Message::ReloadRepoStatusCompleted {
-            seq,
-            target_repo: app.bound_repo_path().to_string(),
-            result: Ok(sample_repo_status_for_app(5)),
-        });
-        assert_eq!(app.repo_status.as_ref().map(|s| s.ahead_count), Some(5));
-        assert_eq!(app.created_this_session(), None);
+    #[test]
+    fn detail_area_holds_dry_run_table_on_commits_step() {
+        let mut app = synced_ready_app();
+        let day = days_ago(&app, 3);
+        let _ = app.update(Message::HeatmapPaint(day, PaintOrigin::Press));
+        let _ = app.update(Message::GeneratePreview);
+        let _ = app.update(Message::PreviewCompleted(Ok(sample_preview_with_commit())));
+        let message = sample_preview_with_commit().commits[0].message.clone();
+
+        let texts = open_step(&mut app, StepId::Commits);
+        for label in ["Ngày", "Thời gian", "Commit message", message.as_str()] {
+            assert!(only_in_center(&texts, label), "{label:?}: {texts:?}");
+        }
+        assert!(!only_in_center(&texts, "Bước 4 — Xem trước & kiểm tra"));
+
+        let _ = app.update(Message::ToggleScheduleSettings);
+        let texts = window_texts(&app);
+        assert!(only_in_center(&texts, "Lưu khung giờ & message"), "{texts:?}");
+    }
+
+    #[test]
+    fn detail_area_follows_the_selected_step() {
+        let mut app = synced_ready_app();
+        let day = days_ago(&app, 3);
+        let _ = app.update(Message::HeatmapPaint(day.clone(), PaintOrigin::Press));
+
+        let texts = open_step(&mut app, StepId::Paint);
+        assert!(only_in_center(&texts, &day), "draft list: {texts:?}");
+
+        let texts = open_step(&mut app, StepId::Push);
+        for label in ["Working tree sạch", "Đã gắn Remote Origin", "Commit chờ push"] {
+            assert!(only_in_center(&texts, label), "{label:?}: {texts:?}");
+        }
+
+        let texts = open_step(&mut app, StepId::Repo);
+        assert!(only_in_center(&texts, "Tổng commit"), "{texts:?}");
+
+        let _ = app.update(Message::SyncUsernameInput("octocat".to_string()));
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
+        let readout = format!(
+            "@octocat · {} contributions",
+            app.matched_sync().expect("matched").total_contributions
+        );
+        let texts = open_step(&mut app, StepId::Sync);
+        assert!(only_in_center(&texts, &readout), "{texts:?}");
+        assert!(!only_in_center(&texts, "Tiếp sang Bước 2 →"), "buttons stay right");
     }
 
     fn sync_for_year(username: &str, year: i32) -> ContributionsResponse {
@@ -5356,8 +6744,197 @@ pub mod tests {
     }
 
     #[test]
+    fn painting_on_push_step_switches_to_paint_and_applies() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::SelectStep(StepId::Push));
+        tick_frames(&mut app, 50);
+        let date = days_ago(&app, 1);
+        let _ = app.update(Message::HeatmapPaint(date.clone(), PaintOrigin::Press));
+
+        assert_eq!(app.session.selected_step_id, StepId::Paint);
+        assert_eq!(app.session.direction, Direction::Backward);
+        assert!(app.anim.is_stage_staggering(), "same slide as a step click");
+        assert!(app.draft_counts.contains_key(&date));
+        assert!(app.heatmap_focus_active);
+        assert_eq!(app.session.running_activity(), None, "no push path");
+    }
+
+    #[test]
+    fn erasing_on_sync_step_switches_to_paint() {
+        let mut app = settled_boot_app();
+        let date = days_ago(&app, 1);
+        app.draft_counts.insert(date.clone(), 2);
+        assert_eq!(app.session.selected_step_id, StepId::Sync);
+        let _ = app.update(Message::HeatmapErase(date.clone()));
+
+        assert_eq!(app.session.selected_step_id, StepId::Paint);
+        assert!(!app.draft_counts.contains_key(&date));
+    }
+
+    /// What a probe of the widget tree reports about one scrollable.
+    #[derive(Debug, Default)]
+    struct ScrollProbe {
+        target: &'static str,
+        /// `(bounds height, content height, scrolled by)` of the scrollable named `target`.
+        found: Option<(f32, f32, f32)>,
+    }
+
+    impl iced::advanced::widget::Operation for ScrollProbe {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+            operate(self);
+        }
+
+        fn scrollable(
+            &mut self,
+            id: Option<&iced::widget::Id>,
+            bounds: iced::Rectangle,
+            content_bounds: iced::Rectangle,
+            translation: iced::Vector,
+            _state: &mut dyn iced::advanced::widget::operation::Scrollable,
+        ) {
+            if id == Some(&iced::widget::Id::new(self.target)) {
+                self.found = Some((bounds.height, content_bounds.height, translation.y));
+            }
+        }
+    }
+
+    /// The widget operations a task would run, in order.
+    fn widget_operations(task: Task<Message>) -> Vec<Box<dyn iced::advanced::widget::Operation>> {
+        use iced::futures::StreamExt;
+        let Some(stream) = iced_runtime::task::into_stream(task) else {
+            return Vec::new();
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        runtime
+            .block_on(stream.collect::<Vec<_>>())
+            .into_iter()
+            .filter_map(|action| match action {
+                iced_runtime::Action::Widget(operation) => Some(operation),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Lays out `app`'s view on `tree`, runs `operations` on it, then probes the scrollable.
+    fn run_on_view(
+        app: &App,
+        tree: &mut iced::advanced::widget::Tree,
+        operations: Vec<Box<dyn iced::advanced::widget::Operation>>,
+        target: &'static str,
+    ) -> (f32, f32, f32) {
+        use iced::advanced::layout::{Layout, Limits};
+        let renderer = crate::theme::test_renderer(13.0);
+        let mut element = app.view();
+        tree.diff(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            tree,
+            &renderer,
+            &Limits::new(Size::ZERO, Size::new(1360.0, 860.0)),
+        );
+        for mut operation in operations {
+            element
+                .as_widget_mut()
+                .operate(tree, Layout::new(&node), &renderer, operation.as_mut());
+        }
+        let mut probe = ScrollProbe {
+            target,
+            found: None,
+        };
+        element
+            .as_widget_mut()
+            .operate(tree, Layout::new(&node), &renderer, &mut probe);
+        probe.found.expect("the scrollable is on screen")
+    }
+
+    #[test]
+    fn detail_scroll_returns_to_the_top_when_the_step_changes() {
+        crate::theme::register_bundled_fonts_for_test();
+        let (mut app, _) = app_with_ready_repo_and_draft();
+        // Long content on both Step 3 (draft list) and Step 4 (dry-run table).
+        for back in 2..120 {
+            let day = days_ago(&app, back);
+            app.draft_counts.insert(day, 2);
+        }
+        app.rebuild_heatmap_grid();
+        app.preview_request_key = Some(app.current_preview_input_key());
+        app.preview = Some(PreviewResponse {
+            total_commits: 120,
+            commits: (0..120)
+                .map(|n| PlannedCommit {
+                    message: format!("chore: log {n}"),
+                    ..sample_preview_with_commit().commits.remove(0)
+                })
+                .collect(),
+            ..sample_preview_with_commit()
+        });
+        let _ = app.update(Message::SelectStep(StepId::Commits));
+
+        let mut tree = iced::advanced::widget::Tree::empty();
+        let (viewport, content, _) = run_on_view(&app, &mut tree, Vec::new(), DETAIL_SCROLL_ID);
+        assert!(content > viewport + 400.0, "the dry-run table must overflow: {content} in {viewport}");
+        let scroll = iced::widget::operation::scroll_to(
+            DETAIL_SCROLL_ID,
+            iced::widget::scrollable::AbsoluteOffset { x: None, y: Some(300.0) },
+        );
+        let (_, _, scrolled) = run_on_view(&app, &mut tree, widget_operations(scroll), DETAIL_SCROLL_ID);
+        assert_eq!(scrolled, 300.0, "the test scrolled the table");
+
+        let task = app.update(Message::SelectStep(StepId::Paint));
+        let (viewport, content, offset) =
+            run_on_view(&app, &mut tree, widget_operations(task), DETAIL_SCROLL_ID);
+        assert!(content > viewport + 400.0, "the draft list must overflow: {content} in {viewport}");
+        assert_eq!(offset, 0.0, "the draft list opens part-way down");
+    }
+
+    #[test]
+    fn wheel_adjust_on_commits_step_switches_to_paint() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::SelectStep(StepId::Commits));
+        let date = days_ago(&app, 1);
+        let _ = app.update(Message::HeatmapAdjustCell(date.clone(), 1));
+
+        assert_eq!(app.session.selected_step_id, StepId::Paint);
+        assert!(app.draft_counts.contains_key(&date));
+        assert!(!app.heatmap_focus_active, "a wheel adjust leaves focus alone");
+    }
+
+    #[test]
+    fn keyboard_paint_on_commits_step_switches_to_paint_and_keeps_focus() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::SelectStep(StepId::Commits));
+        let date = days_ago(&app, 1);
+        let _ = app.update(Message::HeatmapPaint(date.clone(), PaintOrigin::Keyboard));
+
+        assert_eq!(app.session.selected_step_id, StepId::Paint);
+        assert!(app.draft_counts.contains_key(&date));
+        assert!(app.heatmap_focus_active, "a keyboard paint keeps the grid focused");
+        assert_eq!(app.focused_date.as_deref(), Some(date.as_str()));
+    }
+
+    #[test]
+    fn stroke_from_other_step_still_invalidates_frozen_preview() {
+        let mut app = synced_ready_app();
+        let date = app.today.format("%Y-%m-%d").to_string();
+        let _ = app.update(Message::HeatmapPaint(date, PaintOrigin::Press));
+        let _ = app.update(Message::ProceedToCommitsFromDraft);
+        let _ = app.update(Message::PreviewCompleted(Ok(sample_preview_with_commit())));
+        assert!(app.preview.is_some());
+        let _ = app.update(Message::SelectStep(StepId::Push));
+
+        let _ = app.update(Message::HeatmapPaint(days_ago(&app, 1), PaintOrigin::Drag));
+
+        assert_eq!(app.session.selected_step_id, StepId::Paint);
+        assert!(app.preview.is_none());
+    }
+
+    #[test]
     fn paint_spawns_effect_then_frames_stop() {
         let mut app = settled_boot_app();
+        // Already on the Paint step, so the cell effect is the only thing that animates.
+        let _ = app.update(Message::SelectStep(StepId::Paint));
+        tick_frames(&mut app, 50);
         let now = Instant::now();
         let _ = app.update(Message::HeatmapPaint(days_ago(&app, 1), PaintOrigin::Press));
 
@@ -5707,23 +7284,22 @@ pub mod tests {
         let width: u32 = 1360;
         let height: u32 = 900;
         let size = iced::Size::new(width as f32, height as f32);
-        let mut renderer: iced::Renderer = iced_renderer::fallback::Renderer::Secondary(
-            iced_tiny_skia::Renderer::new(theme::UI_FONT, iced::Pixels(13.0)),
-        );
+        let mut renderer: iced::Renderer =
+            crate::theme::test_renderer(13.0);
         let app_theme = theme::dark_theme();
         let mut ui = UserInterface::build(app.view(), size, Cache::new(), &mut renderer);
         ui.draw(
             &mut renderer,
             &app_theme,
             &iced_runtime::core::renderer::Style {
-                text_color: colors::TEXT_PRIMARY,
+                text_color: role::LABEL,
             },
             iced::mouse::Cursor::Unavailable,
         );
         let rgba = renderer.screenshot(
             iced::Size::new(width, height),
             1.0,
-            colors::BG_CANVAS,
+            role::BACKDROP_BASE,
         );
         drop(ui);
         let png = encode_rgba_png(width, height, &rgba);
@@ -5851,7 +7427,7 @@ pub mod tests {
             render_app_to_png(&app, &out_dir.join("boot_step1.png"));
         }
 
-        // 4. Step 5 Push active with target_repo_card + timeline sliding shimmer
+        // 4. Step 5 Push active with target_repo_card shimmer
         {
             let mut app = settled_boot_app();
             let mut cfg = sample_config_and_status(r"E:\Work\Dump-repo", 12);
@@ -5867,11 +7443,209 @@ pub mod tests {
             let _ = app.update(Message::ToggleDrawer(DrawerTab::Repo));
             let _ = app.update(Message::ToggleReducedMotion);
             app.session.activity_start(ActivityKind::Push);
-            app.anim.ring_pos = 4.0;
-            app.anim.ring_target = 4.0;
             app.anim.shimmer_phase = 0.45;
             app.anim.spinner_phase = 0.35;
             render_app_to_png(&app, &out_dir.join("step5_push_active.png"));
         }
+    }
+
+    const SCREEN: iced::Size<u32> = iced::Size {
+        width: 1920,
+        height: 1009,
+    };
+
+    /// Records the app's current view, as the window does before presenting it.
+    fn record(
+        app: &App,
+        size: iced::Size,
+        cache: iced_runtime::user_interface::Cache,
+        renderer: &mut iced::Renderer,
+    ) -> iced_runtime::user_interface::Cache {
+        use iced_runtime::user_interface::UserInterface;
+
+        let mut ui = UserInterface::build(app.view(), size, cache, renderer);
+        ui.draw(
+            renderer,
+            &theme::dark_theme(),
+            &iced_runtime::core::renderer::Style {
+                text_color: role::LABEL,
+            },
+            iced::mouse::Cursor::Unavailable,
+        );
+        ui.into_cache()
+    }
+
+    fn headless() -> iced::Renderer {
+        theme::register_bundled_fonts_for_test();
+        crate::theme::test_renderer(13.0)
+    }
+
+    /// The vendored renderer draws a small damaged region into its own tile. Whatever the
+    /// region cuts through, the result must be the same as redrawing the whole window.
+    #[test]
+    fn partial_redraw_matches_a_full_redraw() {
+        use iced_tiny_skia::graphics::Viewport;
+
+        let mut plain = settled_boot_app();
+        let _ = plain.update(Message::SelectStep(StepId::Paint));
+        tick_frames(&mut plain, 60);
+        let mut drawer = settled_boot_app();
+        let _ = drawer.update(Message::ToggleDrawer(DrawerTab::Guide));
+        tick_frames(&mut drawer, 60);
+        let mut modal = settled_boot_app();
+        let _ = modal.update(Message::OpenAutoFillModal);
+        modal
+            .toasts
+            .push(ToastKind::Success, "Đã đồng bộ", Instant::now());
+
+        for (name, app) in [("plain", &plain), ("drawer", &drawer), ("modal", &modal)] {
+            for scale in [1.0_f32, 1.25] {
+                let physical = iced::Size::new(1360_u32, 860_u32);
+                let viewport = Viewport::with_physical_size(physical, scale);
+                let mut renderer = headless();
+                let _ = record(app, viewport.logical_size(), Default::default(), &mut renderer);
+
+                let mut mask = tiny_skia::Mask::new(physical.width, physical.height).unwrap();
+                let mut full = tiny_skia::Pixmap::new(physical.width, physical.height).unwrap();
+                let mut partial = full.clone();
+                let window = iced::Rectangle::with_size(viewport.logical_size());
+                theme::skia(&mut renderer).draw(&mut full.as_mut(), &mut mask, &viewport, &[window], role::BACKDROP_BASE);
+
+                // Regions of uneven size that together cover the window.
+                let (columns, rows) = (5_u8, 4_u8);
+                let tile = iced::Size::new(
+                    window.width / f32::from(columns),
+                    window.height / f32::from(rows),
+                );
+                let regions: Vec<iced::Rectangle> = (0..rows)
+                    .flat_map(|row| {
+                        (0..columns).map(move |column| iced::Rectangle {
+                            x: f32::from(column) * tile.width,
+                            y: f32::from(row) * tile.height,
+                            width: tile.width,
+                            height: tile.height,
+                        })
+                    })
+                    .collect();
+                // One at a time: together they would count as a full redraw.
+                for region in regions {
+                    theme::skia(&mut renderer).draw(&mut partial.as_mut(), &mut mask, &viewport, &[region], role::BACKDROP_BASE);
+                }
+
+                let worst = full
+                    .data()
+                    .iter()
+                    .zip(partial.data())
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap_or_default();
+                let differing = full
+                    .data()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(partial.data().as_chunks::<4>().0)
+                    .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 2))
+                    .count();
+                // At 1:1 the results match. A fractional scale leaves invisible rounding
+                // differences on antialiased edges, where a shifted glyph would be obvious.
+                let allowed = if scale == 1.0 { 2 } else { 24 };
+                let first = full
+                    .data()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(partial.data().as_chunks::<4>().0)
+                    .position(|(a, b)| a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > allowed))
+                    .map(|i| (i % physical.width as usize, i / physical.width as usize));
+                assert!(
+                    worst <= allowed,
+                    "{name} @ {scale}: {differing} pixels differ, by up to {worst}, from {first:?}"
+                );
+            }
+        }
+    }
+
+    /// Cost of real animations, with the damage the window would compute for each frame.
+    /// `cargo test --release -p git-canvas-desktop frame_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn frame_cost() {
+        use iced_tiny_skia::graphics::{damage, Viewport};
+
+        let size = iced::Size::new(SCREEN.width as f32, SCREEN.height as f32);
+        let viewport = Viewport::with_physical_size(SCREEN, 1.0);
+        let mut pixels = tiny_skia::Pixmap::new(SCREEN.width, SCREEN.height).unwrap();
+        let mut mask = tiny_skia::Mask::new(SCREEN.width, SCREEN.height).unwrap();
+        let window = iced::Rectangle::with_size(size);
+
+        let mut run = |name: &str, app: &mut App, start: &dyn Fn(&mut App)| {
+            let mut renderer = headless();
+            let mut cache = record(app, size, Default::default(), &mut renderer);
+            theme::skia(&mut renderer).draw(&mut pixels.as_mut(), &mut mask, &viewport, &[window], role::BACKDROP_BASE);
+            start(app);
+            let (mut times, mut recorded) = (Vec::new(), 0.0);
+            while times.len() < 60 {
+                tick_frames(app, 1);
+                let previous = theme::skia(&mut renderer).layers().to_vec();
+                let begin = std::time::Instant::now();
+                cache = record(app, size, cache, &mut renderer);
+                recorded += begin.elapsed().as_secs_f64() * 1e3;
+                let regions = damage::group(
+                    damage::diff(
+                        &previous,
+                        theme::skia(&mut renderer).layers(),
+                        |layer| vec![layer.bounds],
+                        iced_tiny_skia::Layer::damage,
+                    ),
+                    window,
+                );
+                theme::skia(&mut renderer).draw(&mut pixels.as_mut(), &mut mask, &viewport, &regions, role::BACKDROP_BASE);
+                times.push(begin.elapsed().as_secs_f64() * 1e3);
+                if !app.needs_animation_frames() {
+                    break;
+                }
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{name:<18} {:>3} frames  median {:5.2} ms  worst {:5.2} ms  (layout {:5.2} ms)",
+                times.len(),
+                times[times.len() / 2],
+                times[times.len() - 1],
+                recorded / times.len() as f64,
+            );
+        };
+
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::SelectStep(StepId::Paint));
+        tick_frames(&mut app, 60);
+        run("step change", &mut app, &|app| {
+            let _ = app.update(Message::SelectStep(StepId::Repo));
+        });
+        run("drawer open", &mut app, &|app| {
+            let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
+        });
+        run("drawer close", &mut app, &|app| {
+            let _ = app.update(Message::CloseDrawer);
+        });
+        let (mut booting, _) = App::boot(test_services());
+        run("loading", &mut booting, &|_| {});
+        let mut open = settled_boot_app();
+        let _ = open.update(Message::ToggleDrawer(DrawerTab::Guide));
+        tick_frames(&mut open, 60);
+        for (name, app) in [("full frame", &app), ("full, drawer open", &open)] {
+            let mut renderer = headless();
+            let _ = record(app, size, Default::default(), &mut renderer);
+            theme::skia(&mut renderer).draw(&mut pixels.as_mut(), &mut mask, &viewport, &[window], role::BACKDROP_BASE);
+            let begin = std::time::Instant::now();
+            for _ in 0..20 {
+                theme::skia(&mut renderer).draw(&mut pixels.as_mut(), &mut mask, &viewport, &[window], role::BACKDROP_BASE);
+            }
+            println!("{name:<18} {:5.2} ms", begin.elapsed().as_secs_f64() * 50.0);
+        }
+        let begin = std::time::Instant::now();
+        let mut renderer = headless();
+        let _ = record(&app, size, Default::default(), &mut renderer);
+        println!("first frame record {:5.2} ms", begin.elapsed().as_secs_f64() * 1e3);
     }
 }

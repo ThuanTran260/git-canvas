@@ -283,10 +283,13 @@ pub fn parse_public_contributions_html(
     })
 }
 
-/// Builds the shared `reqwest::Client` configured with a 15-second timeout and User-Agent.
+/// Builds the shared `reqwest::Client` configured with a 15-second timeout,
+/// a bounded idle connection pool, and User-Agent.
 pub fn build_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(GITHUB_FETCH_TIMEOUT)
+        .pool_max_idle_per_host(1)
+        .pool_idle_timeout(Duration::from_secs(10))
         .user_agent("github-contribution-filler-local")
         .build()
         .map_err(|e| redact_secrets(&format!("Không thể khởi tạo HTTP client: {e}")))

@@ -2,14 +2,16 @@ use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree, Widget};
 use iced::advanced::{mouse, overlay, renderer, Clipboard, Renderer as _, Shell};
 use iced::overlay::menu;
-use iced::widget::{button, container, pick_list, text, text_editor, text_input};
+use iced::widget::{
+    column, container, pick_list, space, text, text_editor, text_input,
+};
 use iced::{
-    Background, Border, Color, Element, Event, Length, Rectangle, Renderer, Shadow, Size, Theme,
-    Vector,
+    Color, Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector,
 };
 
 use crate::anim::{AnimState, STAGE_MAX_BLOCKS};
-use crate::theme::{self, colors, radii, tokens};
+use crate::glass;
+use crate::theme;
 
 pub mod step_commits;
 pub mod step_paint;
@@ -245,122 +247,23 @@ impl<Message> Widget<Message, Theme, Renderer> for SlideX<'_, Message> {
     }
 }
 
-pub(crate) fn input_style(_theme: &Theme, status: text_input::Status) -> text_input::Style {
-    let border_color = match status {
-        text_input::Status::Focused { .. } => colors::ACCENT_BLUE,
-        text_input::Status::Hovered => colors::TEXT_MUTED,
-        text_input::Status::Active | text_input::Status::Disabled => colors::BORDER,
-    };
-    let background = match status {
-        text_input::Status::Disabled => colors::BG_SURFACE,
-        _ => colors::BG_CANVAS,
-    };
-    let value_color = match status {
-        text_input::Status::Disabled => colors::TEXT_MUTED,
-        _ => colors::TEXT_PRIMARY,
-    };
-
-    text_input::Style {
-        background: Background::Color(background),
-        border: Border {
-            color: border_color,
-            width: 1.0,
-            radius: 6.0.into(),
-        },
-        icon: colors::TEXT_MUTED,
-        placeholder: colors::TEXT_MUTED,
-        value: value_color,
-        selection: colors::ACCENT_BLUE.scale_alpha(0.35),
-    }
+pub(crate) fn input_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    glass::input_style(theme, status)
 }
 
-pub(crate) fn text_editor_style(_theme: &Theme, status: text_editor::Status) -> text_editor::Style {
-    let border_color = match status {
-        text_editor::Status::Focused { .. } => colors::ACCENT_BLUE,
-        text_editor::Status::Hovered => colors::TEXT_MUTED,
-        text_editor::Status::Active | text_editor::Status::Disabled => colors::BORDER,
-    };
-    let background = match status {
-        text_editor::Status::Disabled => colors::BG_SURFACE,
-        _ => colors::BG_CANVAS,
-    };
-    let value_color = match status {
-        text_editor::Status::Disabled => colors::TEXT_MUTED,
-        _ => colors::TEXT_PRIMARY,
-    };
-
-    text_editor::Style {
-        background: Background::Color(background),
-        border: Border {
-            color: border_color,
-            width: 1.0,
-            radius: 6.0.into(),
-        },
-        placeholder: colors::TEXT_MUTED,
-        value: value_color,
-        selection: colors::ACCENT_BLUE.scale_alpha(0.35),
-    }
+pub(crate) fn text_editor_style(
+    theme: &Theme,
+    status: text_editor::Status,
+) -> text_editor::Style {
+    glass::text_editor_style(theme, status)
 }
 
-pub(crate) fn pick_list_style(_theme: &Theme, status: pick_list::Status) -> pick_list::Style {
-    let border_color = match status {
-        pick_list::Status::Opened { .. } => colors::ACCENT_BLUE,
-        pick_list::Status::Hovered => colors::TEXT_MUTED,
-        pick_list::Status::Active => colors::BORDER,
-    };
-
-    pick_list::Style {
-        text_color: colors::TEXT_PRIMARY,
-        placeholder_color: colors::TEXT_MUTED,
-        handle_color: colors::TEXT_MUTED,
-        background: Background::Color(colors::BG_CANVAS),
-        border: Border {
-            color: border_color,
-            width: 1.0,
-            radius: 6.0.into(),
-        },
-    }
+pub(crate) fn pick_list_style(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
+    glass::pick_list_style(theme, status)
 }
 
-pub(crate) fn pick_list_menu_style(_theme: &Theme) -> menu::Style {
-    menu::Style {
-        background: Background::Color(colors::BG_SURFACE),
-        border: Border {
-            color: colors::BORDER,
-            width: 1.0,
-            radius: 6.0.into(),
-        },
-        text_color: colors::TEXT_PRIMARY,
-        selected_text_color: Color::WHITE,
-        selected_background: Background::Color(colors::ACCENT_BLUE.scale_alpha(0.35)),
-        shadow: Shadow {
-            color: Color::from_rgba8(0, 0, 0, 0.45),
-            offset: Vector::new(0.0, 4.0),
-            blur_radius: 12.0,
-        },
-    }
-}
-
-pub(crate) fn segmented_button_style(
-    selected: bool,
-) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |theme, status| {
-        if selected {
-            button::Style {
-                background: Some(Background::Color(colors::ACCENT_BLUE.scale_alpha(0.20))),
-                text_color: colors::ACCENT_BLUE,
-                border: Border {
-                    color: colors::ACCENT_BLUE,
-                    width: 1.0,
-                    radius: 6.0.into(),
-                },
-                snap: true,
-                ..button::Style::default()
-            }
-        } else {
-            crate::theme::secondary_button_style(theme, status)
-        }
-    }
+pub(crate) fn pick_list_menu_style(theme: &Theme) -> menu::Style {
+    glass::pick_list_menu_style(theme)
 }
 
 pub(crate) fn banner<'a, Message: 'a>(
@@ -370,21 +273,12 @@ pub(crate) fn banner<'a, Message: 'a>(
     container(
         text(message.into())
             .size(12)
-            .color(accent)
+            .color(glass::readable_accent_text(accent))
             .wrapping(text::Wrapping::WordOrGlyph),
     )
     .padding([8, 10])
     .width(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(accent.scale_alpha(0.10))),
-        border: Border {
-            color: accent.scale_alpha(tokens::BANNER_BORDER_ALPHA),
-            width: 1.0,
-            radius: 6.0.into(),
-        },
-        snap: true,
-        ..container::Style::default()
-    })
+    .style(glass::banner_style(accent))
     .into()
 }
 
@@ -394,22 +288,13 @@ pub(crate) fn status_pill<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     container(
         text(label.into())
-            .font(theme::MONO_FONT_MEDIUM)
+            .font(theme::UI_FONT_MEDIUM)
             .size(11)
-            .color(accent)
+            .color(glass::readable_accent_text(accent))
             .wrapping(text::Wrapping::WordOrGlyph),
     )
     .padding([2, 8])
-    .style(move |_| container::Style {
-        background: Some(Background::Color(accent.scale_alpha(0.15))),
-        border: Border {
-            color: accent.scale_alpha(tokens::PILL_BORDER_ALPHA),
-            width: 1.0,
-            radius: radii::PILL.into(),
-        },
-        snap: true,
-        ..container::Style::default()
-    })
+    .style(glass::pill_style(accent))
     .into()
 }
 
@@ -419,16 +304,33 @@ pub(crate) fn sub_card<'a, Message: 'a>(
     container(content)
         .padding(12)
         .width(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(colors::BG_CANVAS)),
-            border: Border {
-                color: colors::BORDER,
-                width: 1.0,
-                radius: radii::CONTROL.into(),
-            },
-            snap: true,
-            ..container::Style::default()
-        })
+        .style(glass::sub_card_style)
+        .into()
+}
+
+/// Rows of a detail list on one inset surface, separated by hairlines.
+pub(crate) fn grouped_list<'a, Message: 'a>(
+    rows: impl IntoIterator<Item = Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let mut list = column![].width(Length::Fill);
+    for (index, content) in rows.into_iter().enumerate() {
+        if index > 0 {
+            list = list.push(
+                container(space::Space::new().width(Length::Fill).height(1))
+                    .width(Length::Fill)
+                    .style(glass::hairline_style),
+            );
+        }
+        list = list.push(
+            container(content)
+                // 10 px above and below a 16 px line keeps rows at the 36 px minimum.
+                .padding([10, 12])
+                .width(Length::Fill),
+        );
+    }
+    container(list)
+        .width(Length::Fill)
+        .style(glass::grouped_list_style)
         .into()
 }
 
@@ -437,8 +339,8 @@ mod tests {
     use super::*;
     use crate::views::guide_zone::overlay_harness;
     use git_canvas_core::workflow::Direction;
-    use iced::widget::{column, row, space};
-    use iced::{Point, Size};
+    use iced::widget::{button, column, row};
+    use iced::Point;
 
     #[derive(Debug, Clone, PartialEq)]
     enum TestMsg {
@@ -506,7 +408,7 @@ mod tests {
     #[test]
     fn stagger_blocks_past_the_last_slot_share_its_values() {
         let mut anim = AnimState::default();
-        anim.start_stage_transition(1, Direction::Forward);
+        anim.start_stage_transition(Direction::Forward);
         let stagger = Stagger::from_anim(&anim);
         let last = STAGE_MAX_BLOCKS - 1;
         assert_eq!(stagger.alpha(0), 0.0);
@@ -520,7 +422,7 @@ mod tests {
 
         let mut anim = AnimState::default();
         let t0 = Instant::now();
-        anim.start_stage_transition(2, Direction::Forward);
+        anim.start_stage_transition(Direction::Forward);
         anim.tick(t0, false);
 
         let mut prev_alpha = anim.stage_block_alpha(0);

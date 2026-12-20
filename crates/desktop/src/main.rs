@@ -15,7 +15,9 @@ use single_instance::SingleInstance;
 mod anim;
 mod app;
 mod cell_fx;
+mod glass;
 mod icons;
+mod motion;
 mod pending;
 mod theme;
 #[cfg(test)]
@@ -48,7 +50,39 @@ fn resolve_default_repo_path() -> PathBuf {
 }
 
 fn load_window_icon() -> Option<iced::window::Icon> {
-    iced::window::icon::from_file_data(include_bytes!("../../../build/icon.png"), None).ok()
+    const ICON_PNG: &[u8] = include_bytes!("../../../build/icon.png");
+    let img = image::load_from_memory_with_format(ICON_PNG, image::ImageFormat::Png).ok()?;
+    let rgba = img.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    iced::window::icon::from_rgba(rgba.into_raw(), w, h).ok()
+}
+
+struct SingleWorkerTokioExecutor(tokio::runtime::Runtime);
+
+impl iced::Executor for SingleWorkerTokioExecutor {
+    fn new() -> Result<Self, std::io::Error> {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(2)
+            .thread_keep_alive(std::time::Duration::from_secs(5))
+            .enable_all()
+            .build()
+            .map(Self)
+    }
+
+    fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) {
+        drop(self.0.spawn(future));
+    }
+
+    fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.0.enter();
+        f()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn block_on<T>(&self, future: impl std::future::Future<Output = T>) -> T {
+        self.0.block_on(future)
+    }
 }
 
 fn build_app_services() -> Result<Arc<AppServices>, String> {
@@ -138,6 +172,7 @@ fn run(
 
     let services = build_app_services().map_err(std::io::Error::other)?;
 
+    let window = app::window_plan(None);
     let builder = theme::BUNDLED_FONTS.into_iter().fold(
         iced::application(
             move || app::App::boot(Arc::clone(&services)),
@@ -151,10 +186,12 @@ fn run(
     );
 
     builder
+        .executor::<SingleWorkerTokioExecutor>()
         .subscription(app::App::subscription)
         .window(iced::window::Settings {
-            size: iced::Size::new(1360.0, 900.0),
-            min_size: Some(iced::Size::new(960.0, 680.0)),
+            size: window.size,
+            min_size: Some(window.min_size),
+            position: iced::window::Position::SpecificWith(app::initial_window_position),
             icon: load_window_icon(),
             // The app decides when to close, so a running repository operation can finish.
             exit_on_close_request: false,
@@ -237,6 +274,30 @@ mod tests {
     #[test]
     fn window_icon_decodes_from_embedded_png() {
         assert!(load_window_icon().is_some());
+    }
+
+    #[test]
+    fn single_worker_tokio_executor_initializes_and_runs_futures() {
+        use iced::Executor as _;
+        let exec = SingleWorkerTokioExecutor::new().expect("executor init");
+        let val = exec.block_on(async {
+            let handle = tokio::spawn(async { 42u32 });
+            handle.await.expect("join")
+        });
+        assert_eq!(val, 42);
+
+        let inside_runtime = exec.enter(|| tokio::runtime::Handle::try_current().is_ok());
+        assert!(inside_runtime, "Executor::enter must enter the Tokio runtime");
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        exec.spawn(async move {
+            let _ = tx.send(99u32);
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(2))
+                .expect("spawned future must deliver result"),
+            99
+        );
     }
 
     #[test]

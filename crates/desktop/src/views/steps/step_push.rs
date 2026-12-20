@@ -1,11 +1,14 @@
 use git_canvas_core::draft::is_batch_pushed;
 use git_canvas_core::models::{PushRepoResponse, RepoStatus};
 use git_canvas_core::workflow::StepId;
-use iced::widget::{button, column, container, row, space, svg, text};
-use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
+use iced::widget::{column, container, row, space, text};
+use iced::{Alignment, Element, Length, Theme};
 
-use crate::icons;
-use crate::theme::{self, colors, radii, tokens};
+use crate::widgets::pressable::{pressable, ButtonKind};
+use crate::glass;
+use crate::icons::{self, IconKind};
+use crate::theme::{self, role};
+use crate::views::inspector::ACTION_H;
 use crate::views::steps::step_commits::reload_status_button_state;
 use crate::views::steps::{status_pill, sub_card, Stagger};
 use crate::widgets::hold_button::{hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone};
@@ -147,8 +150,8 @@ pub fn push_ready_line(ahead_count: u32, branch: Option<&str>) -> String {
     }
 }
 
-/// The single push hold button shared by Steps 4 and 5; both send the same
-/// hold messages, so the app's `can_push_now` guard covers either entry point.
+/// Step 5's push hold in the action row, the only way to push; the app re-checks
+/// `can_push_now` when the hold completes.
 pub fn push_hold_button<'a, Message: Clone + 'a>(
     state: &HoldConfirmState,
     on_start: Message,
@@ -158,25 +161,16 @@ pub fn push_hold_button<'a, Message: Clone + 'a>(
     hold_confirm_button(
         HoldConfirmButton::new(state, "Giữ để Push", "Đang xác nhận Push…", on_start, on_cancel)
             .tone(HoldTone::Primary)
-            .height(34.0)
-            .icon(Some(icons::cloud_upload_handle()))
+            .height(ACTION_H)
+            .icon(Some(IconKind::CloudUpload))
             .disabled(disabled),
-        Length::Shrink,
+        Length::Fill,
     )
 }
 
-/// Green card used for "Push hoàn tất" and the Step 4 commits-waiting banner.
-pub fn success_card_style(_: &Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(Color::from_rgba8(0x23, 0x86, 0x36, 0.14))),
-        border: Border {
-            color: colors::ACCENT_GREEN.scale_alpha(tokens::BANNER_BORDER_ALPHA),
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        snap: true,
-        ..container::Style::default()
-    }
+/// Green card used for "Push hoàn tất".
+pub fn success_card_style(theme: &Theme) -> container::Style {
+    glass::success_card_style(theme)
 }
 
 pub fn can_push_repo(status: Option<&RepoStatus>) -> bool {
@@ -202,9 +196,6 @@ pub struct StepPushProps<'a, Message> {
     pub repo_status: Option<&'a RepoStatus>,
     pub just_pushed: bool,
     pub last_push_summary: Option<&'a PushRepoResponse>,
-    pub action_hold: &'a HoldConfirmState,
-    pub on_action_hold_start: Message,
-    pub on_action_hold_cancel: Message,
     pub on_select_step: fn(StepId) -> Message,
     pub on_refetch_after_push: Message,
     pub on_reload_status: Message,
@@ -213,27 +204,15 @@ pub struct StepPushProps<'a, Message> {
 
 fn check_row<'a, Message: 'a>(item: &PushCheckItem) -> Element<'a, Message> {
     let (accent, badge) = match item.state {
-        PushCheckState::Ok => (colors::ACCENT_GREEN, "OK"),
-        PushCheckState::Warning => (colors::WARNING, "Chờ"),
-        PushCheckState::Blocked => (colors::DANGER, "Chặn"),
+        PushCheckState::Ok => (role::SUCCESS, "OK"),
+        PushCheckState::Warning => (role::WARNING, "Chờ"),
+        PushCheckState::Blocked => (role::DANGER, "Chặn"),
     };
 
     let icon_el: Element<'a, Message> = if item.state == PushCheckState::Ok {
-        svg(icons::check_handle())
-            .width(14)
-            .height(14)
-            .style(move |_, _| svg::Style {
-                color: Some(accent),
-            })
-            .into()
+        icons::icon(IconKind::Check, 14.0, accent)
     } else {
-        svg(icons::alert_handle())
-            .width(14)
-            .height(14)
-            .style(move |_, _| svg::Style {
-                color: Some(accent),
-            })
-            .into()
+        icons::icon(IconKind::Alert, 14.0, accent)
     };
 
     row![
@@ -242,12 +221,12 @@ fn check_row<'a, Message: 'a>(item: &PushCheckItem) -> Element<'a, Message> {
             text(item.title)
                 .font(theme::UI_FONT_MEDIUM)
                 .size(11)
-                .color(colors::TEXT_PRIMARY)
+                .color(role::LABEL)
                 .wrapping(text::Wrapping::WordOrGlyph),
             text(item.detail.clone())
-                .font(theme::MONO_FONT_MEDIUM)
+                .font(theme::UI_FONT_MEDIUM)
                 .size(11)
-                .color(colors::TEXT_MUTED)
+                .color(role::SECONDARY_LABEL)
                 .wrapping(text::Wrapping::WordOrGlyph),
         ]
         .spacing(2)
@@ -267,95 +246,31 @@ fn check_card<'a, Message: 'a>(item: &PushCheckItem) -> Element<'a, Message> {
     container(check_row(item))
         .padding([10, 12])
         .width(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(colors::BG_SURFACE)),
-            border: Border {
-                color: colors::BORDER,
-                width: 1.0,
-                radius: radii::CONTROL.into(),
-            },
-            snap: true,
-            ..container::Style::default()
-        })
+        .style(glass::elevated_panel_style)
         .into()
 }
 
-pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> Element<'a, Message> {
-    let checklist = build_push_checklist(props.repo_status, props.just_pushed);
-    let can_push = can_push_now(props.repo_status, props.status_unconfirmed);
-    let is_git_repo = props.repo_status.is_some_and(|s| s.is_git_repo);
-    let has_remote = props
-        .repo_status
-        .and_then(|s| s.remote_url.as_ref())
-        .is_some();
-
-    let stagger = props.stagger;
-    let ahead_count = props.repo_status.map_or(0, |s| s.ahead_count);
-    let branch_name = props.repo_status.and_then(|s| s.branch.as_deref());
-    let mut header_row = row![text("Bước 5 — Push lên GitHub")
-        .font(theme::UI_FONT_SEMIBOLD)
-        .size(15)
-        .color(colors::TEXT_PRIMARY.scale_alpha(stagger.alpha(0)))]
-    .spacing(10)
-    .align_y(Alignment::Center);
-    if ahead_count > 0 && !props.just_pushed {
-        let branch_label = branch_name.unwrap_or("main");
-        header_row = header_row.push(status_pill(
-            format!("origin/{branch_label} · {ahead_count} commit chờ đẩy"),
-            colors::ACCENT_BLUE,
-        ));
-    }
-
-    let mut blocks: Vec<Element<'a, Message>> = vec![header_row.wrap().vertical_spacing(6).into()];
-
-    // The push action leads; the checklist below explains why it is enabled or not.
-    let action_title = if ahead_count > 0 && !props.just_pushed {
-        push_ready_line(ahead_count, branch_name)
-    } else {
-        "Đẩy commit lên remote origin".to_string()
-    };
-    let push_btn = push_hold_button(
-        props.action_hold,
-        props.on_action_hold_start,
-        props.on_action_hold_cancel,
-        props.busy || !can_push,
-    );
-    blocks.push(sub_card(
-        row![
-            column![
-                text(action_title)
-                    .font(theme::UI_FONT_SEMIBOLD)
-                    .size(12)
-                    .color(colors::TEXT_PRIMARY)
-                    .wrapping(text::Wrapping::WordOrGlyph),
-                text("Giữ nút 1.1 giây để xác nhận push an toàn (không dùng force).")
-                    .size(12)
-                    .color(colors::TEXT_MUTED)
-                    .wrapping(text::Wrapping::WordOrGlyph),
-            ]
-            .spacing(2)
-            .width(Length::Fill),
-            push_btn,
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    ));
-
-    let passed = passed_check_count(props.repo_status, props.just_pushed);
+/// Step 5's detail area: the four safety checks, two to a row.
+pub fn push_detail<'a, Message: 'a>(
+    status: Option<&RepoStatus>,
+    just_pushed: bool,
+) -> Vec<Element<'a, Message>> {
+    let checklist = build_push_checklist(status, just_pushed);
+    let passed = passed_check_count(status, just_pushed);
     let checklist_header = column![
         row![
             text(checklist_title(passed))
                 .font(theme::UI_FONT_SEMIBOLD)
                 .size(12)
-                .color(colors::TEXT_PRIMARY)
+                .color(role::LABEL)
                 .width(Length::Fill),
             text("Non-fast-forward blocked")
-                .font(theme::MONO_FONT_MEDIUM)
+                .font(theme::UI_FONT_MEDIUM)
                 .size(11)
                 .color(if passed == 4 {
-                    colors::ACCENT_GREEN
+                    role::SUCCESS
                 } else {
-                    colors::TEXT_MUTED
+                    role::SECONDARY_LABEL
                 }),
         ]
         .spacing(8)
@@ -363,10 +278,7 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
         container(space::Space::new().width(Length::Fill).height(1))
             .width(Length::Fill)
             .height(Length::Fixed(1.0))
-            .style(|_| container::Style {
-                background: Some(Background::Color(colors::BORDER)),
-                ..container::Style::default()
-            }),
+            .style(glass::hairline_style),
     ]
     .spacing(6);
     let mut checklist_col = column![checklist_header].spacing(8);
@@ -377,37 +289,52 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
         }
         checklist_col = checklist_col.push(grid_row);
     }
-    blocks.push(sub_card(checklist_col));
+    vec![sub_card(checklist_col)]
+}
+
+/// Step 5's inspector body: what is about to be pushed and anything standing in the way.
+/// The push itself is the hold in the action row.
+pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> Element<'a, Message> {
+    let is_git_repo = props.repo_status.is_some_and(|s| s.is_git_repo);
+    let has_remote = props
+        .repo_status
+        .and_then(|s| s.remote_url.as_ref())
+        .is_some();
+
+    let stagger = props.stagger;
+    let ahead_count = props.repo_status.map_or(0, |s| s.ahead_count);
+    let branch_name = props.repo_status.and_then(|s| s.branch.as_deref());
+
+    let action_title = if ahead_count > 0 && !props.just_pushed {
+        push_ready_line(ahead_count, branch_name)
+    } else {
+        "Đẩy commit lên remote origin".to_string()
+    };
+    let mut blocks: Vec<Element<'a, Message>> = vec![text(action_title)
+        .font(theme::UI_FONT_SEMIBOLD)
+        .size(12)
+        .color(role::LABEL)
+        .wrapping(text::Wrapping::WordOrGlyph)
+        .into()];
 
     if !is_git_repo || !has_remote {
         blocks.push(
             container(
-                row![
+                column![
                     text("Chưa đủ điều kiện push: cần khởi tạo repo và gắn Origin ở Bước 2.")
                         .size(12)
-                        .color(colors::WARNING)
-                        .width(Length::Fill)
+                        .color(role::WARNING)
                         .wrapping(text::Wrapping::WordOrGlyph),
-                    button(text("Tới Bước 2 →").size(11))
+                    pressable(text("Tới Bước 2 →").size(11), ButtonKind::Secondary, None)
                         .padding([5, 10])
-                        .style(theme::secondary_button_style)
+                        .width(Length::Fill)
                         .on_press((props.on_select_step)(StepId::Repo)),
                 ]
-                .spacing(8)
-                .align_y(Alignment::Center),
+                .spacing(8),
             )
             .padding([8, 10])
             .width(Length::Fill)
-            .style(|_| container::Style {
-                background: Some(Background::Color(colors::WARNING.scale_alpha(0.10))),
-                border: Border {
-                    color: colors::WARNING.scale_alpha(tokens::BANNER_BORDER_ALPHA),
-                    width: 1.0,
-                    radius: 6.0.into(),
-                },
-                snap: true,
-                ..container::Style::default()
-            })
+            .style(glass::banner_style(role::WARNING))
             .into(),
         );
     }
@@ -415,23 +342,21 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
     if props.status_unconfirmed {
         let (reload_label, reload_enabled) =
             reload_status_button_state(props.busy, props.reloading_status);
-        let mut reload_btn = button(text(reload_label).size(11))
+        let mut reload_btn = pressable(text(reload_label).size(11), ButtonKind::Secondary, None)
             .padding([5, 10])
-            .style(theme::secondary_button_style);
+            .width(Length::Fill);
         if reload_enabled {
             reload_btn = reload_btn.on_press(props.on_reload_status);
         }
         blocks.push(
-            row![
+            column![
                 text("Trạng thái repo chưa được xác nhận sau lỗi thao tác gần nhất — hãy tải lại trạng thái trước khi push.")
                     .size(12)
-                    .color(colors::WARNING)
-                    .width(Length::Fill)
+                    .color(role::WARNING)
                     .wrapping(text::Wrapping::WordOrGlyph),
                 reload_btn,
             ]
             .spacing(8)
-            .align_y(Alignment::Center)
             .into(),
         );
     }
@@ -449,35 +374,29 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
 
         blocks.push(
             container(
-                row![
-                    svg(icons::check_handle())
-                        .width(16)
-                        .height(16)
-                        .style(|_, _| svg::Style {
-                            color: Some(colors::ACCENT_GREEN),
-                        }),
-                    column![
+                column![
+                    row![
+                        icons::icon(IconKind::Check, 16.0, role::SUCCESS),
                         text("Push hoàn tất")
                             .size(13)
-                            .color(colors::ACCENT_GREEN),
-                        text(summary_text)
-                            .size(12)
-                            .color(colors::TEXT_PRIMARY)
-                            .wrapping(text::Wrapping::WordOrGlyph),
-                        text("GitHub có thể mất vài phút để cập nhật biểu đồ contribution.")
-                            .size(12)
-                            .color(colors::TEXT_MUTED)
-                            .wrapping(text::Wrapping::WordOrGlyph),
+                            .color(role::SUCCESS),
                     ]
-                    .spacing(2)
-                    .width(Length::Fill),
-                    button(text("Làm mới biểu đồ").size(12))
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    text(summary_text)
+                        .size(12)
+                        .color(role::LABEL)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    text("GitHub có thể mất vài phút để cập nhật biểu đồ contribution.")
+                        .size(12)
+                        .color(role::SECONDARY_LABEL)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    pressable(text("Làm mới biểu đồ").size(12), ButtonKind::Secondary, None)
                         .padding([6, 12])
-                        .style(theme::primary_button_style)
+                        .width(Length::Fill)
                         .on_press(props.on_refetch_after_push),
                 ]
-                .spacing(10)
-                .align_y(Alignment::Center),
+                .spacing(6),
             )
             .padding(12)
             .width(Length::Fill)

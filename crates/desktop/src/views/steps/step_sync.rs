@@ -3,14 +3,19 @@ use git_canvas_core::models::{
     AuthMode, ContributionsResponse, ContributionsSource, GitHubAccountStatus,
 };
 use git_canvas_core::workflow::StepId;
-use iced::widget::{button, column, pick_list, row, text, text_input};
-use iced::{Alignment, Element, Length};
+use iced::widget::{column, container, pick_list, row, text, text_input};
+use iced::{Alignment, Element, Length, Theme};
 
-use crate::theme::{self, colors};
+use crate::widgets::pressable::{pressable, ButtonKind};
+use crate::glass;
+use crate::theme::{self, role};
+use crate::widgets::wave_link::acted;
+use crate::views::inspector::ACTION_H;
 use crate::views::loading::{boot_sync_checklist_card, boot_sync_steps};
 use crate::views::split_wrap_row;
+use crate::widgets::selection_bar::{selection_list, Axis};
 use crate::views::steps::{
-    banner, input_style, pick_list_menu_style, pick_list_style, segmented_button_style,
+    banner, input_style, pick_list_menu_style, pick_list_style,
     status_pill, sub_card, Stagger,
 };
 
@@ -62,126 +67,11 @@ fn source_label(source: ContributionsSource) -> &'static str {
     }
 }
 
-pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> Element<'a, Message> {
-    let modes = [
-        (AuthMode::Gh, "gh Keyring"),
-        (AuthMode::Public, "Public"),
-        (AuthMode::Pat, "PAT (RAM)"),
-    ];
-
-    let mut mode_row = row![text("Nguồn:").size(12).color(colors::TEXT_MUTED)]
-        .spacing(6)
-        .align_y(Alignment::Center);
-
-    for (mode, label) in modes {
-        let active = props.auth_mode == mode;
-        let mut btn = button(text(label).size(12))
-            .padding([6, 11])
-            .style(segmented_button_style(active));
-        if !props.sync_loading {
-            btn = btn.on_press((props.on_set_auth_mode)(mode));
-        }
-        mode_row = mode_row.push(btn);
-    }
-
-    let refresh_label = if props.account_loading {
-        "Đang kiểm tra gh…"
-    } else {
-        "Làm mới gh"
-    };
-    let mut refresh_btn = button(text(refresh_label).size(12))
-        .padding([6, 11])
-        .style(theme::secondary_button_style);
-    if !(props.sync_loading || props.account_loading) {
-        refresh_btn = refresh_btn.on_press(props.on_refresh_gh);
-    }
-
-    let gh_pill: Element<'a, Message> = match props.account {
-        Some(acc) if acc.authenticated => status_pill(
-            format!("gh: @{}", acc.login.as_deref().unwrap_or("user")),
-            colors::ACCENT_GREEN,
-        ),
-        Some(acc) if !acc.gh_installed => status_pill("Chưa cài gh", colors::WARNING),
-        Some(_) => status_pill("gh chưa đăng nhập", colors::TEXT_MUTED),
-        None => status_pill("Đang kiểm tra gh", colors::TEXT_MUTED),
-    };
-
-    let source_bar = split_wrap_row(
-        mode_row.wrap().vertical_spacing(6),
-        row![gh_pill, refresh_btn]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .wrap()
-            .vertical_spacing(6),
-        8.0,
-        8.0,
-    );
-
-    let can_submit = !props.sync_loading
-        && !props.username_input.trim().is_empty()
-        && (props.auth_mode != AuthMode::Pat || !props.pat_input.trim().is_empty());
-
-    let year_choices: Vec<YearChoice> = get_year_options(props.current_year)
-        .into_iter()
-        .map(|(option, _label)| YearChoice { option })
-        .collect();
-
-    let mut username_field = text_input("GitHub username (vd: octocat)", props.username_input)
-        .id(SYNC_USERNAME_INPUT_ID)
-        .on_input_maybe((!props.username_locked).then_some(props.on_username_input))
-        .padding([8, 10])
-        .size(13)
-        .font(theme::MONO_FONT)
-        .width(Length::FillPortion(3))
-        .style(input_style);
-    if can_submit {
-        username_field = username_field.on_submit(props.on_submit_fetch.clone());
-    }
-
-    let year_picker = pick_list(
-        year_choices,
-        Some(YearChoice {
-            option: props.year_option,
-        }),
-        props.on_select_year,
-    )
-    .padding([8, 10])
-    .text_size(13)
-    .font(theme::MONO_FONT_MEDIUM)
-    .width(Length::Fixed(130.0))
-    .style(pick_list_style)
-    .menu_style(pick_list_menu_style);
-
-    let fetch_label = if props.sync_loading {
-        "Đang tải…"
-    } else {
-        "Fetch GitHub"
-    };
-    let mut fetch_btn = button(
-        text(fetch_label)
-            .font(theme::UI_FONT_SEMIBOLD)
-            .size(12),
-    )
-    .padding([8, 14])
-    .style(theme::primary_button_style);
-    if can_submit {
-        fetch_btn = fetch_btn.on_press(props.on_submit_fetch.clone());
-    }
-
-    let query_row = row![username_field, year_picker, fetch_btn]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-    let stagger = props.stagger;
-    let mut blocks: Vec<Element<'a, Message>> = vec![
-        text("Bước 1 — Đồng bộ GitHub")
-            .font(theme::UI_FONT_SEMIBOLD)
-            .size(15)
-            .color(colors::TEXT_PRIMARY.scale_alpha(stagger.alpha(0)))
-            .into(),
-        source_bar,
-        query_row.into(),
-    ];
+/// Step 1's detail area: the loading checklist and the fetched readout.
+pub fn sync_detail<'a, Message: Clone + 'a>(
+    props: StepSyncProps<'a, Message>,
+) -> Vec<Element<'a, Message>> {
+    let mut blocks = Vec::new();
 
     if props.sync_loading {
         let login = props
@@ -207,41 +97,8 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
             props.spinner_phase,
             props.reduced_motion,
             false,
-            props.on_submit_fetch.clone(),
+            props.on_submit_fetch,
         ));
-    }
-
-    if props.auth_mode == AuthMode::Pat {
-        let mut pat_field = text_input("ghp_...", props.pat_input)
-            .secure(true)
-            .on_input(props.on_pat_input)
-            .padding([8, 10])
-            .size(13)
-            .font(theme::MONO_FONT)
-            .width(Length::Fill)
-            .style(input_style);
-        if can_submit {
-            pat_field = pat_field.on_submit(props.on_submit_fetch);
-        }
-
-        let pat_box = sub_card(
-            column![
-                text("Personal Access Token (chỉ đọc contribution)")
-                    .size(12)
-                    .color(colors::TEXT_PRIMARY),
-                pat_field,
-                banner(
-                    "PAT chỉ giữ tạm trong RAM, tự xóa khi đổi chế độ hoặc hoàn tất tải dữ liệu và không bao giờ ghi ra đĩa.",
-                    colors::WARNING,
-                ),
-            ]
-            .spacing(8),
-        );
-        blocks.push(pat_box);
-    }
-
-    if let Some(err) = props.sync_error {
-        blocks.push(banner(err, colors::DANGER));
     }
 
     if let Some(sync) = props.matched_sync {
@@ -256,47 +113,234 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
             "Số liệu chính xác"
         };
 
-        let readout = sub_card(
-            row![
-                column![
-                    row![
-                        text(format!(
-                            "@{} · {} contributions",
-                            sync.username, sync.total_contributions
-                        ))
-                        .size(13)
-                        .color(colors::TEXT_PRIMARY)
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                        status_pill(source_label(sync.source), colors::ACCENT_BLUE),
-                        status_pill(
-                            estimate_label,
-                            if sync.is_estimated_count {
-                                colors::WARNING
-                            } else {
-                                colors::ACCENT_GREEN
-                            },
-                        ),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center)
-                    .wrap()
-                    .vertical_spacing(6),
-                    text(format!("Khoảng: {} · {private_label}", sync.year))
-                        .size(11)
-                        .color(colors::TEXT_MUTED)
-                        .wrapping(text::Wrapping::WordOrGlyph),
+        blocks.push(sub_card(
+            column![
+                row![
+                    text(format!(
+                        "@{} · {} contributions",
+                        sync.username, sync.total_contributions
+                    ))
+                    .size(13)
+                    .color(role::LABEL)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                    status_pill(source_label(sync.source), role::PRIMARY),
+                    status_pill(
+                        estimate_label,
+                        if sync.is_estimated_count {
+                            role::WARNING
+                        } else {
+                            role::SUCCESS
+                        },
+                    ),
                 ]
-                .spacing(4)
-                .width(Length::Fill),
-                button(text("Tiếp sang Bước 2 →").size(12))
-                    .padding([7, 12])
-                    .style(theme::primary_button_style)
-                    .on_press((props.on_select_step)(StepId::Repo)),
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .wrap()
+                .vertical_spacing(6),
+                text(format!("Khoảng: {} · {private_label}", sync.year))
+                    .size(11)
+                    .color(role::SECONDARY_LABEL)
+                    .wrapping(text::Wrapping::WordOrGlyph),
             ]
-            .spacing(10)
-            .align_y(Alignment::Center),
+            .spacing(4),
+        ));
+    }
+
+    if blocks.is_empty() {
+        blocks.push(sub_card(
+            text("Chưa có dữ liệu đóng góp — hãy bấm 'Tải lại biểu đồ' ở cột bên phải.")
+                .size(12)
+                .color(role::SECONDARY_LABEL),
+        ));
+    }
+    blocks
+}
+
+/// Whether the chart can be fetched with what is typed.
+fn can_submit<Message>(props: &StepSyncProps<'_, Message>) -> bool {
+    !props.sync_loading
+        && !props.username_input.trim().is_empty()
+        && (props.auth_mode != AuthMode::Pat || !props.pat_input.trim().is_empty())
+}
+
+/// Step 1's action row primary: fetch the chart.
+pub fn sync_primary<'a, Message: Clone + 'a>(
+    props: StepSyncProps<'a, Message>,
+) -> Element<'a, Message> {
+    let label = if props.sync_loading {
+        "Đang tải…"
+    } else {
+        "Tải lại biểu đồ"
+    };
+    let can_submit = can_submit(&props);
+    let mut fetch_btn = pressable(
+        container(text(label).font(theme::UI_FONT_SEMIBOLD).size(12))
+            .center_x(Length::Fill)
+            .center_y(Length::Fill),
+        ButtonKind::Primary,
+        None,
+    )
+    .padding([0, 8])
+    .width(Length::Fill)
+    .height(Length::Fixed(ACTION_H));
+    if can_submit {
+        fetch_btn = fetch_btn.on_press(props.on_submit_fetch);
+    }
+    fetch_btn.into()
+}
+
+/// Index of the source segment the selection bar rests on.
+fn source_selection(mode: AuthMode) -> Option<usize> {
+    [AuthMode::Gh, AuthMode::Public, AuthMode::Pat]
+        .iter()
+        .position(|candidate| *candidate == mode)
+}
+
+/// Step 1's inspector body: the source, the account and the year to read.
+pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> Element<'a, Message> {
+    let can_submit = can_submit(&props);
+    let modes = [
+        (AuthMode::Gh, "gh Keyring"),
+        (AuthMode::Public, "Public"),
+        (AuthMode::Pat, "PAT (RAM)"),
+    ];
+
+    let mut mode_buttons: Vec<Element<'a, Message>> = Vec::new();
+    for (mode, label) in modes {
+        let active = props.auth_mode == mode;
+        let mut btn = pressable(text(label).size(12), ButtonKind::Segment, None)
+            .padding([6, 11])
+            .selected(active);
+        if !props.sync_loading {
+            btn = btn.on_press((props.on_set_auth_mode)(mode));
+        }
+        mode_buttons.push(btn.into());
+    }
+    let mode_track = container(selection_list(
+        mode_buttons,
+        source_selection(props.auth_mode),
+        Axis::Horizontal,
+        2.0,
+        props.reduced_motion,
+        glass::segment_bar(),
+    ))
+    .padding(2)
+    .style(glass::segmented_track_style);
+    let mode_row = row![text("Nguồn:").size(12).color(role::SECONDARY_LABEL), mode_track]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+    let refresh_label = if props.account_loading {
+        "Đang kiểm tra gh…"
+    } else {
+        "Làm mới gh"
+    };
+    let mut refresh_btn = pressable(text(refresh_label).size(12), ButtonKind::Secondary, None)
+        .padding([6, 11]);
+    if !(props.sync_loading || props.account_loading) {
+        refresh_btn = refresh_btn.on_press(props.on_refresh_gh);
+    }
+
+    let gh_pill: Element<'a, Message> = match props.account {
+        Some(acc) if acc.authenticated => status_pill(
+            format!("gh: @{}", acc.login.as_deref().unwrap_or("user")),
+            role::SUCCESS,
+        ),
+        Some(acc) if !acc.gh_installed => status_pill("Chưa cài gh", role::WARNING),
+        Some(_) => status_pill("gh chưa đăng nhập", role::SECONDARY_LABEL),
+        None => status_pill("Đang kiểm tra gh", role::SECONDARY_LABEL),
+    };
+
+    let source_bar = split_wrap_row(
+        mode_row.wrap().vertical_spacing(6),
+        row![gh_pill, refresh_btn]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .wrap()
+            .vertical_spacing(6),
+        8.0,
+        8.0,
+    );
+
+    let year_choices: Vec<YearChoice> = get_year_options(props.current_year)
+        .into_iter()
+        .map(|(option, _label)| YearChoice { option })
+        .collect();
+
+    let mut username_field = text_input("GitHub username (vd: octocat)", props.username_input)
+        .id(SYNC_USERNAME_INPUT_ID)
+        .on_input_maybe((!props.username_locked).then_some(props.on_username_input))
+        .padding([8, 10])
+        .size(13)
+        .font(theme::UI_FONT)
+        .width(Length::Fill)
+        .style(input_style);
+    if can_submit {
+        username_field = username_field.on_submit(props.on_submit_fetch.clone());
+    }
+
+    let year_picker = acted(
+        pick_list(
+            year_choices,
+            Some(YearChoice {
+                option: props.year_option,
+            }),
+            props.on_select_year,
+        )
+        .padding([8, 10])
+        .text_size(13)
+        .font(theme::UI_FONT_MEDIUM)
+        .width(Length::Fill)
+        .style(pick_list_style)
+        .menu_style(pick_list_menu_style),
+        pick_list_style(&Theme::Dark, pick_list::Status::Active).border,
+    );
+
+    let stagger = props.stagger;
+    let mut blocks: Vec<Element<'a, Message>> =
+        vec![source_bar, username_field.into(), year_picker];
+
+    if props.auth_mode == AuthMode::Pat {
+        let mut pat_field = text_input("ghp_...", props.pat_input)
+            .secure(true)
+            .on_input(props.on_pat_input)
+            .padding([8, 10])
+            .size(13)
+            .font(theme::UI_FONT)
+            .width(Length::Fill)
+            .style(input_style);
+        if can_submit {
+            pat_field = pat_field.on_submit(props.on_submit_fetch);
+        }
+
+        let pat_box = sub_card(
+            column![
+                text("Personal Access Token (chỉ đọc contribution)")
+                    .size(12)
+                    .color(role::LABEL),
+                pat_field,
+                banner(
+                    "PAT chỉ giữ tạm trong RAM, tự xóa khi đổi chế độ hoặc hoàn tất tải dữ liệu và không bao giờ ghi ra đĩa.",
+                    role::WARNING,
+                ),
+            ]
+            .spacing(8),
         );
-        blocks.push(readout);
+        blocks.push(pat_box);
+    }
+
+    if let Some(err) = props.sync_error {
+        blocks.push(banner(err, role::DANGER));
+    }
+
+    if props.matched_sync.is_some() {
+        blocks.push(
+            pressable(text("Tiếp sang Bước 2 →").size(12), ButtonKind::Secondary, None)
+                .padding([7, 12])
+                .width(Length::Fill)
+                .on_press((props.on_select_step)(StepId::Repo))
+                .into(),
+        );
     }
 
     column(

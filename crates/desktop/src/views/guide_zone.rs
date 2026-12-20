@@ -4,17 +4,21 @@ use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree, Widget};
 use iced::advanced::{mouse, overlay, renderer, Clipboard, Renderer as _, Shell};
 use iced::widget::{
-    button, column, container, mouse_area, opaque, row, scrollable, space, svg, text, toggler,
+    button, column, container, mouse_area, opaque, row, scrollable, space, text, toggler,
 };
 use iced::{
-    Alignment, Background, Border, Color, Element, Event, Length, Padding, Rectangle, Renderer,
-    Shadow, Size, Theme, Vector,
+    Alignment, Background, Border, Element, Event, Length, Padding, Rectangle, Renderer,
+    Size, Theme, Vector,
 };
 
 use crate::anim::AnimState;
-use crate::icons;
-use crate::theme::{self, colors, tokens};
-use crate::views::slim_header::HEADER_HEIGHT_PX;
+use crate::glass;
+use crate::icons::{self, IconKind};
+use crate::theme::{self, radii, role};
+use crate::widgets::overlay::inert;
+use crate::widgets::wave_link::{acted, scroll_tracked};
+use crate::widgets::pressable::{pressable, ButtonKind};
+use crate::widgets::selection_bar::{selection_list, Axis};
 use crate::views::target_repo_card::{target_repo_card, TargetRepoCardProps};
 
 pub const DRAWER_WIDTH_PX: f32 = 360.0;
@@ -33,7 +37,7 @@ const SHORTCUTS: [(&str, &str); 6] = [
     ("Space / Enter", "Tô ô đang chọn"),
 ];
 
-/// Which drawer is open: the repo target card or the step guide. Shared by the header chips.
+/// Which drawer is open: the repo target card or the step guide. Shared by the sidebar rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawerTab {
     Repo,
@@ -51,31 +55,31 @@ pub struct StepGuide {
 pub fn step_guide(step: StepId) -> StepGuide {
     match step {
         StepId::Sync => StepGuide {
-            step_label: "HƯỚNG DẪN BƯỚC 1/5",
+            step_label: "Hướng dẫn bước 1/5",
             title: "Đồng bộ biểu đồ GitHub",
             explanation: "Tải contribution graph hiện tại từ GitHub để khóa các ô đã có commit thật và tránh tô đè ngoài ý muốn. Bạn có thể dùng GitHub CLI, chế độ Public hoặc PAT chỉ giữ trong RAM.",
             next_tip: "Tiếp theo: kiểm tra hoặc chọn repository đích ở Bước 2.",
         },
         StepId::Repo => StepGuide {
-            step_label: "HƯỚNG DẪN BƯỚC 2/5",
+            step_label: "Hướng dẫn bước 2/5",
             title: "Chọn & kiểm tra Repo đích",
             explanation: "Chọn một git repository riêng biệt chỉ dùng cho contribution để mọi thao tác tạo/hoàn tác commit luôn an toàn. Đối chiếu git user.email trùng với email GitHub để các ô xanh hiển thị đúng.",
             next_tip: "Tiếp theo: tô trực tiếp trên biểu đồ hoặc dùng Auto-fill ở Bước 3.",
         },
         StepId::Paint => StepGuide {
-            step_label: "HƯỚNG DẪN BƯỚC 3/5",
+            step_label: "Hướng dẫn bước 3/5",
             title: "Tô heatmap & Auto-fill",
             explanation: "Nhấp hoặc kéo chuột trái để tô số commit nháp theo mức cọ đang chọn, nhấp chuột phải để xóa ô. Khi focus vào bảng, bạn có thể dùng phím mũi tên và Space/Enter để chỉnh từng ngày.",
             next_tip: "Tiếp theo: xem trước dry-run và tạo commit cục bộ ở Bước 4.",
         },
         StepId::Commits => StepGuide {
-            step_label: "HƯỚNG DẪN BƯỚC 4/5",
+            step_label: "Hướng dẫn bước 4/5",
             title: "Tạo Commit cục bộ",
             explanation: "Thiết lập khung giờ và mẫu message, sau đó chạy dry-run để kiểm tra tổng số commit trước khi ghi vào repo. Mỗi đợt commit đều lưu lịch sử để bạn có thể Undo an toàn nếu chưa push.",
             next_tip: "Tiếp theo: kiểm tra số commit chờ push và đẩy lên GitHub ở Bước 5.",
         },
         StepId::Push => StepGuide {
-            step_label: "HƯỚNG DẪN BƯỚC 5/5",
+            step_label: "Hướng dẫn bước 5/5",
             title: "Push lên GitHub",
             explanation: "Kiểm tra lại remote origin và số commit đang chờ ở tab Repo đích. Giữ nút xác nhận để push an toàn qua 4 lớp bảo vệ lên GitHub.",
             next_tip: "Sau khi push xong, quay lại Bước 1 để làm mới và xem biểu đồ mới.",
@@ -95,15 +99,20 @@ pub struct DrawerOverlayProps<'a, Message> {
     pub on_select_tab: fn(DrawerTab) -> Message,
     pub on_close: Message,
     pub on_toggle_reduced_motion: Message,
+    /// "Nền chuyển động": whether the glass drifts.
+    pub motion_background: bool,
+    /// False without a real GPU: the glass stands still and the switch is locked.
+    pub motion_background_available: bool,
+    pub on_toggle_motion_background: Message,
     pub on_focus_repo: fn(RepoFocusTarget) -> Message,
     pub on_open_external_url: fn(String) -> Message,
 }
 
-/// The slide-over drawer layer, laid out below the slim header inside a header-excluded stack.
+/// The slide-over drawer layer, laid out over the whole window.
 ///
 /// The dimmed backdrop and drawer panel swallow every mouse and wheel event. Returns `None` while
 /// the drawer is fully closed.
-pub fn drawer_overlay_below_header<'a, Message: Clone + 'a>(
+pub fn drawer_overlay<'a, Message: Clone + 'a>(
     props: DrawerOverlayProps<'a, Message>,
 ) -> Option<Element<'a, Message>> {
     if !props.anim.is_drawer_visible() {
@@ -119,10 +128,7 @@ pub fn drawer_overlay_below_header<'a, Message: Clone + 'a>(
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_| container::Style {
-                background: Some(Background::Color(Color::from_rgba8(
-                    0,
-                    0,
-                    0,
+                background: Some(Background::Color(role::SCRIM.scale_alpha(
                     0.56 * progress,
                 ))),
                 ..container::Style::default()
@@ -130,7 +136,7 @@ pub fn drawer_overlay_below_header<'a, Message: Clone + 'a>(
     )
     .on_press(props.on_close.clone());
 
-    // A tab switch glides the content sideways while the header stays put.
+    // A tab switch glides the content sideways while the drawer header stays put.
     let offset = props.anim.drawer_content_offset_px();
     let tab_body = match props.active_tab {
         DrawerTab::Repo => repo_tab(&props),
@@ -148,10 +154,7 @@ pub fn drawer_overlay_below_header<'a, Message: Clone + 'a>(
 
     let left_border = container(space().width(Length::Fixed(1.0)).height(Length::Fill))
         .height(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(colors::BORDER)),
-            ..container::Style::default()
-        });
+        .style(glass::hairline_style);
     let panel_body = container(column![drawer_header(&props), content_slot].spacing(12))
         .padding(14)
         .width(Length::Fill)
@@ -159,15 +162,7 @@ pub fn drawer_overlay_below_header<'a, Message: Clone + 'a>(
     let drawer_inner = container(row![left_border, panel_body])
         .width(Length::Fixed(DRAWER_WIDTH_PX))
         .height(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(colors::BG_CANVAS)),
-            shadow: Shadow {
-                color: Color::from_rgba8(0, 0, 0, 0.55 * progress),
-                offset: Vector::new(-4.0, 0.0),
-                blur_radius: 20.0 * progress,
-            },
-            ..container::Style::default()
-        });
+        .style(glass::drawer_panel_style(progress));
 
     let clipped_slot = Element::new(PanelSlot {
         panel: drawer_inner.into(),
@@ -182,68 +177,60 @@ pub fn drawer_overlay_below_header<'a, Message: Clone + 'a>(
             .height(Length::Fill),
     );
 
-    Some(blocking)
-}
-
-/// The slide-over drawer layer, laid out over the whole window.
-///
-/// A header-high gap at the top lets the header chips stay clickable; below it the dimmed
-/// backdrop and the drawer panel swallow every mouse and wheel event. Returns `None` while
-/// the drawer is fully closed.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn drawer_overlay<'a, Message: Clone + 'a>(
-    props: DrawerOverlayProps<'a, Message>,
-) -> Option<Element<'a, Message>> {
-    drawer_overlay_below_header(props).map(|blocking| {
-        column![space().height(Length::Fixed(HEADER_HEIGHT_PX)), blocking]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-    })
+    // On its way out it is still drawn and does nothing: clicks on it are swallowed, so the
+    // second press of a double click cannot land on the workspace.
+    Some(inert(blocking, props.anim.drawer_target == 0.0))
 }
 
 /// Segmented `Repo đích` / `Hướng dẫn` tabs and the close button.
 fn drawer_header<'a, Message: Clone + 'a>(
     props: &DrawerOverlayProps<'a, Message>,
 ) -> Element<'a, Message> {
-    let tabs = container(
-        row![
+    let tabs = container(selection_list(
+        vec![
             drawer_tab_button("Repo đích", DrawerTab::Repo, props),
             drawer_tab_button("Hướng dẫn", DrawerTab::Guide, props),
-        ]
-        .spacing(2),
-    )
+        ],
+        tab_selection(props.active_tab),
+        Axis::Horizontal,
+        2.0,
+        props.anim.reduced_motion,
+        glass::drawer_tab_bar(),
+    ))
     .padding(2)
-    .style(|_| container::Style {
-        background: Some(Background::Color(colors::BG_SURFACE)),
-        border: Border {
-            color: colors::BORDER,
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..container::Style::default()
+    .style(|theme| {
+        let s = glass::sub_card_style(theme);
+        container::Style {
+            border: Border {
+                radius: 8.0.into(),
+                ..s.border
+            },
+            ..s
+        }
     });
 
-    let close = button(
+    let close = pressable(
         row![
-            svg(icons::close_handle())
-                .width(12)
-                .height(12)
-                .style(|_, _| svg::Style {
-                    color: Some(colors::TEXT_MUTED),
-                }),
+            icons::icon(IconKind::Close, 12.0, role::SECONDARY_LABEL),
             text("Đóng").size(12),
         ]
         .spacing(5)
         .align_y(Alignment::Center),
+        ButtonKind::Secondary,
+        Some(props.on_close.clone()),
     )
-    .padding([5, 10])
-    .style(theme::secondary_button_style)
-    .on_press(props.on_close.clone());
+    .padding([5, 10]);
 
     row![tabs, space::horizontal(), close]
         .align_y(Alignment::Center)
         .into()
+}
+
+/// Index of the tab the selection bar rests on.
+fn tab_selection(active: DrawerTab) -> Option<usize> {
+    [DrawerTab::Repo, DrawerTab::Guide]
+        .iter()
+        .position(|tab| *tab == active)
 }
 
 fn drawer_tab_button<'a, Message: Clone + 'a>(
@@ -252,25 +239,42 @@ fn drawer_tab_button<'a, Message: Clone + 'a>(
     props: &DrawerOverlayProps<'a, Message>,
 ) -> Element<'a, Message> {
     let selected = props.active_tab == tab;
-    button(text(label).size(12))
+    pressable(
+        text(label).size(12),
+        ButtonKind::Segment,
+        Some((props.on_select_tab)(tab)),
+    )
         .padding([5, 12])
-        .style(move |_, status| {
+        .style(move |_theme, status| {
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: selected.then_some(Background::Color(colors::BG_ELEVATED)),
-                text_color: if selected || hovered {
-                    colors::TEXT_PRIMARY
-                } else {
-                    colors::TEXT_MUTED
-                },
-                border: Border {
-                    radius: 6.0.into(),
-                    ..Border::default()
-                },
-                ..button::Style::default()
+            if selected {
+                // The sliding bar under the tabs is the raised fill.
+                button::Style {
+                    background: None,
+                    text_color: role::LABEL,
+                    border: Border {
+                        radius: radii::CONTROL.into(),
+                        ..Border::default()
+                    },
+                    snap: true,
+                    ..button::Style::default()
+                }
+            } else {
+                button::Style {
+                    background: None,
+                    text_color: if hovered {
+                        role::LABEL
+                    } else {
+                        role::SECONDARY_LABEL
+                    },
+                    border: Border {
+                        radius: 6.0.into(),
+                        ..Border::default()
+                    },
+                    ..button::Style::default()
+                }
             }
         })
-        .on_press((props.on_select_tab)(tab))
         .into()
 }
 
@@ -284,16 +288,18 @@ fn repo_tab<'a, Message: Clone + 'a>(props: &DrawerOverlayProps<'a, Message>) ->
         on_focus_repo: Box::new(props.on_focus_repo),
         on_open_external_url: Box::new(props.on_open_external_url),
     });
-    scrollable(
-        container(card)
-            .padding(Padding {
-                right: 8.0,
-                ..Padding::ZERO
-            })
-            .width(Length::Fill),
+    scroll_tracked(
+        scrollable(
+            container(card)
+                .padding(Padding {
+                    right: 8.0,
+                    ..Padding::ZERO
+                })
+                .width(Length::Fill),
+        )
+        .height(Length::Fill)
+        .style(glass::scrollable_style),
     )
-    .height(Length::Fill)
-    .into()
 }
 
 /// Step guide and shortcuts scroll; the Reduced Motion switch stays pinned at the bottom.
@@ -310,14 +316,34 @@ fn guide_tab<'a, Message: Clone + 'a>(props: &DrawerOverlayProps<'a, Message>) -
         })
         .width(Length::Fill),
     )
-    .height(Length::Fill);
+    .height(Length::Fill)
+    .style(glass::scrollable_style);
 
     column![
-        body,
-        reduced_motion_row(
-            props.anim.reduced_motion,
-            props.on_toggle_reduced_motion.clone()
-        ),
+        scroll_tracked(body),
+        column![
+            switch_row(
+                IconKind::MagicWand,
+                "Nền chuyển động",
+                if props.motion_background_available {
+                    "Cho kính trôi chậm; tắt để nền đứng yên"
+                } else {
+                    "Cần card đồ họa; máy này dùng nền tĩnh"
+                },
+                props.motion_background && props.motion_background_available,
+                props
+                    .motion_background_available
+                    .then(|| props.on_toggle_motion_background.clone()),
+            ),
+            switch_row(
+                IconKind::ReducedMotion,
+                "Giảm chuyển động",
+                "Tắt hiệu ứng trượt, mờ dần và đếm số",
+                props.anim.reduced_motion,
+                Some(props.on_toggle_reduced_motion.clone()),
+            ),
+        ]
+        .spacing(8),
     ]
     .spacing(12)
     .height(Length::Fill)
@@ -331,7 +357,7 @@ fn step_stepper<'a, Message: 'a>(selected: StepId) -> Element<'a, Message> {
     let last = steps.len() - 1;
     let mut list = column![text(step_guide(selected).step_label)
         .size(11)
-        .color(colors::ACCENT_BLUE)]
+        .color(glass::accent_text())]
     .spacing(10);
 
     for (index, step) in steps.into_iter().enumerate() {
@@ -347,23 +373,20 @@ fn step_stepper<'a, Message: 'a>(selected: StepId) -> Element<'a, Message> {
             rail = rail.push(
                 container(space().width(Length::Fixed(1.0)).height(Length::Fill))
                     .height(Length::Fill)
-                    .style(|_| container::Style {
-                        background: Some(Background::Color(colors::BORDER)),
-                        ..container::Style::default()
-                    }),
+                    .style(glass::hairline_style),
             );
         }
 
         let body: Element<'a, Message> = if current {
             column![
-                text(guide.title).size(13).color(colors::TEXT_PRIMARY),
-                text(guide.explanation).size(12).color(colors::TEXT_MUTED),
+                text(guide.title).size(13).color(role::LABEL),
+                text(guide.explanation).size(12).color(role::SECONDARY_LABEL),
                 next_tip_box(guide.next_tip),
             ]
             .spacing(6)
             .into()
         } else {
-            text(guide.title).size(12).color(colors::TEXT_MUTED).into()
+            text(guide.title).size(12).color(role::SECONDARY_LABEL).into()
         };
 
         list = list.push(
@@ -384,15 +407,15 @@ fn step_stepper<'a, Message: 'a>(selected: StepId) -> Element<'a, Message> {
     container(list)
         .padding(14)
         .width(Length::Fill)
-        .style(theme::card_style)
+        .style(glass::card_style)
         .into()
 }
 
 fn step_badge<'a, Message: 'a>(step: StepId, current: bool) -> Element<'a, Message> {
     let (fill, edge, label) = if current {
-        (colors::ACCENT_BLUE, colors::ACCENT_BLUE, colors::BG_CANVAS)
+        (role::PRIMARY, role::PRIMARY, role::BACKDROP_BASE)
     } else {
-        (colors::BG_ELEVATED, colors::BORDER, colors::TEXT_MUTED)
+        (role::CONTROL_SOLID, role::BORDER_SOLID, role::SECONDARY_LABEL)
     };
     container(text(step.as_u8().to_string()).size(11).color(label))
         .width(Length::Fixed(STEP_BADGE_PX))
@@ -415,40 +438,32 @@ fn next_tip_box<'a, Message: 'a>(tip: &'a str) -> Element<'a, Message> {
     container(
         text(tip)
             .size(11)
-            .color(colors::ACCENT_BLUE)
+            .color(glass::accent_text())
             .wrapping(text::Wrapping::WordOrGlyph),
     )
     .padding([8, 10])
     .width(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(Background::Color(colors::ACCENT_BLUE.scale_alpha(0.08))),
-        border: Border {
-            color: colors::ACCENT_BLUE.scale_alpha(tokens::BANNER_BORDER_ALPHA),
-            width: 1.0,
-            radius: 6.0.into(),
-        },
-        snap: true,
-        ..container::Style::default()
-    })
+    .style(glass::banner_style(role::PRIMARY))
     .into()
 }
 
 fn keycap<'a, Message: 'a>(label: &'a str) -> Element<'a, Message> {
     container(
         text(label)
-            .font(theme::MONO_FONT)
+            .font(theme::UI_FONT_MEDIUM)
             .size(11)
-            .color(colors::TEXT_PRIMARY),
+            .color(role::LABEL),
     )
     .padding([1, 6])
-    .style(|_| container::Style {
-        background: Some(Background::Color(colors::BG_ELEVATED)),
-        border: Border {
-            color: colors::BORDER,
-            width: 1.0,
-            radius: 4.0.into(),
-        },
-        ..container::Style::default()
+    .style(|theme| {
+        let s = glass::elevated_panel_style(theme);
+        container::Style {
+            border: Border {
+                radius: 4.0.into(),
+                ..s.border
+            },
+            ..s
+        }
     })
     .into()
 }
@@ -456,7 +471,7 @@ fn keycap<'a, Message: 'a>(label: &'a str) -> Element<'a, Message> {
 fn shortcuts_card<'a, Message: 'a>() -> Element<'a, Message> {
     let mut list = column![text("Phím tắt trên biểu đồ")
         .size(11)
-        .color(colors::TEXT_MUTED)]
+        .color(role::SECONDARY_LABEL)]
     .spacing(8);
     for (keys, action) in SHORTCUTS {
         list = list.push(
@@ -464,7 +479,7 @@ fn shortcuts_card<'a, Message: 'a>() -> Element<'a, Message> {
                 container(keycap(keys)).width(Length::Fixed(KEYCAP_COLUMN_PX)),
                 text(action)
                     .size(12)
-                    .color(colors::TEXT_MUTED)
+                    .color(role::SECONDARY_LABEL)
                     .width(Length::Fill)
                     .wrapping(text::Wrapping::WordOrGlyph),
             ]
@@ -475,42 +490,43 @@ fn shortcuts_card<'a, Message: 'a>() -> Element<'a, Message> {
     container(list)
         .padding(14)
         .width(Length::Fill)
-        .style(theme::card_style)
+        .style(glass::card_style)
         .into()
 }
 
-fn reduced_motion_row<'a, Message: Clone + 'a>(
+/// A card with an icon, a title and a line under it, and a switch.
+fn switch_row<'a, Message: Clone + 'a>(
+    icon: IconKind,
+    title: &'static str,
+    detail: &'static str,
     enabled: bool,
-    on_toggle: Message,
+    // `None` locks the switch.
+    on_toggle: Option<Message>,
 ) -> Element<'a, Message> {
     let labels = column![
-        text("Giảm chuyển động").size(13).color(colors::TEXT_PRIMARY),
-        text("Tắt hiệu ứng trượt, mờ dần và đếm số")
-            .size(11)
-            .color(colors::TEXT_MUTED),
+        text(title).size(13).color(role::LABEL),
+        text(detail).size(11).color(role::SECONDARY_LABEL),
     ]
     .spacing(2)
     .width(Length::Fill);
 
     container(
         row![
-            svg(icons::reduced_motion_handle())
-                .width(16)
-                .height(16)
-                .style(|_, _| svg::Style {
-                    color: Some(colors::TEXT_MUTED),
-                }),
+            icons::icon(icon, 16.0, role::SECONDARY_LABEL),
             labels,
-            toggler(enabled)
-                .size(18)
-                .on_toggle(move |_| on_toggle.clone()),
+            acted(
+                toggler(enabled)
+                    .size(18)
+                    .on_toggle_maybe(on_toggle.map(|message| move |_| message.clone())),
+                Border::default(),
+            ),
         ]
         .spacing(10)
         .align_y(Alignment::Center),
     )
     .padding([10, 12])
     .width(Length::Fill)
-    .style(theme::card_style)
+    .style(glass::card_style)
     .into()
 }
 
@@ -744,11 +760,57 @@ pub(crate) mod overlay_harness {
             .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size))
     }
 
+    /// Every text the view shows, with its laid-out bounds.
+    #[derive(Default)]
+    struct Texts(Vec<(iced::Rectangle, String)>);
+
+    impl iced::advanced::widget::Operation for Texts {
+        fn traverse(
+            &mut self,
+            operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation),
+        ) {
+            operate(self);
+        }
+
+        fn text(&mut self, _id: Option<&iced::widget::Id>, bounds: iced::Rectangle, text: &str) {
+            self.0.push((bounds, text.to_string()));
+        }
+    }
+
+    /// The layout tree of `view` at `size` and each text in it, measured by the real
+    /// text engine. Fonts must be registered first (`register_bundled_fonts_for_test`).
+    pub(crate) fn layout_with_texts<Message>(
+        mut view: Element<'_, Message>,
+        size: Size,
+    ) -> (Node, Vec<(iced::Rectangle, String)>) {
+        let renderer = renderer();
+        let mut tree = Tree::new(view.as_widget());
+        let node = view
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, size));
+        let mut texts = Texts::default();
+        view.as_widget_mut().operate(
+            &mut tree,
+            iced::advanced::Layout::new(&node),
+            &renderer,
+            &mut texts,
+        );
+        (node, texts.0)
+    }
+
+    /// Messages published by one wheel notch over `at`.
+    pub(crate) fn scroll<Message>(
+        view: Element<'_, Message>,
+        size: Size,
+        at: Point,
+    ) -> Vec<Message> {
+        let delta = mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 };
+        let events = [Event::Mouse(mouse::Event::WheelScrolled { delta })];
+        dispatch(view, size, [at], &events)
+    }
+
     fn renderer() -> iced::Renderer {
-        iced_renderer::fallback::Renderer::Secondary(iced_tiny_skia::Renderer::new(
-            crate::theme::UI_FONT,
-            iced::Pixels(16.0),
-        ))
+        crate::theme::test_renderer(16.0)
     }
 
     fn dispatch<Message>(
@@ -786,6 +848,7 @@ mod tests {
         Close,
         SelectTab(DrawerTab),
         ToggleReducedMotion,
+        ToggleMotionBackground,
         Focus,
         Url,
     }
@@ -813,6 +876,9 @@ mod tests {
             on_select_tab: TestMsg::SelectTab,
             on_close: TestMsg::Close,
             on_toggle_reduced_motion: TestMsg::ToggleReducedMotion,
+            motion_background: true,
+            motion_background_available: true,
+            on_toggle_motion_background: TestMsg::ToggleMotionBackground,
             on_focus_repo: |_| TestMsg::Focus,
             on_open_external_url: |_| TestMsg::Url,
         }
@@ -823,7 +889,8 @@ mod tests {
         let under = mouse_area(space::Space::new().width(Length::Fill).height(Length::Fill))
             .on_press(TestMsg::Under)
             .on_right_press(TestMsg::Under)
-            .on_middle_press(TestMsg::Under);
+            .on_middle_press(TestMsg::Under)
+            .on_scroll(|_| TestMsg::Under);
         let drawer = drawer_overlay(props(anim, tab)).expect("an open drawer renders");
         Stack::new()
             .width(Length::Fill)
@@ -878,7 +945,7 @@ mod tests {
     fn drawer_close_button_and_tab_switch_work() {
         let anim = anim_at(1.0);
         // Only the drawer's own header row: the backdrop ends left of this area.
-        let header = overlay_harness::grid(650..1000, 44..110);
+        let header = overlay_harness::grid(650..1000, 4..70);
         let messages = overlay_harness::click_each(
             drawer_over_under(&anim, DrawerTab::Repo),
             SIZE,
@@ -905,21 +972,72 @@ mod tests {
     }
 
     #[test]
-    fn drawer_leaves_header_clickable() {
+    fn without_a_real_gpu_the_motion_background_switch_does_not_toggle() {
         let anim = anim_at(1.0);
-        let header = overlay_harness::click_each(
-            drawer_over_under(&anim, DrawerTab::Repo),
-            SIZE,
-            [Point::new(500.0, 20.0)],
-        );
-        assert_eq!(header, vec![TestMsg::Under]);
+        let footer = overlay_harness::grid(650..1000, 640..800);
+        let unavailable = DrawerOverlayProps {
+            motion_background_available: false,
+            ..props(&anim, DrawerTab::Guide)
+        };
+        let under = mouse_area(space::Space::new().width(Length::Fill).height(Length::Fill))
+            .on_press(TestMsg::Under);
+        let layers = Stack::new()
+            .push(under)
+            .push(drawer_overlay(unavailable).expect("the drawer is open"));
+        let messages = overlay_harness::click_each(layers.into(), SIZE, footer);
+        assert!(!messages.contains(&TestMsg::ToggleMotionBackground), "got {messages:?}");
+        assert!(messages.contains(&TestMsg::ToggleReducedMotion), "got {messages:?}");
+    }
 
-        let backdrop = overlay_harness::click_each(
+    #[test]
+    fn guide_tab_exposes_the_motion_background_switch_beside_reduced_motion() {
+        let anim = anim_at(1.0);
+        let footer = overlay_harness::grid(650..1000, 640..800);
+        let messages = overlay_harness::click_each(
+            drawer_over_under(&anim, DrawerTab::Guide),
+            SIZE,
+            footer,
+        );
+        assert!(messages.contains(&TestMsg::ToggleMotionBackground), "got {messages:?}");
+        assert!(messages.contains(&TestMsg::ToggleReducedMotion), "got {messages:?}");
+        assert!(!messages.contains(&TestMsg::Under), "got {messages:?}");
+    }
+
+    #[test]
+    fn drawer_covers_the_window_from_the_top() {
+        let anim = anim_at(1.0);
+        let top = overlay_harness::click_each(
             drawer_over_under(&anim, DrawerTab::Repo),
             SIZE,
-            [Point::new(500.0, 200.0)],
+            [Point::new(500.0, 4.0)],
         );
-        assert_eq!(backdrop, vec![TestMsg::Close]);
+        assert_eq!(top, vec![TestMsg::Close]);
+    }
+
+    #[test]
+    fn drawer_panel_hugs_right_edge_full_height() {
+        let anim = anim_at(1.0);
+        let root = overlay_harness::layout(drawer_over_under(&anim, DrawerTab::Repo), SIZE);
+
+        // Stack -> opaque drawer row -> slot.
+        let slot = root.children()[1].children()[1].bounds();
+
+        assert_eq!(slot.x + slot.width, SIZE.width);
+        assert_eq!(slot.width, DRAWER_WIDTH_PX);
+        assert_eq!((slot.y, slot.height), (0.0, SIZE.height));
+    }
+
+    #[test]
+    fn drawer_swallows_the_wheel() {
+        let anim = anim_at(1.0);
+        let panel = Point::new(SIZE.width - DRAWER_WIDTH_PX + 6.0, 400.0);
+        let backdrop = Point::new(100.0, 400.0);
+
+        for at in [panel, backdrop] {
+            let messages =
+                overlay_harness::scroll(drawer_over_under(&anim, DrawerTab::Repo), SIZE, at);
+            assert!(!messages.contains(&TestMsg::Under), "at {at:?}: {messages:?}");
+        }
     }
 
     #[test]
@@ -928,9 +1046,8 @@ mod tests {
         let visible = DRAWER_WIDTH_PX * anim.drawer_eased();
         let root = overlay_harness::layout(drawer_over_under(&anim, DrawerTab::Guide), SIZE);
 
-        // Stack -> drawer column -> opaque row -> slot -> panel.
-        let drawer = &root.children()[1];
-        let row = &drawer.children()[1];
+        // Stack -> opaque drawer row -> slot -> panel.
+        let row = &root.children()[1];
         let slot = &row.children()[1];
         let panel = &slot.children()[0];
 
@@ -947,7 +1064,7 @@ mod tests {
     fn half_open_drawer_routes_clicks_to_visible_panel() {
         let anim = anim_at(0.5);
         let slot_left = (SIZE.width - DRAWER_WIDTH_PX * anim.drawer_eased()) as u16;
-        let header = overlay_harness::grid(slot_left..1000, 44..110);
+        let header = overlay_harness::grid(slot_left..1000, 4..70);
         let messages = overlay_harness::click_each(
             drawer_over_under(&anim, DrawerTab::Repo),
             SIZE,
@@ -955,6 +1072,36 @@ mod tests {
         );
         assert!(messages.contains(&TestMsg::SelectTab(DrawerTab::Repo)), "got {messages:?}");
         assert!(!messages.contains(&TestMsg::Under), "got {messages:?}");
+    }
+
+    #[test]
+    fn a_closing_drawer_is_still_drawn_and_swallows_clicks() {
+        let anim = AnimState {
+            drawer_progress: 0.9,
+            drawer_target: 0.0,
+            ..AnimState::default()
+        };
+        assert!(drawer_overlay(props(&anim, DrawerTab::Repo)).is_some());
+        let panel = Point::new(SIZE.width - 40.0, 400.0);
+        let backdrop = Point::new(100.0, 400.0);
+        for at in [panel, backdrop] {
+            for button in overlay_harness::BUTTONS {
+                let view = drawer_over_under(&anim, DrawerTab::Repo);
+                let messages = overlay_harness::press(view, SIZE, at, button);
+                assert_eq!(messages, vec![], "{button:?} at {at:?}");
+            }
+            let wheel =
+                overlay_harness::scroll(drawer_over_under(&anim, DrawerTab::Repo), SIZE, at);
+            assert_eq!(wheel, vec![], "wheel at {at:?}");
+        }
+        // Nothing on the header row is pressed either.
+        let header = overlay_harness::grid(700..1000, 4..70);
+        let messages = overlay_harness::click_each(
+            drawer_over_under(&anim, DrawerTab::Repo),
+            SIZE,
+            header,
+        );
+        assert_eq!(messages, vec![]);
     }
 
     #[test]

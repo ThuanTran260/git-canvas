@@ -8,23 +8,17 @@
 use std::f32::consts::{PI, TAU};
 use std::time::Instant;
 
-use iced::{color, Color};
+use iced::Color;
 
-use crate::theme::colors::{HEATMAP_LEVELS, TEXT_PRIMARY};
+use crate::theme::role::{self, HEAT, LABEL};
 
 /// `(week_idx, day_idx)` into `CalendarGrid.weeks`.
 pub type CellKey = (usize, usize);
 
 pub const MAX_EFFECTS: usize = 64;
-pub const LIGHT_COLORS: [Color; 5] = [
-    color!(0x8b949e),
-    color!(0x2ea043),
-    color!(0x3fb950),
-    color!(0x56d364),
-    color!(0x7ee787),
-];
-pub const PLUS_COLOR: Color = color!(0x7ee787);
-pub const MINUS_COLOR: Color = color!(0xff7b72);
+pub const LIGHT_COLORS: [Color; 5] = role::FX_LIGHT;
+pub const PLUS_COLOR: Color = role::FX_PLUS;
+pub const MINUS_COLOR: Color = role::FX_MINUS;
 
 const CELL_RADIUS_PX: f32 = 2.5;
 
@@ -61,6 +55,8 @@ const LABEL_FADE_IN: f32 = 0.15;
 
 const CASCADE_STEP_MS: f32 = 11.0;
 const CASCADE_CELL_MS: f32 = 300.0;
+/// The reveal after boot goes left to right, one column this long after the one before.
+const SWEEP_COLUMN_MS: f32 = 16.0;
 const CASCADE_START_SCALE: f32 = 0.3;
 const LAST_DAY_IDX: usize = 6;
 
@@ -110,6 +106,8 @@ pub struct CellModifier {
     pub white_mix: f32,
     pub alpha: f32,
     pub fill: Option<Color>,
+    /// White laid over the cell, on top of its fill: a wave passing.
+    pub glow: f32,
 }
 
 impl CellModifier {
@@ -118,6 +116,7 @@ impl CellModifier {
         white_mix: 0.0,
         alpha: 1.0,
         fill: None,
+        glow: 0.0,
     };
 }
 
@@ -215,7 +214,7 @@ impl Spark {
                     vy: angle.sin() * speed,
                     size_px: rng.range(2.6, 4.4),
                     spin_rad_s: rng.sign() * rng.range(240.0, 540.0).to_radians(),
-                    color: if i % 2 == 0 { light } else { TEXT_PRIMARY },
+                    color: if i % 2 == 0 { light } else { LABEL },
                 }
             })
             .collect()
@@ -314,7 +313,8 @@ enum Body {
     /// Erases in date order; entry `i` starts at `CLEAR_STAGGER_MS * i`.
     ClearAll(Vec<EraseFx>),
     Adjust(AdjustFx),
-    Cascade { weeks: usize, revealed: Vec<CellKey> },
+    /// `step` is the delay added per column and per day.
+    Cascade { weeks: usize, step: (f32, f32), revealed: Vec<CellKey> },
     Celebration(Vec<CelebrationCell>),
 }
 
@@ -342,8 +342,9 @@ impl Entry {
             Body::Erase(_) => ERASE_MS,
             Body::ClearAll(cells) => stagger(CLEAR_STAGGER_MS, cells.len()) + ERASE_MS,
             Body::Adjust(_) => ADJUST_MS,
-            Body::Cascade { weeks, .. } => {
-                (weeks.saturating_sub(1) + LAST_DAY_IDX) as f32 * CASCADE_STEP_MS
+            Body::Cascade { weeks, step, .. } => {
+                weeks.saturating_sub(1) as f32 * step.0
+                    + LAST_DAY_IDX as f32 * step.1
                     + CASCADE_CELL_MS
             }
             Body::Celebration(cells) => sheen_start_ms(cells.len()) + SHEEN_MS,
@@ -493,11 +494,21 @@ impl CellFx {
     }
 
     pub fn spawn_cascade(&mut self, now: Instant, weeks: usize) {
+        self.spawn_reveal(now, weeks, (CASCADE_STEP_MS, CASCADE_STEP_MS));
+    }
+
+    /// The reveal as the app arrives after boot.
+    pub fn spawn_sweep(&mut self, now: Instant, weeks: usize) {
+        self.spawn_reveal(now, weeks, (SWEEP_COLUMN_MS, 0.0));
+    }
+
+    fn spawn_reveal(&mut self, now: Instant, weeks: usize, step: (f32, f32)) {
         if self.reduced_motion || weeks == 0 {
             return;
         }
         self.push(now, Body::Cascade {
             weeks,
+            step,
             revealed: Vec::new(),
         });
     }
@@ -543,8 +554,8 @@ impl CellFx {
                     }
                 }
                 Body::Adjust(a) => adjust_modifier(a, t, cell, &mut m),
-                Body::Cascade { weeks, revealed } => {
-                    cascade_modifier(*weeks, revealed, t, cell, &mut m);
+                Body::Cascade { weeks, step, revealed } => {
+                    cascade_modifier(*weeks, *step, revealed, t, cell, &mut m);
                 }
                 Body::Celebration(cells) => celebration_modifier(cells, t, cell, geo, &mut m),
             }
@@ -578,6 +589,67 @@ impl CellFx {
             }
         }
         out
+    }
+
+    /// Returns all `(week_idx, day_idx)` cells whose appearance can differ from
+    /// `CellModifier::IDENTITY` at `now`, or `None` if a full-grid effect
+    /// (`Cascade` or `Celebration`) is currently active.
+    pub fn modified_cells(&self, now: Instant, weeks: usize) -> Option<Vec<CellKey>> {
+        if weeks == 0 {
+            return Some(Vec::new());
+        }
+        let mut cells = Vec::new();
+        for entry in &self.entries {
+            let t = entry.elapsed_ms(now);
+            if t >= entry.duration_ms() {
+                continue;
+            }
+            match &entry.body {
+                Body::Cascade { .. } | Body::Celebration(_) => return None,
+                Body::Paint(p) => {
+                    if p.origin == PaintOrigin::Drag {
+                        if !p.cancelled && p.cell.0 < weeks && p.cell.1 <= LAST_DAY_IDX {
+                            cells.push(p.cell);
+                        }
+                    } else {
+                        let r = WAVE_MAX_DIST.ceil() as usize;
+                        let min_w = p.cell.0.saturating_sub(r);
+                        let max_w = (p.cell.0 + r).min(weeks - 1);
+                        let min_d = p.cell.1.saturating_sub(r);
+                        let max_d = (p.cell.1 + r).min(LAST_DAY_IDX);
+                        for w in min_w..=max_w {
+                            for d in min_d..=max_d {
+                                let dw = w as f32 - p.cell.0 as f32;
+                                let dd = d as f32 - p.cell.1 as f32;
+                                if dw.hypot(dd) <= WAVE_MAX_DIST {
+                                    cells.push((w, d));
+                                }
+                            }
+                        }
+                    }
+                }
+                Body::Erase(e) => {
+                    if !e.cancelled && e.cell.0 < weeks && e.cell.1 <= LAST_DAY_IDX {
+                        cells.push(e.cell);
+                    }
+                }
+                Body::Adjust(a) => {
+                    if !a.cancelled && a.cell.0 < weeks && a.cell.1 <= LAST_DAY_IDX {
+                        cells.push(a.cell);
+                    }
+                }
+                Body::ClearAll(erases) => {
+                    for e in erases {
+                        if !e.cancelled && e.cell.0 < weeks && e.cell.1 <= LAST_DAY_IDX {
+                            cells.push(e.cell);
+                        }
+                    }
+                }
+            }
+        }
+        cells.sort_unstable();
+        cells.dedup();
+        Some(cells)
     }
 
     fn erase_fx(&mut self, cell: CellKey, old: u8) -> EraseFx {
@@ -678,6 +750,7 @@ fn adjust_modifier(a: &AdjustFx, t: f32, cell: CellKey, m: &mut CellModifier) {
 
 fn cascade_modifier(
     weeks: usize,
+    step: (f32, f32),
     revealed: &[CellKey],
     t: f32,
     cell: CellKey,
@@ -686,7 +759,7 @@ fn cascade_modifier(
     if cell.0 >= weeks || revealed.contains(&cell) {
         return;
     }
-    let delay = (cell.0 + cell.1) as f32 * CASCADE_STEP_MS;
+    let delay = cell.0 as f32 * step.0 + cell.1 as f32 * step.1;
     if t < delay {
         m.alpha = 0.0;
         m.scale *= CASCADE_START_SCALE;
@@ -835,7 +908,7 @@ fn sheen_start_ms(cells: usize) -> f32 {
 }
 
 fn level_color(level: u8) -> Color {
-    HEATMAP_LEVELS[usize::from(level.min(4))]
+    HEAT[usize::from(level.min(4))]
 }
 
 fn light_color(level: u8) -> Color {
@@ -849,12 +922,20 @@ fn with_alpha(c: Color, alpha: f32) -> Color {
     }
 }
 
+/// Interpolates with premultiplied alpha, so a translucent end only weighs as much as it
+/// covers. Straight per-channel interpolation flashes pale when fading to or from the
+/// translucent level 0.
 fn mix(a: Color, b: Color, p: f32) -> Color {
+    let alpha = lerp(a.a, b.a, p);
+    if alpha <= 0.0 {
+        return Color::TRANSPARENT;
+    }
+    let channel = |from: f32, to: f32| lerp(from * a.a, to * b.a, p) / alpha;
     Color {
-        r: lerp(a.r, b.r, p),
-        g: lerp(a.g, b.g, p),
-        b: lerp(a.b, b.b, p),
-        a: lerp(a.a, b.a, p),
+        r: channel(a.r, b.r),
+        g: channel(a.g, b.g),
+        b: channel(a.b, b.b),
+        a: alpha,
     }
 }
 
@@ -890,7 +971,9 @@ fn ease_out_back(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::colors::HEATMAP_LEVELS;
+    use crate::glass::composite_over;
+    use crate::theme::role::HEAT;
+    use crate::theme::role;
     use std::time::Duration;
 
     const GEO: FxGeometry = FxGeometry {
@@ -915,6 +998,28 @@ mod tests {
             .iter()
             .filter(|s| matches!(s, FxShape::Particle { .. }))
             .count()
+    }
+
+    #[test]
+    fn fill_fade_with_translucent_level_zero_stays_between_its_ends() {
+        let shown = |c: Color| {
+            let c = composite_over(c, role::BACKDROP_BASE);
+            [c.r, c.g, c.b]
+        };
+        for level in 1..role::HEAT.len() {
+            for (from, to) in [(0, level), (level, 0)] {
+                for p in [0.25, 0.5, 0.75] {
+                    let got = shown(mix(role::HEAT[from], role::HEAT[to], p));
+                    let ends = shown(role::HEAT[from]).into_iter().zip(shown(role::HEAT[to]));
+                    for (channel, (a, b)) in got.into_iter().zip(ends) {
+                        assert!(
+                            (a.min(b) - 1e-4..=a.max(b) + 1e-4).contains(&channel),
+                            "level {from}->{to} at {p}: {got:?} leaves the range of its ends"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -981,13 +1086,33 @@ mod tests {
     }
 
     #[test]
+    fn the_boot_sweep_lights_one_column_after_another_16_ms_apart() {
+        let t0 = Instant::now();
+        let mut fx = CellFx::new(7);
+        fx.spawn_sweep(t0, 53);
+        assert_eq!(fx.live_kinds(), vec![FxKind::Cascade]);
+        let alpha = |ms_after, cell| fx.modifier(t0 + ms(ms_after), cell, GEO).alpha;
+        for column in [0usize, 1, 20, 52] {
+            let start = column as u64 * 16;
+            for day in [0, 6] {
+                if start > 0 {
+                    assert_eq!(alpha(start - 1, (column, day)), 0.0, "column {column} waits");
+                }
+                assert!(alpha(start + 8, (column, day)) > 0.0, "column {column} lights");
+            }
+        }
+        fx.prune(t0 + ms(52 * 16 + 320));
+        assert!(fx.is_empty(), "and it ends");
+    }
+
+    #[test]
     fn new_paint_replaces_cell_fill() {
         let t0 = Instant::now();
         let mut fx = CellFx::new(7);
         fx.spawn_paint(t0, (5, 2), 0, 2, PaintOrigin::Press);
         fx.spawn_paint(t0 + ms(100), (5, 2), 2, 4, PaintOrigin::Press);
         let now = t0 + ms(120);
-        assert_eq!(fx.modifier(now, (5, 2), GEO).fill, Some(HEATMAP_LEVELS[2]));
+        assert_eq!(fx.modifier(now, (5, 2), GEO).fill, Some(HEAT[2]));
         assert_eq!(count_ink(&fx.shapes(now, GEO)), 1);
     }
 
@@ -1009,7 +1134,7 @@ mod tests {
         let now = t0 + ms(10);
         assert!(fx.modifier(now, (1, 1), GEO).scale < 1.0);
         let third = fx.modifier(now, (3, 1), GEO);
-        assert_eq!(third.fill, Some(HEATMAP_LEVELS[4]));
+        assert_eq!(third.fill, Some(HEAT[4]));
         assert_eq!(third.scale, 1.0);
     }
 
@@ -1075,5 +1200,41 @@ mod tests {
         let now = t0 + ms(150);
         assert_eq!(fx.shapes(now, GEO), fx.shapes(now, GEO));
         assert_eq!(count_particles(&fx.shapes(now, GEO)), 9);
+    }
+
+    #[test]
+    fn modified_cells_localizes_paint_drag_erase_adjust_and_falls_back_for_full_grid() {
+        let t0 = Instant::now();
+
+        let mut drag = CellFx::new(1);
+        drag.spawn_paint(t0, (10, 3), 0, 2, PaintOrigin::Drag);
+        assert_eq!(drag.modified_cells(t0 + ms(30), 53), Some(vec![(10, 3)]));
+
+        let mut press = CellFx::new(1);
+        press.spawn_paint(t0, (10, 3), 0, 2, PaintOrigin::Press);
+        let cells = press
+            .modified_cells(t0 + ms(30), 53)
+            .expect("press should be localized");
+        assert!(cells.contains(&(10, 3)));
+        assert!(cells.contains(&(11, 3)));
+        assert!(cells.contains(&(13, 3)));
+        assert!(!cells.contains(&(20, 3)));
+        assert!(cells.len() < 40);
+
+        let mut erase = CellFx::new(1);
+        erase.spawn_erase(t0, (8, 2), 3, 0);
+        assert_eq!(erase.modified_cells(t0 + ms(50), 53), Some(vec![(8, 2)]));
+
+        let mut adjust = CellFx::new(1);
+        adjust.spawn_adjust(t0, (8, 2), 1, 2, 1);
+        assert_eq!(adjust.modified_cells(t0 + ms(50), 53), Some(vec![(8, 2)]));
+
+        let mut cascade = CellFx::new(1);
+        cascade.spawn_cascade(t0, 53);
+        assert_eq!(cascade.modified_cells(t0 + ms(50), 53), None);
+
+        let mut celeb = CellFx::new(1);
+        celeb.spawn_celebration(t0, vec![((5, 1), 3)]);
+        assert_eq!(celeb.modified_cells(t0 + ms(50), 53), None);
     }
 }
