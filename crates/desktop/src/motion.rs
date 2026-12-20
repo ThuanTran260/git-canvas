@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use iced::{Point, Size};
+use iced::{Point, Size, Vector};
 
 /// Stiffness of the one spring that carries the selection bar (critically damped, no overshoot).
 pub const SELECTION_STIFFNESS: f32 = 380.0;
@@ -224,6 +224,76 @@ pub struct Wave {
     pub amplitude: f32,
 }
 
+/// What `waves` together do at `at`, `0.0..=1.0`.
+fn hit_of(waves: impl Iterator<Item = Wave>, at: Point) -> f32 {
+    if !(at.x.is_finite() && at.y.is_finite()) {
+        return 0.0;
+    }
+    let sum: f32 = waves
+        .map(|w| {
+            let off = (w.origin.distance(at) - w.front) / WAVE_WIDTH;
+            w.amplitude * (-off * off).exp()
+        })
+        .sum();
+    sum.clamp(0.0, 1.0)
+}
+
+thread_local! {
+    /// Where the person last acted, in window coordinates, until the app takes it.
+    static ACTED_AT: std::cell::Cell<Option<Point>> = const { std::cell::Cell::new(None) };
+    /// How far the scrollables around the widget being driven are scrolled.
+    static SCROLLED: std::cell::Cell<Vector> = const { std::cell::Cell::new(Vector::ZERO) };
+    /// The waves of the frame being drawn.
+    static FRAME_WAVES: std::cell::Cell<[Option<Wave>; MAX_WAVES]> =
+        const { std::cell::Cell::new([None; MAX_WAVES]) };
+}
+
+/// A widget that publishes a message says where the person acted, in window coordinates.
+/// The app takes it as it handles that message.
+pub fn note_action(at: Point) {
+    ACTED_AT.with(|cell| cell.set(Some(at)));
+}
+
+/// The place noted since the last take.
+pub fn take_action() -> Option<Point> {
+    ACTED_AT.with(std::cell::Cell::take)
+}
+
+/// Runs `inside` as the content of a scrollable scrolled by `translation`.
+pub fn with_scroll<T>(translation: Vector, inside: impl FnOnce() -> T) -> T {
+    let outer = SCROLLED.with(std::cell::Cell::get);
+    SCROLLED.with(|cell| cell.set(outer + translation));
+    let result = inside();
+    SCROLLED.with(|cell| cell.set(outer));
+    result
+}
+
+/// Where a point of a widget's layout is in the window.
+pub fn window_point(at: Point) -> Point {
+    at - SCROLLED.with(std::cell::Cell::get)
+}
+
+/// Lets widgets read the waves of one frame as they draw; `None` ends it.
+pub fn set_frame_waves(frame: Option<(&WaveField, Instant)>) {
+    let mut waves = [None; MAX_WAVES];
+    if let Some((field, now)) = frame {
+        for (slot, wave) in waves.iter_mut().zip(field.waves(now)) {
+            *slot = Some(wave);
+        }
+    }
+    FRAME_WAVES.with(|cell| cell.set(waves));
+}
+
+/// Whether the frame being drawn has a wave in it.
+pub fn frame_waves_alive() -> bool {
+    FRAME_WAVES.with(|cell| cell.get()[0].is_some())
+}
+
+/// `WaveField::hit` of the frame being drawn, at a window point.
+pub fn frame_hit(at: Point) -> f32 {
+    FRAME_WAVES.with(|cell| hit_of(cell.get().into_iter().flatten(), at))
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Spawned {
     origin: Point,
@@ -338,19 +408,15 @@ impl WaveField {
         self.live.iter().filter_map(move |w| w.at(now))
     }
 
+    /// Origin and strength of every wave started and not yet dropped, oldest first.
+    #[cfg(test)]
+    pub fn spawned(&self) -> Vec<(Point, f32)> {
+        self.live.iter().map(|w| (w.origin, w.strength)).collect()
+    }
+
     /// How strongly the waves touch `at` right now, `0.0..=1.0`.
     pub fn hit(&self, now: Instant, at: Point) -> f32 {
-        if !(at.x.is_finite() && at.y.is_finite()) {
-            return 0.0;
-        }
-        let sum: f32 = self
-            .waves(now)
-            .map(|w| {
-                let off = (w.origin.distance(at) - w.front) / WAVE_WIDTH;
-                w.amplitude * (-off * off).exp()
-            })
-            .sum();
-        sum.clamp(0.0, 1.0)
+        hit_of(self.waves(now), at)
     }
 
     /// Drops finished waves and old rate-limit entries.
@@ -656,6 +722,36 @@ mod tests {
         }
         assert!(max > 0.3, "waves can be felt");
         assert_eq!(field.hit(at(t0, 2000), Point::new(300.0, 300.0)), 0.0);
+    }
+
+    #[test]
+    fn the_frame_waves_hit_as_the_field_does_and_end_with_the_frame() {
+        let t0 = base();
+        let mut field = WaveField::new();
+        assert!(field.spawn(t0, Point::new(300.0, 300.0), 1.0, WINDOW));
+        let (now, at_point) = (at(t0, 300), Point::new(300.0, 600.0));
+        assert!(!frame_waves_alive());
+        set_frame_waves(Some((&field, now)));
+        assert!(frame_waves_alive());
+        assert_eq!(frame_hit(at_point), field.hit(now, at_point));
+        // A frame drawn after the wave is over has none.
+        set_frame_waves(Some((&field, at(t0, 2000))));
+        assert!(!frame_waves_alive());
+        assert_eq!(frame_hit(at_point), 0.0);
+        set_frame_waves(None);
+    }
+
+    #[test]
+    fn a_noted_action_is_taken_once_and_scrolling_is_taken_off() {
+        note_action(Point::new(1.0, 2.0));
+        note_action(Point::new(3.0, 4.0));
+        assert_eq!(take_action(), Some(Point::new(3.0, 4.0)));
+        assert_eq!(take_action(), None);
+        let seen = with_scroll(Vector::new(0.0, 100.0), || {
+            with_scroll(Vector::new(5.0, 0.0), || window_point(Point::new(50.0, 300.0)))
+        });
+        assert_eq!(seen, Point::new(45.0, 200.0));
+        assert_eq!(window_point(Point::new(1.0, 1.0)), Point::new(1.0, 1.0));
     }
 
     #[test]

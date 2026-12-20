@@ -16,6 +16,7 @@ use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::theme::{self, radii, role};
 use crate::widgets::overlay::inert;
+use crate::widgets::wave_link::{acted, scroll_tracked};
 use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::widgets::selection_bar::{selection_list, Axis};
 use crate::views::target_repo_card::{target_repo_card, TargetRepoCardProps};
@@ -286,17 +287,18 @@ fn repo_tab<'a, Message: Clone + 'a>(props: &DrawerOverlayProps<'a, Message>) ->
         on_focus_repo: Box::new(props.on_focus_repo),
         on_open_external_url: Box::new(props.on_open_external_url),
     });
-    scrollable(
-        container(card)
-            .padding(Padding {
-                right: 8.0,
-                ..Padding::ZERO
-            })
-            .width(Length::Fill),
+    scroll_tracked(
+        scrollable(
+            container(card)
+                .padding(Padding {
+                    right: 8.0,
+                    ..Padding::ZERO
+                })
+                .width(Length::Fill),
+        )
+        .height(Length::Fill)
+        .style(glass::scrollable_style),
     )
-    .height(Length::Fill)
-    .style(glass::scrollable_style)
-    .into()
 }
 
 /// Step guide and shortcuts scroll; the Reduced Motion switch stays pinned at the bottom.
@@ -317,7 +319,7 @@ fn guide_tab<'a, Message: Clone + 'a>(props: &DrawerOverlayProps<'a, Message>) -
     .style(glass::scrollable_style);
 
     column![
-        body,
+        scroll_tracked(body),
         column![
             switch_row(
                 IconKind::MagicWand,
@@ -511,9 +513,12 @@ fn switch_row<'a, Message: Clone + 'a>(
         row![
             icons::icon(icon, 16.0, role::SECONDARY_LABEL),
             labels,
-            toggler(enabled)
-                .size(18)
-                .on_toggle_maybe(on_toggle.map(|message| move |_| message.clone())),
+            acted(
+                toggler(enabled)
+                    .size(18)
+                    .on_toggle_maybe(on_toggle.map(|message| move |_| message.clone())),
+                9.0,
+            ),
         ]
         .spacing(10)
         .align_y(Alignment::Center),

@@ -12,7 +12,8 @@ use iced::{Element, Font, Length};
 
 use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::glass;
-use crate::theme::{self, role};
+use crate::theme::{self, radii, role};
+use crate::widgets::wave_link::acted;
 use crate::views::inspector::ACTION_H;
 use crate::views::split_wrap_row;
 use crate::views::steps::{
@@ -510,7 +511,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
                 .color(role::SECONDARY_LABEL),
             );
         } else {
-            origin_block = origin_block.push(
+            origin_block = origin_block.push(acted(
                 pick_list(repo_options, selected_option, props.on_select_gh_repo)
                     .placeholder("Chọn repository GitHub…")
                     .padding([6, 10])
@@ -518,7 +519,8 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
                     .width(Length::Fill)
                     .style(pick_list_style)
                     .menu_style(pick_list_menu_style),
-            );
+                radii::CONTROL,
+            ));
         }
         let refresh_repos_label = if props.repos_loading {
             "Đang tải DS…"

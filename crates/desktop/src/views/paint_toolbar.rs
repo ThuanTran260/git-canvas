@@ -16,7 +16,8 @@ use crate::widgets::pressable::{pressable, ButtonKind, Pressable};
 use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::motion::{self, Fade, FrameClock, FADE_SECS};
-use crate::theme::{self, role, type_scale};
+use crate::theme::{self, radii, role, type_scale};
+use crate::widgets::wave_link::acted;
 use crate::views::inspector::{action_row, ACTION_H};
 use crate::widgets::hold_button::{
     hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone,
@@ -539,7 +540,10 @@ pub fn brush_controls<'a, Message: Clone + 'a>(props: BrushProps<Message>) -> El
     if let Some(warning) = warning_line(props.exceeds_max) {
         controls = controls.push(caption(warning));
     }
-    controls.push(only_empty_toggle).push(autofill_btn).into()
+    controls
+        .push(acted(only_empty_toggle, radii::CELL))
+        .push(autofill_btn)
+        .into()
 }
 
 /// The draft state machine's action row slots: `(secondary, primary)`.

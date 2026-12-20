@@ -8,6 +8,7 @@ use iced::widget::canvas;
 use iced::{keyboard, Color, Element, Length, Point, Rectangle, Size, Theme, Vector};
 
 use crate::cell_fx::{CellFx, CellKey, CellModifier, FxGeometry, FxShape, PaintOrigin};
+use crate::motion;
 use crate::theme::{role, inset_rect_for_stroke, type_scale, UI_FONT};
 use crate::widgets::wheel::wheel_notch;
 
@@ -17,6 +18,9 @@ pub const CELL_GAP: f32 = 3.0;
 
 const CELL_RADIUS: f32 = crate::theme::radii::CELL;
 const MARKER_INSET: f32 = 2.8;
+/// The largest a cell grows as the front of a wave passes it, and the white it gains there.
+pub const WAVE_CELL_SCALE: f32 = 1.22;
+const WAVE_CELL_GLOW: f32 = 0.22;
 const GLINT_WIDTH_RATIO: f32 = 0.45;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -147,6 +151,29 @@ pub fn apply_modifier(base: Color, rect: Rectangle, m: CellModifier) -> (Color, 
     let size = Size::new(rect.width * m.scale, rect.height * m.scale);
     let top_left = Point::new(center.x - size.width / 2.0, center.y - size.height / 2.0);
     (color, Rectangle::new(top_left, size))
+}
+
+/// `m` for a cell the waves touch by `hit` (`WaveField::hit`): it swells and brightens on top
+/// of its own effects, never past `WAVE_CELL_SCALE` because of the wave.
+pub fn swell(m: CellModifier, hit: f32) -> CellModifier {
+    if hit <= 0.0 {
+        return m;
+    }
+    let scale = m.scale * (1.0 + (WAVE_CELL_SCALE - 1.0) * hit);
+    CellModifier {
+        scale: scale.min(m.scale.max(WAVE_CELL_SCALE)),
+        glow: WAVE_CELL_GLOW * hit,
+        ..m
+    }
+}
+
+/// Says where the person acted: on `cell` of the canvas at `bounds`.
+fn note_cell(bounds: Rectangle, layout: HeatmapLayout, cell: CellKey) {
+    let centre = cell_center_point(layout, cell);
+    motion::note_action(motion::window_point(Point::new(
+        bounds.x + centre.x,
+        bounds.y + centre.y,
+    )));
 }
 
 /// A running effect pool and the instant to sample it at.
@@ -348,6 +375,7 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
                         if !cell.locked {
                             state.last_painted_date = Some(cell.date.clone());
                             self.caches.overlay_cache.clear();
+                            note_cell(bounds, layout, (col, row));
                             Some(
                                 canvas::Action::publish((self.on_paint)(
                                     cell.date.clone(),
@@ -405,6 +433,7 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
                                 state.last_painted_date = Some(cell.date.clone());
                                 let msg = match drag_mode {
                                     DragMode::Paint => {
+                                        note_cell(bounds, layout, (col, row));
                                         (self.on_paint)(cell.date.clone(), PaintOrigin::Drag)
                                     }
                                     DragMode::Erase => (self.on_erase)(cell.date.clone()),
@@ -494,6 +523,9 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
                                 .find_cell_by_date(date)
                                 .is_some_and(|c| c.in_range && !c.locked)
                             {
+                                if let Some(cell) = find_cell_coords(self.grid, date) {
+                                    note_cell(bounds, layout, cell);
+                                }
                                 return Some(
                                     canvas::Action::publish((self.on_paint)(
                                         date.to_string(),
@@ -528,14 +560,14 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
 
                 if shift {
                     let target = hit_test_cell(rel_pos, layout, self.grid.weeks.len())
-                        .and_then(|(col, row)| self.cell_at(col, row))
-                        .filter(|cell| cell.in_range && !cell.is_future && !cell.locked);
+                        .and_then(|at| Some((at, self.cell_at(at.0, at.1)?)))
+                        .filter(|(_, cell)| cell.in_range && !cell.is_future && !cell.locked);
                     return Some(match target {
-                        Some(cell) => canvas::Action::publish((self.on_adjust_cell)(
-                            cell.date.clone(),
-                            notch,
-                        ))
-                        .and_capture(),
+                        Some((at, cell)) => {
+                            note_cell(bounds, layout, at);
+                            canvas::Action::publish((self.on_adjust_cell)(cell.date.clone(), notch))
+                                .and_capture()
+                        }
                         None => canvas::Action::capture(),
                     });
                 }
@@ -568,13 +600,22 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
         };
 
         let affected_cells = live.and_then(|view| view.fx.modified_cells(view.now, self.grid.weeks.len()));
-        let full_grid_live = live.is_some() && affected_cells.is_none();
+        // A wave reaches any cell, so the whole grid is drawn live while one is in the frame.
+        let waving = motion::frame_waves_alive();
+        let full_grid_live = waving || (live.is_some() && affected_cells.is_none());
 
         let grid_geometry = if full_grid_live {
-            let view = live.expect("live checked");
             let mut frame = canvas::Frame::new(renderer, bounds.size());
             draw_grid_layer(&mut frame, self.grid, self.pending_dates, layout, |cell| {
-                view.fx.modifier(view.now, cell, geo)
+                let m = live.map_or(CellModifier::IDENTITY, |view| {
+                    view.fx.modifier(view.now, cell, geo)
+                });
+                if !waving {
+                    return m;
+                }
+                let centre = cell_center_point(layout, cell);
+                let at = Point::new(bounds.x + centre.x, bounds.y + centre.y);
+                swell(m, motion::frame_hit(motion::window_point(at)))
             });
             frame.into_geometry()
         } else {
@@ -601,7 +642,7 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
         let mut layers = vec![grid_geometry, overlay_geometry];
         if let Some(view) = live {
             let mut frame = canvas::Frame::new(renderer, bounds.size());
-            if let Some(cells) = affected_cells {
+            if let Some(cells) = affected_cells.filter(|_| !full_grid_live) {
                 for (week_idx, day_idx) in cells {
                     let Some(cell) = self
                         .grid
@@ -760,6 +801,10 @@ fn draw_in_range_cell(
     let cell_radius = CELL_RADIUS * m.scale.min(1.0);
     let rect_path = canvas::Path::rounded_rectangle(rect.position(), rect.size(), cell_radius.into());
     frame.fill(&rect_path, fill_color);
+    // Over the fill, so that the see-through cells of an empty day brighten too.
+    if m.glow > 0.0 {
+        frame.fill(&rect_path, Color::WHITE.scale_alpha(m.glow * m.alpha));
+    }
 
     let (stroke_pos, stroke_size, stroke_radius) = inset_rect_for_stroke(rect, cell_radius, 1.0);
     let stroke_path =
@@ -1838,5 +1883,109 @@ mod tests {
             assert_eq!(layout.origin_x, layout.origin_x.round());
             assert_eq!(layout.origin_y, layout.origin_y.round());
         }
+    }
+
+    #[test]
+    fn every_way_of_painting_says_which_cell_it_acted_on() {
+        use iced::widget::canvas::Program;
+
+        let grid = test_grid_2025();
+        let caches = HeatmapCaches::new();
+        let (w, d) = first_editable(&grid);
+        // A canvas that does not start at the window's corner.
+        let bounds = Rectangle { x: 40.0, y: 70.0, ..WHEEL_BOUNDS };
+        let on_screen = |week| cell_center(&grid, week, d) + Vector::new(bounds.x, bounds.y);
+        let program = wheel_program(&grid, &caches, false);
+        let mut state = HeatmapState::default();
+        let run = |program: &HeatmapCanvas<'_, TestMsg>,
+                       state: &mut HeatmapState,
+                       event: canvas::Event,
+                       at: Point| {
+            motion::take_action();
+            let _ = program.update(state, &event, bounds, mouse::Cursor::Available(at));
+            motion::take_action()
+        };
+        let press = |button| canvas::Event::Mouse(mouse::Event::ButtonPressed(button));
+        let moved = |at| canvas::Event::Mouse(mouse::Event::CursorMoved { position: at });
+
+        let got = run(&program, &mut state, press(mouse::Button::Left), on_screen(w));
+        assert_eq!(got, Some(on_screen(w)), "press");
+        let got = run(&program, &mut state, moved(on_screen(w + 1)), on_screen(w + 1));
+        assert_eq!(got, Some(on_screen(w + 1)), "drag");
+
+        let date = grid.weeks[w][d].date.clone();
+        let focused = HeatmapCanvas {
+            focus_active: true,
+            focused_date: Some(date.as_str()),
+            ..wheel_program(&grid, &caches, false)
+        };
+        let space = key_pressed_event(keyboard::key::Named::Space);
+        let got = run(&focused, &mut HeatmapState::default(), space, Point::ORIGIN);
+        assert_eq!(got, Some(on_screen(w)), "keyboard");
+
+        let mut shift = HeatmapState { modifiers: keyboard::Modifiers::SHIFT, ..HeatmapState::default() };
+        let got = run(&program, &mut shift, lines_wheel(0.0, 1.0), on_screen(w + 1));
+        assert_eq!(got, Some(on_screen(w + 1)), "wheel");
+
+        // Erasing, and pressing what cannot be painted, say nothing.
+        let mut fresh = HeatmapState::default();
+        assert_eq!(run(&program, &mut fresh, press(mouse::Button::Right), on_screen(w)), None);
+        assert_eq!(run(&program, &mut fresh, moved(on_screen(w + 1)), on_screen(w + 1)), None);
+        let busy = wheel_program(&grid, &caches, true);
+        assert_eq!(run(&busy, &mut HeatmapState::default(), press(mouse::Button::Left), on_screen(w)), None);
+    }
+
+    #[test]
+    fn a_wave_scales_a_cell_by_at_most_122_and_leaves_its_own_effects() {
+        let rest = CellModifier::IDENTITY;
+        assert_eq!(swell(rest, 0.0), rest);
+        let full = swell(rest, 1.0);
+        assert!((full.scale - 1.22).abs() < 1e-6 && full.glow > 0.1, "{full:?}");
+        let half = swell(rest, 0.5);
+        assert!(half.scale > 1.0 && half.scale < full.scale && half.glow < full.glow);
+        let bumped = CellModifier { scale: 1.16, fill: Some(Color::BLACK), ..rest };
+        let both = swell(bumped, 1.0);
+        assert_eq!((both.scale, both.fill), (1.22, bumped.fill));
+        assert_eq!(swell(CellModifier { scale: 1.3, ..rest }, 1.0).scale, 1.3);
+    }
+
+    #[test]
+    fn cells_swell_and_brighten_as_a_front_passes_and_return_exactly_to_their_base() {
+        use crate::motion::WaveField;
+        use crate::widgets::test_rig::Rig;
+
+        let grid = test_grid_2025();
+        let caches = HeatmapCaches::new();
+        let size = Size::new(860.0, 168.0);
+        let (w, d) = first_editable(&grid);
+        let target = cell_center(&grid, w + 10, d);
+        let t0 = Instant::now();
+        let mut field = WaveField::new();
+        assert!(field.spawn(t0, cell_center(&grid, w + 30, d), 1.0, size));
+        let peak = (0..950)
+            .map(|ms| t0 + Duration::from_millis(ms))
+            .max_by(|a, b| field.hit(*a, target).total_cmp(&field.hit(*b, target)))
+            .expect("a moment");
+        assert!(field.hit(peak, target) > 0.6);
+
+        let mut rig = Rig::new(size.width, size.height);
+        let mut shot = |waves: Option<Instant>| {
+            motion::set_frame_waves(waves.map(|now| (&field, now)));
+            let view = heatmap_canvas(wheel_program(&grid, &caches, false), size.height);
+            let shot = rig.frame(0, view);
+            motion::set_frame_waves(None);
+            shot
+        };
+        let base = shot(None);
+        let passing = shot(Some(peak));
+        let after = shot(Some(t0 + Duration::from_secs(2)));
+
+        let layout = compute_heatmap_layout(size, grid.weeks.len());
+        // Just outside the cell's left side: gap at rest, cell while the front is on it.
+        let (x, y) = ((target.x - layout.cell_size / 2.0 - 1.0) as u32, target.y as u32);
+        assert_ne!(passing.pixel(x, y), base.pixel(x, y), "swollen");
+        let bright = |p: [u8; 3]| p.iter().map(|c| u32::from(*c)).sum::<u32>();
+        assert!(bright(passing.pixel(target.x as u32, y)) > bright(base.pixel(target.x as u32, y)));
+        assert_eq!(after.pixels(), base.pixels(), "back to the base");
     }
 }

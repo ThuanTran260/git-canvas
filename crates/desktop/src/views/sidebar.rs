@@ -12,6 +12,7 @@ use crate::theme::{radii, role, space as layout_space, type_scale, TextStyle};
 use crate::views::guide_zone::DrawerTab;
 use crate::views::loading;
 use crate::widgets::selection_bar::{selection_list, Axis};
+use crate::widgets::wave_link::scroll_tracked;
 
 const APP_NAME: &str = "Contribution Filler";
 const SIDE_PAD: f32 = 10.0;
@@ -486,7 +487,7 @@ pub fn sidebar<'a, M: Clone + 'a>(p: SidebarProps<'a, M>) -> Element<'a, M> {
         .height(Length::Fill)
         .style(glass::scrollable_style);
 
-    column![brand, body, repo_card(&p)]
+    column![brand, scroll_tracked(body), repo_card(&p)]
         .spacing(12)
         .padding([layout_space::PANEL_PAD, SIDE_PAD])
         .width(Length::Fill)

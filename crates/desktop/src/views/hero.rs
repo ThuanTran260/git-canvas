@@ -12,6 +12,7 @@ use crate::views::split_wrap_row;
 use crate::views::steps::step_sync::YearChoice;
 use crate::views::steps::pick_list_menu_style;
 use crate::widgets::selection_bar::{Axis, SelectionList};
+use crate::widgets::wave_link::acted;
 
 /// Years shown as segments; older ones move to the overflow menu.
 pub const MAX_YEAR_SEGMENTS: usize = 4;
@@ -119,7 +120,7 @@ pub fn year_control<'a, Message: Clone + 'a>(
     if !overflow.is_empty() {
         let hidden_selection = overflow.contains(&selected).then_some(selected);
         items.push(if enabled {
-            Element::from(
+            acted(
                 pick_list(overflow, hidden_selection, on_select)
                     .placeholder("Khác")
                     .padding([3, 8])
@@ -127,6 +128,7 @@ pub fn year_control<'a, Message: Clone + 'a>(
                     .font(type_scale::CALLOUT.font)
                     .style(glass::bar_pick_list_style(hidden_selection.is_some()))
                     .menu_style(pick_list_menu_style),
+                radii::CONTROL,
             )
         } else {
             // A pick list cannot be disabled; an inert segment stands in while busy.

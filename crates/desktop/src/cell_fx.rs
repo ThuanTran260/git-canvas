@@ -104,6 +104,8 @@ pub struct CellModifier {
     pub white_mix: f32,
     pub alpha: f32,
     pub fill: Option<Color>,
+    /// White laid over the cell, on top of its fill: a wave passing.
+    pub glow: f32,
 }
 
 impl CellModifier {
@@ -112,6 +114,7 @@ impl CellModifier {
         white_mix: 0.0,
         alpha: 1.0,
         fill: None,
+        glow: 0.0,
     };
 }
 

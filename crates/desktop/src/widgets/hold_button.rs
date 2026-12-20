@@ -18,6 +18,7 @@ use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::motion::{self, Fade, FrameClock, Mix, FADE_SECS};
 use crate::widgets::pressable::{dipped_bounds, mix_color, Dip};
+use crate::widgets::wave_link;
 use crate::theme::{role, radii, tokens, UI_FONT, UI_FONT_MEDIUM, UI_FONT_SEMIBOLD};
 
 #[derive(Debug, Clone)]
@@ -454,6 +455,7 @@ impl<Message> Widget<Message, Theme, Renderer> for HoldConfirmWidget<'_, Message
                 viewport,
             );
         }
+        wave_link::rim(renderer, layout.bounds(), radii::CONTROL.into());
     }
 
     fn operate(
@@ -866,6 +868,7 @@ impl<Message: Clone> canvas::Program<Message> for HoldConfirmButton<Message> {
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if !self.disabled && cursor.is_over(bounds) {
                     state.pressing = true;
+                    motion::note_action(motion::window_point(bounds.center()));
                     Some(canvas::Action::publish(self.on_start.clone()).and_capture())
                 } else {
                     None

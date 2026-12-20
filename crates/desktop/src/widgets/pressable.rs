@@ -19,6 +19,7 @@ use iced::{
 
 use crate::glass;
 use crate::motion::{self, Fade, FrameClock, Mix, Spring, FADE_SECS};
+use crate::widgets::wave_link;
 
 /// Scale of the surface of a button held down.
 pub const PRESSED_SCALE: f32 = 0.97;
@@ -409,6 +410,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Pressable<'_, Message>
                     if state.pressed {
                         state.pressed = false;
                         if cursor.is_over(bounds) {
+                            motion::note_action(motion::window_point(bounds.center()));
                             shell.publish(message.clone());
                         }
                         shell.capture_event();
@@ -494,6 +496,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Pressable<'_, Message>
                 viewport,
             );
         }
+        wave_link::rim(renderer, dipped_bounds(bounds, dipped), style.border.radius);
     }
 
     fn mouse_interaction(

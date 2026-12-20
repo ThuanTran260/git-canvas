@@ -8,7 +8,8 @@ use iced::{Alignment, Element, Length};
 
 use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::glass;
-use crate::theme::{self, role};
+use crate::theme::{self, radii, role};
+use crate::widgets::wave_link::acted;
 use crate::views::inspector::ACTION_H;
 use crate::views::loading::{boot_sync_checklist_card, boot_sync_steps};
 use crate::views::split_wrap_row;
@@ -278,23 +279,26 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
         username_field = username_field.on_submit(props.on_submit_fetch.clone());
     }
 
-    let year_picker = pick_list(
-        year_choices,
-        Some(YearChoice {
-            option: props.year_option,
-        }),
-        props.on_select_year,
-    )
-    .padding([8, 10])
-    .text_size(13)
-    .font(theme::UI_FONT_MEDIUM)
-    .width(Length::Fill)
-    .style(pick_list_style)
-    .menu_style(pick_list_menu_style);
+    let year_picker = acted(
+        pick_list(
+            year_choices,
+            Some(YearChoice {
+                option: props.year_option,
+            }),
+            props.on_select_year,
+        )
+        .padding([8, 10])
+        .text_size(13)
+        .font(theme::UI_FONT_MEDIUM)
+        .width(Length::Fill)
+        .style(pick_list_style)
+        .menu_style(pick_list_menu_style),
+        radii::CONTROL,
+    );
 
     let stagger = props.stagger;
     let mut blocks: Vec<Element<'a, Message>> =
-        vec![source_bar, username_field.into(), year_picker.into()];
+        vec![source_bar, username_field.into(), year_picker];
 
     if props.auth_mode == AuthMode::Pat {
         let mut pat_field = text_input("ghp_...", props.pat_input)

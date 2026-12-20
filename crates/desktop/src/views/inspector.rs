@@ -5,6 +5,7 @@ use iced::widget::{column, container, row, scrollable, space, text};
 use iced::{Alignment, Element, Length, Padding};
 
 use crate::glass;
+use crate::widgets::wave_link::scroll_tracked;
 use crate::theme::{role, space as layout, type_scale};
 
 /// Width of the action row's primary slot when there are two buttons, the same in every
@@ -65,7 +66,7 @@ pub fn scrolling_body<'a, M: 'a>(
     if let Some(id) = id {
         scroll = scroll.id(id);
     }
-    let viewport = container(scroll)
+    let viewport = container(scroll_tracked(scroll))
         .width(Length::Fill)
         .height(Length::Fill)
         .clip(true);

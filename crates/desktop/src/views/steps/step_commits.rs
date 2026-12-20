@@ -13,6 +13,7 @@ use crate::views::steps::{
     banner, input_style, status_pill, sub_card, text_editor_style, Stagger,
 };
 use crate::widgets::hold_button::{hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone};
+use crate::widgets::wave_link::acted;
 
 pub const PREVIEW_DISPLAY_LIMIT: usize = 250;
 
@@ -539,7 +540,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
 
     if let Some(preview) = props.preview {
         if preview.exceeds_safe_threshold {
-            let confirm_box = container(
+            let confirm_box = container(acted(
                 checkbox(props.confirmed_large_batch)
                     .label("Xác nhận tạo đợt lớn hơn 500 commit cục bộ")
                     .size(15)
@@ -547,7 +548,8 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                     .font(theme::UI_FONT_MEDIUM)
                     .style(theme::warning_confirm_checkbox_style)
                     .on_toggle(props.on_toggle_large_batch_confirm),
-            )
+                radii::CELL,
+            ))
             .padding([6, 12])
             .style(|theme| {
                 let s = glass::sub_card_style(theme);

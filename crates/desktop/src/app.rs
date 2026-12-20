@@ -42,6 +42,7 @@ use iced::{Alignment, Background, Element, Length, Padding, Point, Size, Subscri
 use crate::anim::AnimState;
 use crate::cell_fx::{CellFx, CellKey, FxKind, PaintOrigin};
 use crate::glass::{self, glass_panel, glass_panel_fit};
+use crate::widgets::wave_link::wave_scope;
 use crate::motion::{self, WaveField};
 use crate::pending::PendingPush;
 use crate::theme::{self, radii, role};
@@ -49,7 +50,7 @@ use crate::views::autofill_modal::{
     autofill_modal_overlay, compute_autofill_preview_and_draft, default_modal_state,
     AutoFillModalProps, AutoFillModalState, AutoFillMode, AutoFillPlan,
 };
-use crate::views::guide_zone::{drawer_overlay, DrawerOverlayProps, DrawerTab};
+use crate::views::guide_zone::{drawer_overlay, DrawerOverlayProps, DrawerTab, DRAWER_WIDTH_PX};
 use crate::views::hero::{hero, HeroProps};
 use crate::views::inspector::{action_row, inspector, scrolling_body};
 use crate::views::loading::{
@@ -448,6 +449,82 @@ pub struct App {
     /// The tab the drawer shows while it slides closed, and the one it last opened on.
     pub last_drawer_tab: DrawerTab,
     pub toasts: ToastStack,
+    /// Where the interactions that reach the moving glass happened.
+    links: WaveLinks,
+}
+
+/// Strength of the wave each interaction starts (spec section 5).
+const PRESS_WAVE: f32 = 0.15;
+/// A step, drawer or modal change.
+const CHANGE_WAVE: f32 = 0.35;
+/// Painting by drag or wheel.
+const STROKE_WAVE: f32 = 0.55;
+/// One cell painted, or a push that went through.
+const FULL_WAVE: f32 = 1.0;
+/// Drag and wheel waves start at least this far apart: three a second, spread out.
+const STROKE_GAP: Duration = Duration::from_millis(333);
+
+/// Window positions the app remembers between an action and the wave it leads to.
+#[derive(Debug, Default)]
+struct WaveLinks {
+    /// Where the person acted for the message being handled.
+    acted_at: Option<Point>,
+    /// The hold button being held.
+    hold: Option<Point>,
+    /// The push button, until the push answers.
+    push: Option<Point>,
+    /// When the last paint wave started.
+    stroke: Option<Instant>,
+}
+
+/// Whether a message is the person's own doing. Only these may take the place a widget noted,
+/// and only these can start a wave through `App::link_wave`. The focus and absorb messages
+/// come along with a press on something else, so they are not.
+fn from_the_person(message: &Message) -> bool {
+    !matches!(
+        message,
+        Message::AnimationTick(_)
+            | Message::AdaptersProbed { .. }
+            | Message::WindowFocused
+            | Message::WindowUnfocused
+            | Message::WindowResized(_)
+            | Message::WindowOpened(_)
+            | Message::WindowRescaled(_)
+            | Message::CloseRequested(_)
+            | Message::MonitorMeasured(_)
+            | Message::AccountStatusLoaded(_)
+            | Message::AvatarDecoded(..)
+            | Message::SyncCompleted(_)
+            | Message::RepoConfigLoaded(_)
+            | Message::FolderPicked(_)
+            | Message::RepoConfigUpdated(_)
+            | Message::RepoStatusUpdated(_)
+            | Message::ReposLoaded(..)
+            | Message::ScheduleSaved(_)
+            | Message::PreviewCompleted(_)
+            | Message::ExecuteCommitsCompleted(_)
+            | Message::UndoCommitsCompleted(_)
+            | Message::ReloadRepoStatusCompleted { .. }
+            | Message::PushCompleted(_)
+            | Message::CancelAllHolds
+            | Message::HeatmapFocusDate(_)
+            | Message::HeatmapBlur
+            | Message::AutoFillModalAbsorbClick
+    )
+}
+
+/// Messages whose handler starts the wave itself, or rightly none: paint, erase and the start
+/// of a hold (which has done nothing yet).
+fn makes_its_own_wave(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::HeatmapPaint(..)
+            | Message::HeatmapErase(_)
+            | Message::HeatmapAdjustCell(..)
+            | Message::UndoHoldStart
+            | Message::ClearDraftHoldStart
+            | Message::ActionHoldStart
+    )
 }
 
 fn normalize_repo_path_str(p: &str) -> String {
@@ -645,6 +722,7 @@ impl App {
             active_drawer: None,
             last_drawer_tab: DrawerTab::Repo,
             toasts: ToastStack::default(),
+            links: WaveLinks::default(),
         };
         (app, startup_task)
     }
@@ -1519,6 +1597,47 @@ impl App {
         self.waves.spawn(now, origin, strength, self.window_size)
     }
 
+    /// The wave of a paint stroke (drag or wheel), if the last one is far enough back.
+    fn stroke_wave(&mut self) {
+        let Some(at) = self.links.acted_at else {
+            return;
+        };
+        let now = Instant::now();
+        if self
+            .links
+            .stroke
+            .is_none_or(|last| now.saturating_duration_since(last) >= STROKE_GAP)
+            && self.spawn_wave(at, STROKE_WAVE)
+        {
+            self.links.stroke = Some(now);
+        }
+    }
+
+    /// The press wave of a hold that did its work.
+    fn hold_wave(&mut self) {
+        if let Some(at) = self.links.hold.take() {
+            self.spawn_wave(at, PRESS_WAVE);
+        }
+    }
+
+    /// The wave for what the person just did: from where they acted, stronger when it changed
+    /// the step or opened or closed an overlay. From the keyboard there is no such place, so
+    /// an overlay's wave starts at its opening edge and nothing else starts one.
+    fn link_wave(&mut self, step: StepId, drawer: bool, modal: bool) {
+        let drawer_moved = self.active_drawer.is_some() != drawer;
+        let modal_moved = self.autofill_modal.open != modal;
+        let changed = self.session.selected_step_id != step || drawer_moved || modal_moved;
+        let Size { width, height } = self.window_size;
+        let edge = if drawer_moved {
+            Some(Point::new(width - DRAWER_WIDTH_PX, height / 2.0))
+        } else {
+            modal_moved.then(|| Point::new(width / 2.0, height / 2.0))
+        };
+        if let Some(at) = self.links.acted_at.or(edge) {
+            self.spawn_wave(at, if changed { CHANGE_WAVE } else { PRESS_WAVE });
+        }
+    }
+
     pub fn needs_toast_expiry_ticks(&self) -> bool {
         self.toasts.has_expiring()
     }
@@ -1540,8 +1659,16 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let step = self.session.selected_step_id;
+        let drawer = self.active_drawer.is_some();
+        let modal = self.autofill_modal.open;
+        let person = from_the_person(&message);
+        let link = person && !makes_its_own_wave(&message);
+        self.links.acted_at = person.then(motion::take_action).flatten();
         let task = self.handle_message(message);
         self.anim.set_modal_open(self.autofill_modal.open);
+        if link {
+            self.link_wave(step, drawer, modal);
+        }
         if self.session.selected_step_id == step {
             return task;
         }
@@ -1663,15 +1790,12 @@ impl App {
                         let new_level = self.cell_level(cell);
                         let now = self.fx_spawn_now();
                         self.cell_fx.spawn_paint(now, cell, old_level, new_level, origin);
-                        if origin == PaintOrigin::Press {
-                            // Paint one cell: a full-window wave (strength 1.0). The origin is
-                            // the window's middle until the heatmap publishes the cell's own
-                            // window position (Task 6).
-                            let middle = Point::new(
-                                self.window_size.width / 2.0,
-                                self.window_size.height / 2.0,
-                            );
-                            self.spawn_wave(middle, 1.0);
+                        if origin == PaintOrigin::Drag {
+                            self.stroke_wave();
+                        } else if let Some(at) = self.links.acted_at {
+                            // One cell painted: the wave runs the whole window from it.
+                            self.spawn_wave(at, FULL_WAVE);
+                            self.links.stroke = Some(now);
                         }
                     }
                 }
@@ -1710,6 +1834,7 @@ impl App {
                         let new_level = self.cell_level(cell);
                         let now = self.fx_spawn_now();
                         self.cell_fx.spawn_adjust(now, cell, old_level, new_level, delta);
+                        self.stroke_wave();
                     }
                 }
             }
@@ -2606,6 +2731,7 @@ impl App {
                     self.clear_draft_hold.cancel();
                     self.action_hold.cancel();
                     self.undo_hold.start(Instant::now());
+                    self.links.hold = self.links.acted_at;
                 }
             }
             Message::UndoCommitsCompleted(result) => match result {
@@ -2683,6 +2809,12 @@ impl App {
                     self.anim
                         .set_repo_counters(resp.status.total_commit_count, resp.status.ahead_count);
                     self.anim.trigger_push_glow();
+                    let middle = Point::new(
+                        self.window_size.width / 2.0,
+                        self.window_size.height / 2.0,
+                    );
+                    let at = self.links.push.take().unwrap_or(middle);
+                    self.spawn_wave(at, FULL_WAVE);
                     self.repo_status = Some(resp.status.clone());
                     self.sync_repo_label();
                     let pushed: Vec<(CellKey, u8)> = self
@@ -2729,6 +2861,7 @@ impl App {
                     self.undo_hold.cancel();
                     self.action_hold.cancel();
                     self.clear_draft_hold.start(Instant::now());
+                    self.links.hold = self.links.acted_at;
                 }
             }
             Message::ActionHoldStart => {
@@ -2737,6 +2870,7 @@ impl App {
                     self.clear_draft_hold.cancel();
                     self.undo_hold.cancel();
                     self.action_hold.start(Instant::now());
+                    self.links.hold = self.links.acted_at;
                 }
             }
             Message::CancelAllHolds => {
@@ -2789,6 +2923,7 @@ impl App {
                         "Đã xóa toàn bộ ô nháp của năm đang xem.",
                         now,
                     );
+                    self.hold_wave();
                 }
                 if self.undo_hold.advance(now) {
                     let can_undo = self
@@ -2800,6 +2935,7 @@ impl App {
                                 && !is_batch_pushed(Some(s))
                         });
                     if !self.session.is_repo_busy() && !self.status_unconfirmed && can_undo {
+                        self.hold_wave();
                         self.session.activity_start(ActivityKind::Undo);
                         let services = Arc::clone(&self.services);
                         let repo_path = self.bound_repo_path().to_string();
@@ -2813,6 +2949,8 @@ impl App {
                     if !self.session.is_repo_busy()
                         && can_push_now(self.repo_status.as_ref(), self.status_unconfirmed)
                     {
+                        self.links.push = self.links.hold;
+                        self.hold_wave();
                         self.session.activity_start(ActivityKind::Push);
                         let services = Arc::clone(&self.services);
                         let repo_path = self.bound_repo_path().to_string();
@@ -3622,7 +3760,7 @@ impl App {
         }
         // Always there: a toast that has left the stack still has to fade out.
         root = root.push(toast_stack(&self.toasts, Message::DismissToast));
-        root.into()
+        wave_scope(root, &self.waves)
     }
 }
 
@@ -3806,22 +3944,172 @@ pub mod tests {
         assert!(app.waves.is_empty(), "reduced motion refuses waves");
     }
 
+    /// Where the tests' person acts.
+    const HERE: Point = Point::new(437.0, 291.0);
+
+    /// `message` as a widget at `HERE` would send it.
+    fn act(app: &mut App, message: Message) {
+        motion::note_action(HERE);
+        let _ = app.update(message);
+    }
+
+    /// The waves started as (origin, strength), oldest first.
+    fn waves_of(app: &App) -> Vec<(Point, f32)> {
+        app.waves.spawned()
+    }
+
+    /// The waves of one action alone: the field and its rate limit start over before it.
+    fn waves_after(app: &mut App, message: Message) -> Vec<(Point, f32)> {
+        app.waves = WaveField::new();
+        act(app, message);
+        waves_of(app)
+    }
+
+    fn editable_dates(app: &App, count: usize) -> Vec<String> {
+        let dates: Vec<String> = app
+            .heatmap_grid
+            .weeks
+            .iter()
+            .flatten()
+            .filter(|c| c.in_range && !c.locked && !c.is_future)
+            .take(count)
+            .map(|c| c.date.clone())
+            .collect();
+        assert_eq!(dates.len(), count);
+        dates
+    }
+
     #[test]
-    fn painting_one_cell_starts_one_full_window_wave_from_the_painted_cell_only() {
+    fn a_painted_cell_starts_one_full_wave_from_where_it_is() {
         let mut app = settled_boot_app();
-        let date = app.today.format("%Y-%m-%d").to_string();
-        let _ = app.update(Message::HeatmapPaint(date.clone(), PaintOrigin::Press));
-        let now = Instant::now();
-        let waves: Vec<_> = app.waves.waves(now).collect();
-        assert_eq!(waves.len(), 1, "one wave for one painted cell");
-        assert_eq!(waves[0].origin, Point::new(680.0, 430.0), "from the window's middle for now");
-        assert!(waves[0].amplitude <= 1.0);
-        // Nothing else spawns one in this task: erasing, stepping and pressing buttons do not.
-        let mut quiet = settled_boot_app();
-        let _ = quiet.update(Message::SelectStep(StepId::Paint));
-        let _ = quiet.update(Message::ToggleDrawer(DrawerTab::Guide));
-        let _ = quiet.update(Message::HeatmapErase(date));
-        assert!(quiet.waves.is_empty());
+        let dates = editable_dates(&app, 2);
+        for (date, origin) in dates.iter().zip([PaintOrigin::Press, PaintOrigin::Keyboard]) {
+            let waves = waves_after(&mut app, Message::HeatmapPaint(date.clone(), origin));
+            assert_eq!(waves, vec![(HERE, 1.0)], "{origin:?}: one wave, none for the step it moved to");
+        }
+        // Erasing starts none.
+        assert!(waves_after(&mut app, Message::HeatmapErase(dates[0].clone())).is_empty());
+    }
+
+    #[test]
+    fn dragging_over_50_cells_paints_them_all_with_at_most_three_waves_a_second() {
+        let mut app = settled_boot_app();
+        let dates = editable_dates(&app, 52);
+        let started = Instant::now();
+        for date in &dates[..50] {
+            act(&mut app, Message::HeatmapPaint(date.clone(), PaintOrigin::Drag));
+        }
+        assert!(dates[..50].iter().all(|d| app.draft_counts.contains_key(d)), "no paint dropped");
+        let waves = waves_of(&app);
+        // One per third of a second at most, and never a fourth inside one second.
+        let allowed = 1 + (started.elapsed().as_millis() / STROKE_GAP.as_millis()) as usize;
+        assert!(!waves.is_empty() && waves.len() <= allowed, "{waves:?} in {:?}", started.elapsed());
+        assert!(waves.iter().all(|w| *w == (HERE, 0.55)), "{waves:?}");
+        // A third of a second on there is room for the next one, and no queue of old ones.
+        app.links.stroke = Instant::now().checked_sub(STROKE_GAP);
+        let before = waves.len();
+        act(&mut app, Message::HeatmapPaint(dates[50].clone(), PaintOrigin::Drag));
+        act(&mut app, Message::HeatmapPaint(dates[51].clone(), PaintOrigin::Drag));
+        assert_eq!(waves_of(&app).len(), before + 1);
+    }
+
+    #[test]
+    fn a_wheel_adjust_starts_a_stroke_wave_under_the_same_limit() {
+        let mut app = settled_boot_app();
+        let date = editable_dates(&app, 1).remove(0);
+        app.links.stroke = None;
+        assert_eq!(waves_after(&mut app, Message::HeatmapAdjustCell(date.clone(), 1)), vec![(HERE, 0.55)]);
+        // The next notch comes at once: no second wave.
+        act(&mut app, Message::HeatmapAdjustCell(date, 1));
+        assert_eq!(waves_of(&app).len(), 1);
+    }
+
+    #[test]
+    fn steps_drawer_and_modal_start_035_and_a_press_015() {
+        let mut app = synced_ready_app();
+        app.waves = WaveField::new();
+        for (message, strength) in [
+            (Message::SelectStep(StepId::Commits), 0.35),
+            (Message::SelectStep(StepId::Commits), 0.15),
+            (Message::ToggleDrawer(DrawerTab::Repo), 0.35),
+            (Message::SelectDrawerTab(DrawerTab::Guide), 0.15),
+            (Message::CloseDrawer, 0.35),
+            (Message::OpenAutoFillModal, 0.35),
+            (Message::CloseAutoFillModal, 0.35),
+            (Message::SetBrushCount(3), 0.15),
+            (Message::ToggleMotionBackground, 0.15),
+        ] {
+            let name = format!("{message:?}");
+            assert_eq!(waves_after(&mut app, message), vec![(HERE, strength)], "{name}");
+        }
+    }
+
+    #[test]
+    fn what_no_widget_placed_starts_no_wave_but_an_overlay_from_its_edge() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::SetBrushCount(3));
+        let _ = app.update(Message::SelectStep(StepId::Paint));
+        assert!(app.waves.is_empty());
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
+        app.waves = WaveField::new();
+        let _ = app.update(Message::EscapePressed);
+        let edge = Point::new(app.window_size.width - DRAWER_WIDTH_PX, app.window_size.height / 2.0);
+        assert_eq!(waves_of(&app), vec![(edge, 0.35)]);
+        app.waves = WaveField::new();
+        let _ = app.update(Message::EscapePressed);
+        assert!(app.waves.is_empty(), "Escape with nothing open");
+        // Neither a message of the machine's nor one that comes along with a press (the heatmap
+        // letting go of the focus) takes the person's place.
+        motion::note_action(HERE);
+        let _ = app.update(Message::WindowFocused);
+        let _ = app.update(Message::HeatmapBlur);
+        let _ = app.update(Message::HeatmapFocusDate("2026-01-05".to_string()));
+        assert!(app.waves.is_empty());
+        let _ = app.update(Message::SetBrushCount(2));
+        assert_eq!(waves_of(&app), vec![(HERE, 0.15)]);
+    }
+
+    #[test]
+    fn no_wave_in_reduced_motion_or_minimised() {
+        for quiet in [Message::ToggleReducedMotion, Message::WindowResized(Size::new(0.0, 0.0))] {
+            let mut app = settled_boot_app();
+            let date = editable_dates(&app, 1).remove(0);
+            let _ = app.update(quiet);
+            act(&mut app, Message::HeatmapPaint(date, PaintOrigin::Press));
+            act(&mut app, Message::SelectStep(StepId::Sync));
+            act(&mut app, Message::ToggleDrawer(DrawerTab::Guide));
+            assert!(app.waves.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_hold_starts_its_wave_only_when_it_is_done_and_a_push_that_went_through_a_full_one() {
+        let mut app = synced_ready_app();
+        app.repo_status = Some(sample_repo_status_for_app(2));
+        app.waves = WaveField::new();
+        act(&mut app, Message::ActionHoldStart);
+        assert!(app.action_hold.is_holding() && app.waves.is_empty(), "nothing has happened yet");
+        let _ = app.update(Message::CancelAllHolds);
+        assert!(app.waves.is_empty(), "let go early");
+
+        act(&mut app, Message::ActionHoldStart);
+        let _ = app.update(Message::AnimationTick(Instant::now() + Duration::from_millis(1150)));
+        assert_eq!(app.session.running_activity(), Some(ActivityKind::Push));
+        assert_eq!(waves_of(&app), vec![(HERE, 0.15)]);
+
+        app.waves = WaveField::new();
+        let _ = app.update(Message::PushCompleted(Ok(PushRepoResponse {
+            pushed_branch: "main".to_string(),
+            pushed_commit_count: 2,
+            remote_repo_label: None,
+            status: sample_repo_status_for_app(0),
+        })));
+        assert_eq!(waves_of(&app), vec![(HERE, 1.0)], "from the push button");
+
+        app.waves = WaveField::new();
+        app.session.activity_start(ActivityKind::Push);
+        let _ = app.update(Message::PushCompleted(Err("rejected".to_string())));
+        assert!(app.waves.is_empty(), "a failed push starts none");
     }
 
     #[test]
