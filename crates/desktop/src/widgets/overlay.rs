@@ -5,7 +5,7 @@ use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{tree, Operation, Tree, Widget};
 use iced::advanced::{mouse, overlay, renderer, Clipboard, Renderer as _, Shell};
 use iced::widget::container;
-use iced::{Border, Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector};
+use iced::{touch, Border, Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector};
 
 /// Share of its size the modal's panel starts from on its way in.
 const GROW_FROM: f32 = 0.94;
@@ -15,7 +15,7 @@ const OPAQUE_AT: f32 = 0.4;
 /// How a transparent wrapper treats what it holds.
 #[derive(Debug, Clone, Copy)]
 enum Mode {
-    /// Passes everything through, or nothing at all: drawn, but out of reach.
+    /// Passes everything through, or keeps every click to itself: drawn, but out of reach.
     Inert(bool),
     /// A panel that grows and fades in as `progress` goes to 1, its content veiled.
     Reveal {
@@ -29,7 +29,57 @@ struct Wrap<'a, Message> {
     mode: Mode,
 }
 
-/// While `inert`, `content` is still drawn but takes no input, and what is under it does.
+/// The presses an inert layer swallowed, so that it swallows their releases and no others:
+/// what was pressed under it before it turned inert still hears its release.
+#[derive(Debug, Default)]
+struct Swallowed {
+    buttons: Vec<mouse::Button>,
+    fingers: Vec<touch::Finger>,
+}
+
+impl Swallowed {
+    /// True if `event` must not reach what is under a layer that is `inert` and has the
+    /// pointer `over` it.
+    fn takes(&mut self, event: &Event, over: bool, inert: bool) -> bool {
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(button)) => {
+                press(&mut self.buttons, *button, inert && over)
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(button)) => {
+                release(&mut self.buttons, *button) && inert
+            }
+            Event::Mouse(mouse::Event::WheelScrolled { .. }) => inert && over,
+            Event::Touch(touch::Event::FingerPressed { id, .. }) => {
+                press(&mut self.fingers, *id, inert && over)
+            }
+            Event::Touch(
+                touch::Event::FingerLifted { id, .. } | touch::Event::FingerLost { id, .. },
+            ) => release(&mut self.fingers, *id) && inert,
+            _ => false,
+        }
+    }
+}
+
+/// Holds `key` if it is `taken`; a new press replaces whatever was known of the last one.
+fn press<K: PartialEq + Copy>(held: &mut Vec<K>, key: K, taken: bool) -> bool {
+    release(held, key);
+    if taken {
+        held.push(key);
+    }
+    taken
+}
+
+/// Lets `key` go; true if it was held.
+fn release<K: PartialEq + Copy>(held: &mut Vec<K>, key: K) -> bool {
+    let before = held.len();
+    held.retain(|other| *other != key);
+    held.len() < before
+}
+
+/// While `inert`, `content` is still drawn but takes no input and shows no hover. The layer
+/// then swallows every mouse press, touch press and wheel turn over it, and the releases of
+/// those presses, so that nothing under it is hit through it; it publishes nothing. The
+/// keyboard passes by, as do the releases of presses made before it turned inert.
 pub fn inert<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     inert: bool,
@@ -78,6 +128,10 @@ impl<Message> Wrap<'_, Message> {
 impl<Message> Widget<Message, Theme, Renderer> for Wrap<'_, Message> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<Wrap<'static, ()>>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(Swallowed::default())
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -195,6 +249,14 @@ impl<Message> Widget<Message, Theme, Renderer> for Wrap<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        if matches!(self.mode, Mode::Inert(_)) {
+            let over = cursor.is_over(layout.bounds());
+            let swallowed = tree.state.downcast_mut::<Swallowed>();
+            if swallowed.takes(event, over, self.is_inert()) {
+                shell.capture_event();
+                return;
+            }
+        }
         // Out of reach: only the window's own events get in, so that fades can end.
         let cursor = if self.is_inert() {
             if !matches!(event, Event::Window(_)) {
@@ -259,8 +321,8 @@ impl<Message> Widget<Message, Theme, Renderer> for Wrap<'_, Message> {
 
 #[cfg(test)]
 mod tests {
-    use iced::widget::{container, space};
-    use iced::{Background, Border, Color};
+    use iced::widget::{container, mouse_area, space, Stack};
+    use iced::{touch, Background, Border, Color, Point};
 
     use super::*;
     use crate::widgets::test_rig::{distance, Rig, Shot};
@@ -335,5 +397,68 @@ mod tests {
         let plain = container(body().style(card_style)).center(Length::Fill);
         let plain = Rig::new(300.0, 500.0).frame(0, Element::<()>::from(plain));
         assert_eq!(shot(1.0).pixels(), plain.pixels());
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Under {
+        Press,
+        Release,
+        Wheel,
+    }
+
+    /// A full-window inert wrapper over a layer that reports what reaches it.
+    fn over_under<'a>(closing: bool) -> Element<'a, Under> {
+        let under = mouse_area(space::Space::new().width(Length::Fill).height(Length::Fill))
+            .on_press(Under::Press)
+            .on_release(Under::Release)
+            .on_right_press(Under::Press)
+            .on_right_release(Under::Release)
+            .on_scroll(|_| Under::Wheel);
+        let layer = space::Space::new().width(Length::Fill).height(Length::Fill);
+        Stack::new().push(under).push(inert(layer, closing)).into()
+    }
+
+    fn mouse_rig() -> Rig {
+        let mut rig = Rig::new(100.0, 100.0);
+        rig.point(50.0, 50.0);
+        rig
+    }
+
+    fn down(button: mouse::Button) -> Event {
+        Event::Mouse(mouse::Event::ButtonPressed(button))
+    }
+
+    fn up(button: mouse::Button) -> Event {
+        Event::Mouse(mouse::Event::ButtonReleased(button))
+    }
+
+    fn finger(event: fn(touch::Finger, Point) -> touch::Event) -> Event {
+        Event::Touch(event(touch::Finger(7), Point::new(50.0, 50.0)))
+    }
+
+    #[test]
+    fn a_closing_layer_swallows_presses_their_releases_touches_and_the_wheel() {
+        let mut rig = mouse_rig();
+        let delta = mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 };
+        let events = [
+            down(mouse::Button::Left),
+            up(mouse::Button::Left),
+            down(mouse::Button::Right),
+            up(mouse::Button::Right),
+            Event::Mouse(mouse::Event::WheelScrolled { delta }),
+            finger(|id, position| touch::Event::FingerPressed { id, position }),
+            finger(|id, position| touch::Event::FingerLifted { id, position }),
+        ];
+        let (messages, _) = rig.send(over_under(true), &events);
+        assert_eq!(messages, vec![]);
+    }
+
+    #[test]
+    fn a_release_of_a_press_from_before_the_closing_gets_through() {
+        let mut rig = mouse_rig();
+        let (pressed, _) = rig.send(over_under(false), &[down(mouse::Button::Left)]);
+        assert_eq!(pressed, vec![Under::Press]);
+        let (released, _) = rig.send(over_under(true), &[up(mouse::Button::Left)]);
+        assert_eq!(released, vec![Under::Release]);
     }
 }

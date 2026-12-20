@@ -177,7 +177,8 @@ pub fn drawer_overlay<'a, Message: Clone + 'a>(
             .height(Length::Fill),
     );
 
-    // On its way out it is still drawn, but clicks go to what is under it.
+    // On its way out it is still drawn and does nothing: clicks on it are swallowed, so the
+    // second press of a double click cannot land on the workspace.
     Some(inert(blocking, props.anim.drawer_target == 0.0))
 }
 
@@ -1074,7 +1075,7 @@ mod tests {
     }
 
     #[test]
-    fn a_closing_drawer_is_still_drawn_but_takes_no_clicks() {
+    fn a_closing_drawer_is_still_drawn_and_swallows_clicks() {
         let anim = AnimState {
             drawer_progress: 0.9,
             drawer_target: 0.0,
@@ -1084,24 +1085,23 @@ mod tests {
         let panel = Point::new(SIZE.width - 40.0, 400.0);
         let backdrop = Point::new(100.0, 400.0);
         for at in [panel, backdrop] {
-            let messages = overlay_harness::click_each(
-                drawer_over_under(&anim, DrawerTab::Repo),
-                SIZE,
-                [at],
-            );
-            assert_eq!(messages, vec![TestMsg::Under], "at {at:?}");
+            for button in overlay_harness::BUTTONS {
+                let view = drawer_over_under(&anim, DrawerTab::Repo);
+                let messages = overlay_harness::press(view, SIZE, at, button);
+                assert_eq!(messages, vec![], "{button:?} at {at:?}");
+            }
             let wheel =
                 overlay_harness::scroll(drawer_over_under(&anim, DrawerTab::Repo), SIZE, at);
-            assert_eq!(wheel, vec![TestMsg::Under], "wheel at {at:?}");
+            assert_eq!(wheel, vec![], "wheel at {at:?}");
         }
-        // Nothing on the header row is pressed through the layer either.
+        // Nothing on the header row is pressed either.
         let header = overlay_harness::grid(700..1000, 4..70);
         let messages = overlay_harness::click_each(
             drawer_over_under(&anim, DrawerTab::Repo),
             SIZE,
             header,
         );
-        assert!(messages.iter().all(|m| *m == TestMsg::Under), "{messages:?}");
+        assert_eq!(messages, vec![]);
     }
 
     #[test]

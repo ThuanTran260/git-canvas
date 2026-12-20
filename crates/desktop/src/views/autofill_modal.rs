@@ -972,8 +972,8 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
                 .height(Length::Fill),
         );
 
-    // No mouse button or wheel event may reach the workspace underneath, until the modal
-    // is on its way out.
+    // No mouse button or wheel event may reach the workspace underneath. On its way out the
+    // modal does nothing with them either, but still swallows them.
     inert(opaque(overlay), props.closing)
 }
 
@@ -1049,20 +1049,20 @@ mod tests {
     }
 
     #[test]
-    fn a_closing_modal_takes_no_input_and_what_is_under_it_does_at_once() {
+    fn a_closing_modal_swallows_clicks_and_the_wheel() {
         let state = test_state();
         for at in backdrop_and_card() {
             for button in overlay_harness::BUTTONS {
                 let messages =
                     overlay_harness::press(modal_at(&state, 0.9, true), SIZE, at, button);
-                assert_eq!(messages, vec![TestMsg::Under], "{button:?} at {at:?}");
+                assert_eq!(messages, vec![], "{button:?} at {at:?}");
             }
             let wheel = overlay_harness::scroll(modal_at(&state, 0.9, true), SIZE, at);
-            assert_eq!(wheel, vec![TestMsg::Under], "wheel at {at:?}");
+            assert_eq!(wheel, vec![], "wheel at {at:?}");
         }
         let everywhere = overlay_harness::grid(220..780, 150..650);
         let messages = overlay_harness::click_each(modal_at(&state, 0.9, true), SIZE, everywhere);
-        assert!(messages.iter().all(|m| *m == TestMsg::Under), "{messages:?}");
+        assert_eq!(messages, vec![]);
     }
 
     #[test]

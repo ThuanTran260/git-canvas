@@ -4583,6 +4583,58 @@ pub mod tests {
         );
     }
 
+    /// A double click on the dark area beside a closing layer: the second press lands where
+    /// the workspace's heatmap is, while the layer is still drawn almost whole.
+    fn double_click_beside_a_layer(open: Message, close: Message, progress: fn(&mut App) -> &mut f32) {
+        use crate::views::guide_zone::overlay_harness;
+        use iced::mouse::Button::Left;
+
+        let size = iced::Size::new(1360.0, 900.0);
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::SelectStep(StepId::Paint));
+        tick_frames(&mut app, 60);
+        let cell = overlay_harness::grid(270..390, 100..700)
+            .into_iter()
+            .find(|at| {
+                let messages = overlay_harness::press(app.view(), size, *at, Left);
+                matches!(messages[..], [Message::HeatmapPaint(..)])
+            })
+            .expect("a heatmap cell left of the layers");
+        // Without a fetched repo, auto-fill refuses to open over "only empty cells".
+        app.only_empty_cells = false;
+        let _ = app.update(open);
+        *progress(&mut app) = 1.0;
+
+        let first = overlay_harness::click_each(app.view(), size, [cell]);
+        assert_eq!(format!("{first:?}"), format!("[{close:?}]"));
+        let _ = app.update(close);
+        let second = overlay_harness::click_each(app.view(), size, [cell]);
+        assert!(second.is_empty(), "swallowed by the closing layer: {second:?}");
+
+        // Gone: the same point paints at once.
+        *progress(&mut app) = 0.0;
+        let after = overlay_harness::press(app.view(), size, cell, Left);
+        assert!(matches!(after[..], [Message::HeatmapPaint(..)]), "{after:?}");
+    }
+
+    #[test]
+    fn a_double_click_that_closes_the_drawer_paints_nothing() {
+        double_click_beside_a_layer(
+            Message::ToggleDrawer(DrawerTab::Guide),
+            Message::CloseDrawer,
+            |app| &mut app.anim.drawer_progress,
+        );
+    }
+
+    #[test]
+    fn a_double_click_that_closes_the_modal_paints_nothing() {
+        double_click_beside_a_layer(
+            Message::OpenAutoFillModal,
+            Message::CloseAutoFillModal,
+            |app| &mut app.anim.modal_progress,
+        );
+    }
+
     #[test]
     fn rail_keeps_both_drawers_reachable_below_1280() {
         use crate::views::guide_zone::overlay_harness;
