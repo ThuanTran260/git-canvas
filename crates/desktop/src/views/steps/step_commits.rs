@@ -548,7 +548,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                     .font(theme::UI_FONT_MEDIUM)
                     .style(theme::warning_confirm_checkbox_style)
                     .on_toggle(props.on_toggle_large_batch_confirm),
-                radii::CELL,
+                Border::default(),
             ))
             .padding([6, 12])
             .style(|theme| {

@@ -8,11 +8,11 @@ use git_canvas_core::models::{
 };
 use git_canvas_core::workflow::{RepoFocusTarget, StepId};
 use iced::widget::{column, container, pick_list, row, text, text_input};
-use iced::{Element, Font, Length};
+use iced::{Element, Font, Length, Theme};
 
 use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::glass;
-use crate::theme::{self, radii, role};
+use crate::theme::{self, role};
 use crate::widgets::wave_link::acted;
 use crate::views::inspector::ACTION_H;
 use crate::views::split_wrap_row;
@@ -519,7 +519,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
                     .width(Length::Fill)
                     .style(pick_list_style)
                     .menu_style(pick_list_menu_style),
-                radii::CONTROL,
+                pick_list_style(&Theme::Dark, pick_list::Status::Active).border,
             ));
         }
         let refresh_repos_label = if props.repos_loading {

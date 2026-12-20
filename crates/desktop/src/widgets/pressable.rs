@@ -496,7 +496,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Pressable<'_, Message>
                 viewport,
             );
         }
-        wave_link::rim(renderer, dipped_bounds(bounds, dipped), style.border.radius);
+        wave_link::rim(renderer, dipped_bounds(bounds, dipped), style.border);
     }
 
     fn mouse_interaction(

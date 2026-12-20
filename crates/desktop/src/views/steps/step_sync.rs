@@ -4,11 +4,11 @@ use git_canvas_core::models::{
 };
 use git_canvas_core::workflow::StepId;
 use iced::widget::{column, container, pick_list, row, text, text_input};
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Element, Length, Theme};
 
 use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::glass;
-use crate::theme::{self, radii, role};
+use crate::theme::{self, role};
 use crate::widgets::wave_link::acted;
 use crate::views::inspector::ACTION_H;
 use crate::views::loading::{boot_sync_checklist_card, boot_sync_steps};
@@ -293,7 +293,7 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
         .width(Length::Fill)
         .style(pick_list_style)
         .menu_style(pick_list_menu_style),
-        radii::CONTROL,
+        pick_list_style(&Theme::Dark, pick_list::Status::Active).border,
     );
 
     let stagger = props.stagger;

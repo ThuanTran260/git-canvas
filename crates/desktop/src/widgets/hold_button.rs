@@ -4,12 +4,12 @@ use std::time::{Duration, Instant};
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree, Widget};
-use iced::advanced::{mouse as adv_mouse, overlay, renderer, Clipboard, Shell};
+use iced::advanced::{mouse as adv_mouse, overlay, renderer, Clipboard, Renderer as _, Shell};
 use iced::alignment::{Horizontal, Vertical};
 use iced::mouse;
 use iced::widget::{canvas, container, row, text};
 use iced::{
-    window, Alignment, Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme,
+    window, Alignment, Border, Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme,
     Vector,
 };
 
@@ -455,7 +455,24 @@ impl<Message> Widget<Message, Theme, Renderer> for HoldConfirmWidget<'_, Message
                 viewport,
             );
         }
-        wave_link::rim(renderer, layout.bounds(), radii::CONTROL.into());
+        let border = tree.children[0]
+            .state
+            .downcast_ref::<HoldCanvasState>()
+            .look
+            .map_or(role::BORDER_SOLID, |look| look.value().border);
+        let frame = Border {
+            color: border,
+            width: 1.0,
+            radius: radii::CONTROL.into(),
+        };
+        // Canvas geometry is drawn over the quads of its own layer, so the rim takes a new one.
+        if let Some(clip) = layout.bounds().intersection(viewport) {
+            if motion::frame_waves_alive() {
+                renderer.with_layer(clip, |renderer| {
+                    wave_link::rim(renderer, layout.bounds(), frame);
+                });
+            }
+        }
     }
 
     fn operate(

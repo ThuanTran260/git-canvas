@@ -1,7 +1,7 @@
 //! Center hero: the year's headline, the year segmented control and the heatmap.
 
 use iced::widget::{column, container, pick_list, row, space, text};
-use iced::{Alignment, Border, Element, Length};
+use iced::{Alignment, Border, Element, Length, Theme};
 
 use git_canvas_core::calendar::YearOption;
 
@@ -128,7 +128,11 @@ pub fn year_control<'a, Message: Clone + 'a>(
                     .font(type_scale::CALLOUT.font)
                     .style(glass::bar_pick_list_style(hidden_selection.is_some()))
                     .menu_style(pick_list_menu_style),
-                radii::CONTROL,
+                glass::bar_pick_list_style(hidden_selection.is_some())(
+                    &Theme::Dark,
+                    pick_list::Status::Active,
+                )
+                .border,
             )
         } else {
             // A pick list cannot be disabled; an inert segment stands in while busy.

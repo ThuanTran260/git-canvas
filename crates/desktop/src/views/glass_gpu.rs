@@ -104,7 +104,7 @@ const LENS_INNER: f32 = 0.5;
 const LENS_OUTER: f32 = 1.55;
 const LENS_SOFT: f32 = 1.1;
 /// Colour of the specular line in the gaps.
-const WAVE_LINE_TINT: [f32; 3] = [0.55, 0.85, 1.0];
+pub(crate) const WAVE_LINE_TINT: [f32; 3] = [0.55, 0.85, 1.0];
 /// The wallpaper's drift: how far a ribbon's edge breathes (a share of the window height),
 /// how fast, how much each ribbon's phase differs, how fast the wave along an edge crawls and
 /// how that differs per ribbon; and how soft and how long a ribbon's edge is.

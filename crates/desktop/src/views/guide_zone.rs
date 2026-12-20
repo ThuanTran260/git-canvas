@@ -517,7 +517,7 @@ fn switch_row<'a, Message: Clone + 'a>(
                 toggler(enabled)
                     .size(18)
                     .on_toggle_maybe(on_toggle.map(|message| move |_| message.clone())),
-                9.0,
+                Border::default(),
             ),
         ]
         .spacing(10)

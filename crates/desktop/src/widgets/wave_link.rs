@@ -18,25 +18,31 @@ use iced::{
 };
 
 use crate::motion::{self, WaveField};
+use crate::views::glass_gpu::WAVE_LINE_TINT;
 
 /// Opacity of a control's rim at the height of a full wave.
-const RIM_ALPHA: f32 = 0.7;
+const RIM_ALPHA: f32 = 0.45;
 /// A wave weaker than this at a control draws no rim.
 const RIM_FROM: f32 = 0.02;
 
-/// Lights the rim of a control at `bounds` (widget coordinates) by what the waves do there.
-pub fn rim(renderer: &mut Renderer, bounds: Rectangle, radius: iced::border::Radius) {
+/// Lights the rim of a control at `bounds` (widget coordinates) by what the waves do there, in
+/// the colour of the wave's crest. `frame` is the border the control's style draws: one that
+/// cannot be seen is not lit, so a wave never outlines what has no outline.
+pub fn rim(renderer: &mut Renderer, bounds: Rectangle, frame: Border) {
+    if frame.width <= 0.0 || frame.color.a <= 0.0 {
+        return;
+    }
     let hit = motion::frame_hit(motion::window_point(bounds.center()));
     if hit < RIM_FROM {
         return;
     }
+    let [r, g, b] = WAVE_LINE_TINT;
     renderer.fill_quad(
         renderer::Quad {
             bounds,
             border: Border {
-                color: Color::WHITE.scale_alpha(RIM_ALPHA * hit),
-                width: 1.0,
-                radius,
+                color: Color::from_rgba(r, g, b, RIM_ALPHA * hit),
+                ..frame
             },
             ..renderer::Quad::default()
         },
@@ -47,7 +53,7 @@ pub fn rim(renderer: &mut Renderer, bounds: Rectangle, radius: iced::border::Rad
 enum Kind<'a> {
     Scope(&'a WaveField),
     Scrolled,
-    Acted { radius: f32 },
+    Acted { frame: Border },
 }
 
 struct Link<'a, Message> {
@@ -77,15 +83,15 @@ pub fn scroll_tracked<'a, Message: 'a>(
     })
 }
 
-/// `control` (a toggler, checkbox or pick list) notes where it is whenever it publishes, and
-/// its rim of corner `radius` lights as a wave passes.
+/// `control` (a toggler, checkbox or pick list) notes where it is whenever it publishes.
+/// `frame` is the border its style draws around it; `Border::default()` for one that has none.
 pub fn acted<'a, Message: 'a>(
     control: impl Into<Element<'a, Message>>,
-    radius: f32,
+    frame: Border,
 ) -> Element<'a, Message> {
     Element::new(Link {
         content: control.into(),
-        kind: Kind::Acted { radius },
+        kind: Kind::Acted { frame },
     })
 }
 
@@ -207,9 +213,9 @@ impl<Message> Widget<Message, Theme, Renderer> for Link<'_, Message> {
                 let scrolled = tree.state.downcast_ref::<State>().scrolled;
                 motion::with_scroll(scrolled, || draw(renderer));
             }
-            Kind::Acted { radius } => {
+            Kind::Acted { frame } => {
                 draw(renderer);
-                rim(renderer, layout.bounds(), radius.into());
+                rim(renderer, layout.bounds(), frame);
             }
         }
     }
@@ -379,10 +385,12 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for Menu<'_, Message> {
 mod tests {
     use std::time::Duration;
 
-    use iced::widget::{column, container, pick_list, scrollable, space, toggler};
+    use iced::widget::{checkbox, column, container, pick_list, scrollable, space, text, toggler};
     use iced::Point;
 
     use super::*;
+    use crate::glass;
+    use crate::theme;
     use crate::widgets::hold_button::{hold_confirm_button, HoldConfirmButton, HoldConfirmState};
     use crate::widgets::pressable::{pressable, ButtonKind};
     use crate::widgets::test_rig::Rig;
@@ -444,7 +452,7 @@ mod tests {
     #[test]
     fn a_toggle_says_where_it_is_only_when_it_acts() {
         let enabled = || {
-            container(acted(toggler(false).size(20).on_toggle(Msg::Toggled), 10.0))
+            container(acted(toggler(false).size(20).on_toggle(Msg::Toggled), Border::default()))
                 .padding(10)
                 .into()
         };
@@ -452,7 +460,7 @@ mod tests {
         assert_eq!(messages, vec![Msg::Toggled(true)]);
         let at = at.expect("noted");
         assert!((at.y - 20.0).abs() < 1.0 && at.x > 10.0 && at.x < 60.0, "{at:?}");
-        let disabled = || container(acted(toggler(false).size(20), 10.0)).padding(10).into();
+        let disabled = || container(acted(toggler(false).size(20), Border::default())).padding(10).into();
         assert_eq!(click(&mut rig(), disabled, (20.0, 20.0)), (vec![], None));
     }
 
@@ -460,7 +468,7 @@ mod tests {
     fn a_choice_from_a_menu_says_where_its_list_is() {
         let view = || {
             let list = pick_list(["một", "hai"], None::<&str>, Msg::Chose).width(100);
-            container(acted(list, 6.0)).padding(10).into()
+            container(acted(list, Border::default())).padding(10).into()
         };
         let mut rig = rig();
         rig.frame(0, view());
@@ -493,6 +501,101 @@ mod tests {
         }
     }
 
+    /// `view` drawn at rest and at the moment the front of a full wave is on (70, 35).
+    fn at_rest_and_at_the_peak(view: impl Fn() -> Element<'static, Msg>) -> [Vec<u8>; 2] {
+        let at = Point::new(70.0, 35.0);
+        let t0 = Instant::now();
+        let mut field = WaveField::new();
+        assert!(field.spawn(t0, Point::new(700.0, 35.0), 1.0, Size::new(800.0, 220.0)));
+        let peak = (0..950)
+            .map(|ms| t0 + Duration::from_millis(ms))
+            .max_by(|a, b| field.hit(*a, at).total_cmp(&field.hit(*b, at)))
+            .expect("a moment");
+        assert!(field.hit(peak, at) > 0.6);
+        let mut rig = rig();
+        let rest = rig.frame(0, view()).pixels().to_vec();
+        motion::set_frame_waves(Some((&field, peak)));
+        let lit = rig.frame(16, view()).pixels().to_vec();
+        motion::set_frame_waves(None);
+        [rest, lit]
+    }
+
+    fn padded(content: impl Into<Element<'static, Msg>>) -> Element<'static, Msg> {
+        container(content).padding(20).into()
+    }
+
+    type Kinds<const N: usize> = [(&'static str, fn() -> Element<'static, Msg>); N];
+
+    #[test]
+    fn a_control_without_a_frame_gets_no_outline() {
+        let kinds: Kinds<4> = [
+            ("sidebar row", || {
+                padded(pressable(text("Repo đích"), ButtonKind::Row, Some(Msg::Go)).width(100))
+            }),
+            ("segment", || {
+                padded(pressable(text("2025"), ButtonKind::Segment, Some(Msg::Go)).width(100))
+            }),
+            ("checkbox", || {
+                let control = checkbox(true)
+                    .label("Chỉ tô")
+                    .style(theme::github_checkbox_style)
+                    .on_toggle(Msg::Toggled);
+                padded(acted(control, Border::default()))
+            }),
+            ("toggler", || {
+                padded(acted(toggler(true).on_toggle(Msg::Toggled), Border::default()))
+            }),
+        ];
+        for (name, view) in kinds {
+            let [rest, lit] = at_rest_and_at_the_peak(view);
+            assert_eq!(lit, rest, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_framed_control_lights_its_own_rim_softly_in_the_crest_tint() {
+        let kinds: Kinds<3> = [
+            ("button", || {
+                padded(pressable(space(), ButtonKind::Secondary, Some(Msg::Go)).width(100).height(30))
+            }),
+            ("pick list", || {
+                let frame =
+                    glass::pick_list_style(&Theme::Dark, pick_list::Status::Active).border;
+                let list = pick_list(["một"], None::<&str>, Msg::Chose)
+                    .width(100)
+                    .style(glass::pick_list_style);
+                padded(acted(list, frame))
+            }),
+            ("hold button", || {
+                let state = HoldConfirmState::new(Duration::from_secs(1));
+                let button = HoldConfirmButton::new(&state, "Giữ", "Đang giữ", Msg::Go, Msg::Stop);
+                padded(hold_confirm_button(button, Length::Fixed(100.0)))
+            }),
+        ];
+        let tint = WAVE_LINE_TINT.map(|c| c * 255.0);
+        for (name, view) in kinds {
+            let [rest, lit] = at_rest_and_at_the_peak(view);
+            let mut lit_pixels = 0;
+            for (before, after) in rest.chunks(4).zip(lit.chunks(4)) {
+                if before == after {
+                    continue;
+                }
+                lit_pixels += 1;
+                // Each channel moves towards the tint, by no more than the rim's alpha.
+                for channel in 0..3 {
+                    let was = f32::from(before[channel]);
+                    let moved = f32::from(after[channel]) - was;
+                    let most = 0.45 * (tint[channel] - was);
+                    assert!(
+                        moved >= most.min(0.0) - 2.0 && moved <= most.max(0.0) + 2.0,
+                        "{name}: channel {channel} {was} moved {moved}, at most {most}"
+                    );
+                }
+            }
+            assert!(lit_pixels > 100, "{name}: a rim all round, got {lit_pixels}");
+        }
+    }
+
     #[test]
     fn a_rim_lights_as_a_front_passes_and_only_on_the_gpu_renderer() {
         let view = || -> Element<'static, Msg> {
@@ -514,7 +617,7 @@ mod tests {
         let lit = rig.frame(16, view());
         motion::set_frame_waves(None);
         let over = rig.frame(32, view());
-        assert!(lit.pixel(70, 20)[0] > rest.pixel(70, 20)[0] + 30, "{:?}", lit.pixel(70, 20));
+        assert!(lit.pixel(70, 20)[2] > rest.pixel(70, 20)[2] + 15, "{:?}", lit.pixel(70, 20));
         assert_eq!(lit.pixel(70, 35), rest.pixel(70, 35), "the face, where text stands, is untouched");
         assert_eq!(over.pixels(), rest.pixels());
         // The scope hands nothing on to tiny-skia: no glass, no light.

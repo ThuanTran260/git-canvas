@@ -10,7 +10,7 @@ use iced::widget::{
     text_input, Stack,
 };
 use iced::{
-    mouse, Alignment, Background, Color, Element, Length, Point, Rectangle, Renderer,
+    mouse, Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer,
     Size, Theme,
 };
 
@@ -875,7 +875,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
             .text_size(12)
             .style(theme::github_checkbox_style)
             .on_toggle(props.on_toggle_only_empty_cells),
-        radii::CELL,
+        Border::default(),
     );
 
     let weekend_toggle = acted(
@@ -885,7 +885,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
             .text_size(12)
             .style(theme::github_checkbox_style)
             .on_toggle(props.on_toggle_reduce_weekends),
-        radii::CELL,
+        Border::default(),
     );
 
     let checkboxes_row = row![only_empty_toggle, space::horizontal(), weekend_toggle]
