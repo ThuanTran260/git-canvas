@@ -94,6 +94,8 @@ fn panel_array(layout: Layout<'_>) -> ([Rectangle; MAX_PANELS], usize) {
 #[derive(Default)]
 struct ShellState {
     cache: SceneCache,
+    /// The wallpaper without panels, held only while it covers them.
+    bare: SceneCache,
     surface: SurfaceState,
 }
 
@@ -105,6 +107,15 @@ struct ThreeColumn<'a, M> {
 }
 
 impl<M> ThreeColumn<'_, M> {
+    /// The pointer as the panels see it: nowhere while they are blocked.
+    fn cursor_under(&self, cursor: mouse::Cursor) -> mouse::Cursor {
+        if self.surface.blocked {
+            mouse::Cursor::Unavailable
+        } else {
+            cursor
+        }
+    }
+
     /// Frames for the moving glass: asked for from here on every redraw, so drift, the
     /// pointer light and waves need no message and no view rebuild.
     fn drive_surface(
@@ -212,35 +223,59 @@ impl<M> Widget<M, Theme, Renderer> for ThreeColumn<'_, M> {
     ) {
         let bounds = layout.bounds();
         let state = tree.state.downcast_ref::<ShellState>();
-        if matches!(renderer, Renderer::Primary(_)) {
-            // The moving glass is one shader. A layer of its own keeps it under the content.
-            let (panels, count) = panel_array(layout);
-            let uniforms = Uniforms::new(state.surface.frame(), &panels[..count]);
+        let cover = self.surface.cover.clamp(0.0, 1.0);
+        let gpu = matches!(renderer, Renderer::Primary(_));
+        // Fully covered, the panels and what is on them are not drawn at all.
+        if cover < 1.0 {
+            if gpu {
+                // The moving glass is one shader. A layer of its own keeps it under the content.
+                let (panels, count) = panel_array(layout);
+                let uniforms = Uniforms::new(state.surface.frame(), &panels[..count]);
+                renderer.with_layer(bounds, |renderer| {
+                    glass_gpu::draw(renderer, bounds, uniforms, false);
+                });
+            } else {
+                // Tiny-skia draws nothing for a shader: the static image stays its fallback.
+                state
+                    .cache
+                    .draw(renderer, bounds, self.scale, panel_bounds(layout), 1.0);
+            }
+
+            let hidden = hidden_slot(bounds.width);
+            let cursor = self.cursor_under(cursor);
+            // A layer of its own: the scene image would otherwise cover the content.
             renderer.with_layer(bounds, |renderer| {
-                glass_gpu::draw(renderer, bounds, uniforms);
+                self.children
+                    .iter()
+                    .zip(&tree.children)
+                    .enumerate()
+                    .filter(|(slot, _)| *slot != hidden)
+                    .zip(layout.children())
+                    .for_each(|((_, (child, state)), layout)| {
+                        child
+                            .as_widget()
+                            .draw(state, renderer, theme, style, layout, cursor, viewport);
+                    });
             });
-        } else {
-            // Tiny-skia draws nothing for a shader: the static image stays its fallback.
-            state
-                .cache
-                .draw(renderer, bounds, self.scale, panel_bounds(layout));
         }
 
-        let hidden = hidden_slot(bounds.width);
-        // A layer of its own: the scene image would otherwise cover the content.
-        renderer.with_layer(bounds, |renderer| {
-            self.children
-                .iter()
-                .zip(&tree.children)
-                .enumerate()
-                .filter(|(slot, _)| *slot != hidden)
-                .zip(layout.children())
-                .for_each(|((_, (child, state)), layout)| {
-                    child
-                        .as_widget()
-                        .draw(state, renderer, theme, style, layout, cursor, viewport);
+        if cover > 0.0 {
+            // The bare wallpaper over everything: what shows through it fades in as one.
+            if gpu {
+                let uniforms = Uniforms::new(state.surface.frame(), &[]).faded(cover);
+                renderer.with_layer(bounds, |renderer| {
+                    glass_gpu::draw(renderer, bounds, uniforms, true);
                 });
-        });
+            } else {
+                renderer.with_layer(bounds, |renderer| {
+                    state
+                        .bare
+                        .draw(renderer, bounds, self.scale, Vec::new(), cover);
+                });
+            }
+        } else {
+            state.bare.clear();
+        }
     }
 
     fn operate(
@@ -282,6 +317,11 @@ impl<M> Widget<M, Theme, Renderer> for ThreeColumn<'_, M> {
             let state = tree.state.downcast_mut::<ShellState>();
             self.drive_surface(&mut state.surface, event, cursor, shell);
         }
+        // Under the boot screen the widgets still keep their own time, and nothing else.
+        if self.surface.blocked && !matches!(event, Event::Window(_)) {
+            return;
+        }
+        let cursor = self.cursor_under(cursor);
         let hidden = hidden_slot(layout.bounds().width);
         self.children
             .iter_mut()
@@ -304,6 +344,9 @@ impl<M> Widget<M, Theme, Renderer> for ThreeColumn<'_, M> {
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
+        if self.surface.blocked {
+            return mouse::Interaction::default();
+        }
         let hidden = hidden_slot(layout.bounds().width);
         self.children
             .iter()
@@ -328,6 +371,9 @@ impl<M> Widget<M, Theme, Renderer> for ThreeColumn<'_, M> {
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, M, Theme, Renderer>> {
+        if self.surface.blocked {
+            return None;
+        }
         let hidden = hidden_slot(layout.bounds().width);
         let overlays: Vec<_> = self
             .children

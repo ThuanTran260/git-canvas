@@ -145,6 +145,7 @@ impl Uniforms {
         floats[A + 3] = frame.drift;
         floats[B] = panels.len().min(MAX_PANELS) as f32;
         floats[B + 2] = frame.pointer_strength.clamp(0.0, 1.0);
+        floats[B + 3] = 1.0;
         floats[POINTER] = frame.pointer.x;
         floats[POINTER + 1] = frame.pointer.y;
         for (slot, panel) in panels.iter().take(MAX_PANELS).enumerate() {
@@ -157,6 +158,12 @@ impl Uniforms {
                 .copy_from_slice(&[wave.origin.x, wave.origin.y, wave.front, wave.amplitude]);
         }
         Self { floats }
+    }
+
+    /// The same surface let through by `opacity`, to lay over what is already drawn.
+    pub fn faded(mut self, opacity: f32) -> Self {
+        self.floats[B + 3] = opacity.clamp(0.0, 1.0);
+        self
     }
 
     /// The bytes of the block for a target of `physical` px at display `scale`.
@@ -451,6 +458,11 @@ pub struct SurfaceInput<'a> {
     pub drift: bool,
     /// The pointer light shows (no reduced motion).
     pub pointer_light: bool,
+    /// `0.0..=1.0`: how much of the bare wallpaper is laid over the panels and what is on them.
+    /// 1 on the boot screen; it falls to 0 as the app fades in.
+    pub cover: f32,
+    /// Nothing under the cover takes clicks or keys.
+    pub blocked: bool,
 }
 
 impl SurfaceInput<'_> {
@@ -460,6 +472,8 @@ impl SurfaceInput<'_> {
         awake: false,
         drift: false,
         pointer_light: false,
+        cover: 0.0,
+        blocked: false,
     };
 }
 
@@ -560,12 +574,17 @@ pub fn machine_has_only_software_adapters() -> bool {
 #[derive(Debug)]
 struct GlassPrimitive {
     uniforms: Uniforms,
+    /// Drawn over the content, not under it: the two need uniforms of their own.
+    over: bool,
 }
 
 struct GlassPipeline {
     pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    /// Those of the layer over the content.
+    over_uniform: wgpu::Buffer,
+    over_bind_group: wgpu::BindGroup,
     srgb: bool,
 }
 
@@ -593,20 +612,25 @@ impl Pipeline for GlassPipeline {
                 count: None,
             }],
         });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("liquid glass uniform"),
-            size: UNIFORM_BYTES as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("liquid glass bind group"),
-            layout: &layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform.as_entire_binding(),
-            }],
-        });
+        let slot = || {
+            let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("liquid glass uniform"),
+                size: UNIFORM_BYTES as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("liquid glass bind group"),
+                layout: &layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                }],
+            });
+            (uniform, bind_group)
+        };
+        let (uniform, bind_group) = slot();
+        let (over_uniform, over_bind_group) = slot();
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("liquid glass pipeline layout"),
             bind_group_layouts: &[&layout],
@@ -627,7 +651,8 @@ impl Pipeline for GlassPipeline {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
-                    blend: None,
+                    // Opaque unless the layer over the content is fading away.
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -641,6 +666,8 @@ impl Pipeline for GlassPipeline {
             pipeline,
             uniform,
             bind_group,
+            over_uniform,
+            over_bind_group,
             // The shader works in sRGB values; an sRGB target converts them again itself.
             srgb: format.is_srgb(),
         }
@@ -664,32 +691,34 @@ impl Primitive for GlassPrimitive {
             Size::new(size.width as f32, size.height as f32),
             pipeline.srgb,
         );
-        queue.write_buffer(&pipeline.uniform, 0, &bytes);
+        let uniform = if self.over { &pipeline.over_uniform } else { &pipeline.uniform };
+        queue.write_buffer(uniform, 0, &bytes);
     }
 
     fn draw(&self, pipeline: &GlassPipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
         pass.set_pipeline(&pipeline.pipeline);
-        pass.set_bind_group(0, &pipeline.bind_group, &[]);
+        let bind_group = if self.over { &pipeline.over_bind_group } else { &pipeline.bind_group };
+        pass.set_bind_group(0, bind_group, &[]);
         pass.draw(0..3, 0..1);
         true
     }
 }
 
-/// Draws the surface over `bounds`. The caller puts it in a layer of its own, under the
-/// widgets, and calls this on the wgpu renderer only.
-pub fn draw(renderer: &mut Renderer, bounds: Rectangle, uniforms: Uniforms) {
-    renderer.draw_primitive(bounds, GlassPrimitive { uniforms });
+/// Draws the surface over `bounds`, under the widgets or (`over`) on top of them. The caller
+/// puts it in a layer of its own and calls this on the wgpu renderer only.
+pub fn draw(renderer: &mut Renderer, bounds: Rectangle, uniforms: Uniforms, over: bool) {
+    renderer.draw_primitive(bounds, GlassPrimitive { uniforms, over });
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use iced::Color;
 
     use super::*;
     use crate::glass::{composite_over, contrast_ratio, readable_accent_text};
     use crate::theme::role;
 
-    mod render;
+    pub(crate) mod render;
 
     fn parse() -> naga::Module {
         naga::front::wgsl::parse_str(&shader_source()).unwrap_or_else(|error| {
@@ -1087,6 +1116,7 @@ mod tests {
             awake: drift || waves.is_some_and(|w| !w.is_empty()),
             drift,
             pointer_light: true,
+            ..SurfaceInput::STILL
         }
     }
 
@@ -1130,7 +1160,7 @@ mod tests {
         // Reduced motion: no light, no waves, no frames, even with a wave in the field.
         let mut field = WaveField::new();
         field.spawn(after(start, 2_100), Point::new(10.0, 10.0), 1.0, WINDOW);
-        let still = SurfaceInput { waves: Some(&field), awake: false, drift: false, pointer_light: false };
+        let still = SurfaceInput { waves: Some(&field), awake: false, drift: false, ..SurfaceInput::STILL };
         assert_eq!(state.tick(after(start, 2_120), &still), Redraw::Idle);
         assert!(state.frame().waves.is_empty());
         assert_eq!(state.frame().pointer_strength, 0.0);

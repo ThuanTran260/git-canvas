@@ -86,6 +86,10 @@ pub mod role {
     pub const INSET_FILL: Color = color!(0x000000, 0.22);
 
     pub const BACKDROP_BASE: Color = color!(0x0f1d3a);
+    /// The soft shade behind the middle of the boot screen.
+    pub const BOOT_SHADE: Color = color!(0x050e26);
+    /// A word to press that stands on the bare wallpaper.
+    pub const BOOT_LINK: Color = color!(0x8cc4ff);
 
     /// Drop shadow of floating overlays; column panels cast none.
     pub const SHADOW: Color = color!(0x000000, 0.45);

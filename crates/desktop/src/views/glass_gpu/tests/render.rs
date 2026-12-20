@@ -28,7 +28,7 @@ pub struct Image {
 }
 
 impl Image {
-    fn at(&self, x: u32, y: u32) -> [u8; 4] {
+    pub(crate) fn at(&self, x: u32, y: u32) -> [u8; 4] {
         let i = ((y * W + x) * 4) as usize;
         [self.px[i], self.px[i + 1], self.px[i + 2], self.px[i + 3]]
     }

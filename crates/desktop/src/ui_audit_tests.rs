@@ -391,7 +391,7 @@ fn configure_synced_app(
 fn build_audit_states() -> Vec<(&'static str, App)> {
     let mut states = Vec::new();
 
-    // 1. boot_step1 (view_boot_overlay including 3 checklist items)
+    // 1. boot_step1 (the boot screen, with the app covered under it)
     {
         let (mut app, _) = App::boot(test_services());
         pin_mid_year(&mut app);

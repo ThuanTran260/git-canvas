@@ -12,7 +12,7 @@
 struct Uniforms {
     // resolution (physical px), display scale, drift (s)
     a: vec4<f32>,
-    // panel count, 1.0 when the target is sRGB, pointer light strength, unused
+    // panel count, 1.0 when the target is sRGB, pointer light strength, opacity
     b: vec4<f32>,
     // pointer light: x, y, radius (physical px), unused
     pointer: vec4<f32>,
@@ -235,5 +235,5 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     if (u.b.y > 0.5) {
         color = to_linear(color);
     }
-    return vec4<f32>(color, 1.0);
+    return vec4<f32>(color, u.b.w);
 }
