@@ -9,6 +9,7 @@
 //! image of `glass_scene.rs`.
 
 use std::time::{Duration, Instant};
+use std::{fs::OpenOptions, io::Write as _, path::Path};
 
 use iced::widget::shader::Viewport;
 use iced::{Point, Rectangle, Renderer, Size};
@@ -578,6 +579,16 @@ struct GlassPrimitive {
     over: bool,
 }
 
+/// Appends `report`, with the time, to `gpu-lost.log` in `dir`. Best effort: it runs as
+/// the GPU fails, so a write that cannot be made is given up.
+fn log_gpu_loss(dir: &Path, report: &str) {
+    let _ = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("gpu-lost.log"))
+        .and_then(|mut file| writeln!(file, "{} {report}", chrono::Local::now().to_rfc3339()));
+}
+
 struct GlassPipeline {
     pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
@@ -591,9 +602,11 @@ struct GlassPipeline {
 impl Pipeline for GlassPipeline {
     fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
         // iced has no recovery from a lost device; at least say so, where the next
-        // bug report can find it.
+        // bug report can find it: a release build has no console.
         device.set_device_lost_callback(|reason, message| {
-            eprintln!("the GPU device was lost ({reason:?}): {message}");
+            let report = format!("the GPU device was lost ({reason:?}): {message}");
+            eprintln!("{report}");
+            log_gpu_loss(&crate::resolve_app_storage_dir(), &report);
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("liquid glass"),
@@ -719,6 +732,23 @@ pub(crate) mod tests {
     use crate::theme::role;
 
     pub(crate) mod render;
+
+    #[test]
+    fn a_lost_gpu_is_appended_to_a_log_and_a_failed_write_is_given_up() {
+        let dir = std::env::temp_dir().join(format!("gcf-gpu-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        log_gpu_loss(&dir, "first loss");
+        log_gpu_loss(&dir, "second loss");
+        let log = std::fs::read_to_string(dir.join("gpu-lost.log")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 2, "{log}");
+        assert!(lines[0].ends_with(" first loss") && lines[1].ends_with(" second loss"), "{log}");
+        assert!(chrono::DateTime::parse_from_rfc3339(lines[0].split(' ').next().unwrap()).is_ok());
+        // The folder is gone now: nothing is written and nothing panics.
+        log_gpu_loss(&dir, "nowhere to go");
+        assert!(!dir.exists());
+    }
 
     fn parse() -> naga::Module {
         naga::front::wgsl::parse_str(&shader_source()).unwrap_or_else(|error| {
