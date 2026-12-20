@@ -946,12 +946,13 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
     }
     body = body.push(footer);
 
-    let modal_card = mouse_area(
+    let modal_card = mouse_area(reveal(
         container(body)
             .padding(18)
-            .width(Length::Fixed(MODAL_WIDTH_PX))
-            .style(glass::modal_card_style),
-    )
+            .width(Length::Fixed(MODAL_WIDTH_PX)),
+        progress,
+        glass::modal_card_style,
+    ))
     .on_press(props.on_absorb_click);
 
     let overlay = Stack::new()
@@ -959,7 +960,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
         .height(Length::Fill)
         .push(backdrop)
         .push(
-            center(reveal(modal_card, progress, role::SURFACE_SOLID, radii::PANEL))
+            center(modal_card)
                 .width(Length::Fill)
                 .height(Length::Fill),
         );
@@ -1058,7 +1059,7 @@ mod tests {
     }
 
     #[test]
-    fn a_half_open_modal_is_half_unfolded_over_a_half_dark_scrim() {
+    fn a_half_open_modal_is_a_whole_panel_over_a_half_dark_scrim() {
         use crate::widgets::test_rig::{distance, Rig};
 
         crate::motion::set_reduced_motion(false);
@@ -1070,11 +1071,14 @@ mod tests {
         let (closed, half, open) = (shot(0.001), shot(0.5), shot(1.0));
         let root = overlay_harness::layout(open_modal(&state), SIZE);
         let card = root.children()[1].children()[1].children()[0].bounds();
-        // The card's own left rim.
-        let x = card.x as u32;
-        let (top, middle) = (card.y as u32 + 14, card.center_y() as u32);
-        assert!(distance(open.pixel(x, top), half.pixel(x, top)) > 6, "the top is not unfolded yet");
-        assert!(distance(half.pixel(x, middle), closed.pixel(x, middle)) > 6, "the middle is drawn");
+        let middle = card.center_y() as u32;
+        // The blank padding inside the left edge is panel half way; the edge itself is not yet.
+        let (edge, inside) = (card.x as u32 + 2, card.x as u32 + 12);
+        assert!(distance(half.pixel(inside, middle), closed.pixel(inside, middle)) > 6);
+        assert!(distance(open.pixel(edge, middle), half.pixel(edge, middle)) > 6, "still growing");
+        // The top of the panel is there too: nothing unfolds from the middle.
+        let top = card.y as u32 + 12;
+        assert!(distance(half.pixel(card.center_x() as u32, top), closed.pixel(card.center_x() as u32, top)) > 6);
         let scrim = |shot: &crate::widgets::test_rig::Shot| shot.pixel(20, 20)[2];
         assert!(scrim(&open) < scrim(&half) && scrim(&half) < scrim(&closed));
     }

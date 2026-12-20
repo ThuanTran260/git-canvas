@@ -4,25 +4,23 @@
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{tree, Operation, Tree, Widget};
 use iced::advanced::{mouse, overlay, renderer, Clipboard, Renderer as _, Shell};
-use iced::{
-    Background, Border, Color, Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector,
-};
+use iced::widget::container;
+use iced::{Border, Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector};
 
-/// Distance the modal rises while it comes in, px.
-const RISE_PX: f32 = 8.0;
-/// Room around the card for its shadow while it unfolds, px.
-const SHADOW_ROOM_PX: f32 = 40.0;
+/// Share of its size the modal's panel starts from on its way in.
+const GROW_FROM: f32 = 0.94;
+/// The progress at which the panel is opaque and its content starts to show.
+const OPAQUE_AT: f32 = 0.4;
 
 /// How a transparent wrapper treats what it holds.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 enum Mode {
     /// Passes everything through, or nothing at all: drawn, but out of reach.
     Inert(bool),
-    /// Unfolds a card from its middle as `progress` goes to 1; `veil` covers its content.
+    /// A panel that grows and fades in as `progress` goes to 1, its content veiled.
     Reveal {
         progress: f32,
-        veil: Color,
-        radius: f32,
+        card: fn(&Theme) -> container::Style,
     },
 }
 
@@ -42,27 +40,38 @@ pub fn inert<'a, Message: 'a>(
     })
 }
 
-/// A card that unfolds from its middle and rises into place while its content fades in from
-/// `veil`, the card's own colour. At `progress` 1 it is the card itself.
+/// A panel of the look `card` around `content`, on its way in: the panel's own surface,
+/// rounded at all times, fades in while it grows to its size around its centre; the content
+/// is drawn at its final place, never cut, under a veil of the panel's colour that fades once
+/// the surface is opaque. At `progress` 1 it is the card itself; backwards it is the way out.
 pub fn reveal<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     progress: f32,
-    veil: Color,
-    radius: f32,
+    card: fn(&Theme) -> container::Style,
 ) -> Element<'a, Message> {
     Element::new(Wrap {
         content: content.into(),
         mode: Mode::Reveal {
             progress: progress.clamp(0.0, 1.0),
-            veil,
-            radius,
+            card,
         },
     })
 }
 
+/// `bounds` scaled by `scale` about its centre.
+fn scaled(bounds: Rectangle, scale: f32) -> Rectangle {
+    let (width, height) = (bounds.width * scale, bounds.height * scale);
+    Rectangle {
+        x: bounds.center_x() - width / 2.0,
+        y: bounds.center_y() - height / 2.0,
+        width,
+        height,
+    }
+}
+
 impl<Message> Wrap<'_, Message> {
     fn is_inert(&self) -> bool {
-        self.mode == Mode::Inert(true)
+        matches!(self.mode, Mode::Inert(true))
     }
 }
 
@@ -117,42 +126,44 @@ impl<Message> Widget<Message, Theme, Renderer> for Wrap<'_, Message> {
         };
         match self.mode {
             Mode::Inert(true) => content(renderer, mouse::Cursor::Unavailable),
-            Mode::Reveal {
-                progress,
-                veil,
-                radius,
-            } if progress < 1.0 => {
-                let card = layout.bounds();
-                let height = (card.height + 2.0 * SHADOW_ROOM_PX) * progress;
-                let clip = Rectangle {
-                    x: card.x - SHADOW_ROOM_PX,
-                    y: card.center_y() - height / 2.0,
-                    width: card.width + 2.0 * SHADOW_ROOM_PX,
-                    height,
+            Mode::Reveal { progress, card } => {
+                let style = card(theme);
+                let bounds = layout.bounds();
+                // The panel's surface: its look, faded and scaled about its centre.
+                let opacity = (progress / OPAQUE_AT).min(1.0);
+                let surface = scaled(bounds, GROW_FROM + (1.0 - GROW_FROM) * progress);
+                let mut grown = style;
+                grown.background = style.background.map(|fill| fill.scale_alpha(opacity));
+                grown.border.color = style.border.color.scale_alpha(opacity);
+                grown.shadow.color = style.shadow.color.scale_alpha(opacity);
+                grown.snap = style.snap && progress >= 1.0;
+                container::draw_background(renderer, &grown, surface);
+                if progress < OPAQUE_AT {
+                    return;
+                }
+                content(renderer, cursor);
+                let veil = 1.0 - (progress - OPAQUE_AT) / (1.0 - OPAQUE_AT);
+                // Inside the rim, which is the surface's and not the content's.
+                let inner = bounds.shrink(style.border.width);
+                let Some(covered) = surface.intersection(&inner).filter(|_| veil > 0.0) else {
+                    return;
                 };
-                let rise = Vector::new(0.0, (1.0 - progress) * RISE_PX);
-                renderer.with_layer(clip, |renderer| {
-                    renderer.with_translation(rise, |renderer| {
-                        content(renderer, cursor);
-                        // A layer above the content: its text would otherwise show through.
-                        // A nested layer is not cut by its parent, so the veil cuts itself.
-                        let Some(covered) = card.intersection(&(clip - rise)) else {
-                            return;
-                        };
-                        renderer.with_layer(covered, |renderer| {
-                            renderer.fill_quad(
-                                renderer::Quad {
-                                    bounds: card,
-                                    border: Border {
-                                        radius: radius.into(),
-                                        ..Border::default()
-                                    },
-                                    ..renderer::Quad::default()
-                                },
-                                Background::Color(veil.scale_alpha(1.0 - progress)),
-                            );
-                        });
-                    });
+                let Some(fill) = style.background else {
+                    return;
+                };
+                // A layer above the content: its text would otherwise show through.
+                renderer.with_layer(covered, |renderer| {
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: covered,
+                            border: Border {
+                                radius: style.border.radius,
+                                ..Border::default()
+                            },
+                            ..renderer::Quad::default()
+                        },
+                        fill.scale_alpha(veil),
+                    );
                 });
             }
             _ => content(renderer, cursor),
@@ -248,32 +259,81 @@ impl<Message> Widget<Message, Theme, Renderer> for Wrap<'_, Message> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::widgets::test_rig::{distance, Rig};
     use iced::widget::{container, space};
+    use iced::{Background, Border, Color};
 
-    /// A 100 x 200 card in the middle of a 200 x 300 window, half revealed.
-    fn half_revealed<'a>() -> Element<'a, ()> {
-        let card = container(space::Space::new())
-            .width(100)
-            .height(200)
+    use super::*;
+    use crate::widgets::test_rig::{distance, Rig, Shot};
+
+    /// A red panel with round corners.
+    fn card_style(_theme: &Theme) -> container::Style {
+        container::Style {
+            background: Some(Background::Color(Color::from_rgb(1.0, 0.0, 0.0))),
+            border: Border {
+                radius: 24.0.into(),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        }
+    }
+
+    /// 200 x 400 with a white block 24 px inside its edges.
+    fn body<'a>() -> container::Container<'a, ()> {
+        let block = container(space::Space::new())
+            .width(Length::Fill)
+            .height(Length::Fill)
             .style(|_| container::Style {
                 background: Some(Background::Color(Color::WHITE)),
                 ..container::Style::default()
             });
-        container(reveal(card, 0.5, Color::from_rgb(1.0, 0.0, 0.0), 0.0))
-            .center(Length::Fill)
-            .into()
+        container(block).padding(24).width(200).height(400)
+    }
+
+    /// The panel in the middle of a 300 x 500 window: x 50..250, y 50..450.
+    fn shot(progress: f32) -> Shot {
+        let view = container(reveal(body(), progress, card_style)).center(Length::Fill);
+        Rig::new(300.0, 500.0).frame(0, Element::<()>::from(view))
     }
 
     #[test]
-    fn nothing_of_a_half_revealed_card_shows_outside_the_unfolded_part() {
-        let shot = Rig::new(200.0, 300.0).frame(0, half_revealed());
-        let backdrop = shot.pixel(5, 5);
-        // Unfolded: y 80..220 of the card's 50..250.
-        assert!(distance(shot.pixel(100, 150), backdrop) > 100, "the middle is drawn");
-        for y in [60, 70, 230, 245] {
-            assert_eq!(shot.pixel(100, y), backdrop, "y = {y}");
+    fn a_half_open_card_is_a_whole_rounded_panel_with_its_content_in_place() {
+        let half = shot(0.5);
+        let backdrop = half.pixel(5, 5);
+        // At 0.97 of its size: x 53..247, y 56..444.
+        let panel = half.pixel(150, 62);
+        assert!(distance(panel, backdrop) > 100, "the surface is there: {panel:?}");
+        for (x, y) in [(150, 52), (51, 250), (249, 250), (150, 447)] {
+            assert_eq!(half.pixel(x, y), backdrop, "outside the grown surface at {x},{y}");
         }
+        for (x, y) in [(55, 58), (244, 58), (55, 441), (244, 441)] {
+            assert_eq!(half.pixel(x, y), backdrop, "the corner at {x},{y} is round");
+        }
+        // The block (x 74..226, y 74..426) is where it ends up, all of it, under a veil.
+        let block = half.pixel(150, 250);
+        assert!(distance(block, panel) > 20, "the content shows through: {block:?}");
+        assert!(distance(block, [255, 255, 255]) > 100, "but veiled: {block:?}");
+        for (x, y) in [(76, 76), (223, 76), (76, 423), (223, 423)] {
+            assert_eq!(half.pixel(x, y), block, "not cut at {x},{y}");
+        }
+    }
+
+    #[test]
+    fn the_surface_fades_in_growing_from_094_before_the_content_shows() {
+        let early = shot(0.2);
+        let backdrop = early.pixel(5, 5);
+        let surface = early.pixel(150, 250);
+        let red = distance(surface, backdrop);
+        assert!(red > 40 && distance(surface, [255, 0, 0]) > 60, "half faded in: {surface:?}");
+        assert_eq!(surface, early.pixel(150, 68), "no content yet");
+        // At 0.952 of its size: y 59.6..440.4.
+        assert_eq!(early.pixel(150, 57), backdrop);
+        assert!(distance(early.pixel(150, 62), backdrop) > 40);
+    }
+
+    #[test]
+    fn fully_open_it_is_the_card_itself() {
+        let plain = container(body().style(card_style)).center(Length::Fill);
+        let plain = Rig::new(300.0, 500.0).frame(0, Element::<()>::from(plain));
+        assert_eq!(shot(1.0).pixels(), plain.pixels());
     }
 }
