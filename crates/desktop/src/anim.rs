@@ -8,7 +8,7 @@ const PUSH_GLOW_DURATION_SECS: f32 = 1.0;
 const SPINNER_PERIOD_NORMAL_SECS: f32 = 1.0;
 const SPINNER_PERIOD_REDUCED_SECS: f32 = 6.0;
 pub const SHIMMER_PERIOD_SECS: f32 = 1.4;
-const BOOT_SPLASH_FADE_SECS: f32 = 0.28;
+const BOOT_SPLASH_FADE_SECS: f32 = 0.25;
 /// The drawer and the modal take this long to come in, and less to leave.
 pub const OVERLAY_IN_SECS: f32 = 0.25;
 pub const OVERLAY_OUT_SECS: f32 = 0.167;
@@ -295,9 +295,17 @@ impl AnimState {
     /// The splash only ever fades out, so its progress is not remapped on reversal (there is no reverse path).
     pub fn dismiss_boot_splash(&mut self) {
         self.boot_splash_target = 0.0;
+        // The screen may have rested for minutes on an error: that time is not part of the fade.
+        self.last_tick = None;
         if self.reduced_motion {
             self.boot_splash_alpha = self.boot_splash_target;
         }
+    }
+
+    /// Takes the boot screen away with no fade, for a start too quick to have shown it.
+    pub fn skip_boot_splash(&mut self) {
+        self.dismiss_boot_splash();
+        self.boot_splash_alpha = 0.0;
     }
 
     /// Animates the drawer open or closed. Snaps immediately when reduced motion is enabled.

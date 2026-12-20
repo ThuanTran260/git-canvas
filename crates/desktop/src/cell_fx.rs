@@ -55,6 +55,8 @@ const LABEL_FADE_IN: f32 = 0.15;
 
 const CASCADE_STEP_MS: f32 = 11.0;
 const CASCADE_CELL_MS: f32 = 300.0;
+/// The reveal after boot goes left to right, one column this long after the one before.
+const SWEEP_COLUMN_MS: f32 = 16.0;
 const CASCADE_START_SCALE: f32 = 0.3;
 const LAST_DAY_IDX: usize = 6;
 
@@ -311,7 +313,8 @@ enum Body {
     /// Erases in date order; entry `i` starts at `CLEAR_STAGGER_MS * i`.
     ClearAll(Vec<EraseFx>),
     Adjust(AdjustFx),
-    Cascade { weeks: usize, revealed: Vec<CellKey> },
+    /// `step` is the delay added per column and per day.
+    Cascade { weeks: usize, step: (f32, f32), revealed: Vec<CellKey> },
     Celebration(Vec<CelebrationCell>),
 }
 
@@ -339,8 +342,9 @@ impl Entry {
             Body::Erase(_) => ERASE_MS,
             Body::ClearAll(cells) => stagger(CLEAR_STAGGER_MS, cells.len()) + ERASE_MS,
             Body::Adjust(_) => ADJUST_MS,
-            Body::Cascade { weeks, .. } => {
-                (weeks.saturating_sub(1) + LAST_DAY_IDX) as f32 * CASCADE_STEP_MS
+            Body::Cascade { weeks, step, .. } => {
+                weeks.saturating_sub(1) as f32 * step.0
+                    + LAST_DAY_IDX as f32 * step.1
                     + CASCADE_CELL_MS
             }
             Body::Celebration(cells) => sheen_start_ms(cells.len()) + SHEEN_MS,
@@ -490,11 +494,21 @@ impl CellFx {
     }
 
     pub fn spawn_cascade(&mut self, now: Instant, weeks: usize) {
+        self.spawn_reveal(now, weeks, (CASCADE_STEP_MS, CASCADE_STEP_MS));
+    }
+
+    /// The reveal as the app arrives after boot.
+    pub fn spawn_sweep(&mut self, now: Instant, weeks: usize) {
+        self.spawn_reveal(now, weeks, (SWEEP_COLUMN_MS, 0.0));
+    }
+
+    fn spawn_reveal(&mut self, now: Instant, weeks: usize, step: (f32, f32)) {
         if self.reduced_motion || weeks == 0 {
             return;
         }
         self.push(now, Body::Cascade {
             weeks,
+            step,
             revealed: Vec::new(),
         });
     }
@@ -540,8 +554,8 @@ impl CellFx {
                     }
                 }
                 Body::Adjust(a) => adjust_modifier(a, t, cell, &mut m),
-                Body::Cascade { weeks, revealed } => {
-                    cascade_modifier(*weeks, revealed, t, cell, &mut m);
+                Body::Cascade { weeks, step, revealed } => {
+                    cascade_modifier(*weeks, *step, revealed, t, cell, &mut m);
                 }
                 Body::Celebration(cells) => celebration_modifier(cells, t, cell, geo, &mut m),
             }
@@ -736,6 +750,7 @@ fn adjust_modifier(a: &AdjustFx, t: f32, cell: CellKey, m: &mut CellModifier) {
 
 fn cascade_modifier(
     weeks: usize,
+    step: (f32, f32),
     revealed: &[CellKey],
     t: f32,
     cell: CellKey,
@@ -744,7 +759,7 @@ fn cascade_modifier(
     if cell.0 >= weeks || revealed.contains(&cell) {
         return;
     }
-    let delay = (cell.0 + cell.1) as f32 * CASCADE_STEP_MS;
+    let delay = cell.0 as f32 * step.0 + cell.1 as f32 * step.1;
     if t < delay {
         m.alpha = 0.0;
         m.scale *= CASCADE_START_SCALE;
@@ -1068,6 +1083,26 @@ mod tests {
         // Clearing does not block later spawns.
         fx.spawn_cascade(t0, 53);
         assert_eq!(fx.live_kinds(), vec![FxKind::Cascade]);
+    }
+
+    #[test]
+    fn the_boot_sweep_lights_one_column_after_another_16_ms_apart() {
+        let t0 = Instant::now();
+        let mut fx = CellFx::new(7);
+        fx.spawn_sweep(t0, 53);
+        assert_eq!(fx.live_kinds(), vec![FxKind::Cascade]);
+        let alpha = |ms_after, cell| fx.modifier(t0 + ms(ms_after), cell, GEO).alpha;
+        for column in [0usize, 1, 20, 52] {
+            let start = column as u64 * 16;
+            for day in [0, 6] {
+                if start > 0 {
+                    assert_eq!(alpha(start - 1, (column, day)), 0.0, "column {column} waits");
+                }
+                assert!(alpha(start + 8, (column, day)) > 0.0, "column {column} lights");
+            }
+        }
+        fx.prune(t0 + ms(52 * 16 + 320));
+        assert!(fx.is_empty(), "and it ends");
     }
 
     #[test]

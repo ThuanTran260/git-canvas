@@ -368,6 +368,11 @@ struct Key {
 pub struct SceneCache(RefCell<Option<(Key, Handle)>>);
 
 impl SceneCache {
+    /// Releases the image.
+    pub fn clear(&self) {
+        *self.0.borrow_mut() = None;
+    }
+
     /// Draws the scene over `bounds`, rendering it first if anything it shows has changed.
     pub fn draw(
         &self,
@@ -375,6 +380,7 @@ impl SceneCache {
         bounds: Rectangle,
         scale: f32,
         panels: Vec<Rectangle>,
+        opacity: f32,
     ) {
         let size = Size::new(
             (bounds.width * scale).round().max(1.0) as u32,
@@ -395,7 +401,7 @@ impl SceneCache {
         if let Some((_, handle)) = &*cached {
             // Images are drawn above quads of the same layer, so the scene gets its own.
             renderer.with_layer(bounds, |renderer| {
-                renderer.draw_image(Image::new(handle.clone()), bounds, bounds);
+                renderer.draw_image(Image::new(handle.clone()).opacity(opacity), bounds, bounds);
             });
         }
     }

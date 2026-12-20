@@ -31,13 +31,12 @@ use git_canvas_core::storage::DEFAULT_TEMPLATES;
 use git_canvas_core::workflow::{
     activity_label, compute_workflow_state, is_repo_ready, node_visual, resolve_target_repo_meta,
     ActivityKind, ComputedWorkflow, Direction, NodeVisual, RepoFocusTarget, StepId, StepState,
-    TargetRepoMeta, WorkflowInput, WorkflowSession,
+    WorkflowInput, WorkflowSession,
 };
 use iced::widget::{
-    column, container, image, opaque, operation, responsive, row, scrollable, text, text_editor,
-    Stack, space,
+    column, container, image, operation, responsive, scrollable, text, text_editor, Stack, space,
 };
-use iced::{Alignment, Background, Element, Length, Padding, Point, Size, Subscription, Task};
+use iced::{Element, Length, Point, Size, Subscription, Task};
 
 use crate::anim::AnimState;
 use crate::cell_fx::{CellFx, CellKey, FxKind, PaintOrigin};
@@ -53,10 +52,9 @@ use crate::views::autofill_modal::{
 use crate::views::guide_zone::{drawer_overlay, DrawerOverlayProps, DrawerTab, DRAWER_WIDTH_PX};
 use crate::views::hero::{hero, HeroProps};
 use crate::views::inspector::{action_row, inspector, scrolling_body};
+use crate::views::boot::{self, BootScreen, BootStatus};
 use crate::views::loading::{
-    activity_status_strip, boot_heatmap_overlay, boot_sync_checklist_card, boot_sync_steps,
-    boot_toolbar_skeleton, boot_year_skeletons, heatmap_loading_overlay, preview_skeleton,
-    top_shimmer_bar,
+    activity_status_strip, heatmap_loading_overlay, preview_skeleton, top_shimmer_bar,
 };
 use crate::views::paint_toolbar::{
     draft_action_row, resolve_next_action, step_brush_count, BrushProps, DraftActionProps,
@@ -65,7 +63,7 @@ use crate::views::paint_toolbar::{
 use crate::views::glass_gpu::SurfaceInput;
 use crate::views::shell::three_column;
 use crate::views::sidebar::{
-    authenticated_login, boot_status_line, icon_rail, repo_chip_label, sidebar, RepoChipTone,
+    authenticated_login, icon_rail, repo_chip_label, sidebar, RepoChipTone,
     SidebarProps, StepGlyph, StepRow,
 };
 use crate::views::steps::step_commits::{commits_detail, step_commits, StepCommitsProps};
@@ -153,9 +151,6 @@ struct YearEntry {
 const CLEAR_DRAFT_HOLD_DURATION: Duration = Duration::from_millis(900);
 const UNDO_HOLD_DURATION: Duration = Duration::from_millis(900);
 const ACTION_HOLD_DURATION: Duration = Duration::from_millis(1100);
-/// Padding of the boot overlay's column.
-const BOOT_PAD_Y: f32 = 12.0;
-const BOOT_PAD_X: f32 = 18.0;
 
 const AVATAR_MAX_DIM: u32 = 36;
 const MAX_AVATAR_DECODE_DIM: u32 = 4096;
@@ -345,6 +340,10 @@ pub enum Message {
     EscapePressed,
     DismissToast(u64),
     AnimationTick(Instant),
+    /// "Thử lại" on the boot screen.
+    BootRetry,
+    /// "Vào app" on the boot screen.
+    BootEnter,
 }
 
 pub struct App {
@@ -377,8 +376,9 @@ pub struct App {
     pub identity_touched: bool,
     pub user_interacted_sync: bool,
     pub boot_fetch_dispatched: bool,
-    /// Startup finished once; the boot splash never comes back after this.
+    /// Startup finished once. The boot screen may still be up then, on a failure.
     pub boot_splash_dismissed: bool,
+    pub boot_screen: BootScreen,
     pub account_status: Option<GitHubAccountStatus>,
     pub avatar_url_loaded: Option<String>,
     pub avatar_handle: Option<image::Handle>,
@@ -664,6 +664,7 @@ impl App {
             user_interacted_sync: false,
             boot_fetch_dispatched: false,
             boot_splash_dismissed: false,
+            boot_screen: BootScreen::default(),
             account_status: None,
             avatar_url_loaded: None,
             avatar_handle: None,
@@ -1224,13 +1225,76 @@ impl App {
             && !self.sync_loading
         {
             self.boot_splash_dismissed = true;
+        }
+        // A failure keeps the boot screen up, to be retried or left by hand.
+        if self.boot_splash_dismissed
+            && self.boot_screen_up()
+            && !self.boot_waiting()
+            && self.boot_failure().is_none()
+        {
+            self.leave_boot_screen();
+        }
+    }
+
+    /// The boot screen is up: it covers the app and takes every click and key.
+    fn boot_screen_up(&self) -> bool {
+        self.anim.boot_splash_target > 0.0
+    }
+
+    /// The boot screen is up with something still loading, a retry included.
+    fn boot_waiting(&self) -> bool {
+        self.boot_screen_up()
+            && (self.config_loading || self.account_loading || self.sync_loading)
+    }
+
+    /// Enter on the boot screen means "Thử lại".
+    pub fn boot_takes_enter(&self) -> bool {
+        self.boot_screen_up() && self.boot_screen.status.failed()
+    }
+
+    /// What keeps the app from starting as it should: the account, or the boot fetch.
+    fn boot_failure(&self) -> Option<BootStatus> {
+        self.account_status
+            .as_ref()
+            .and_then(BootStatus::of_account)
+            .or_else(|| {
+                (self.boot_fetch_dispatched
+                    && self.sync_error.as_deref().is_some_and(boot::is_connection_failure))
+                    .then(|| BootStatus::FetchFailed(self.year_option.label()))
+            })
+    }
+
+    /// What the boot screen's status line should say now.
+    fn boot_status(&self) -> BootStatus {
+        if self.account_loading {
+            BootStatus::Connecting
+        } else if self.sync_loading {
+            BootStatus::Loading(self.year_option.label())
+        } else if self.config_loading {
+            BootStatus::Config
+        } else {
+            // With nothing wrong the screen is leaving: its last line fades with it.
+            self.boot_failure()
+                .unwrap_or_else(|| self.boot_screen.status.clone())
+        }
+    }
+
+    /// Fades the app in over the boot screen, or shows it at once when the screen never did.
+    fn leave_boot_screen(&mut self) {
+        if self.boot_screen.is_shown() {
             self.anim.dismiss_boot_splash();
-            // A year-switch cascade that landed in the same update already reveals the grid.
-            if self.sync_result.is_some()
-                && !self.cell_fx.live_kinds().contains(&FxKind::Cascade)
-            {
-                self.spawn_cascade_now();
-            }
+            let middle = Point::new(self.window_size.width / 2.0, self.window_size.height / 2.0);
+            self.spawn_wave(middle, boot::ARRIVAL_STRENGTH);
+        } else {
+            self.anim.skip_boot_splash();
+        }
+        if let Some(error) = self.boot_screen.held_toast.take() {
+            self.toasts.push(ToastKind::Error, error, Instant::now());
+        }
+        // A year-switch cascade that landed in the same update already reveals the grid.
+        if self.sync_result.is_some() && !self.cell_fx.live_kinds().contains(&FxKind::Cascade) {
+            let now = self.fx_spawn_now();
+            self.cell_fx.spawn_sweep(now, self.heatmap_grid.weeks.len());
         }
     }
 
@@ -1542,7 +1606,7 @@ impl App {
 
     pub fn needs_animation_frames(&self) -> bool {
         self.anim.is_active()
-            || self.is_boot_pending()
+            || self.boot_waiting()
             || self.session.running_activity().is_some()
             || self.is_any_holding()
             || !self.cell_fx.is_empty()
@@ -1584,6 +1648,12 @@ impl App {
             awake: self.surface_needs_frames_at(now),
             drift: self.drift_running(),
             pointer_light: !self.software_gpu && !self.window_minimized && !self.anim.reduced_motion,
+            cover: if self.anim.is_boot_splash_visible() {
+                self.anim.boot_splash_eased()
+            } else {
+                0.0
+            },
+            blocked: self.boot_screen_up(),
         }
     }
 
@@ -1654,6 +1724,9 @@ impl App {
         if self.is_any_holding() || self.active_drawer.is_some() || self.autofill_modal.open {
             subs.push(iced::event::listen_with(active_overlay_or_hold_event));
         }
+        if self.boot_takes_enter() {
+            subs.push(iced::event::listen_with(boot::key_event));
+        }
         Subscription::batch(subs)
     }
 
@@ -1668,6 +1741,10 @@ impl App {
         self.anim.set_modal_open(self.autofill_modal.open);
         if link {
             self.link_wave(step, drawer, modal);
+        }
+        if self.boot_screen_up() {
+            let status = self.boot_status();
+            self.boot_screen.say(status);
         }
         if self.session.selected_step_id == step {
             return task;
@@ -2225,7 +2302,11 @@ impl App {
                         self.session.activity_end(ActivityKind::Sync, false);
                         self.cascade_pending_year = None;
                         self.sync_error = Some(err.clone());
-                        self.toasts.push(ToastKind::Error, err, Instant::now());
+                        if self.boot_screen_up() {
+                            self.boot_screen.held_toast = Some(err);
+                        } else {
+                            self.toasts.push(ToastKind::Error, err, Instant::now());
+                        }
                     }
                 }
                 let follow_up = if std::mem::take(&mut self.year_refetch_pending) {
@@ -2888,6 +2969,23 @@ impl App {
                 self.heatmap_focus_active = false;
                 self.toasts.dismiss(id);
             }
+            Message::BootRetry => {
+                if !self.boot_takes_enter() {
+                    return Task::none();
+                }
+                // Whatever the retry finds is what there is to say.
+                self.boot_screen.held_toast = None;
+                if matches!(self.boot_screen.status, BootStatus::FetchFailed(_)) {
+                    return self.refetch_selected_year();
+                }
+                self.account_loading = true;
+                return Self::load_account_task(&self.services, true);
+            }
+            Message::BootEnter => {
+                if self.boot_screen_up() && self.boot_screen.offers_entry() {
+                    self.leave_boot_screen();
+                }
+            }
             Message::AnimationTick(now) => {
                 self.fx_now = now;
                 self.waves.prune(now);
@@ -2967,6 +3065,9 @@ impl App {
                     }
                 }
                 self.toasts.tick(now);
+                if self.boot_waiting() && self.boot_screen.wait(now) {
+                    self.spawn_wave(boot::mark_center(self.window_size), boot::PULSE_STRENGTH);
+                }
                 // The boot splash spinner keeps turning while startup is pending.
                 let has_running_activity =
                     self.session.running_activity().is_some() || self.is_boot_pending();
@@ -3058,7 +3159,7 @@ impl App {
         })
         .height(Length::Shrink);
         let mut heatmap = Stack::new().width(Length::Fill).push(heatmap);
-        // The boot fetch is covered by the splash; later year loads get a local overlay.
+        // The boot fetch is covered by the boot screen; later year loads get a local overlay.
         if self.boot_splash_dismissed && self.sync_loading {
             heatmap = heatmap.push(heatmap_loading_overlay(
                 self.anim.spinner_phase,
@@ -3486,161 +3587,6 @@ impl App {
         .into()
     }
 
-    fn view_boot_overlay(
-        &self,
-        target_meta: &TargetRepoMeta,
-        is_git_repo: bool,
-    ) -> Element<'_, Message> {
-        let alpha = self.anim.boot_splash_eased();
-        let boot_header = boot_status_line(
-            self.account_status.as_ref(),
-            self.anim.spinner_phase,
-            self.anim.reduced_motion,
-        );
-
-        let overlay_msg = if self.account_loading {
-            "Đang xác thực phiên GitHub…".to_string()
-        } else if self.sync_loading {
-            format!(
-                "Đang tải lịch sử đóng góp {} từ GitHub…",
-                self.year_option.label()
-            )
-        } else if let Some(sync) = &self.sync_result {
-            format!(
-                "Đã tải {} contributions cho @{}…",
-                sync.total_contributions, sync.username
-            )
-        } else {
-            "Đang chuẩn bị dữ liệu biểu đồ…".to_string()
-        };
-
-        let boot_heatmap_card = container(
-            column![
-                top_shimmer_bar(
-                    self.anim.shimmer_phase,
-                    self.anim.reduced_motion,
-                    role::PRIMARY,
-                ),
-                container(
-                    row![
-                        text("Contribution Heatmap")
-                            .font(theme::UI_FONT_SEMIBOLD)
-                            .size(16)
-                            .color(role::LABEL)
-                            .width(Length::Fill),
-                        text("Đang đồng bộ lịch sử…")
-                            .font(theme::UI_FONT_MEDIUM)
-                            .size(11)
-                            .color(glass::accent_text()),
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-                )
-                .padding([12, 16]),
-                row![
-                    container(boot_heatmap_overlay(
-                        self.anim.spinner_phase,
-                        self.anim.reduced_motion,
-                        overlay_msg,
-                    ))
-                    .width(Length::Fill),
-                    boot_year_skeletons(6),
-                ]
-                .spacing(12)
-                .padding([0, 16]),
-                boot_toolbar_skeleton(self.anim.spinner_phase, self.anim.reduced_motion),
-            ]
-            .spacing(6)
-            .width(Length::Fill),
-        )
-        .width(Length::Fill)
-        .clip(true)
-        .style(glass::card_style);
-
-        let repo_label = repo_chip_label(target_meta, is_git_repo);
-        let login = authenticated_login(self.account_status.as_ref()).or_else(|| {
-            let trimmed = self.sync_username_input.trim();
-            (!trimmed.is_empty()).then_some(trimmed)
-        });
-        let year_label = self.year_option.label();
-        let (steps, progress_pct) = boot_sync_steps(
-            self.config_loading,
-            self.account_loading,
-            self.sync_loading,
-            login,
-            &year_label,
-            &repo_label,
-        );
-        let loading = self.config_loading || self.account_loading || self.sync_loading;
-        let retry_msg = if !self.config_loaded {
-            Message::RetryLoadConfig
-        } else if self
-            .account_status
-            .as_ref()
-            .is_none_or(|a| !a.authenticated)
-        {
-            Message::RefreshGhAccount
-        } else {
-            Message::SubmitFetch
-        };
-        let boot_checklist_card = container(boot_sync_checklist_card(
-            progress_pct,
-            steps,
-            self.anim.spinner_phase,
-            self.anim.reduced_motion,
-            !loading,
-            retry_msg,
-        ))
-        .padding([14, 18])
-        .width(Length::Fill)
-        .height(Length::Shrink)
-        .style(glass::card_style);
-
-        let main_col = container(
-            scrollable(
-                container(
-                    column![boot_heatmap_card, boot_checklist_card]
-                        .spacing(14)
-                        .width(Length::Fill),
-                )
-                .padding(Padding {
-                    top: 0.0,
-                    right: 12.0,
-                    bottom: 0.0,
-                    left: 0.0,
-                })
-                .width(Length::Fill),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(glass::scrollable_style),
-        )
-        .padding(Padding {
-            top: BOOT_PAD_Y,
-            right: (BOOT_PAD_X - 12.0).max(0.0),
-            bottom: BOOT_PAD_Y,
-            left: BOOT_PAD_X,
-        })
-        .width(Length::Fill)
-        .height(Length::Fill);
-
-        let shell = container(
-            column![boot_header, main_col]
-                .spacing(0)
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(role::BACKDROP_BASE.scale_alpha(alpha))),
-            text_color: Some(role::LABEL.scale_alpha(alpha)),
-            ..container::Style::default()
-        });
-
-        opaque(shell)
-    }
-
     pub fn view(&self) -> Element<'_, Message> {
         motion::set_reduced_motion(self.anim.reduced_motion);
         let target_meta = resolve_target_repo_meta(self.repo_status.as_ref(), &self.repos);
@@ -3668,7 +3614,7 @@ impl App {
             is_syncing: self.sync_loading || self.is_boot_pending(),
             spinner_phase: self.anim.spinner_phase,
             reduced_motion: self.anim.reduced_motion,
-            interactive_chips: !self.anim.is_boot_splash_visible(),
+            interactive_chips: !self.boot_screen_up(),
             on_toggle_drawer: Message::ToggleDrawer,
             on_select_step: Message::SelectStep,
             steps: steps.clone(),
@@ -3752,9 +3698,13 @@ impl App {
         } else {
             root = root.push(absent());
         }
-        // Pushed only while visible: its `opaque` backdrop swallows clicks even at alpha 0.
+        // The wallpaper under it, and the blocked panels, are the shell's (`SurfaceInput`).
         if self.anim.is_boot_splash_visible() {
-            root = root.push(self.view_boot_overlay(&target_meta, is_git_repo));
+            root = root.push(boot::boot_screen(
+                &self.boot_screen,
+                self.anim.boot_splash_eased(),
+                self.boot_screen_up(),
+            ));
         } else {
             root = root.push(absent());
         }

@@ -593,31 +593,6 @@ pub fn icon_rail<'a, M: Clone + 'a>(p: SidebarProps<'a, M>) -> Element<'a, M> {
         .into()
 }
 
-/// Brand and connection state on top of the boot splash; nothing on it is clickable.
-pub fn boot_status_line<'a, M: 'a>(
-    account: Option<&GitHubAccountStatus>,
-    spinner_phase: f32,
-    reduced_motion: bool,
-) -> Element<'a, M> {
-    row![
-        icons::brand_icon(22.0),
-        styled(APP_NAME, type_scale::HEADLINE, role::LABEL),
-        spinner(spinner_phase, reduced_motion, 14.0),
-        styled(
-            syncing_auth_label(account),
-            type_scale::CAPTION,
-            role::PRIMARY_HOVER
-        )
-        .width(Length::Fill)
-        .wrapping(text::Wrapping::WordOrGlyph),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center)
-    .padding([layout_space::WINDOW_PAD, 18.0])
-    .width(Length::Fill)
-    .into()
-}
-
 #[cfg(test)]
 mod tests {
     use git_canvas_core::workflow::RepoVisibility;
@@ -867,13 +842,6 @@ mod tests {
         let hits = overlay_harness::click_each(sidebar(silent), SIDEBAR_SIZE, everywhere);
         assert!(hits.is_empty(), "got {hits:?}");
 
-        let boot: Element<'_, Msg> = boot_status_line(None, 0.25, false);
-        let hits = overlay_harness::click_each(
-            boot,
-            Size::new(600.0, 40.0),
-            overlay_harness::grid(0..600, 0..40),
-        );
-        assert!(hits.is_empty(), "got {hits:?}");
     }
 
     #[test]
