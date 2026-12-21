@@ -195,13 +195,15 @@ impl RefreshVeil {
     }
 
     /// True while frames are needed: waiting on the reveal, un-dimming or fading the status.
-    pub fn is_animating(&self, now: Instant) -> bool {
+    pub fn is_animating(&self, now: Instant, reduced_motion: bool) -> bool {
         let pending = self.started.is_some() && self.reply.is_none_or(|(reveal, _)| now < reveal);
+        // Under Reduce Motion there is no un-dim or status fade to draw.
         pending
-            || self.dim(now, false) > 0.0
-            || self
-                .status_changed_at(now)
-                .is_some_and(|at| now.saturating_duration_since(at) < STATUS_FADE)
+            || (!reduced_motion
+                && (self.dim(now, false) > 0.0
+                    || self
+                        .status_changed_at(now)
+                        .is_some_and(|at| now.saturating_duration_since(at) < STATUS_FADE)))
     }
 }
 
@@ -434,17 +436,28 @@ mod tests {
     fn is_animating_settles() {
         let t0 = Instant::now();
         let mut veil = RefreshVeil::default();
-        assert!(!veil.is_animating(t0));
+        assert!(!veil.is_animating(t0, false));
         veil.start(t0);
         // Frames must keep coming through the delay, or the veil would never appear.
-        assert!(veil.is_animating(t0 + ms(50)));
+        assert!(veil.is_animating(t0 + ms(50), false));
         let reveal = veil.finish(t0 + ms(120), RefreshOutcome::Success);
-        assert!(veil.is_animating(reveal));
-        assert!(!veil.is_animating(reveal + ms(241)));
+        assert!(veil.is_animating(reveal, false));
+        assert!(!veil.is_animating(reveal + ms(241), false));
 
         let (slow, reveal) = slow_cycle(t0);
-        assert!(slow.is_animating(reveal + ms(220)));
-        assert!(!slow.is_animating(reveal + ms(241)));
+        assert!(slow.is_animating(reveal + ms(220), false));
+        assert!(!slow.is_animating(reveal + ms(241), false));
+    }
+
+    #[test]
+    fn reduced_motion_needs_no_frames_after_the_reveal() {
+        let t0 = Instant::now();
+        let (veil, reveal) = slow_cycle(t0);
+        // Still needed up to the reveal, so the status can change there.
+        assert!(veil.is_animating(reveal - ms(1), true));
+        for at in [0, 1, 100, 220, 241] {
+            assert!(!veil.is_animating(reveal + ms(at), true), "{at} ms after");
+        }
     }
 
     #[test]

@@ -1461,7 +1461,9 @@ impl App {
             || self.session.running_activity().is_some()
             || self.is_any_holding()
             || !self.cell_fx.is_empty()
-            || self.refresh_veil.is_animating(self.fx_now)
+            || self
+                .refresh_veil
+                .is_animating(self.fx_now, self.anim.reduced_motion)
             || self
                 .total_tween
                 .is_some_and(|tween| !tween.is_done(self.fx_now))
