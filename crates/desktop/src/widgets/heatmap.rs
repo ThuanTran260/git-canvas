@@ -269,7 +269,7 @@ pub struct HeatmapCanvas<'a, Message> {
     pub caches: &'a HeatmapCaches,
     /// Drawn live only while the pool is active; `None` keeps the cached grid.
     pub fx: Option<FxView<'a>>,
-    /// Top layer, drawn live; it never invalidates the grid cache.
+    /// Drawn live under the overlay; it never invalidates the grid cache.
     pub veil: HeatmapVeil,
     /// Changes always come with a `grid_revision` bump, which clears the grid cache.
     pub pending_dates: &'a BTreeSet<String>,
@@ -620,8 +620,7 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
                     );
                 });
 
-        let mut layers = vec![grid_geometry, overlay_geometry];
-        if let Some(view) = live {
+        let fx_geometry = live.map(|view| {
             let mut frame = canvas::Frame::new(renderer, bounds.size());
             if let Some(cells) = affected_cells {
                 for (week_idx, day_idx) in cells {
@@ -661,12 +660,20 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
             for shape in view.fx.shapes(view.now, geo) {
                 draw_fx_shape(&mut frame, shape, layout);
             }
-            layers.push(frame.into_geometry());
-        }
+            frame.into_geometry()
+        });
+
+        let mut layers = vec![grid_geometry];
         if self.veil.dim > 0.0 {
+            // The veil dims the live effects too, but never the tooltip or the focus/hover rings.
             let mut frame = canvas::Frame::new(renderer, bounds.size());
             draw_veil_layer(&mut frame, self.grid, layout, bounds.size(), self.veil);
+            layers.extend(fx_geometry);
             layers.push(frame.into_geometry());
+            layers.push(overlay_geometry);
+        } else {
+            layers.push(overlay_geometry);
+            layers.extend(fx_geometry);
         }
         layers
     }

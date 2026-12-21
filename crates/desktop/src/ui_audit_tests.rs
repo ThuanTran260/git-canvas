@@ -23,7 +23,7 @@ use crate::app::tests::{
     synced_ready_app, test_services, tick_frames,
 };
 use crate::app::{App, Message};
-use crate::cell_fx::PaintOrigin;
+use crate::cell_fx::{CellFx, PaintOrigin};
 use crate::glass;
 use crate::theme::{self, role};
 use crate::views::autofill_modal::{
@@ -35,7 +35,7 @@ use crate::views::paint_toolbar::{
     brush_controls, draft_action_slots, BrushProps, DraftActionProps, NextAction,
 };
 use crate::widgets::heatmap::{
-    compute_heatmap_layout, heatmap_canvas, HeatmapCaches, HeatmapCanvas, HeatmapVeil,
+    compute_heatmap_layout, heatmap_canvas, FxView, HeatmapCaches, HeatmapCanvas, HeatmapVeil,
 };
 use crate::widgets::hold_button::{
     hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone,
@@ -1208,6 +1208,111 @@ fn heatmap_veil_dims_cells_toward_the_surface() {
     );
     assert_eq!(cell_px(&off_grid), cell_px(&dimmed));
     assert_eq!(gap_px(&on_cell), gap_px(&dimmed), "the sheen skips gaps");
+}
+
+#[test]
+fn veil_keeps_overlay_on_top() {
+    let today = NaiveDate::from_ymd_opt(2026, 6, 15).expect("valid date");
+    let empty = BTreeMap::new();
+    let grid = build_calendar_grid(
+        YearOption::Specific(2026),
+        today,
+        &empty,
+        &BTreeMap::new(),
+        true,
+    );
+    let (width, height) = (900u32, 168u32);
+    let size = Size::new(width as f32, height as f32);
+    let layout = compute_heatmap_layout(size, grid.weeks.len());
+    let half = layout.cell_size / 2.0;
+    let hovered = layout.cell_top_left(20, 4);
+    let fading = layout.cell_top_left(40, 3);
+    // At t = 0 an adjust still paints the old level 4 fill from the live fx layer.
+    let now = Instant::now();
+    let mut fx = CellFx::new(7);
+    fx.spawn_adjust(now, (40, 3), 4, 0, -1);
+    let caches = HeatmapCaches::new();
+    let pending = std::collections::BTreeSet::new();
+
+    let render = |dim: f32| {
+        let elem: Element<'_, ()> = heatmap_canvas(
+            HeatmapCanvas {
+                grid: &grid,
+                grid_revision: 1,
+                only_empty_cells: true,
+                busy: false,
+                focus_active: false,
+                focused_date: None,
+                caches: &caches,
+                fx: Some(FxView { fx: &fx, now }),
+                veil: HeatmapVeil {
+                    dim,
+                    sheen_phase: None,
+                },
+                pending_dates: &pending,
+                on_paint: Box::new(|_, _| ()),
+                on_erase: Box::new(|_| ()),
+                on_focus_date: Box::new(|_| ()),
+                on_blur: Box::new(|| ()),
+                on_adjust_cell: Box::new(|_, _| ()),
+                on_step_brush: Box::new(|_| ()),
+            },
+            height as f32,
+        );
+        let mut renderer = headless_renderer(13.0);
+        let mut ui = UserInterface::build(elem, size, Cache::new(), &mut renderer);
+        let position = Point::new(hovered.x + half, hovered.y + half);
+        let cursor = iced::mouse::Cursor::Available(position);
+        let _ = ui.update(
+            &[iced::Event::Mouse(iced::mouse::Event::CursorMoved { position })],
+            cursor,
+            &mut renderer,
+            &mut iced_runtime::core::clipboard::Null,
+            &mut Vec::new(),
+        );
+        ui.draw(
+            &mut renderer,
+            &theme::dark_theme(),
+            &iced_runtime::core::renderer::Style {
+                text_color: role::LABEL,
+            },
+            cursor,
+        );
+        renderer.screenshot(iced::Size::new(width, height), 1.0, role::BACKDROP_BASE)
+    };
+    let clear = render(0.0);
+    let dimmed = render(1.0);
+
+    // The tooltip is 24 px tall, 6 px above the hovered cell, and covers whole cells. Its
+    // fill is 96% opaque, hence the one-step tolerance.
+    let centre = (hovered.x + half) as u32;
+    let top = hovered.y as u32;
+    for y in top - 28..top - 8 {
+        for x in centre - 70..centre + 70 {
+            let before = pixel_rgb(&clear, width, x, y);
+            let after = pixel_rgb(&dimmed, width, x, y);
+            assert!(
+                max_channel_diff(before, after) <= 1,
+                "tooltip pixel ({x},{y}) is veiled: {before:?} -> {after:?}"
+            );
+        }
+    }
+
+    let fx_px = |rgba: &[u8]| {
+        pixel_rgb(rgba, width, (fading.x + half) as u32, (fading.y + half) as u32)
+    };
+    let rgb = |color: iced::Color| {
+        let c = color.into_rgba8();
+        [c[0], c[1], c[2]]
+    };
+    let heat = rgb(role::HEAT[4]);
+    assert!(max_channel_diff(fx_px(&clear), heat) <= 8);
+    assert!(
+        max_channel_diff(fx_px(&dimmed), rgb(role::SURFACE_SOLID))
+            < max_channel_diff(fx_px(&dimmed), heat),
+        "live fx cell {:?} must be dimmed with the rest",
+        fx_px(&dimmed)
+    );
 }
 
 #[test]
