@@ -80,6 +80,7 @@ use crate::views::steps::step_sync::{
 };
 use crate::widgets::heatmap::{
     find_cell_coords, heatmap_canvas, heatmap_fitted_height, FxView, HeatmapCaches, HeatmapCanvas,
+    HeatmapVeil,
 };
 use crate::widgets::hold_button::HoldConfirmState;
 use crate::widgets::timeline::step_badge_display;
@@ -2700,6 +2701,7 @@ impl App {
                 fx: &self.cell_fx,
                 now: self.fx_now,
             }),
+            veil: HeatmapVeil::NONE,
             pending_dates: &self.pending_dates,
             on_paint: Box::new(Message::HeatmapPaint),
             on_erase: Box::new(Message::HeatmapErase),
