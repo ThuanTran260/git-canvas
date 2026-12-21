@@ -57,3 +57,48 @@ splash, unchanged).
 
 No spring physics, no new crates, no change to the boot splash, year-change cascade, toasts, or the
 paint/erase/celebration effects.
+
+## Verified 2026-12-22
+
+Release build of branch `refresh-motion` (commit `8e74526`) on Windows 11, window 1360×860 at 96 DPI,
+`gh` online. Reload was clicked by a script (real mouse events) and the window was captured with
+`PrintWindow`. Two reloads: one normal, one with Reduce Motion on. Each reply took about 1 s.
+
+Seen in the captures:
+
+- At +212 ms the grid was not visibly dimmed yet and the button was still blue with its old label.
+  By +350 ms: grid dimmed, button blue with spinner and "Đang tải…", status "Đang tải 2026…".
+- No scrim and no checklist card. The readout under "Chi tiết đồng bộ" stayed in place.
+- The sheen moved between frames. After the reply the status read "Đã cập nhật lúc HH:MM:SS" and the
+  heatmap card was pixel-identical to the idle capture.
+- Reduce Motion: grid dimmed, no sheen (from +356 ms to +879 ms the grid was identical apart from the
+  edge pixels described below).
+- Veil on the glass card: only the cell area changed. Sampled gaps between cells and card pixels
+  around the grid were identical dimmed and idle, so `theme.rs` was not changed. One exception, below.
+
+Numbers:
+
+- Idle CPU, 5 samples of 1 s each: 0% after launch and 0% after a reload.
+- Private working set: 14.9 MB after launch, 14.7 MB after a reload.
+- `cargo test --workspace -j 13`: 558 passed, 0 failed.
+  `cargo clippy --workspace --all-targets -j 13 -- -D warnings`: clean.
+- `heatmap_loading_overlay` is gone; `boot_sync_checklist_card` is used only by the boot overlay.
+
+Found, not fixed:
+
+- While dimmed, the outermost anti-aliased pixels of the cell area (left column, right column, bottom
+  row) get lighter with each redraw instead of dimming. At +1 s against idle: (305,131) `(50,65,95)`
+  vs `(43,58,88)`; (324,203) `(60,71,93)` vs `(45,58,87)`. It shows as a faint 1 px line, clearest
+  under the bottom cells, and goes away when the refresh ends. The cause is not confirmed.
+- The sidebar rows move up 2 px while the account chip shows "Đang kết nối…". This branch does not
+  touch `sidebar.rs`.
+
+Not covered live: cross-fade and count-up (the data did not change), a reply faster than 150 ms, the
+failure state, year change, pressed button shade, and click blocking during a fetch.
+
+Needs the owner:
+
+- Motion feel: dim-in, sheen, un-dim, cross-fade, count-up.
+- Veil tint on the glass card, including the 1 px edge line above.
+- Slow-network look (throttled, or a year switch).
+- Reduce Motion look.
