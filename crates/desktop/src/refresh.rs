@@ -2,8 +2,6 @@
 //! dims and un-dims, the status line, the sheen phase and the total count-up.
 //!
 //! Every query is a pure function of an `Instant`, so the behaviour is testable without a renderer.
-// Wired up by the refresh motion plan; Task 4 removes this allow.
-#![allow(dead_code)]
 
 use std::time::{Duration, Instant};
 
@@ -36,6 +34,8 @@ pub enum RefreshOutcome {
     Failure,
 }
 
+// Task 5 removes this allow
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshStatus {
     Idle,
@@ -147,6 +147,8 @@ impl RefreshVeil {
         own.max(self.carried.map_or(0.0, |fade| fade.dim(now)))
     }
 
+    // Task 5 removes this allow
+    #[allow(dead_code)]
     pub fn status(&self, now: Instant) -> RefreshStatus {
         match self.reply {
             Some((reveal, outcome)) if now >= reveal => outcome.into(),
@@ -166,6 +168,8 @@ impl RefreshVeil {
     }
 
     /// Opacity of the status line while it fades in after a change.
+    // Task 5 removes this allow
+    #[allow(dead_code)]
     pub fn status_alpha(&self, now: Instant, reduced_motion: bool) -> f32 {
         match self.status_changed_at(now) {
             Some(at) if !reduced_motion => eased(now, at, STATUS_FADE),

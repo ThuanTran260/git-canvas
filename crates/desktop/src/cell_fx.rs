@@ -530,8 +530,6 @@ impl CellFx {
 
     /// Cross-fades `(cell, old_level, new_level)` from `start`, which may lie in the future:
     /// the old colour holds until then.
-    // Task 4 removes this allow
-    #[allow(dead_code)]
     pub fn spawn_refresh(&mut self, start: Instant, cells: Vec<(CellKey, u8, u8)>) {
         if self.reduced_motion || cells.is_empty() {
             return;
@@ -541,6 +539,11 @@ impl CellFx {
             .map(|(cell, old, new)| RefreshCell { cell, old, new })
             .collect();
         self.push(start, Body::Refresh(cells));
+    }
+
+    /// Drops scheduled and running cross-fades, leaving every other effect.
+    pub fn cancel_refresh(&mut self) {
+        self.entries.retain(|e| e.kind() != FxKind::Refresh);
     }
 
     /// Composes every live entry: scale and alpha multiply, `white_mix` adds
@@ -1326,6 +1329,17 @@ mod tests {
         let mut fx = CellFx::new(7);
         fx.spawn_refresh(t0, Vec::new());
         assert!(fx.is_empty());
+    }
+
+    #[test]
+    fn cancel_refresh_removes_only_refresh_entries() {
+        let t0 = Instant::now();
+        let mut fx = CellFx::new(7);
+        fx.spawn_paint(t0, (1, 1), 0, 1, PaintOrigin::Press);
+        fx.spawn_refresh(t0 + ms(100), vec![((10, 3), 1, 3)]);
+        fx.spawn_erase(t0, (2, 2), 3, 0);
+        fx.cancel_refresh();
+        assert_eq!(fx.live_kinds(), vec![FxKind::Paint, FxKind::Erase]);
     }
 
     #[test]

@@ -1,11 +1,11 @@
-//! Loading visuals: the boot sync widgets, the heatmap loading overlay,
+//! Loading visuals: the boot sync widgets, the heatmap input blocker,
 //! the stage activity strip, the preview skeleton, and the top shimmer bar,
 //! all sharing one canvas spinner arc.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use iced::widget::{
-    button, canvas, center, column, container, opaque, row, space, text, Stack,
+    button, canvas, center, column, container, mouse_area, opaque, row, space, text, Stack,
 };
 use iced::{
     mouse, Alignment, Background, Border, Color, Element, Length, Padding, Point, Radians,
@@ -765,35 +765,13 @@ pub fn boot_sync_checklist_card<'a, Message: Clone + 'a>(
         .into()
 }
 
-/// Translucent scrim with a spinner pill, laid over the heatmap while a year loads.
-pub fn heatmap_loading_overlay<'a, Message: Clone + 'a>(
-    spinner_phase: f32,
-    reduced_motion: bool,
-    year_label: String,
-) -> Element<'a, Message> {
-    let pill = container(
-        row![
-            spinner_canvas(spinner_phase, reduced_motion, 16.0, 2.0, role::PRIMARY),
-            text(format!("Đang tải biểu đồ {year_label}…"))
-                .size(12)
-                .color(role::LABEL),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
+/// Invisible layer over the heatmap while a fetch is in flight, so stale cells are not
+/// painted. The canvas draws the loading veil itself.
+pub fn heatmap_input_blocker<'a, Message: Clone + 'a>() -> Element<'a, Message> {
+    opaque(
+        mouse_area(space::Space::new().width(Length::Fill).height(Length::Fill))
+            .interaction(mouse::Interaction::Progress),
     )
-    .padding([8, 14])
-    .style(glass::boot_pill_style);
-
-    let scrim = container(center(pill))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(role::BACKDROP_BASE.scale_alpha(0.68))),
-            ..container::Style::default()
-        });
-
-    // Stale cells must not be painted while the fetch is in flight.
-    opaque(scrim)
 }
 
 /// Slim status strip shown at the top of the stage card while an activity runs.
@@ -929,7 +907,9 @@ mod tests {
     use super::*;
     use crate::views::guide_zone::overlay_harness;
     use iced::widget::{mouse_area, space, Stack};
-    use iced::{Element, Length, Point, Size};
+    use iced::{mouse, Element, Length, Point, Size};
+    use iced_runtime::core::widget::Tree;
+    use iced_runtime::core::Layout;
 
     #[derive(Debug, Clone, PartialEq)]
     enum TestMsg {
@@ -1069,16 +1049,36 @@ mod tests {
     }
 
     #[test]
-    fn heatmap_loading_overlay_swallows_clicks_underneath() {
+    fn heatmap_input_blocker_swallows_clicks_underneath() {
         for button in overlay_harness::BUTTONS {
             for at in probe_points() {
-                let overlay = heatmap_loading_overlay(0.5, false, "2025".to_string());
+                let overlay = heatmap_input_blocker();
                 let messages = overlay_harness::press(over_under(overlay), SIZE, at, button);
                 assert!(
                     !messages.contains(&TestMsg::Under),
                     "{button:?} at {at:?} reached the layer below: {messages:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn heatmap_input_blocker_shows_the_progress_cursor() {
+        let renderer: iced::Renderer =
+            iced_tiny_skia::Renderer::new(theme::UI_FONT, iced::Pixels(16.0));
+        let blocker: Element<'_, TestMsg> = heatmap_input_blocker();
+        let node = overlay_harness::layout(heatmap_input_blocker::<TestMsg>(), SIZE);
+        let tree = Tree::new(blocker.as_widget());
+        let viewport = iced::Rectangle::with_size(SIZE);
+        for at in probe_points() {
+            let interaction = blocker.as_widget().mouse_interaction(
+                &tree,
+                Layout::new(&node),
+                mouse::Cursor::Available(at),
+                &viewport,
+                &renderer,
+            );
+            assert_eq!(interaction, mouse::Interaction::Progress, "at {at:?}");
         }
     }
 
