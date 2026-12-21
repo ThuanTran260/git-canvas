@@ -35,7 +35,7 @@ use crate::views::paint_toolbar::{
     brush_controls, draft_action_slots, BrushProps, DraftActionProps, NextAction,
 };
 use crate::widgets::heatmap::{
-    compute_heatmap_layout, heatmap_canvas, HeatmapCaches, HeatmapCanvas,
+    compute_heatmap_layout, heatmap_canvas, HeatmapCaches, HeatmapCanvas, HeatmapVeil,
 };
 use crate::widgets::hold_button::{
     hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone,
@@ -1049,6 +1049,7 @@ fn r2_green_and_future_cells_have_zero_diagonal_slash() {
             focused_date: None,
             caches: &caches,
             fx: None,
+            veil: HeatmapVeil::NONE,
             pending_dates: &pending,
             on_paint: Box::new(|_, _| ()),
             on_erase: Box::new(|_| ()),
@@ -1115,6 +1116,98 @@ fn r2_green_and_future_cells_have_zero_diagonal_slash() {
         checked_future_cells > 100,
         "must inspect future locked cells"
     );
+}
+
+#[test]
+fn heatmap_veil_dims_cells_toward_the_surface() {
+    let today = NaiveDate::from_ymd_opt(2026, 6, 15).expect("valid date");
+    let empty = BTreeMap::new();
+    let mut grid = build_calendar_grid(
+        YearOption::Specific(2026),
+        today,
+        &empty,
+        &BTreeMap::new(),
+        true,
+    );
+    let (week, day) = (20, 3);
+    assert!(grid.weeks[week][day].in_range);
+    grid.weeks[week][day].display_level = 4;
+
+    let (width, height) = (900u32, 168u32);
+    let layout = compute_heatmap_layout(Size::new(width as f32, height as f32), grid.weeks.len());
+    let caches = HeatmapCaches::new();
+    let pending = std::collections::BTreeSet::new();
+    let render = |veil: HeatmapVeil| {
+        let elem: Element<'_, ()> = heatmap_canvas(
+            HeatmapCanvas {
+                grid: &grid,
+                grid_revision: 1,
+                only_empty_cells: true,
+                busy: false,
+                focus_active: false,
+                focused_date: None,
+                caches: &caches,
+                fx: None,
+                veil,
+                pending_dates: &pending,
+                on_paint: Box::new(|_, _| ()),
+                on_erase: Box::new(|_| ()),
+                on_focus_date: Box::new(|_| ()),
+                on_blur: Box::new(|| ()),
+                on_adjust_cell: Box::new(|_, _| ()),
+                on_step_brush: Box::new(|_| ()),
+            },
+            height as f32,
+        );
+        render_element_rgba(elem, width, height, role::SURFACE_SOLID)
+    };
+
+    let top_left = layout.cell_top_left(week, day);
+    let centre_x = top_left.x + layout.cell_size / 2.0;
+    let centre_y = top_left.y + layout.cell_size / 2.0;
+    let cell_px = |rgba: &[u8]| pixel_rgb(rgba, width, centre_x as u32, centre_y as u32);
+    let gap_px = |rgba: &[u8]| {
+        let x = top_left.x + layout.cell_size + layout.gap / 2.0;
+        pixel_rgb(rgba, width, x as u32, centre_y as u32)
+    };
+    let rgb = |color: iced::Color| {
+        let c = color.into_rgba8();
+        [c[0], c[1], c[2]]
+    };
+
+    let clear = render(HeatmapVeil::NONE);
+    let dimmed = render(HeatmapVeil {
+        dim: 1.0,
+        sheen_phase: None,
+    });
+
+    let heat = rgb(role::HEAT[4]);
+    assert!(max_channel_diff(cell_px(&clear), heat) <= 8);
+    assert!(
+        max_channel_diff(cell_px(&dimmed), rgb(role::SURFACE_SOLID))
+            < max_channel_diff(cell_px(&dimmed), heat),
+        "dimmed cell {:?} must sit nearer the surface than {heat:?}",
+        cell_px(&dimmed)
+    );
+    assert_eq!(gap_px(&clear), gap_px(&dimmed), "gaps are not veiled");
+
+    // The sheen band is centred on x = (-0.25 + 1.5 p) w at mid-height and runs at 45 degrees.
+    let band_x = centre_x + centre_y - height as f32 / 2.0;
+    let on_cell = render(HeatmapVeil {
+        dim: 1.0,
+        sheen_phase: Some((band_x / width as f32 + 0.25) / 1.5),
+    });
+    let off_grid = render(HeatmapVeil {
+        dim: 1.0,
+        sheen_phase: Some(0.0),
+    });
+    let brightness = |px: [u8; 3]| px.iter().map(|c| u32::from(*c)).sum::<u32>();
+    assert!(
+        brightness(cell_px(&on_cell)) > brightness(cell_px(&dimmed)),
+        "sheen must lighten the cell it crosses"
+    );
+    assert_eq!(cell_px(&off_grid), cell_px(&dimmed));
+    assert_eq!(gap_px(&on_cell), gap_px(&dimmed), "the sheen skips gaps");
 }
 
 #[test]
@@ -1455,6 +1548,7 @@ fn export_round_snapshots_when_enabled() {
                 focused_date: None,
                 caches: &caches,
                 fx: None,
+                veil: HeatmapVeil::NONE,
                 pending_dates: &pending,
                 on_paint: Box::new(|_, _| ()),
                 on_erase: Box::new(|_| ()),
