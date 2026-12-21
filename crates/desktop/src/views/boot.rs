@@ -697,6 +697,37 @@ mod tests {
         assert_eq!(app.anim.boot_splash_target, 0.0);
     }
 
+    /// A fetch started from the boot screen is still the boot fetch: no veil behind the screen,
+    /// and its data does not cross-fade under the arrival.
+    #[test]
+    fn a_retried_fetch_under_the_screen_runs_no_veil_and_no_crossfade() {
+        // Retrying the account, then retrying the fetch itself.
+        for account_failed in [true, false] {
+            let (mut app, _) = if account_failed { offline() } else { waiting() };
+            if !account_failed {
+                config_loaded(&mut app);
+                signed_in(&mut app);
+                fetch_failed(&mut app);
+            }
+            let _ = app.update(Message::BootRetry);
+            if account_failed {
+                signed_in(&mut app);
+            }
+            assert!(app.sync_loading && app.boot_splash_dismissed);
+            let later = app.fx_now + Duration::from_millis(200);
+            assert!(!app.refresh_veil.shows_loading(later), "account {account_failed}");
+
+            let today = app.today.format("%Y-%m-%d").to_string();
+            let reply = sample_sync("me", &[(&today, 3)]);
+            let _ = app.update(Message::SyncCompleted(Ok(reply)));
+            assert!(
+                !app.cell_fx.live_kinds().contains(&FxKind::Refresh),
+                "account {account_failed}"
+            );
+            assert!(app.total_tween.is_none(), "account {account_failed}");
+        }
+    }
+
     fn key(named: keyboard::key::Named, repeat: bool) -> Option<Message> {
         let event = Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(named),

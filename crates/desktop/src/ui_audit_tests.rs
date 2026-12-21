@@ -23,7 +23,7 @@ use crate::app::tests::{
     synced_ready_app, test_services, tick_frames,
 };
 use crate::app::{App, Message};
-use crate::cell_fx::PaintOrigin;
+use crate::cell_fx::{CellFx, PaintOrigin};
 use crate::glass;
 use crate::theme::{self, role};
 use crate::views::autofill_modal::{
@@ -35,7 +35,7 @@ use crate::views::paint_toolbar::{
     brush_controls, draft_action_row, BrushProps, DraftActionProps, NextAction,
 };
 use crate::widgets::heatmap::{
-    compute_heatmap_layout, heatmap_canvas, HeatmapCaches, HeatmapCanvas,
+    compute_heatmap_layout, heatmap_canvas, FxView, HeatmapCaches, HeatmapCanvas, HeatmapVeil,
 };
 use crate::widgets::hold_button::{
     hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone,
@@ -1047,6 +1047,7 @@ fn r2_green_and_future_cells_have_zero_diagonal_slash() {
             focused_date: None,
             caches: &caches,
             fx: None,
+            veil: HeatmapVeil::NONE,
             pending_dates: &pending,
             on_paint: Box::new(|_, _| ()),
             on_erase: Box::new(|_| ()),
@@ -1112,6 +1113,203 @@ fn r2_green_and_future_cells_have_zero_diagonal_slash() {
     assert!(
         checked_future_cells > 100,
         "must inspect future locked cells"
+    );
+}
+
+#[test]
+fn heatmap_veil_dims_cells_toward_the_surface() {
+    let today = NaiveDate::from_ymd_opt(2026, 6, 15).expect("valid date");
+    let empty = BTreeMap::new();
+    let mut grid = build_calendar_grid(
+        YearOption::Specific(2026),
+        today,
+        &empty,
+        &BTreeMap::new(),
+        true,
+    );
+    let (week, day) = (20, 3);
+    assert!(grid.weeks[week][day].in_range);
+    grid.weeks[week][day].display_level = 4;
+
+    let (width, height) = (900u32, 168u32);
+    let layout = compute_heatmap_layout(Size::new(width as f32, height as f32), grid.weeks.len());
+    let caches = HeatmapCaches::new();
+    let pending = std::collections::BTreeSet::new();
+    let render = |veil: HeatmapVeil| {
+        let elem: Element<'_, ()> = heatmap_canvas(
+            HeatmapCanvas {
+                grid: &grid,
+                grid_revision: 1,
+                only_empty_cells: true,
+                busy: false,
+                focus_active: false,
+                focused_date: None,
+                caches: &caches,
+                fx: None,
+                veil,
+                pending_dates: &pending,
+                on_paint: Box::new(|_, _| ()),
+                on_erase: Box::new(|_| ()),
+                on_focus_date: Box::new(|_| ()),
+                on_blur: Box::new(|| ()),
+                on_adjust_cell: Box::new(|_, _| ()),
+                on_step_brush: Box::new(|_| ()),
+            },
+            height as f32,
+        );
+        render_element_rgba(elem, width, height, role::SURFACE_SOLID)
+    };
+
+    let top_left = layout.cell_top_left(week, day);
+    let centre_x = top_left.x + layout.cell_size / 2.0;
+    let centre_y = top_left.y + layout.cell_size / 2.0;
+    let cell_px = |rgba: &[u8]| pixel_rgb(rgba, width, centre_x as u32, centre_y as u32);
+    let gap_px = |rgba: &[u8]| {
+        let x = top_left.x + layout.cell_size + layout.gap / 2.0;
+        pixel_rgb(rgba, width, x as u32, centre_y as u32)
+    };
+    let rgb = |color: iced::Color| {
+        let c = color.into_rgba8();
+        [c[0], c[1], c[2]]
+    };
+
+    let clear = render(HeatmapVeil::NONE);
+    let dimmed = render(HeatmapVeil {
+        dim: 1.0,
+        sheen_phase: None,
+    });
+
+    let heat = rgb(role::HEAT[4]);
+    assert!(max_channel_diff(cell_px(&clear), heat) <= 8);
+    assert!(
+        max_channel_diff(cell_px(&dimmed), rgb(role::SURFACE_SOLID))
+            < max_channel_diff(cell_px(&dimmed), heat),
+        "dimmed cell {:?} must sit nearer the surface than {heat:?}",
+        cell_px(&dimmed)
+    );
+    assert_eq!(gap_px(&clear), gap_px(&dimmed), "gaps are not veiled");
+
+    // The sheen band is centred on x = (-0.25 + 1.5 p) w at mid-height and runs at 45 degrees.
+    let band_x = centre_x + centre_y - height as f32 / 2.0;
+    let on_cell = render(HeatmapVeil {
+        dim: 1.0,
+        sheen_phase: Some((band_x / width as f32 + 0.25) / 1.5),
+    });
+    let off_grid = render(HeatmapVeil {
+        dim: 1.0,
+        sheen_phase: Some(0.0),
+    });
+    let brightness = |px: [u8; 3]| px.iter().map(|c| u32::from(*c)).sum::<u32>();
+    assert!(
+        brightness(cell_px(&on_cell)) > brightness(cell_px(&dimmed)),
+        "sheen must lighten the cell it crosses"
+    );
+    assert_eq!(cell_px(&off_grid), cell_px(&dimmed));
+    assert_eq!(gap_px(&on_cell), gap_px(&dimmed), "the sheen skips gaps");
+}
+
+#[test]
+fn veil_keeps_overlay_on_top() {
+    let today = NaiveDate::from_ymd_opt(2026, 6, 15).expect("valid date");
+    let empty = BTreeMap::new();
+    let grid = build_calendar_grid(
+        YearOption::Specific(2026),
+        today,
+        &empty,
+        &BTreeMap::new(),
+        true,
+    );
+    let (width, height) = (900u32, 168u32);
+    let size = Size::new(width as f32, height as f32);
+    let layout = compute_heatmap_layout(size, grid.weeks.len());
+    let half = layout.cell_size / 2.0;
+    let hovered = layout.cell_top_left(20, 4);
+    let fading = layout.cell_top_left(40, 3);
+    // At t = 0 an adjust still paints the old level 4 fill from the live fx layer.
+    let now = Instant::now();
+    let mut fx = CellFx::new(7);
+    fx.spawn_adjust(now, (40, 3), 4, 0, -1);
+    let caches = HeatmapCaches::new();
+    let pending = std::collections::BTreeSet::new();
+
+    let render = |dim: f32| {
+        let elem: Element<'_, ()> = heatmap_canvas(
+            HeatmapCanvas {
+                grid: &grid,
+                grid_revision: 1,
+                only_empty_cells: true,
+                busy: false,
+                focus_active: false,
+                focused_date: None,
+                caches: &caches,
+                fx: Some(FxView { fx: &fx, now }),
+                veil: HeatmapVeil {
+                    dim,
+                    sheen_phase: None,
+                },
+                pending_dates: &pending,
+                on_paint: Box::new(|_, _| ()),
+                on_erase: Box::new(|_| ()),
+                on_focus_date: Box::new(|_| ()),
+                on_blur: Box::new(|| ()),
+                on_adjust_cell: Box::new(|_, _| ()),
+                on_step_brush: Box::new(|_| ()),
+            },
+            height as f32,
+        );
+        let mut renderer = headless_renderer(13.0);
+        let mut ui = UserInterface::build(elem, size, Cache::new(), &mut renderer);
+        let position = Point::new(hovered.x + half, hovered.y + half);
+        let cursor = iced::mouse::Cursor::Available(position);
+        let _ = ui.update(
+            &[iced::Event::Mouse(iced::mouse::Event::CursorMoved { position })],
+            cursor,
+            &mut renderer,
+            &mut iced_runtime::core::clipboard::Null,
+            &mut Vec::new(),
+        );
+        ui.draw(
+            &mut renderer,
+            &theme::dark_theme(),
+            &iced_runtime::core::renderer::Style {
+                text_color: role::LABEL,
+            },
+            cursor,
+        );
+        renderer.screenshot(iced::Size::new(width, height), 1.0, role::BACKDROP_BASE)
+    };
+    let clear = render(0.0);
+    let dimmed = render(1.0);
+
+    // The tooltip is 24 px tall, 6 px above the hovered cell, and covers whole cells. Its
+    // fill is 96% opaque, hence the one-step tolerance.
+    let centre = (hovered.x + half) as u32;
+    let top = hovered.y as u32;
+    for y in top - 28..top - 8 {
+        for x in centre - 70..centre + 70 {
+            let before = pixel_rgb(&clear, width, x, y);
+            let after = pixel_rgb(&dimmed, width, x, y);
+            assert!(
+                max_channel_diff(before, after) <= 1,
+                "tooltip pixel ({x},{y}) is veiled: {before:?} -> {after:?}"
+            );
+        }
+    }
+
+    let fx_px = |rgba: &[u8]| {
+        pixel_rgb(rgba, width, (fading.x + half) as u32, (fading.y + half) as u32)
+    };
+    let rgb = |color: iced::Color| {
+        let c = color.into_rgba8();
+        [c[0], c[1], c[2]]
+    };
+    let heat = rgb(role::HEAT[4]);
+    assert!(max_channel_diff(fx_px(&clear), heat) <= 8);
+    assert!(
+        max_channel_diff(fx_px(&dimmed), rgb(role::SURFACE_SOLID))
+            < max_channel_diff(fx_px(&dimmed), heat),
+        "live fx cell {:?} must be dimmed with the rest",
+        fx_px(&dimmed)
     );
 }
 
@@ -1455,6 +1653,7 @@ fn export_round_snapshots_when_enabled() {
                 focused_date: None,
                 caches: &caches,
                 fx: None,
+                veil: HeatmapVeil::NONE,
                 pending_dates: &pending,
                 on_paint: Box::new(|_, _| ()),
                 on_erase: Box::new(|_| ()),
@@ -1527,7 +1726,6 @@ fn r4_liquid_glass_surfaces_render_gradients_specular_rims_and_shadow_budget() {
     assert!(glass::modal_card_style(&theme).shadow.blur_radius <= 16.0);
     assert!(glass::drawer_panel_style(1.0)(&theme).shadow.blur_radius <= 16.0);
     assert!(glass::toast_card_style(&theme).shadow.blur_radius <= 16.0);
-    assert!(glass::boot_pill_style(&theme).shadow.blur_radius <= 16.0);
     assert!(glass::pick_list_menu_style(&theme).shadow.blur_radius <= 16.0);
 
     // Render a Liquid Glass card at (10..210, 10..110) on BG_CANVAS and verify top sheen > mid body
@@ -2332,4 +2530,92 @@ fn no_button_or_checkbox_style_uses_green() {
     }
     assert!(styled > 10, "the scan found only {styled} control styles");
     assert!(offenders.is_empty(), "green on a control:\n{}", offenders.join("\n"));
+}
+
+/// Every text the view lays out at the default window size.
+fn view_texts(app: &App) -> Vec<(Rectangle, String)> {
+    measure_and_audit(app.view(), DEFAULT_VIEWPORT, "refresh").1.texts
+}
+
+fn view_has_text(app: &App, wanted: &str) -> bool {
+    view_texts(app).iter().any(|(_, text)| text == wanted)
+}
+
+#[test]
+fn readout_does_not_move_while_refreshing() {
+    let mut app = synced_ready_app();
+    tick_frames(&mut app, 45);
+    let readout_y = |app: &App| {
+        view_texts(app)
+            .iter()
+            .find(|(_, text)| text.starts_with('@') && text.contains("contributions"))
+            .map(|(bounds, _)| bounds.y)
+            .expect("readout")
+    };
+    let before = readout_y(&app);
+
+    let _ = app.update(Message::SubmitFetch);
+    tick_frames(&mut app, 15);
+
+    assert_eq!(readout_y(&app), before);
+}
+
+#[test]
+fn refresh_status_line_texts() {
+    let mut app = synced_ready_app();
+    let _ = app.update(Message::SubmitFetch);
+    tick_frames(&mut app, 15);
+    let loading = format!("Đang tải {}…", app.year_option.label());
+    assert!(view_has_text(&app, "Đang tải…"), "button label");
+    assert!(view_has_text(&app, &loading), "status line {loading:?}");
+
+    let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
+    tick_frames(&mut app, 30);
+    assert!(
+        view_texts(&app)
+            .iter()
+            .any(|(_, text)| text.starts_with("Đã cập nhật lúc ")),
+        "updated status"
+    );
+
+    let _ = app.update(Message::SubmitFetch);
+    let _ = app.update(Message::SyncCompleted(Err("network error".to_string())));
+    tick_frames(&mut app, 30);
+    assert!(view_has_text(&app, "Không tải được — thử lại"));
+}
+
+#[test]
+fn empty_state_card_stays_until_loading_shows() {
+    let has_card = |app: &App| {
+        view_texts(app)
+            .iter()
+            .any(|(_, text)| text.starts_with("Chưa có dữ liệu đóng góp"))
+    };
+    let mut app = synced_ready_app();
+    app.sync_result = None;
+    tick_frames(&mut app, 45);
+    assert!(has_card(&app), "idle");
+
+    let _ = app.update(Message::SubmitFetch);
+    assert!(has_card(&app), "at the press");
+    tick_frames(&mut app, 15);
+    assert!(!has_card(&app), "while the status line says loading");
+
+    let _ = app.update(Message::SyncCompleted(Err("network error".to_string())));
+    tick_frames(&mut app, 30);
+    assert!(has_card(&app), "after a failure");
+}
+
+#[test]
+fn fast_refresh_never_shows_loading_label() {
+    let mut app = synced_ready_app();
+    let _ = app.update(Message::SubmitFetch);
+    assert!(!view_has_text(&app, "Đang tải…"), "before the reply");
+    let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
+
+    let start = app.fx_now;
+    for frame in 0..=30 {
+        let _ = app.update(Message::AnimationTick(start + Duration::from_millis(frame * 16)));
+        assert!(!view_has_text(&app, "Đang tải…"), "frame {frame}");
+    }
 }

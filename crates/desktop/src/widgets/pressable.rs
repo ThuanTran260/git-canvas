@@ -661,6 +661,33 @@ mod tests {
         assert_eq!(pressed.pixels(), rest.pixels());
     }
 
+    /// Busy is `.style(..)` with no message: no press, no hover, no dip, and the idle look.
+    #[test]
+    fn busy_pressable_ignores_presses_and_keeps_its_look() {
+        let busy = || -> Element<'static, Msg> {
+            container(
+                pressable(text("Đang tải…").size(12), ButtonKind::Primary, None)
+                    .style(glass::primary_button_busy_style)
+                    .width(100)
+                    .height(32),
+            )
+            .padding(20)
+            .into()
+        };
+        let mut rig = rig();
+        let rest = rig.frame(0, busy());
+        assert!(distance(fill(&rest), rgb(role::PRIMARY)) <= 1, "{:?}", fill(&rest));
+
+        rig.point(INSIDE.0, INSIDE.1);
+        let (messages, asks) = rig.send(busy(), &[left(mouse::Event::ButtonPressed)]);
+        assert!(messages.is_empty() && !asks);
+        let held = rig.frame(1000, busy());
+        assert!(!held.asks, "no hover fade and no dip");
+        assert_eq!(held.pixels(), rest.pixels());
+        let (messages, _) = rig.send(busy(), &[left(mouse::Event::ButtonReleased)]);
+        assert!(messages.is_empty(), "{messages:?}");
+    }
+
     #[test]
     fn disabled_to_enabled_fades() {
         let disabled = || view(ButtonKind::Primary, None);

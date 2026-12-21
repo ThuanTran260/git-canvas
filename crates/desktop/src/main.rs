@@ -19,6 +19,7 @@ mod glass;
 mod icons;
 mod motion;
 mod pending;
+mod refresh;
 mod theme;
 #[cfg(test)]
 mod ui_audit_tests;

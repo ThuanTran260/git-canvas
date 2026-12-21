@@ -382,14 +382,6 @@ pub fn tooltip_style(_theme: &Theme) -> container::Style {
     surface(over_backdrop(), edge(role::GLASS_HIGHLIGHT, radii::GROUP))
 }
 
-/// Floating boot/loading pill (`loading.rs`).
-pub fn boot_pill_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        shadow: floating_shadow(),
-        ..surface(over_backdrop(), edge(role::GLASS_HIGHLIGHT, radii::PILL))
-    }
-}
-
 fn button_surface(background: Background, text_color: Color, border: Border) -> button::Style {
     button::Style {
         background: Some(background),
@@ -428,6 +420,11 @@ pub fn primary_button_style(_theme: &Theme, status: button::Status) -> button::S
         ),
         _ => accent_button(status),
     }
+}
+
+/// Primary button while its own fetch runs: it keeps the resting accent, so it does not grey out.
+pub fn primary_button_busy_style(_theme: &Theme, _status: button::Status) -> button::Style {
+    accent_button(button::Status::Active)
 }
 
 /// Neutral glass secondary button.
@@ -1155,6 +1152,20 @@ mod tests {
     }
 
     #[test]
+    fn busy_primary_looks_active() {
+        let theme = Theme::Dark;
+        let active = primary_button_style(&theme, button::Status::Active);
+        for status in [
+            button::Status::Active,
+            button::Status::Hovered,
+            button::Status::Pressed,
+            button::Status::Disabled,
+        ] {
+            assert_eq!(primary_button_busy_style(&theme, status), active, "{status:?}");
+        }
+    }
+
+    #[test]
     fn non_floating_surfaces_have_zero_shadow_and_safe_border_radii() {
         let theme = Theme::Dark;
         for (name, style) in [
@@ -1206,7 +1217,6 @@ mod tests {
             ("drawer_panel_style(1.0)", drawer_panel_style(1.0)(&theme)),
             ("drawer_panel_style(0.5)", drawer_panel_style(0.5)(&theme)),
             ("toast_card_style", toast_card_style(&theme)),
-            ("boot_pill_style", boot_pill_style(&theme)),
         ] {
             assert!(
                 style.shadow.blur_radius <= 16.0,
@@ -1224,11 +1234,10 @@ mod tests {
     }
 
     #[test]
-    fn toast_boot_pill_and_menu_share_the_floating_elevation() {
+    fn toast_and_menu_share_the_floating_elevation() {
         let theme = Theme::Dark;
         let floating = floating_panel_style(&theme).shadow;
         assert_eq!(toast_card_style(&theme).shadow, floating);
-        assert_eq!(boot_pill_style(&theme).shadow, floating);
         assert_eq!(pick_list_menu_style(&theme).shadow, floating);
         // A tooltip is not one of the elevated overlays.
         assert_zero_shadow(tooltip_style(&theme).shadow, "tooltip_style");
@@ -1335,7 +1344,6 @@ mod tests {
             ("modal_card_style", modal_card_style(&theme)),
             ("drawer_panel_style", drawer_panel_style(1.0)(&theme)),
             ("toast_card_style", toast_card_style(&theme)),
-            ("boot_pill_style", boot_pill_style(&theme)),
         ] {
             let bg = style.background.expect("bg");
             let primary_cr = min_contrast_over_background(role::LABEL, bg, canvas);
@@ -1434,7 +1442,6 @@ mod tests {
                 drawer_panel_style(1.0)(&theme).background.expect("bg"),
             ),
             ("toast_card_style", toast_card_style(&theme).background.expect("bg")),
-            ("boot_pill_style", boot_pill_style(&theme).background.expect("bg")),
             (
                 "primary_button_style(Active)",
                 primary_button_style(&theme, button::Status::Active)

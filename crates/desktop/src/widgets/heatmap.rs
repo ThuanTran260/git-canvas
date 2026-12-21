@@ -9,6 +9,7 @@ use iced::{keyboard, Color, Element, Length, Point, Rectangle, Size, Theme, Vect
 
 use crate::cell_fx::{CellFx, CellKey, CellModifier, FxGeometry, FxShape, PaintOrigin};
 use crate::motion;
+use crate::refresh::DIMMED_OPACITY;
 use crate::theme::{role, inset_rect_for_stroke, type_scale, UI_FONT};
 use crate::widgets::wheel::wheel_notch;
 
@@ -22,6 +23,11 @@ const MARKER_INSET: f32 = 2.8;
 pub const WAVE_CELL_SCALE: f32 = 1.22;
 const WAVE_CELL_GLOW: f32 = 0.22;
 const GLINT_WIDTH_RATIO: f32 = 0.45;
+/// Sheen band width as a share of the canvas width.
+const SHEEN_WIDTH_RATIO: f32 = 0.25;
+const SHEEN_ALPHA: f32 = 0.06;
+/// How far past the outer cells the veil's damage reaches; see `draw_veil_layer`.
+const VEIL_BLEED: f32 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeatmapLayout {
@@ -266,6 +272,23 @@ pub struct HeatmapState {
     pub modifiers: keyboard::Modifiers,
 }
 
+/// Loading veil painted above the in-range cells, under the overlay, while contributions are
+/// refreshed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeatmapVeil {
+    /// `0.0` leaves the grid untouched, `1.0` dims cells to `DIMMED_OPACITY`.
+    pub dim: f32,
+    /// Position of the sheen band in `0..1`; `None` paints no sheen.
+    pub sheen_phase: Option<f32>,
+}
+
+impl HeatmapVeil {
+    pub const NONE: Self = Self {
+        dim: 0.0,
+        sheen_phase: None,
+    };
+}
+
 pub struct HeatmapCanvas<'a, Message> {
     pub grid: &'a CalendarGrid,
     pub grid_revision: u64,
@@ -276,6 +299,8 @@ pub struct HeatmapCanvas<'a, Message> {
     pub caches: &'a HeatmapCaches,
     /// Drawn live only while the pool is active; `None` keeps the cached grid.
     pub fx: Option<FxView<'a>>,
+    /// Drawn live under the overlay; it never invalidates the grid cache.
+    pub veil: HeatmapVeil,
     /// Changes always come with a `grid_revision` bump, which clears the grid cache.
     pub pending_dates: &'a BTreeSet<String>,
     pub on_paint: Box<dyn Fn(String, PaintOrigin) -> Message + 'a>,
@@ -639,8 +664,7 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
                     );
                 });
 
-        let mut layers = vec![grid_geometry, overlay_geometry];
-        if let Some(view) = live {
+        let fx_geometry = live.map(|view| {
             let mut frame = canvas::Frame::new(renderer, bounds.size());
             if let Some(cells) = affected_cells.filter(|_| !full_grid_live) {
                 for (week_idx, day_idx) in cells {
@@ -680,7 +704,20 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
             for shape in view.fx.shapes(view.now, geo) {
                 draw_fx_shape(&mut frame, shape, layout);
             }
+            frame.into_geometry()
+        });
+
+        let mut layers = vec![grid_geometry];
+        if self.veil.dim > 0.0 {
+            // The veil dims the live effects too, but never the tooltip or the focus/hover rings.
+            let mut frame = canvas::Frame::new(renderer, bounds.size());
+            draw_veil_layer(&mut frame, self.grid, layout, bounds.size(), self.veil);
+            layers.extend(fx_geometry);
             layers.push(frame.into_geometry());
+            layers.push(overlay_geometry);
+        } else {
+            layers.push(overlay_geometry);
+            layers.extend(fx_geometry);
         }
         layers
     }
@@ -838,6 +875,66 @@ fn draw_in_range_cell(
             );
         }
     }
+}
+
+/// Dims the in-range cells toward the surface and sweeps the sheen across them; gaps, labels
+/// and out-of-range cells stay as they are.
+fn draw_veil_layer(
+    frame: &mut canvas::Frame,
+    grid: &CalendarGrid,
+    layout: HeatmapLayout,
+    bounds_size: Size,
+    veil: HeatmapVeil,
+) {
+    let cell_size = Size::new(layout.cell_size, layout.cell_size);
+    // iced_tiny_skia damages a path by its exact bounds, so the anti-aliased rim of the outer
+    // cells would be blended again every frame without being cleared first, and creep lighter.
+    // This invisible rectangle stretches the damage past the rim.
+    let first = layout.cell_top_left(0, 0);
+    let last = layout.cell_top_left(grid.weeks.len().saturating_sub(1), 6);
+    let from = Point::new(
+        (first.x - VEIL_BLEED).max(0.0),
+        (first.y - VEIL_BLEED).max(0.0),
+    );
+    let to = Point::new(
+        (last.x + layout.cell_size + VEIL_BLEED).min(bounds_size.width),
+        (last.y + layout.cell_size + VEIL_BLEED).min(bounds_size.height),
+    );
+    frame.fill_rectangle(
+        from,
+        Size::new(to.x - from.x, to.y - from.y),
+        Color::TRANSPARENT,
+    );
+    let cells = canvas::Path::new(|path| {
+        for (week_idx, week) in grid.weeks.iter().enumerate() {
+            for (day_idx, cell) in week.iter().enumerate() {
+                if cell.in_range {
+                    let top_left = layout.cell_top_left(week_idx, day_idx);
+                    path.rounded_rectangle(top_left, cell_size, CELL_RADIUS.into());
+                }
+            }
+        }
+    });
+    let wash = role::SURFACE_SOLID.scale_alpha((1.0 - DIMMED_OPACITY) * veil.dim);
+    frame.fill(&cells, wash);
+    if let Some(phase) = veil.sheen_phase {
+        frame.fill(&cells, sheen_gradient(bounds_size, phase, veil.dim));
+    }
+}
+
+/// A 45-degree band whose centre travels from `-0.25w` to `1.25w` as `phase` goes `0..1`.
+fn sheen_gradient(size: Size, phase: f32, dim: f32) -> canvas::gradient::Linear {
+    let center = Point::new(size.width * (-0.25 + 1.5 * phase), size.height / 2.0);
+    // Half the gradient line, per axis, for a band this wide measured horizontally.
+    let reach = size.width * SHEEN_WIDTH_RATIO / 4.0;
+    let clear = Color::WHITE.scale_alpha(0.0);
+    canvas::gradient::Linear::new(
+        Point::new(center.x - reach, center.y - reach),
+        Point::new(center.x + reach, center.y + reach),
+    )
+    .add_stop(0.0, clear)
+    .add_stop(0.5, Color::WHITE.scale_alpha(SHEEN_ALPHA * dim))
+    .add_stop(1.0, clear)
 }
 
 fn cell_center_point(layout: HeatmapLayout, cell: CellKey) -> Point {
@@ -1221,6 +1318,7 @@ mod tests {
             focused_date,
             caches: &caches,
             fx: None,
+            veil: HeatmapVeil::NONE,
             pending_dates: &NO_PENDING,
             on_paint: Box::new(TestMsg::Paint),
             on_erase: Box::new(TestMsg::Erase),
@@ -1316,6 +1414,7 @@ mod tests {
             focused_date: Some("2024-06-15"),
             caches: &caches,
             fx: None,
+            veil: HeatmapVeil::NONE,
             pending_dates: &NO_PENDING,
             on_paint: Box::new(TestMsg::Paint),
             on_erase: Box::new(TestMsg::Erase),
@@ -1360,6 +1459,7 @@ mod tests {
             focused_date: None,
             caches,
             fx: None,
+            veil: HeatmapVeil::NONE,
             pending_dates: &NO_PENDING,
             on_paint: Box::new(TestMsg::Paint),
             on_erase: Box::new(TestMsg::Erase),
