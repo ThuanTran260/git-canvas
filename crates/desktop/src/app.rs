@@ -1982,7 +1982,10 @@ impl App {
                 let now = self.fx_spawn_now();
                 // The boot reply must not cross-fade, even though handling it ends the splash.
                 let was_dismissed = self.boot_splash_dismissed;
-                match result {
+                // A year picked mid-fetch gets its own fetch below, so this reply must not
+                // end the loading that fetch continues.
+                let superseded = self.year_refetch_pending;
+                let outcome = match result {
                     Ok(resp) => {
                         let before = self.heatmap_grid.clone();
                         let old_total = self.displayed_total(now);
@@ -2010,23 +2013,33 @@ impl App {
                             self.cascade_pending_year = None;
                             self.spawn_cascade_now();
                         }
-                        self.reveal_refresh(now, &before, old_total, cascade, was_dismissed);
+                        if !superseded {
+                            self.reveal_refresh(now, &before, old_total, cascade, was_dismissed);
+                        }
                         self.toasts.push(ToastKind::Success, msg, Instant::now());
+                        RefreshOutcome::Success
                     }
                     Err(err) => {
                         self.session.activity_end(ActivityKind::Sync, false);
-                        let reveal = self.refresh_veil.finish(now, RefreshOutcome::Failure);
-                        self.pending_reveal = Some(reveal);
+                        if !superseded {
+                            let reveal = self.refresh_veil.finish(now, RefreshOutcome::Failure);
+                            self.pending_reveal = Some(reveal);
+                        }
                         self.cascade_pending_year = None;
                         self.sync_error = Some(err.clone());
                         self.toasts.push(ToastKind::Error, err, Instant::now());
+                        RefreshOutcome::Failure
                     }
-                }
+                };
                 let follow_up = if std::mem::take(&mut self.year_refetch_pending) {
                     self.refetch_selected_year()
                 } else {
                     Task::none()
                 };
+                // The follow-up did not start, so nothing else would ever end the loading.
+                if superseded && !self.sync_loading {
+                    self.refresh_veil.finish(now, outcome);
+                }
                 self.maybe_settle_startup();
                 return follow_up;
             }
@@ -6530,6 +6543,56 @@ pub mod tests {
 
         tick_frames(&mut app, 60);
         assert!(!app.needs_animation_frames());
+    }
+
+    #[test]
+    fn year_change_during_refresh_keeps_loading() {
+        let replies: [fn(i32) -> Result<ContributionsResponse, String>; 2] = [
+            |year| Ok(sync_for_year("octocat", year)),
+            |_| Err("network error".to_string()),
+        ];
+        for reply in replies {
+            let mut app = synced_ready_app();
+            let year = app.today.year();
+            let _ = app.update(Message::SubmitFetch);
+            backdate_refresh(&mut app, 1000);
+            let _ = app.update(choose_year(year - 1));
+            assert!(app.year_refetch_pending);
+
+            let _ = app.update(Message::SyncCompleted(reply(year)));
+
+            assert!(app.sync_loading, "follow-up fetch for the selected year");
+            for at in (0..=200).step_by(10) {
+                let now = app.fx_now + Duration::from_millis(at);
+                assert!(app.refresh_veil.shows_loading(now), "{at} ms");
+                assert_eq!(app.refresh_veil.status(now), RefreshStatus::Loading, "{at} ms");
+                assert_eq!(app.refresh_veil.dim(now, false), 1.0, "{at} ms");
+            }
+        }
+    }
+
+    #[test]
+    fn superseded_reply_without_follow_up_settles() {
+        let replies: [fn(i32) -> Result<ContributionsResponse, String>; 2] = [
+            |year| Ok(sync_for_year("octocat", year)),
+            |_| Err("network error".to_string()),
+        ];
+        for reply in replies {
+            let mut app = synced_ready_app();
+            let year = app.today.year();
+            let _ = app.update(Message::SubmitFetch);
+            backdate_refresh(&mut app, 1000);
+            let _ = app.update(choose_year(year - 1));
+            // PAT mode cannot refetch on its own: the token is gone.
+            app.auth_mode = AuthMode::Pat;
+
+            let _ = app.update(Message::SyncCompleted(reply(year)));
+
+            assert!(!app.sync_loading);
+            assert!(!app.refresh_veil.shows_loading(app.fx_now));
+            tick_frames(&mut app, 60);
+            assert!(!app.needs_animation_frames());
+        }
     }
 
     #[test]
