@@ -2323,7 +2323,11 @@ impl App {
                 self.heatmap_focus_active = false;
                 self.user_interacted_sync = true;
                 let username = self.effective_username().trim().to_string();
-                if self.sync_loading || username.is_empty() {
+                // The veil's hold keeps the button busy after the reply, so a press in it is ignored.
+                if self.sync_loading
+                    || self.refresh_veil.shows_loading(self.fx_now)
+                    || username.is_empty()
+                {
                     return Task::none();
                 }
                 let token = if self.auth_mode == AuthMode::Pat {
@@ -3078,8 +3082,11 @@ impl App {
                     }
                 }
             }
-            Message::AnimationTick(now) => {
-                self.fx_now = now;
+            Message::AnimationTick(frame_at) => {
+                // A frame instant can arrive late, older than a clock a reply has already
+                // used. Keep the clock monotonic so a stale frame cannot reopen the veil.
+                self.fx_now = self.fx_now.max(frame_at);
+                let now = self.fx_now;
                 self.waves.prune(now);
                 self.cell_fx.prune(now);
                 if self.total_tween.is_some_and(|tween| tween.is_done(now)) {
@@ -3868,9 +3875,11 @@ pub mod tests {
         })
     }
 
-    /// Ticks 16 ms frames from a fresh instant; returns the time of the last frame.
+    /// Ticks 16 ms frames from the later of the real clock and the app's clock; returns the
+    /// time of the last frame. The app's clock may already be ahead of real time after an
+    /// earlier run of frames, and a frame older than it is clamped away.
     pub fn tick_frames(app: &mut App, frames: u64) -> Instant {
-        let t0 = Instant::now();
+        let t0 = Instant::now().max(app.fx_now);
         for i in 0..=frames {
             let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(i * 16)));
         }
@@ -4484,7 +4493,7 @@ pub mod tests {
         let _ = app.update(Message::SelectStep(StepId::Paint));
         assert!(app.needs_animation_frames());
 
-        let t0 = Instant::now();
+        let t0 = Instant::now().max(app.fx_now);
         for i in 0..=50 {
             let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(i * 16)));
         }
@@ -7357,7 +7366,9 @@ pub mod tests {
         assert_eq!(app.cell_fx.live_kinds(), vec![FxKind::Refresh]);
         assert!(app.total_tween.is_some());
 
-        let _ = app.update(Message::SubmitFetch);
+        // SubmitFetch is ignored during the hold, so the restart uses the unguarded refetch
+        // path. It leaves cell FX alone, unlike a year change, which clears them first.
+        let _ = app.update(Message::RefetchAfterPush);
 
         assert!(app.sync_loading);
         assert!(!app.cell_fx.live_kinds().contains(&FxKind::Refresh));
@@ -7375,6 +7386,31 @@ pub mod tests {
 
         assert!(app.refresh_veil.shows_loading(app.fx_now), "still holding");
         assert!(app.anim.spinner_phase > 0.0);
+    }
+
+    #[test]
+    fn stale_frame_tick_does_not_rewind_reveal() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SubmitFetch);
+        backdate_refresh(&mut app, 1000);
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
+        // A frame instant delivered late, from before the reply, must not move the clock back.
+        let _ = app.update(Message::AnimationTick(app.fx_now - Duration::from_millis(5)));
+
+        assert!(!app.refresh_veil.shows_loading(app.fx_now));
+    }
+
+    #[test]
+    fn submit_fetch_is_ignored_during_the_hold() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SubmitFetch);
+        backdate_refresh(&mut app, 200);
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
+        assert!(app.refresh_veil.shows_loading(app.fx_now), "the hold is still running");
+
+        let _ = app.update(Message::SubmitFetch);
+
+        assert!(!app.sync_loading, "a press during the hold starts no fetch");
     }
 
     #[test]

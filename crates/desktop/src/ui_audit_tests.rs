@@ -1960,7 +1960,7 @@ fn r5_tiny_skia_damage_and_frame_budget() {
     let _ = app_paint.update(Message::SetBrushCount(4));
     let target_day = days_ago(&app_paint, 3);
     let _ = app_paint.update(Message::HeatmapPaint(target_day, PaintOrigin::Press));
-    let paint_t0 = Instant::now();
+    let paint_t0 = Instant::now().max(app_paint.fx_now);
     let _ = app_paint.update(Message::AnimationTick(paint_t0));
     assert!(
         app_paint.needs_animation_frames(),
