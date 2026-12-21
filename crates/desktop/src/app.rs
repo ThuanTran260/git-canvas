@@ -761,19 +761,20 @@ impl App {
     }
 
     /// Schedules what a successful reply changed to appear at the veil's reveal instant.
-    /// `before` and `old_total` are what was on screen when the reply arrived.
+    /// `before`, `old_total` and `was_dismissed` describe the screen when the reply arrived.
     fn reveal_refresh(
         &mut self,
         now: Instant,
         before: &CalendarGrid,
         old_total: Option<u64>,
         cascade: bool,
+        was_dismissed: bool,
     ) {
         let reveal = self.refresh_veil.finish(now, RefreshOutcome::Success);
         self.pending_reveal = Some(reveal);
         self.last_synced_at = Some(chrono::Local::now().time());
         self.total_tween = None;
-        if !self.boot_splash_dismissed || self.anim.reduced_motion {
+        if !was_dismissed || self.anim.reduced_motion {
             return;
         }
         // A year change has its cascade; `level_changes` rejects any other change of range.
@@ -1988,6 +1989,8 @@ impl App {
                 self.pat_input.clear();
                 self.sync_loading = false;
                 let now = self.fx_spawn_now();
+                // The boot reply must not cross-fade, even though handling it ends the splash.
+                let was_dismissed = self.boot_splash_dismissed;
                 match result {
                     Ok(resp) => {
                         let before = self.heatmap_grid.clone();
@@ -2016,7 +2019,7 @@ impl App {
                             self.cascade_pending_year = None;
                             self.spawn_cascade_now();
                         }
-                        self.reveal_refresh(now, &before, old_total, cascade);
+                        self.reveal_refresh(now, &before, old_total, cascade, was_dismissed);
                         self.toasts.push(ToastKind::Success, msg, Instant::now());
                     }
                     Err(err) => {
@@ -6563,6 +6566,24 @@ pub mod tests {
         assert!(app
             .refresh_veil
             .shows_loading(app.fx_now + Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn boot_sync_with_data_does_not_crossfade() {
+        let (mut app, _) = App::boot(test_services());
+        pin_mid_year(&mut app);
+        let _ = app.update(Message::RepoConfigLoaded(Ok(sample_config_and_status(
+            r"C:\ContribFillerTests\default-repo",
+            0,
+        ))));
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(Some("me"))));
+        let date = days_ago(&app, 1);
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("me", &[(&date, 3)]))));
+
+        assert!(app.boot_splash_dismissed);
+        assert_eq!(app.displayed_total(app.fx_now), Some(3), "the reply changed the grid");
+        assert_eq!(app.cell_fx.live_kinds(), vec![FxKind::Cascade]);
+        assert!(app.total_tween.is_none());
     }
 
     #[test]
