@@ -5169,6 +5169,19 @@ pub mod tests {
     }
 
     #[test]
+    fn reload_ignores_presses_through_the_minimum_hold() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SubmitFetch);
+        backdate_refresh(&mut app, 200);
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
+        assert!(app.refresh_veil.shows_loading(app.fx_now), "still holding");
+        assert_eq!(action_row_messages(&app), names(&[]));
+
+        tick_frames(&mut app, 40);
+        assert_eq!(action_row_messages(&app), names(&["SubmitFetch"]));
+    }
+
+    #[test]
     fn repo_action_row_carries_the_step_main_action() {
         let (mut app, _) = app_with_ready_repo_and_draft();
         app.session.selected_step_id = StepId::Repo;

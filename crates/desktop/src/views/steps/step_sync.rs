@@ -149,8 +149,8 @@ pub fn sync_detail<'a, Message: Clone + 'a>(
         ));
     }
 
-    // While a fetch runs, the status line speaks for the missing readout.
-    if props.matched_sync.is_none() && !props.sync_loading {
+    // While the status line says loading, it speaks for the missing readout.
+    if props.matched_sync.is_none() && !props.loading_label {
         blocks.push(sub_card(
             text("Chưa có dữ liệu đóng góp — hãy bấm 'Tải lại biểu đồ' ở cột bên phải.")
                 .size(12)
@@ -160,9 +160,14 @@ pub fn sync_detail<'a, Message: Clone + 'a>(
     blocks
 }
 
+/// A fetch is in flight, or its loading is still being held on screen.
+fn is_busy<Message>(props: &StepSyncProps<'_, Message>) -> bool {
+    props.sync_loading || props.loading_label
+}
+
 /// Whether the chart can be fetched with what is typed.
 fn can_submit<Message>(props: &StepSyncProps<'_, Message>) -> bool {
-    !props.sync_loading
+    !is_busy(props)
         && !props.username_input.trim().is_empty()
         && (props.auth_mode != AuthMode::Pat || !props.pat_input.trim().is_empty())
 }
@@ -198,7 +203,7 @@ pub fn sync_primary<'a, Message: Clone + 'a>(
     .padding([0, 8])
     .width(Length::Fill)
     .height(Length::Fixed(ACTION_H))
-    .style(if props.sync_loading {
+    .style(if is_busy(&props) {
         glass::primary_button_busy_style
     } else {
         glass::primary_button_style

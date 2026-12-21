@@ -2584,6 +2584,28 @@ fn refresh_status_line_texts() {
 }
 
 #[test]
+fn empty_state_card_stays_until_loading_shows() {
+    let has_card = |app: &App| {
+        view_texts(app)
+            .iter()
+            .any(|(_, text)| text.starts_with("Chưa có dữ liệu đóng góp"))
+    };
+    let mut app = synced_ready_app();
+    app.sync_result = None;
+    tick_frames(&mut app, 45);
+    assert!(has_card(&app), "idle");
+
+    let _ = app.update(Message::SubmitFetch);
+    assert!(has_card(&app), "at the press");
+    tick_frames(&mut app, 15);
+    assert!(!has_card(&app), "while the status line says loading");
+
+    let _ = app.update(Message::SyncCompleted(Err("network error".to_string())));
+    tick_frames(&mut app, 30);
+    assert!(has_card(&app), "after a failure");
+}
+
+#[test]
 fn fast_refresh_never_shows_loading_label() {
     let mut app = synced_ready_app();
     let _ = app.update(Message::SubmitFetch);
