@@ -885,13 +885,13 @@ impl App {
         )
     }
 
-    /// Startup is over and nothing covers the app, so a fetch may show its refresh motion.
+    /// Nothing covers the app, so a fetch may show its refresh motion.
     fn refresh_visible(&self) -> bool {
-        self.boot_splash_dismissed && !self.boot_screen_up()
+        !self.boot_screen_up()
     }
 
-    /// Starts the loading veil for a fetch; one under the boot screen, a retry included, is
-    /// covered by it instead.
+    /// Starts the loading veil for a fetch. One under the boot screen, a retry included, is
+    /// covered by it, and starts its veil only if the screen is left before the reply.
     fn begin_refresh(&mut self) {
         if !self.refresh_visible() {
             return;
@@ -905,20 +905,20 @@ impl App {
     }
 
     /// Schedules what a successful reply changed to appear at the veil's reveal instant.
-    /// `before`, `old_total` and `was_dismissed` describe the screen when the reply arrived.
+    /// `before`, `old_total` and `visible` describe the screen when the reply arrived.
     fn reveal_refresh(
         &mut self,
         now: Instant,
         before: &CalendarGrid,
         old_total: Option<u64>,
         cascade: bool,
-        was_dismissed: bool,
+        visible: bool,
     ) {
         let reveal = self.refresh_veil.finish(now, RefreshOutcome::Success);
         self.pending_reveal = Some(reveal);
         self.last_synced_at = Some(chrono::Local::now().time());
         self.total_tween = None;
-        if !was_dismissed || self.anim.reduced_motion {
+        if !visible || self.anim.reduced_motion {
             return;
         }
         // A year change has its cascade; `level_changes` rejects any other change of range.
@@ -2344,8 +2344,9 @@ impl App {
                 self.pat_input.clear();
                 self.sync_loading = false;
                 let now = self.fx_spawn_now();
-                // The boot reply must not cross-fade, even though handling it ends the splash.
-                let was_dismissed = self.refresh_visible();
+                // Read before handling: the boot reply must not cross-fade, even though
+                // handling it takes the boot screen down.
+                let visible = self.refresh_visible();
                 // A year picked mid-fetch gets its own fetch below, so this reply must not
                 // end the loading that fetch continues.
                 let superseded = self.year_refetch_pending;
@@ -2378,7 +2379,7 @@ impl App {
                             self.spawn_cascade_now();
                         }
                         if !superseded {
-                            self.reveal_refresh(now, &before, old_total, cascade, was_dismissed);
+                            self.reveal_refresh(now, &before, old_total, cascade, visible);
                         }
                         self.toasts.push(ToastKind::Success, msg, Instant::now());
                         RefreshOutcome::Success
@@ -3072,6 +3073,9 @@ impl App {
             Message::BootEnter => {
                 if self.boot_screen_up() && self.boot_screen.offers_entry() {
                     self.leave_boot_screen();
+                    if self.sync_loading {
+                        self.begin_refresh();
+                    }
                 }
             }
             Message::AnimationTick(now) => {
@@ -3262,7 +3266,7 @@ impl App {
         let mut heatmap = Stack::new().width(Length::Fill).push(heatmap);
         // The boot fetch is covered by the boot screen. Later fetches block input from the
         // press, before the veil shows.
-        if self.boot_splash_dismissed && self.sync_loading {
+        if self.refresh_visible() && self.sync_loading {
             heatmap = heatmap.push(heatmap_input_blocker());
         }
 
