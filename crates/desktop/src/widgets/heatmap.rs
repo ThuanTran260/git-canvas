@@ -22,6 +22,8 @@ const GLINT_WIDTH_RATIO: f32 = 0.45;
 /// Sheen band width as a share of the canvas width.
 const SHEEN_WIDTH_RATIO: f32 = 0.25;
 const SHEEN_ALPHA: f32 = 0.06;
+/// How far past the outer cells the veil's damage reaches; see `draw_veil_layer`.
+const VEIL_BLEED: f32 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeatmapLayout {
@@ -243,7 +245,8 @@ pub struct HeatmapState {
     pub modifiers: keyboard::Modifiers,
 }
 
-/// Loading veil painted above the whole canvas while contributions are refreshed.
+/// Loading veil painted above the in-range cells, under the overlay, while contributions are
+/// refreshed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeatmapVeil {
     /// `0.0` leaves the grid untouched, `1.0` dims cells to `DIMMED_OPACITY`.
@@ -839,6 +842,24 @@ fn draw_veil_layer(
     veil: HeatmapVeil,
 ) {
     let cell_size = Size::new(layout.cell_size, layout.cell_size);
+    // iced_tiny_skia damages a path by its exact bounds, so the anti-aliased rim of the outer
+    // cells would be blended again every frame without being cleared first, and creep lighter.
+    // This invisible rectangle stretches the damage past the rim.
+    let first = layout.cell_top_left(0, 0);
+    let last = layout.cell_top_left(grid.weeks.len().saturating_sub(1), 6);
+    let from = Point::new(
+        (first.x - VEIL_BLEED).max(0.0),
+        (first.y - VEIL_BLEED).max(0.0),
+    );
+    let to = Point::new(
+        (last.x + layout.cell_size + VEIL_BLEED).min(bounds_size.width),
+        (last.y + layout.cell_size + VEIL_BLEED).min(bounds_size.height),
+    );
+    frame.fill_rectangle(
+        from,
+        Size::new(to.x - from.x, to.y - from.y),
+        Color::TRANSPARENT,
+    );
     let cells = canvas::Path::new(|path| {
         for (week_idx, week) in grid.weeks.iter().enumerate() {
             for (day_idx, cell) in week.iter().enumerate() {
