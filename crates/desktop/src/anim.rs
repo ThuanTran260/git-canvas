@@ -56,6 +56,13 @@ pub fn ease_out_quint(t: f32) -> f32 {
     1.0 - (1.0 - x).powi(5)
 }
 
+/// Cubic ease-out (`0.0..=1.0`), no overshoot; used by the refresh veil, cross-fade and count-up.
+#[allow(dead_code)] // wired up by the refresh motion plan (Task 4 removes this allow)
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - x).powi(3)
+}
+
 /// Cubic ease-out in the direction of travel: rising values use `1 - (1 - x)^3`,
 /// falling values use `x^3`, so both directions start fast and settle slowly.
 fn ease_out_cubic_toward(value: f32, target: f32) -> f32 {
