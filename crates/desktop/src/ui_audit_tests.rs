@@ -2530,3 +2530,69 @@ fn no_button_or_checkbox_style_uses_green() {
     assert!(styled > 10, "the scan found only {styled} control styles");
     assert!(offenders.is_empty(), "green on a control:\n{}", offenders.join("\n"));
 }
+
+/// Every text the view lays out at the default window size.
+fn view_texts(app: &App) -> Vec<(Rectangle, String)> {
+    measure_and_audit(app.view(), DEFAULT_VIEWPORT, "refresh").1.texts
+}
+
+fn view_has_text(app: &App, wanted: &str) -> bool {
+    view_texts(app).iter().any(|(_, text)| text == wanted)
+}
+
+#[test]
+fn readout_does_not_move_while_refreshing() {
+    let mut app = synced_ready_app();
+    tick_frames(&mut app, 45);
+    let readout_y = |app: &App| {
+        view_texts(app)
+            .iter()
+            .find(|(_, text)| text.starts_with('@') && text.contains("contributions"))
+            .map(|(bounds, _)| bounds.y)
+            .expect("readout")
+    };
+    let before = readout_y(&app);
+
+    let _ = app.update(Message::SubmitFetch);
+    tick_frames(&mut app, 15);
+
+    assert_eq!(readout_y(&app), before);
+}
+
+#[test]
+fn refresh_status_line_texts() {
+    let mut app = synced_ready_app();
+    let _ = app.update(Message::SubmitFetch);
+    tick_frames(&mut app, 15);
+    let loading = format!("Đang tải {}…", app.year_option.label());
+    assert!(view_has_text(&app, "Đang tải…"), "button label");
+    assert!(view_has_text(&app, &loading), "status line {loading:?}");
+
+    let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
+    tick_frames(&mut app, 30);
+    assert!(
+        view_texts(&app)
+            .iter()
+            .any(|(_, text)| text.starts_with("Đã cập nhật lúc ")),
+        "updated status"
+    );
+
+    let _ = app.update(Message::SubmitFetch);
+    let _ = app.update(Message::SyncCompleted(Err("network error".to_string())));
+    tick_frames(&mut app, 30);
+    assert!(view_has_text(&app, "Không tải được — thử lại"));
+}
+
+#[test]
+fn fast_refresh_never_shows_loading_label() {
+    let mut app = synced_ready_app();
+    let _ = app.update(Message::SubmitFetch);
+    assert!(!view_has_text(&app, "Đang tải…"), "before the reply");
+    let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
+
+    let start = app.fx_now;
+    for frame in 0..=30 {
+        let _ = app.update(Message::AnimationTick(start + Duration::from_millis(frame * 16)));
+        assert!(!view_has_text(&app, "Đang tải…"), "frame {frame}");
+    }
+}

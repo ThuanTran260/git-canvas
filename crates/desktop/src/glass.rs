@@ -443,7 +443,8 @@ fn accent_button(status: button::Status) -> button::Style {
     // Hover and press go darker: the white label must not lose contrast.
     let fill = match status {
         button::Status::Active | button::Status::Disabled => role::PRIMARY,
-        button::Status::Hovered | button::Status::Pressed => role::PRIMARY_FILL_HOVER,
+        button::Status::Hovered => role::PRIMARY_FILL_HOVER,
+        button::Status::Pressed => role::PRIMARY_FILL_PRESSED,
     };
     button_surface(solid(fill), readable_accent_text(Color::WHITE), control_shape())
 }
@@ -458,6 +459,11 @@ pub fn primary_button_style(_theme: &Theme, status: button::Status) -> button::S
         ),
         _ => accent_button(status),
     }
+}
+
+/// Primary button while its own fetch runs: it keeps the resting accent, so it does not grey out.
+pub fn primary_button_busy_style(_theme: &Theme, _status: button::Status) -> button::Style {
+    accent_button(button::Status::Active)
 }
 
 /// Neutral glass secondary button.
@@ -1007,7 +1013,7 @@ mod tests {
         for (status, fill) in [
             (button::Status::Active, role::PRIMARY),
             (button::Status::Hovered, role::PRIMARY_FILL_HOVER),
-            (button::Status::Pressed, role::PRIMARY_FILL_HOVER),
+            (button::Status::Pressed, role::PRIMARY_FILL_PRESSED),
         ] {
             for btn in [
                 primary_button_style(&theme, status),
@@ -1017,6 +1023,34 @@ mod tests {
                 assert_eq!(btn.shadow, Shadow::default());
                 assert_eq!(btn.border.width, 0.0);
             }
+        }
+    }
+
+    #[test]
+    fn pressed_primary_differs_from_hover_and_keeps_aa() {
+        let theme = Theme::Dark;
+        let hovered = primary_button_style(&theme, button::Status::Hovered);
+        let pressed = primary_button_style(&theme, button::Status::Pressed);
+        assert_ne!(pressed.background, hovered.background);
+        let ratio = min_contrast_over_background(
+            pressed.text_color,
+            pressed.background.expect("fill"),
+            role::BACKDROP_BASE,
+        );
+        assert!(ratio >= 4.5, "pressed label contrast {ratio:.2} < 4.5");
+    }
+
+    #[test]
+    fn busy_primary_looks_active() {
+        let theme = Theme::Dark;
+        let active = primary_button_style(&theme, button::Status::Active);
+        for status in [
+            button::Status::Active,
+            button::Status::Hovered,
+            button::Status::Pressed,
+            button::Status::Disabled,
+        ] {
+            assert_eq!(primary_button_busy_style(&theme, status), active, "{status:?}");
         }
     }
 

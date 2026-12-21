@@ -427,7 +427,6 @@ pub struct App {
     pub autofill_modal: AutoFillModalState,
     pub autofill_preview_cache: Option<AutoFillPlan>,
     pub year_label_cache: String,
-    pub repo_label_cache: String,
     pub clear_draft_hold: HoldConfirmState,
     pub undo_hold: HoldConfirmState,
     pub action_hold: HoldConfirmState,
@@ -610,7 +609,6 @@ impl App {
             autofill_modal: AutoFillModalState::default(),
             autofill_preview_cache: None,
             year_label_cache: year_option.label(),
-            repo_label_cache: "Chưa có repo".to_string(),
             clear_draft_hold: HoldConfirmState::new(CLEAR_DRAFT_HOLD_DURATION),
             undo_hold: HoldConfirmState::new(UNDO_HOLD_DURATION),
             action_hold: HoldConfirmState::new(ACTION_HOLD_DURATION),
@@ -1276,7 +1274,6 @@ impl App {
         let templates_joined = resp.config.message_templates.join("\n");
         self.saved_config = Some(resp.config);
         self.repo_status = Some(resp.status);
-        self.sync_repo_label();
 
         if was_unconfigured || prev_repo_path != next_repo_path || schedule_changed {
             self.invalidate_preview();
@@ -1377,12 +1374,6 @@ impl App {
         self.grid_revision = self.grid_revision.saturating_add(1);
         self.year_label_cache = self.year_option.label();
         self.refresh_autofill_preview();
-    }
-
-    fn sync_repo_label(&mut self) {
-        let target_meta = resolve_target_repo_meta(self.repo_status.as_ref(), &self.repos);
-        let is_git_repo = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
-        self.repo_label_cache = repo_chip_label(&target_meta, is_git_repo);
     }
 
     fn refresh_autofill_preview(&mut self) {
@@ -2260,7 +2251,6 @@ impl App {
                     self.anim
                         .set_repo_counters(status.total_commit_count, status.ahead_count);
                     self.repo_status = Some(status);
-                    self.sync_repo_label();
                     self.author_name_draft = None;
                     self.author_email_draft = None;
                     self.remote_url_draft = None;
@@ -2296,7 +2286,6 @@ impl App {
                     Ok(repos) => {
                         self.repos = repos;
                         self.repos_error = None;
-                        self.sync_repo_label();
                     }
                     Err(err) => {
                         self.repos_error = Some(err);
@@ -2501,7 +2490,6 @@ impl App {
                     self.anim
                         .set_repo_counters(resp.status.total_commit_count, resp.status.ahead_count);
                     self.repo_status = Some(resp.status);
-                    self.sync_repo_label();
                     self.rebuild_heatmap_grid();
                     let prev_step = self.session.selected_step_id;
                     self.session.advance_after_execute();
@@ -2550,7 +2538,6 @@ impl App {
                     self.anim
                         .set_repo_counters(resp.status.total_commit_count, resp.status.ahead_count);
                     self.repo_status = Some(resp.status);
-                    self.sync_repo_label();
                     self.toasts.push(
                         ToastKind::Success,
                         format!("Đã hoàn tác đợt {count} commit gần nhất."),
@@ -2597,7 +2584,6 @@ impl App {
                         self.anim
                             .set_repo_counters(status.total_commit_count, status.ahead_count);
                         self.repo_status = Some(status);
-                        self.sync_repo_label();
                     }
                     Err(err) => {
                         self.toasts.push(ToastKind::Error, err, Instant::now());
@@ -2612,7 +2598,6 @@ impl App {
                         .set_repo_counters(resp.status.total_commit_count, resp.status.ahead_count);
                     self.anim.trigger_push_glow();
                     self.repo_status = Some(resp.status.clone());
-                    self.sync_repo_label();
                     let pushed: Vec<(CellKey, u8)> = self
                         .on_push_success_pending()
                         .iter()
@@ -2760,8 +2745,10 @@ impl App {
                 }
                 self.toasts.tick(now);
                 // The boot splash spinner keeps turning while startup is pending.
-                let has_running_activity =
-                    self.session.running_activity().is_some() || self.is_boot_pending();
+                // The reload button's spinner outlasts the sync activity by the veil's hold.
+                let has_running_activity = self.session.running_activity().is_some()
+                    || self.is_boot_pending()
+                    || self.refresh_veil.shows_loading(now);
                 self.anim.tick(now, has_running_activity);
                 if !tasks.is_empty() {
                     return Task::batch(tasks);
@@ -2901,11 +2888,17 @@ impl App {
             year_option: self.year_option,
             current_year: self.today.year(),
             sync_loading: self.sync_loading,
+            loading_label: self.refresh_veil.shows_loading(self.fx_now),
+            status: self.refresh_veil.status(self.fx_now),
+            status_alpha: self
+                .refresh_veil
+                .status_alpha(self.fx_now, self.anim.reduced_motion),
+            synced_at: self
+                .last_synced_at
+                .map(|at| at.format("%H:%M:%S").to_string()),
             account_loading: self.account_loading,
-            config_loading: self.config_loading,
             spinner_phase: self.anim.spinner_phase,
             reduced_motion: self.anim.reduced_motion,
-            repo_label: &self.repo_label_cache,
             account: self.account_status.as_ref(),
             matched_sync: self.matched_sync(),
             sync_error: self.sync_error.as_deref(),
@@ -6556,6 +6549,18 @@ pub mod tests {
         assert!(!app.cell_fx.live_kinds().contains(&FxKind::Refresh));
         assert!(app.total_tween.is_none());
         assert!(app.refresh_veil.shows_loading(app.fx_now));
+    }
+
+    #[test]
+    fn spinner_keeps_turning_through_the_minimum_hold() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SubmitFetch);
+        backdate_refresh(&mut app, 200);
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
+        tick_frames(&mut app, 5);
+
+        assert!(app.refresh_veil.shows_loading(app.fx_now), "still holding");
+        assert!(app.anim.spinner_phase > 0.0);
     }
 
     #[test]

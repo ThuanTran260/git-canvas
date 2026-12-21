@@ -48,9 +48,11 @@ pub mod role {
     /// Lighter tint of the accent for text, rims and marks on dark surfaces. A fill
     /// that carries a white label uses `PRIMARY_FILL_HOVER` instead.
     pub const PRIMARY_HOVER: Color = color!(0x409cff);
-    /// Hover/pressed fill of the primary button and the selected segment: darker than
+    /// Hover fill of the primary button and the selected segment: darker than
     /// `PRIMARY`, so the white label never loses contrast as the pointer arrives.
     pub const PRIMARY_FILL_HOVER: Color = color!(0x0071e3);
+    /// Pressed fill of the same controls: one step darker than hover.
+    pub const PRIMARY_FILL_PRESSED: Color = color!(0x0060c8);
     pub const SUCCESS: Color = color!(0x30d158);
     pub const WARNING: Color = color!(0xffb340);
     pub const DANGER: Color = color!(0xff453a);
@@ -366,6 +368,7 @@ mod tests {
             ("primary", role::PRIMARY, color!(0x0a84ff)),
             ("primary_hover", role::PRIMARY_HOVER, color!(0x409cff)),
             ("primary_fill_hover", role::PRIMARY_FILL_HOVER, color!(0x0071e3)),
+            ("primary_fill_pressed", role::PRIMARY_FILL_PRESSED, color!(0x0060c8)),
             ("success", role::SUCCESS, color!(0x30d158)),
             ("warning", role::WARNING, color!(0xffb340)),
             ("danger", role::DANGER, color!(0xff453a)),

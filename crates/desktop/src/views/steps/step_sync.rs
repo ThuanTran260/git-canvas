@@ -4,12 +4,13 @@ use git_canvas_core::models::{
 };
 use git_canvas_core::workflow::StepId;
 use iced::widget::{button, column, container, pick_list, row, text, text_input};
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Color, Element, Length};
 
 use crate::glass;
+use crate::refresh::RefreshStatus;
 use crate::theme::{self, role};
 use crate::views::inspector::ACTION_H;
-use crate::views::loading::{boot_sync_checklist_card, boot_sync_steps};
+use crate::views::loading::spinner_canvas;
 use crate::views::split_wrap_row;
 use crate::views::steps::{
     banner, input_style, pick_list_menu_style, pick_list_style, segmented_button_style,
@@ -17,6 +18,9 @@ use crate::views::steps::{
 };
 
 pub const SYNC_USERNAME_INPUT_ID: &str = "sync-username-input";
+
+/// Height of Step 1's status line; it holds its place while empty so nothing below moves.
+const STATUS_LINE_H: f32 = 16.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct YearChoice {
@@ -37,12 +41,17 @@ pub struct StepSyncProps<'a, Message> {
     pub pat_input: &'a str,
     pub year_option: YearOption,
     pub current_year: i32,
+    /// True while a fetch is in flight.
     pub sync_loading: bool,
+    /// True while the refresh veil shows loading: late to appear, held a moment past the reply.
+    pub loading_label: bool,
+    pub status: RefreshStatus,
+    pub status_alpha: f32,
+    /// Local time of the last successful fetch, `HH:MM:SS`.
+    pub synced_at: Option<String>,
     pub account_loading: bool,
-    pub config_loading: bool,
     pub spinner_phase: f32,
     pub reduced_motion: bool,
-    pub repo_label: &'a str,
     pub account: Option<&'a GitHubAccountStatus>,
     pub matched_sync: Option<&'a ContributionsResponse>,
     pub sync_error: Option<&'a str>,
@@ -64,39 +73,36 @@ fn source_label(source: ContributionsSource) -> &'static str {
     }
 }
 
-/// Step 1's detail area: the loading checklist and the fetched readout.
+/// Says where the latest refresh stands; empty before the first one.
+fn status_line<'a, Message: 'a>(props: &StepSyncProps<'_, Message>) -> Element<'a, Message> {
+    let (label, color) = match (props.status, &props.synced_at) {
+        (RefreshStatus::Loading, _) => (
+            format!("Đang tải {}…", props.year_option.label()),
+            role::SECONDARY_LABEL,
+        ),
+        (RefreshStatus::Updated, Some(at)) => {
+            (format!("Đã cập nhật lúc {at}"), role::TERTIARY_LABEL)
+        }
+        (RefreshStatus::Failed, _) => (
+            "Không tải được — thử lại".to_string(),
+            glass::readable_accent_text(role::DANGER),
+        ),
+        (RefreshStatus::Idle, _) | (RefreshStatus::Updated, None) => {
+            (String::new(), role::TERTIARY_LABEL)
+        }
+    };
+    text(label)
+        .size(11)
+        .height(Length::Fixed(STATUS_LINE_H))
+        .color(color.scale_alpha(props.status_alpha))
+        .into()
+}
+
+/// Step 1's detail area: the refresh status line and the fetched readout.
 pub fn sync_detail<'a, Message: Clone + 'a>(
     props: StepSyncProps<'a, Message>,
 ) -> Vec<Element<'a, Message>> {
-    let mut blocks = Vec::new();
-
-    if props.sync_loading {
-        let login = props
-            .account
-            .filter(|a| a.authenticated)
-            .and_then(|a| a.login.as_deref())
-            .or_else(|| {
-                let trimmed = props.username_input.trim();
-                (!trimmed.is_empty()).then_some(trimmed)
-            });
-        let year_label = props.year_option.label();
-        let (steps, pct) = boot_sync_steps(
-            props.config_loading,
-            props.account_loading,
-            props.sync_loading,
-            login,
-            &year_label,
-            props.repo_label,
-        );
-        blocks.push(boot_sync_checklist_card(
-            pct,
-            steps,
-            props.spinner_phase,
-            props.reduced_motion,
-            false,
-            props.on_submit_fetch,
-        ));
-    }
+    let mut blocks = vec![status_line(&props)];
 
     if let Some(sync) = props.matched_sync {
         let private_label = if sync.includes_private {
@@ -143,7 +149,8 @@ pub fn sync_detail<'a, Message: Clone + 'a>(
         ));
     }
 
-    if blocks.is_empty() {
+    // While a fetch runs, the status line speaks for the missing readout.
+    if props.matched_sync.is_none() && !props.sync_loading {
         blocks.push(sub_card(
             text("Chưa có dữ liệu đóng góp — hãy bấm 'Tải lại biểu đồ' ở cột bên phải.")
                 .size(12)
@@ -164,21 +171,38 @@ fn can_submit<Message>(props: &StepSyncProps<'_, Message>) -> bool {
 pub fn sync_primary<'a, Message: Clone + 'a>(
     props: StepSyncProps<'a, Message>,
 ) -> Element<'a, Message> {
-    let label = if props.sync_loading {
-        "Đang tải…"
+    let caption = |label| text(label).font(theme::UI_FONT_SEMIBOLD).size(12);
+    let label: Element<'a, Message> = if props.loading_label {
+        row![
+            spinner_canvas(
+                props.spinner_phase,
+                props.reduced_motion,
+                10.0,
+                1.5,
+                Color::WHITE,
+            ),
+            caption("Đang tải…"),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into()
     } else {
-        "Tải lại biểu đồ"
+        caption("Tải lại biểu đồ").into()
     };
     let can_submit = can_submit(&props);
     let mut fetch_btn = button(
-        container(text(label).font(theme::UI_FONT_SEMIBOLD).size(12))
+        container(label)
             .center_x(Length::Fill)
             .center_y(Length::Fill),
     )
     .padding([0, 8])
     .width(Length::Fill)
     .height(Length::Fixed(ACTION_H))
-    .style(glass::primary_button_style);
+    .style(if props.sync_loading {
+        glass::primary_button_busy_style
+    } else {
+        glass::primary_button_style
+    });
     if can_submit {
         fetch_btn = fetch_btn.on_press(props.on_submit_fetch);
     }
