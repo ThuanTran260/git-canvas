@@ -10,6 +10,8 @@ use std::time::Instant;
 
 use iced::Color;
 
+use crate::anim::ease_out_cubic;
+use crate::refresh::UNDIM;
 use crate::theme::role::{self, HEAT, LABEL};
 
 /// `(week_idx, day_idx)` into `CalendarGrid.weeks`.
@@ -46,6 +48,8 @@ const ERASE_MS: f32 = 540.0;
 const ERASE_GROW_MS: f32 = 300.0;
 const ERASE_START_SCALE: f32 = 0.55;
 const CLEAR_STAGGER_MS: f32 = 35.0;
+
+const REFRESH_MS: f32 = UNDIM.as_millis() as f32;
 
 const ADJUST_MS: f32 = 650.0;
 const ADJUST_FADE_MS: f32 = 180.0;
@@ -89,6 +93,7 @@ pub enum FxKind {
     Adjust,
     Cascade,
     Celebration,
+    Refresh,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -295,6 +300,13 @@ struct AdjustFx {
     cancelled: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RefreshCell {
+    cell: CellKey,
+    old: u8,
+    new: u8,
+}
+
 #[derive(Debug, Clone)]
 struct CelebrationCell {
     cell: CellKey,
@@ -310,6 +322,8 @@ enum Body {
     Adjust(AdjustFx),
     Cascade { weeks: usize, revealed: Vec<CellKey> },
     Celebration(Vec<CelebrationCell>),
+    /// Cross-fades cells whose level changed in a refresh; holds `old` until the entry starts.
+    Refresh(Vec<RefreshCell>),
 }
 
 #[derive(Debug, Clone)]
@@ -327,6 +341,7 @@ impl Entry {
             Body::Adjust(_) => FxKind::Adjust,
             Body::Cascade { .. } => FxKind::Cascade,
             Body::Celebration(_) => FxKind::Celebration,
+            Body::Refresh(_) => FxKind::Refresh,
         }
     }
 
@@ -341,6 +356,7 @@ impl Entry {
                     + CASCADE_CELL_MS
             }
             Body::Celebration(cells) => sheen_start_ms(cells.len()) + SHEEN_MS,
+            Body::Refresh(_) => REFRESH_MS,
         }
     }
 
@@ -359,6 +375,7 @@ impl Entry {
                 .filter(|e| e.cell == cell)
                 .for_each(|e| e.cancelled = true),
             Body::Cascade { revealed, .. } => revealed.push(cell),
+            Body::Refresh(cells) => cells.retain(|c| c.cell != cell),
             _ => {}
         }
     }
@@ -511,6 +528,21 @@ impl CellFx {
         self.push(now, Body::Celebration(cells));
     }
 
+    /// Cross-fades `(cell, old_level, new_level)` from `start`, which may lie in the future:
+    /// the old colour holds until then.
+    // Task 4 removes this allow
+    #[allow(dead_code)]
+    pub fn spawn_refresh(&mut self, start: Instant, cells: Vec<(CellKey, u8, u8)>) {
+        if self.reduced_motion || cells.is_empty() {
+            return;
+        }
+        let cells = cells
+            .into_iter()
+            .map(|(cell, old, new)| RefreshCell { cell, old, new })
+            .collect();
+        self.push(start, Body::Refresh(cells));
+    }
+
     /// Composes every live entry: scale and alpha multiply, `white_mix` adds
     /// (clamped to 1), the newest entry's `fill` wins.
     pub fn modifier(&self, now: Instant, cell: CellKey, geo: FxGeometry) -> CellModifier {
@@ -541,6 +573,7 @@ impl CellFx {
                     cascade_modifier(*weeks, revealed, t, cell, &mut m);
                 }
                 Body::Celebration(cells) => celebration_modifier(cells, t, cell, geo, &mut m),
+                Body::Refresh(cells) => refresh_modifier(cells, t, cell, &mut m),
             }
         }
         m.white_mix = m.white_mix.min(1.0);
@@ -563,7 +596,7 @@ impl CellFx {
                     }
                 }
                 Body::Adjust(a) => out.push(adjust_label(a, t)),
-                Body::Cascade { .. } => {}
+                Body::Cascade { .. } | Body::Refresh(_) => {}
                 Body::Celebration(cells) => {
                     for (i, c) in cells.iter().enumerate() {
                         celebration_shapes(c, t - CELEB_STAGGER_MS * i as f32, &mut out);
@@ -628,6 +661,12 @@ impl CellFx {
                         }
                     }
                 }
+                Body::Refresh(refreshed) => cells.extend(
+                    refreshed
+                        .iter()
+                        .map(|c| c.cell)
+                        .filter(|c| c.0 < weeks && c.1 <= LAST_DAY_IDX),
+                ),
             }
         }
         cells.sort_unstable();
@@ -728,6 +767,13 @@ fn adjust_modifier(a: &AdjustFx, t: f32, cell: CellKey, m: &mut CellModifier) {
     }
     if t < ADJUST_BUMP_MS {
         m.scale *= 1.0 + 0.12 * (PI * t / ADJUST_BUMP_MS).sin();
+    }
+}
+
+fn refresh_modifier(cells: &[RefreshCell], t: f32, cell: CellKey, m: &mut CellModifier) {
+    if let Some(c) = cells.iter().find(|c| c.cell == cell) {
+        let p = ease_out_cubic(t / REFRESH_MS);
+        m.fill = Some(mix(level_color(c.old), level_color(c.new), p));
     }
 }
 
@@ -1198,5 +1244,99 @@ mod tests {
         let mut celeb = CellFx::new(1);
         celeb.spawn_celebration(t0, vec![((5, 1), 3)]);
         assert_eq!(celeb.modified_cells(t0 + ms(50), 53), None);
+    }
+
+    fn assert_fill(m: CellModifier, want: Color) {
+        let got = m.fill.expect("cell has a fill");
+        for (g, w) in [
+            (got.r, want.r),
+            (got.g, want.g),
+            (got.b, want.b),
+            (got.a, want.a),
+        ] {
+            assert!((g - w).abs() < 1e-5, "fill {got:?} != {want:?}");
+        }
+    }
+
+    #[test]
+    fn refresh_crossfades_from_old_to_new_colour() {
+        let t0 = Instant::now();
+        let mut fx = CellFx::new(7);
+        fx.spawn_refresh(t0, vec![((10, 3), 1, 3)]);
+        assert_fill(fx.modifier(t0, (10, 3), GEO), HEAT[1]);
+
+        let mid = fx.modifier(t0 + ms(120), (10, 3), GEO).fill.expect("mid fill");
+        for (channel, old, new) in [
+            (mid.r, HEAT[1].r, HEAT[3].r),
+            (mid.g, HEAT[1].g, HEAT[3].g),
+            (mid.b, HEAT[1].b, HEAT[3].b),
+        ] {
+            assert!(old.min(new) < channel && channel < old.max(new), "{mid:?}");
+        }
+        // Ease-out: more than half of the way there at half time.
+        assert!(mid.g > (HEAT[1].g + HEAT[3].g) / 2.0);
+
+        assert!(fx.is_active(t0 + ms(239)));
+        assert!(!fx.is_active(t0 + ms(241)));
+        assert_eq!(
+            fx.modifier(t0 + ms(241), (10, 3), GEO),
+            CellModifier::IDENTITY
+        );
+    }
+
+    #[test]
+    fn refresh_before_start_holds_old_colour() {
+        let now = Instant::now();
+        let mut fx = CellFx::new(7);
+        fx.spawn_refresh(now + ms(100), vec![((10, 3), 2, 4)]);
+        assert!(fx.is_active(now));
+        fx.prune(now);
+        assert_fill(fx.modifier(now, (10, 3), GEO), HEAT[2]);
+    }
+
+    #[test]
+    fn refresh_is_localized() {
+        let t0 = Instant::now();
+        let mut fx = CellFx::new(7);
+        fx.spawn_refresh(t0, vec![((2, 1), 0, 2), ((40, 6), 3, 1)]);
+        assert_eq!(fx.live_kinds(), vec![FxKind::Refresh]);
+        assert_eq!(
+            fx.modified_cells(t0 + ms(50), 53),
+            Some(vec![(2, 1), (40, 6)])
+        );
+        assert_eq!(
+            fx.modifier(t0 + ms(50), (3, 1), GEO),
+            CellModifier::IDENTITY
+        );
+        assert!(fx.shapes(t0 + ms(50), GEO).is_empty());
+    }
+
+    #[test]
+    fn reduced_motion_skips_refresh() {
+        let t0 = Instant::now();
+        let mut fx = CellFx::new(7);
+        fx.set_reduced_motion(true);
+        fx.spawn_refresh(t0, vec![((2, 1), 0, 2)]);
+        assert!(fx.is_empty());
+    }
+
+    #[test]
+    fn refresh_without_changes_spawns_nothing() {
+        let t0 = Instant::now();
+        let mut fx = CellFx::new(7);
+        fx.spawn_refresh(t0, Vec::new());
+        assert!(fx.is_empty());
+    }
+
+    #[test]
+    fn paint_cancels_refresh_on_that_cell() {
+        let t0 = Instant::now();
+        let mut fx = CellFx::new(7);
+        fx.spawn_refresh(t0, vec![((10, 3), 1, 3), ((20, 2), 1, 3)]);
+        fx.spawn_paint(t0 + ms(10), (10, 3), 3, 4, PaintOrigin::Drag);
+        // Past the drag paint's own fill, but still inside the cross-fade.
+        let now = t0 + ms(220);
+        assert_eq!(fx.modifier(now, (10, 3), GEO).fill, None);
+        assert!(fx.modifier(now, (20, 2), GEO).fill.is_some());
     }
 }
