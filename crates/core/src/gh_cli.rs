@@ -6,6 +6,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use regex::Regex;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::models::{
     ContributionsResponse, ContributionsSource, EmailMatchEvaluation, EmailMatchStatus,
@@ -17,11 +18,17 @@ pub const ACCOUNT_TTL_MS: u64 = 15_000;
 pub const REPOS_TTL_MS: u64 = 30_000;
 
 const GH_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+/// `gh` is stopped once it has written more than this to stdout.
+pub const GH_OUTPUT_LIMIT: usize = 8 * 1024 * 1024;
+const GH_STDERR_LIMIT: usize = 64 * 1024;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static HTTP_403_404_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bHTTP 40[34]\b").expect("valid HTTP status regex"));
+
+static HTTP_STATUS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bHTTP (\d{3})\b").expect("valid HTTP status regex"));
 
 static SCOPE_MENTION_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\bscopes?\b|user:email").expect("valid scope mention regex")
@@ -37,6 +44,20 @@ fn is_missing_email_scope(message: &str) -> bool {
 pub struct GhRunError {
     pub message: String,
     pub not_found: bool,
+    /// HTTP status `gh` reported on stderr.
+    pub status: Option<u16>,
+    pub kind: GhFailure,
+}
+
+/// What made a `gh` call fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GhFailure {
+    /// The `gh` binary is missing; a missing GitHub resource is `Http` with status 404.
+    NotFound,
+    Timeout,
+    TooLarge,
+    Http,
+    Other,
 }
 
 impl fmt::Display for GhRunError {
@@ -46,6 +67,22 @@ impl fmt::Display for GhRunError {
 }
 
 impl std::error::Error for GhRunError {}
+
+impl GhRunError {
+    /// A failure without an HTTP status.
+    fn local(kind: GhFailure, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            not_found: kind == GhFailure::NotFound,
+            status: None,
+            kind,
+        }
+    }
+
+    fn not_installed() -> Self {
+        Self::local(GhFailure::NotFound, "GitHub CLI (gh) chưa được cài đặt.")
+    }
+}
 
 /// Abstraction over `gh` CLI execution so unit tests can mock CLI responses deterministically.
 pub trait GhRunner: Send + Sync {
@@ -68,78 +105,149 @@ impl GhRunner for SystemGhRunner {
             if args.first().map(String::as_str) == Some("auth")
                 && args.get(1).map(String::as_str) == Some("token")
             {
-                return Err(GhRunError {
-                    message: "Không được phép gọi gh auth token.".to_string(),
-                    not_found: false,
-                });
+                return Err(GhRunError::local(
+                    GhFailure::Other,
+                    "Không được phép gọi gh auth token.",
+                ));
             }
 
-            let gh_bin = resolve_cli_binary("gh", None).ok_or_else(|| GhRunError {
-                message: "GitHub CLI (gh) chưa được cài đặt.".to_string(),
-                not_found: true,
-            })?;
+            let gh_bin =
+                resolve_cli_binary("gh", None).ok_or_else(GhRunError::not_installed)?;
 
             let mut cmd = tokio::process::Command::new(&gh_bin);
-            cmd.args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
+            cmd.args(args);
             #[cfg(windows)]
             cmd.creation_flags(CREATE_NO_WINDOW);
 
-            let child = cmd.spawn().map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    GhRunError {
-                        message: "GitHub CLI (gh) chưa được cài đặt.".to_string(),
-                        not_found: true,
-                    }
-                } else {
-                    GhRunError {
-                        message: redact_secrets(&format!("Không thể khởi chạy gh: {e}")),
-                        not_found: false,
-                    }
-                }
-            })?;
-
-            let output = match tokio::time::timeout(GH_COMMAND_TIMEOUT, child.wait_with_output())
-                .await
-            {
-                Ok(Ok(out)) => out,
-                Ok(Err(e)) => {
-                    return Err(GhRunError {
-                        message: redact_secrets(&format!("Lỗi khi thực thi gh: {e}")),
-                        not_found: false,
-                    });
-                }
-                Err(_) => {
-                    return Err(GhRunError {
-                        message: format!(
-                            "Lệnh gh vượt quá thời gian chờ ({} giây).",
-                            GH_COMMAND_TIMEOUT.as_secs()
-                        ),
-                        not_found: false,
-                    });
-                }
-            };
-
-            if output.status.success() {
-                Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-            } else {
-                let stderr_text = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                let stdout_text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                let combined = match (stderr_text.is_empty(), stdout_text.is_empty()) {
-                    (false, false) => format!("{stderr_text}\n{stdout_text}"),
-                    (false, true) => stderr_text,
-                    (true, false) => stdout_text,
-                    (true, true) => format!("Lệnh gh thoát với mã lỗi {:?}.", output.status.code()),
-                };
-                Err(GhRunError {
-                    message: redact_secrets(&combined),
-                    not_found: false,
-                })
-            }
+            run_capped(cmd, GH_OUTPUT_LIMIT, GH_COMMAND_TIMEOUT).await
         })
+    }
+}
+
+/// Runs `cmd` and returns its stdout, stopping it after `timeout` or past `limit` bytes of stdout.
+async fn run_capped(
+    mut cmd: tokio::process::Command,
+    limit: usize,
+    timeout: Duration,
+) -> Result<String, GhRunError> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            GhRunError::not_installed()
+        } else {
+            GhRunError::local(
+                GhFailure::Other,
+                redact_secrets(&format!("Không thể khởi chạy gh: {e}")),
+            )
+        }
+    })?;
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let stderr = child.stderr.take().expect("stderr is piped");
+
+    let finished = tokio::time::timeout(timeout, async {
+        // Both pipes are drained together so a full one cannot block `gh`.
+        let (out, err) = tokio::try_join!(
+            read_stdout(stdout, limit),
+            read_stderr(stderr, GH_STDERR_LIMIT)
+        )?;
+        let status = child.wait().await.map_err(read_failure)?;
+        Ok::<_, GhRunError>((status, out, err))
+    })
+    .await;
+
+    let (status, out, err) = match finished {
+        Ok(Ok(done)) => done,
+        Ok(Err(error)) => {
+            // Killing can only fail when the process has already exited.
+            let _ = child.kill().await;
+            return Err(error);
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err(GhRunError::local(
+                GhFailure::Timeout,
+                format!(
+                    "Lệnh gh vượt quá thời gian chờ ({} giây).",
+                    timeout.as_secs()
+                ),
+            ));
+        }
+    };
+
+    if status.success() {
+        return Ok(String::from_utf8_lossy(&out).into_owned());
+    }
+
+    let stderr_text = String::from_utf8_lossy(&err).trim().to_string();
+    let stdout_text = String::from_utf8_lossy(&out).trim().to_string();
+    let http_status = HTTP_STATUS_RE
+        .captures(&stderr_text)
+        .and_then(|found| found[1].parse().ok());
+    let combined = match (stderr_text.is_empty(), stdout_text.is_empty()) {
+        (false, false) => format!("{stderr_text}\n{stdout_text}"),
+        (false, true) => stderr_text,
+        (true, false) => stdout_text,
+        (true, true) => format!("Lệnh gh thoát với mã lỗi {:?}.", status.code()),
+    };
+    Err(GhRunError {
+        message: redact_secrets(&combined),
+        not_found: false,
+        status: http_status,
+        kind: if http_status.is_some() {
+            GhFailure::Http
+        } else {
+            GhFailure::Other
+        },
+    })
+}
+
+fn read_failure(error: std::io::Error) -> GhRunError {
+    GhRunError::local(
+        GhFailure::Other,
+        redact_secrets(&format!("Lỗi khi thực thi gh: {error}")),
+    )
+}
+
+/// Reads stdout to its end, failing as soon as it grows past `limit`.
+async fn read_stdout(
+    mut pipe: impl AsyncRead + Unpin,
+    limit: usize,
+) -> Result<Vec<u8>, GhRunError> {
+    let mut kept = Vec::new();
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        let read = pipe.read(&mut chunk).await.map_err(read_failure)?;
+        if read == 0 {
+            return Ok(kept);
+        }
+        if kept.len() + read > limit {
+            return Err(GhRunError::local(
+                GhFailure::TooLarge,
+                format!("Dữ liệu quá lớn: gh trả về hơn {limit} byte."),
+            ));
+        }
+        kept.extend_from_slice(&chunk[..read]);
+    }
+}
+
+/// Reads stderr to its end, keeping the first `limit` bytes.
+async fn read_stderr(
+    mut pipe: impl AsyncRead + Unpin,
+    limit: usize,
+) -> Result<Vec<u8>, GhRunError> {
+    let mut kept = Vec::new();
+    let mut chunk = vec![0; 8 * 1024];
+    loop {
+        let read = pipe.read(&mut chunk).await.map_err(read_failure)?;
+        if read == 0 {
+            return Ok(kept);
+        }
+        let room = limit - kept.len();
+        kept.extend_from_slice(&chunk[..read.min(room)]);
     }
 }
 
@@ -156,7 +264,7 @@ struct ReposCacheEntry {
 
 /// GitHub CLI service with in-memory TTL caching for account status and repository listings.
 pub struct GhService {
-    runner: Arc<dyn GhRunner>,
+    pub(crate) runner: Arc<dyn GhRunner>,
     account_cache: tokio::sync::RwLock<Option<CacheEntry<GitHubAccountStatus>>>,
     repos_cache: tokio::sync::RwLock<Option<ReposCacheEntry>>,
 }
@@ -622,6 +730,8 @@ mod tests {
                     message: "gh: HTTP 404: needs \"user\" scope with ghp_1234567890abcdef"
                         .to_string(),
                     not_found: false,
+                    status: None,
+                    kind: GhFailure::Other,
                 })
             } else {
                 Ok("[]".to_string())
@@ -688,6 +798,8 @@ mod tests {
                 Err(GhRunError {
                     message: "unexpected".to_string(),
                     not_found: false,
+                    status: None,
+                    kind: GhFailure::Other,
                 })
             }
         }));
@@ -736,6 +848,8 @@ mod tests {
             Err(GhRunError {
                 message: "not found".to_string(),
                 not_found: true,
+                status: None,
+                kind: GhFailure::NotFound,
             })
         }));
         let missing_svc = GhService::with_runner(missing_runner);
@@ -756,6 +870,8 @@ mod tests {
                     message: "network error Bearer secret.jwt.token and ghp_1234567890abcdef"
                         .to_string(),
                     not_found: false,
+                    status: None,
+                    kind: GhFailure::Other,
                 })
             }
         }));
@@ -777,6 +893,8 @@ mod tests {
                 Err(GhRunError {
                     message: message.to_string(),
                     not_found: false,
+                    status: None,
+                    kind: GhFailure::Other,
                 })
             }
         }));
@@ -869,5 +987,83 @@ mod tests {
             assert_eq!(result.suggested_noreply, case.expected_suggested_noreply);
             assert!(!result.hint.trim().is_empty());
         }
+    }
+
+    /// Stands in for `gh`: the test binary runs itself and only this test does anything.
+    #[test]
+    fn capped_child() {
+        use std::io::Write;
+        let Ok(mode) = std::env::var("GH_CAPPED_CHILD") else {
+            return;
+        };
+        let mut out = std::io::stdout();
+        match mode.as_str() {
+            "spew" => while out.write_all(&[b'x'; 4096]).is_ok() {},
+            "noisy" => {
+                std::io::stderr()
+                    .write_all(&vec![b'e'; 512 * 1024])
+                    .expect("stderr");
+                out.write_all(b"done").expect("stdout");
+            }
+            "fail" => {
+                out.write_all(br#"{"message":"No commit found","status":"422"}"#)
+                    .expect("stdout");
+                eprint!("gh: No commit found (HTTP 422) ghp_1234567890abcdef");
+                std::process::exit(1);
+            }
+            _ => std::thread::sleep(Duration::from_secs(30)),
+        }
+        out.flush().expect("flush");
+        std::process::exit(0);
+    }
+
+    async fn run_child(
+        mode: &str,
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<String, GhRunError> {
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().expect("test binary"));
+        cmd.args([
+            "gh_cli::tests::capped_child",
+            "--exact",
+            "--nocapture",
+            "--quiet",
+        ])
+        .env("GH_CAPPED_CHILD", mode);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        run_capped(cmd, limit, timeout).await
+    }
+
+    const AMPLE: Duration = Duration::from_secs(10);
+
+    #[tokio::test]
+    async fn output_over_the_limit_stops_gh() {
+        let err = run_child("spew", 64 * 1024, AMPLE).await.expect_err("too large");
+        assert_eq!(err.kind, GhFailure::TooLarge);
+        assert!(err.message.contains("Dữ liệu quá lớn"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn stderr_is_drained_while_stdout_is_read() {
+        let out = run_child("noisy", GH_OUTPUT_LIMIT, AMPLE).await.expect("success");
+        assert!(out.ends_with("done"));
+    }
+
+    #[tokio::test]
+    async fn a_failure_keeps_the_http_status_and_redacts() {
+        let err = run_child("fail", GH_OUTPUT_LIMIT, AMPLE).await.expect_err("exit 1");
+        assert_eq!((err.kind, err.status), (GhFailure::Http, Some(422)));
+        assert!(err.message.starts_with("gh: No commit found (HTTP 422)"), "{}", err.message);
+        assert!(err.message.contains(r#""status":"422""#));
+        assert!(!err.message.contains("ghp_1234567890abcdef"));
+    }
+
+    #[tokio::test]
+    async fn a_silent_gh_times_out() {
+        let err = run_child("sleep", GH_OUTPUT_LIMIT, Duration::from_millis(500))
+            .await
+            .expect_err("timeout");
+        assert_eq!(err.kind, GhFailure::Timeout);
     }
 }
