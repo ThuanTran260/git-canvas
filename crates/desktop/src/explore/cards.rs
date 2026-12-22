@@ -54,6 +54,8 @@ pub struct Card {
     pub frame: Frame,
     /// Whether the shared card has been given its place beside the files.
     placed: bool,
+    /// The section ↑ and ↓ count from; `None` for the first one.
+    current: Option<Key>,
 }
 
 impl Card {
@@ -77,6 +79,19 @@ impl Card {
 
     fn holds(&self, key: &Key) -> bool {
         self.sections.iter().any(|section| section.key == *key)
+    }
+
+    /// Keeps the sections `keep` answers for. A current section that goes hands over to the next
+    /// one that stays, or to the previous one at the end.
+    fn retain_sections(&mut self, keep: impl Fn(&Key) -> bool) {
+        if let Some(current) = &self.current {
+            let keys = || self.sections.iter().map(|section| &section.key);
+            let from = keys().position(|key| key == current).unwrap_or(0);
+            let next = keys().skip(from).find(|key| keep(key));
+            let heir = next.or_else(|| keys().take(from).filter(|key| keep(key)).last());
+            self.current = heir.cloned();
+        }
+        self.sections.retain(|section| keep(&section.key));
     }
 }
 
@@ -102,8 +117,6 @@ pub struct Cards {
     text_size: usize,
     /// The hand-set size of the shared card, kept while there is none.
     shared_size: HandSize,
-    /// The section `step` last went to.
-    at: usize,
     next_id: u32,
 }
 
@@ -120,7 +133,6 @@ impl Cards {
             pulled: Vec::new(),
             text_size: DEFAULT_TEXT,
             shared_size: HandSize::default(),
-            at: 0,
             next_id: 0,
         }
     }
@@ -155,14 +167,14 @@ impl Cards {
     /// otherwise a new one opens, to be placed beside the file.
     pub fn choose_only(&mut self, key: Key) {
         self.pulled.clear();
-        self.at = 0;
         match self.shared.as_mut().filter(|card| card.holds(&key)) {
             Some(card) => {
                 if card.sections.len() > 1 {
                     card.scroll = 0.0;
                 }
-                card.sections.retain(|section| section.key == key);
+                card.retain_sections(|other| *other == key);
                 card.sections[0].folded = false;
+                card.current = None;
             }
             None => self.shared = Some(self.open_shared(key)),
         }
@@ -190,6 +202,13 @@ impl Cards {
         }
     }
 
+    /// Says which section of the shared card is in view, at the top; ↑ and ↓ count from it.
+    pub fn set_current(&mut self, key: &Key) {
+        if let Some(card) = self.shared.as_mut().filter(|card| card.holds(key)) {
+            card.current = Some(key.clone());
+        }
+    }
+
     /// The ↑ and ↓ of the shared card, `by` being -1 or 1. With one file chosen it is replaced
     /// by a neighbour in `files`, round the ends; with several, the answer is the section to
     /// scroll to. `None` when there is nothing to go to.
@@ -200,14 +219,18 @@ impl Cards {
             (from as i64 + i64::from(by)).rem_euclid(len as i64) as usize
         };
         if chosen > 1 {
-            self.at = round(self.at, card.sections.len());
-            return Some(card.sections[self.at].key.clone());
+            let current = card.current.as_ref();
+            let from = card.sections.iter().position(|section| Some(&section.key) == current);
+            let to = round(from.unwrap_or(0), card.sections.len());
+            card.current = Some(card.sections[to].key.clone());
+            return card.current.clone();
         }
         let section = card.sections.first_mut()?;
         let from = files.iter().position(|file| *file == section.key)?;
         section.key = files[round(from, files.len())].clone();
         section.folded = false;
         card.scroll = 0.0;
+        card.current = None;
         Some(section.key.clone())
     }
 
@@ -232,7 +255,8 @@ impl Cards {
         let id = self.new_id();
         let text_px = self.text_px();
         let shared = self.shared.as_mut().ok_or(PullError::LastSection)?;
-        let mut section = shared.sections.remove(index);
+        let mut section = shared.sections[index].clone();
+        shared.retain_sections(|other| other != key);
         section.folded = false;
         let start = at.unwrap_or_else(|| shared.target().position() + PULL_OFFSET);
         let two = shared.two;
@@ -246,6 +270,7 @@ impl Cards {
             moved: at.is_some(),
             frame: Frame::new(start, text_px, HandSize::default(), false, two),
             placed: true,
+            current: None,
         };
         self.pulled.push(card);
         Ok(id)
@@ -279,7 +304,7 @@ impl Cards {
     /// Keeps the files `keep` answers for; cards left empty close.
     pub fn retain(&mut self, keep: impl Fn(&Key) -> bool) {
         for card in self.all_mut() {
-            card.sections.retain(|section| keep(&section.key));
+            card.retain_sections(&keep);
         }
         self.pulled.retain(|card| !card.sections.is_empty());
         if self.shared.as_ref().is_some_and(|card| card.sections.is_empty()) {
@@ -427,6 +452,7 @@ impl Cards {
             moved: false,
             frame: Frame::new(Point::ORIGIN, self.text_px(), self.shared_size, true, false),
             placed: false,
+            current: None,
         }
     }
 
@@ -436,15 +462,13 @@ impl Cards {
                 let folded = card.sections.len() >= OPEN_SECTIONS;
                 card.sections.push(Section { key, folded });
             }
-            None => {
-                self.at = 0;
-                self.shared = Some(self.open_shared(key));
-            }
+            None => self.shared = Some(self.open_shared(key)),
         }
     }
 
-    /// Makes the first pulled-out card the shared one, where `old` stood. The shared card's
-    /// hand-set size goes with the role; a fill ends, as the card moves from under the camera.
+    /// Makes the first pulled-out card the shared one, where `old` stood. It keeps its hand-set
+    /// size, takes the remembered one of the shared card for what it was not given, and that is
+    /// remembered from then on. A fill ends, as the card moves from under the camera.
     fn promote(&mut self, old: Option<Card>) {
         if self.pulled.is_empty() {
             return;
@@ -453,13 +477,12 @@ impl Cards {
         card.shared = true;
         card.moved = false;
         card.frame.unfill();
-        self.shared_size = self.shared_size.or(card.frame.hand());
+        self.shared_size = card.frame.hand().or(self.shared_size);
         card.frame.set_hand(self.shared_size);
         card.placed = old.as_ref().is_some_and(|old| old.placed);
         if let Some(old) = old.filter(|old| old.placed) {
             card.frame.move_to(old.target().position());
         }
-        self.at = 0;
         self.shared = Some(card);
     }
 }
@@ -619,6 +642,42 @@ mod tests {
         assert_eq!(cards.step(&[], 1), Some(key(0)));
         assert_eq!(cards.step(&[], -1), Some(key(2)));
         assert_eq!(held(shared(&cards)), keys(3));
+    }
+
+    #[test]
+    fn step_counts_from_the_same_section_after_one_above_it_is_dropped() {
+        let mut cards = chosen(3);
+        assert_eq!(cards.step(&[], 1), Some(key(1)));
+        cards.drop_key(&key(0));
+        assert_eq!(cards.step(&[], 1), Some(key(2)));
+    }
+
+    #[test]
+    fn step_counts_from_the_section_in_view() {
+        let mut cards = chosen(6);
+        cards.set_current(&key(4));
+        assert_eq!(cards.step(&[], 1), Some(key(5)));
+        cards.set_current(&key(2));
+        cards.set_current(&key(30));
+        assert_eq!(cards.step(&[], -1), Some(key(1)), "a key not on the card is ignored");
+    }
+
+    #[test]
+    fn a_dropped_current_section_hands_over_to_the_next_one() {
+        let mut cards = chosen(5);
+        cards.set_current(&key(1));
+        cards.retain(|k| *k != key(1) && *k != key(2));
+        // Now on key 3.
+        assert_eq!(cards.step(&[], 1), Some(key(4)));
+    }
+
+    #[test]
+    fn a_current_section_pulled_out_from_the_end_hands_over_to_the_previous_one() {
+        let mut cards = chosen(4);
+        cards.set_current(&key(3));
+        cards.pull_out(&key(3), None).expect("pull out");
+        // Now on key 2.
+        assert_eq!(cards.step(&[], -1), Some(key(1)));
     }
 
     #[test]
@@ -921,19 +980,42 @@ mod tests {
     }
 
     #[test]
-    fn a_promoted_card_takes_the_size_the_shared_one_was_given() {
+    fn a_promoted_card_keeps_its_own_hand_set_size() {
         let mut cards = chosen(2);
         let id = shared_id(&cards);
         let at = shared(&cards).rect();
-        cards.drag_edge(id, Edge::Right, Point::new(at.x + 700.0, at.y), MAP);
+        cards.drag_edge(id, Edge::Corner, Point::new(at.x + 700.0, at.y + 300.0), MAP);
         let out = cards.pull_out(&key(1), Some(Point::new(0.0, 0.0))).expect("pull out");
         cards.drag_edge(out, Edge::Corner, Point::new(500.0, 250.0), MAP);
         cards.close(id);
-        // The width of the shared card; the height only the promoted one was given.
-        assert_eq!(size(&cards, out), (700.0, 250.0));
+        assert_eq!(size(&cards, out), (500.0, 250.0));
+        // It is the shared card now, so this is the size that is remembered.
         cards.close(out);
         cards.choose_only(key(3));
-        assert_eq!(size(&cards, shared_id(&cards)), (700.0, 250.0));
+        assert_eq!(size(&cards, shared_id(&cards)), (500.0, 250.0));
+    }
+
+    #[test]
+    fn a_promoted_card_without_a_hand_set_size_takes_the_shared_ones() {
+        let mut cards = chosen(2);
+        let id = shared_id(&cards);
+        let at = shared(&cards).rect();
+        cards.drag_edge(id, Edge::Corner, Point::new(at.x + 700.0, at.y + 300.0), MAP);
+        let out = cards.pull_out(&key(1), None).expect("pull out");
+        cards.close(id);
+        assert_eq!(size(&cards, out), (700.0, 300.0));
+    }
+
+    #[test]
+    fn a_promoted_card_takes_only_the_parts_it_was_not_given() {
+        let mut cards = chosen(2);
+        let id = shared_id(&cards);
+        let at = shared(&cards).rect();
+        cards.drag_edge(id, Edge::Corner, Point::new(at.x + 700.0, at.y + 300.0), MAP);
+        let out = cards.pull_out(&key(1), Some(Point::new(0.0, 0.0))).expect("pull out");
+        cards.drag_edge(out, Edge::Bottom, Point::new(0.0, 250.0), MAP);
+        cards.close(id);
+        assert_eq!(size(&cards, out), (700.0, 250.0));
     }
 
     #[test]
@@ -992,9 +1074,24 @@ mod tests {
         cards.fill(shared_id(&cards), VIEW);
         let out = cards.pull_out(&key(1), None).expect("pull out");
         assert_eq!(cards.filled(), None);
-        cards.fill(out, VIEW);
+        cards.fill(shared_id(&cards), VIEW);
         cards.put_back(out);
         assert_eq!(cards.filled(), None);
+    }
+
+    #[test]
+    fn a_filled_pulled_out_card_is_neither_placed_nor_dragged() {
+        let mut cards = chosen(2);
+        let out = cards.pull_out(&key(1), None).expect("pull out");
+        cards.place(500.0, 100.0, VIEW);
+        let old = cards.get(out).expect("card").target();
+        cards.fill(out, VIEW);
+        // A narrow map would put it below the shared card.
+        cards.place(500.0, 100.0, Size::new(600.0, 900.0));
+        cards.get_mut(out).expect("card").drag_to(Point::new(70.0, 80.0));
+        cards.unfill();
+        let card = cards.get(out).expect("card");
+        assert_eq!((card.target(), card.moved), (old, false));
     }
 
     #[test]
@@ -1072,7 +1169,7 @@ mod tests {
             let one = files[rng.usize(..files.len())].clone();
             let ids: Vec<CardId> = cards.all().map(|card| card.id).collect();
             let id = ids.get(rng.usize(..ids.len().max(1))).copied();
-            match rng.usize(..12) {
+            match rng.usize(..17) {
                 0 => cards.choose_only(one),
                 1 | 2 => cards.toggle(one),
                 3 => cards.toggle_all(&files[..rng.usize(..files.len())]),
@@ -1090,6 +1187,20 @@ mod tests {
                 8 => id.into_iter().for_each(|id| cards.close(id)),
                 9 => cards.drop_key(&one),
                 10 => cards.retain(|k| *k != one),
+                11 => cards.unfill(),
+                12 => cards.refit(Size::new(rng.f32() * 2000.0, rng.f32() * 1000.0)),
+                13 => {
+                    let to = Point::new(rng.f32() * 3000.0, rng.f32() * 2000.0);
+                    id.into_iter().for_each(|id| cards.drag_edge(id, Edge::Corner, to, MAP));
+                }
+                14 => {
+                    if rng.bool() {
+                        cards.larger();
+                    } else {
+                        cards.smaller();
+                    }
+                }
+                15 => cards.set_current(&one),
                 _ => {
                     id.into_iter().for_each(|id| cards.fill(id, VIEW));
                     cards.place(500.0, 100.0, VIEW);
@@ -1101,6 +1212,8 @@ mod tests {
             assert_eq!(unique.len(), all.len(), "call {call}: a key in two places");
             assert!(cards.all().all(|card| !card.sections.is_empty()), "call {call}: empty card");
             assert!(cards.all().count() <= 4, "call {call}");
+            let filled = cards.all().filter(|card| card.frame.is_filled()).count();
+            assert!(filled <= 1, "call {call}: two filled cards");
             let shared = cards.all().filter(|card| card.shared).count();
             assert_eq!(shared, usize::from(cards.all().count() > 0), "call {call}: one shared card");
         }
