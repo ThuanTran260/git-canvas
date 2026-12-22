@@ -2217,11 +2217,20 @@ const MONO_DATA_SITES: &[(&str, &str, usize)] = &[
     ("views/target_repo_card.rs", "target_repo_card", 2),
 ];
 
+/// Explore files that draw code or paths, which may use the mono face anywhere.
+const MONO_CODE_FILES: &[&str] = &[
+    "explore/card_body.rs",
+    "explore/card_view.rs",
+    "explore/diff_text.rs",
+    "explore/scene.rs",
+    "explore/side.rs",
+];
+
 #[test]
 fn mono_font_only_in_data_sites() {
     let mut found: BTreeMap<(String, String), usize> = BTreeMap::new();
     for (name, source) in crate_sources() {
-        if name == "theme.rs" {
+        if name == "theme.rs" || MONO_CODE_FILES.contains(&name.as_str()) {
             continue;
         }
         let mut function = String::new();

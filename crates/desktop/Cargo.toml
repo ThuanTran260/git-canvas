@@ -5,6 +5,10 @@ description = "GitHub Contribution Graph Visualizer & Safe Commit Backfiller"
 authors = ["ThuanTran260"]
 edition = "2021"
 
+[features]
+# The measurement run of the Explore map; never in a release.
+explore-bench = []
+
 [dependencies]
 git-canvas-core = { path = "../core" }
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "wgpu-bare", "web-colors", "tokio", "canvas", "crisp", "advanced", "image-without-codecs"] }

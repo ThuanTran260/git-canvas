@@ -140,6 +140,44 @@ pub mod role {
     ];
 }
 
+/// Colours of the "Khám phá" map and its cards.
+// Task 11 removes this allowance once the map draws with them.
+#[allow(dead_code)]
+pub mod explore {
+    use iced::{color, Color};
+
+    // Each node kind as (fill, rim).
+    pub const KIND_ROOT: (Color, Color) = (color!(0x0071e3), color!(0x5fb0ff));
+    pub const KIND_REPO: (Color, Color) = (color!(0x2b4a92), color!(0x6f9bff));
+    pub const KIND_DAY: (Color, Color) = (color!(0x17506a), color!(0x37b4d3));
+    pub const KIND_COMMIT: (Color, Color) = (color!(0x22345f), color!(0x7088bd));
+    pub const KIND_PR: (Color, Color) = (color!(0x43367f), color!(0xa08bf0));
+    pub const KIND_COMMENT: (Color, Color) = (color!(0x5a4320), color!(0xffb340));
+    pub const KIND_FILE: (Color, Color) = (color!(0x17503f), color!(0x35d08f));
+    pub const KIND_HELPER: (Color, Color) = (color!(0x1c2a4e), color!(0x5a6b95));
+
+    pub const EDGE: Color = color!(0x8faff0, 0.40);
+    /// Edges from the root to the selection.
+    pub const PATH: Color = color!(0x8fc4ff);
+    pub const DOT: Color = color!(0xaac8ff, 0.30);
+    pub const LIGHT: Color = color!(0x5496ff, 0.38);
+    /// Behind the controls that float over the map.
+    pub const CHIP: Color = color!(0x0e1a46, 0.88);
+
+    pub const CARD: Color = color!(0x101d45);
+    pub const CARD_HEADER: Color = color!(0x1a2b5f);
+    pub const CARD_SECTION: Color = color!(0x152450);
+    pub const CARD_RIM: Color = color!(0xaac8ff, 0.38);
+
+    pub const ADDED: Color = color!(0x4fd67c);
+    pub const REMOVED: Color = color!(0xff7b72);
+    pub const HUNK: Color = color!(0x3c82ff);
+    /// Alpha of the line tint behind added, removed and hunk lines.
+    pub const TINT: f32 = 0.16;
+    /// Alpha of the tint behind a changed word.
+    pub const MARK_TINT: f32 = 0.35;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextStyle {
     pub size: f32,

@@ -15,6 +15,7 @@ use single_instance::SingleInstance;
 mod anim;
 mod app;
 mod cell_fx;
+mod explore;
 mod glass;
 mod icons;
 mod motion;
