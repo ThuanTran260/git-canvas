@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use chrono::NaiveDate;
+use chrono::{Datelike, NaiveDate};
 use git_canvas_core::calendar::{build_calendar_grid, YearOption};
 use git_canvas_core::git::SAFE_BATCH_WARNING_THRESHOLD;
 use git_canvas_core::models::{
@@ -25,12 +25,14 @@ use crate::app::tests::{
 use crate::app::{App, Message};
 use crate::cell_fx::{CellFx, PaintOrigin};
 use crate::glass;
+use crate::refresh::RefreshVeil;
 use crate::theme::{self, role};
 use crate::views::autofill_modal::{
     autofill_modal_overlay, AutoFillModalProps, AutoFillModalState, AutoFillMode,
 };
 use crate::views::guide_zone::{DrawerTab, DRAWER_WIDTH_PX};
 use crate::views::inspector::ACTION_H;
+use crate::views::steps::step_sync::{sync_primary, YearChoice};
 use crate::views::paint_toolbar::{
     brush_controls, draft_action_row, BrushProps, DraftActionProps, NextAction,
 };
@@ -1208,6 +1210,84 @@ fn heatmap_veil_dims_cells_toward_the_surface() {
     assert_eq!(gap_px(&on_cell), gap_px(&dimmed), "the sheen skips gaps");
 }
 
+/// Dim and cross-fade let the glass behind the grid through: no surface paint over it.
+#[test]
+fn veil_and_crossfade_never_paint_over_the_glass() {
+    // The GPU glass as measured behind the grid.
+    let glass = iced::Color {
+        r: 15.0 / 255.0,
+        g: 45.0 / 255.0,
+        b: 118.0 / 255.0,
+        a: 1.0,
+    };
+    let today = NaiveDate::from_ymd_opt(2026, 6, 15).expect("valid date");
+    let empty = BTreeMap::new();
+    let grid = build_calendar_grid(
+        YearOption::Specific(2026),
+        today,
+        &empty,
+        &BTreeMap::new(),
+        true,
+    );
+    let (week, day) = (20, 3);
+    assert!(grid.weeks[week][day].in_range);
+    let (width, height) = (900u32, 168u32);
+    let layout = compute_heatmap_layout(Size::new(width as f32, height as f32), grid.weeks.len());
+    let caches = HeatmapCaches::new();
+    let pending = std::collections::BTreeSet::new();
+    let now = Instant::now();
+    let render = |dim: f32, fx: Option<&CellFx>| {
+        let elem: Element<'_, ()> = heatmap_canvas(
+            HeatmapCanvas {
+                grid: &grid,
+                grid_revision: 1,
+                only_empty_cells: true,
+                busy: false,
+                focus_active: false,
+                focused_date: None,
+                caches: &caches,
+                fx: fx.map(|fx| FxView { fx, now }),
+                veil: HeatmapVeil {
+                    dim,
+                    sheen_phase: None,
+                },
+                pending_dates: &pending,
+                on_paint: Box::new(|_, _| ()),
+                on_erase: Box::new(|_| ()),
+                on_focus_date: Box::new(|_| ()),
+                on_blur: Box::new(|| ()),
+                on_adjust_cell: Box::new(|_, _| ()),
+                on_step_brush: Box::new(|_| ()),
+            },
+            height as f32,
+        );
+        render_element_rgba(elem, width, height, glass)
+    };
+    let top_left = layout.cell_top_left(week, day);
+    let centre_y = (top_left.y + layout.cell_size / 2.0) as u32;
+    let centre_x = (top_left.x + layout.cell_size / 2.0) as u32;
+
+    let dimmed = render(1.0, None);
+    let cell = pixel_rgb(&dimmed, width, centre_x, centre_y);
+    assert!(
+        max_channel_diff(cell, [22, 52, 122]) <= 3,
+        "dimmed empty cell {cell:?} must be a fainter cell on the glass"
+    );
+
+    let mut fx = CellFx::new(7);
+    fx.spawn_refresh(now, vec![((week, day), 0, 4)]);
+    let clear = render(0.0, None);
+    let fading = render(0.0, Some(&fx));
+    // The first pixel of the gap on either side of the cross-fading cell.
+    for x in [top_left.x as u32 - 1, (top_left.x + layout.cell_size) as u32] {
+        assert_eq!(
+            pixel_rgb(&clear, width, x, centre_y),
+            pixel_rgb(&fading, width, x, centre_y),
+            "gap pixel at x = {x} beside a cross-fading cell"
+        );
+    }
+}
+
 #[test]
 fn veil_keeps_overlay_on_top() {
     let today = NaiveDate::from_ymd_opt(2026, 6, 15).expect("valid date");
@@ -1232,6 +1312,10 @@ fn veil_keeps_overlay_on_top() {
     let caches = HeatmapCaches::new();
     let pending = std::collections::BTreeSet::new();
 
+    // Puts the sheen band, the one thing the veil layer still paints, under the tooltip.
+    let band_x = hovered.x + half + (hovered.y - 17.0) - height as f32 / 2.0;
+    let across_tooltip = (band_x / width as f32 + 0.25) / 1.5;
+
     let render = |dim: f32| {
         let elem: Element<'_, ()> = heatmap_canvas(
             HeatmapCanvas {
@@ -1245,7 +1329,7 @@ fn veil_keeps_overlay_on_top() {
                 fx: Some(FxView { fx: &fx, now }),
                 veil: HeatmapVeil {
                     dim,
-                    sheen_phase: None,
+                    sheen_phase: (dim > 0.0).then_some(across_tooltip),
                 },
                 pending_dates: &pending,
                 on_paint: Box::new(|_, _| ()),
@@ -1305,9 +1389,12 @@ fn veil_keeps_overlay_on_top() {
     };
     let heat = rgb(role::HEAT[4]);
     assert!(max_channel_diff(fx_px(&clear), heat) <= 8);
+    let faded = rgb(glass::composite_over(
+        role::HEAT[4].scale_alpha(0.45),
+        role::BACKDROP_BASE,
+    ));
     assert!(
-        max_channel_diff(fx_px(&dimmed), rgb(role::SURFACE_SOLID))
-            < max_channel_diff(fx_px(&dimmed), heat),
+        max_channel_diff(fx_px(&dimmed), faded) <= 8,
         "live fx cell {:?} must be dimmed with the rest",
         fx_px(&dimmed)
     );
@@ -2604,6 +2691,76 @@ fn empty_state_card_stays_until_loading_shows() {
     let _ = app.update(Message::SyncCompleted(Err("network error".to_string())));
     tick_frames(&mut app, 30);
     assert!(has_card(&app), "after a failure");
+}
+
+/// Neither the empty card nor a timestamp may contradict the other: a year fetch speaks for
+/// itself, and a readout that no longer matches the selection has no "updated" line.
+#[test]
+fn status_and_empty_card_never_contradict_each_other() {
+    let has_card = |app: &App| {
+        view_texts(app)
+            .iter()
+            .any(|(_, text)| text.starts_with("Chưa có dữ liệu đóng góp"))
+    };
+    let has_updated = |app: &App| {
+        view_texts(app)
+            .iter()
+            .any(|(_, text)| text.starts_with("Đã cập nhật lúc "))
+    };
+    let updated_app = || {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SubmitFetch);
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
+        tick_frames(&mut app, 30);
+        assert!(has_updated(&app), "updated before the change");
+        app
+    };
+
+    let mut app = updated_app();
+    let year = app.today.year() - 1;
+    let _ = app.update(Message::SelectYear(YearChoice {
+        option: YearOption::Specific(year),
+    }));
+    assert!(app.sync_loading, "the year is being fetched");
+    assert!(!has_card(&app), "card right after the year change");
+    assert!(!has_updated(&app), "timestamp of the other year");
+
+    let mut app = updated_app();
+    let _ = app.update(Message::SyncUsernameInput("someoneelse".to_string()));
+    assert!(!app.sync_loading);
+    assert!(has_card(&app), "nothing matches the typed username");
+    assert!(!has_updated(&app), "timestamp of the other username");
+}
+
+/// The busy button keeps the primary fill instead of greying out, both while the fetch is in
+/// flight and while its loading is held past the reply.
+#[test]
+fn busy_fetch_button_keeps_the_primary_fill() {
+    let fill = |app: &App| {
+        let (width, height) = (200u32, crate::views::inspector::ACTION_H as u32);
+        let button = sync_primary(app.step_sync_props());
+        let rgba = render_element_rgba(button, width, height, role::BACKDROP_BASE);
+        pixel_rgb(&rgba, width, 12, height / 2)
+    };
+    let primary = {
+        let c = role::PRIMARY.into_rgba8();
+        [c[0], c[1], c[2]]
+    };
+    let mut app = synced_ready_app();
+    let _ = app.update(Message::SubmitFetch);
+    tick_frames(&mut app, 15);
+    assert!(app.sync_loading);
+    assert!(max_channel_diff(fill(&app), primary) <= 1, "while fetching: {:?}", fill(&app));
+
+    // `update` reads the real clock, so only a backdated start makes the reply count as slow.
+    let started = Instant::now()
+        .checked_sub(Duration::from_millis(200))
+        .expect("instant in range");
+    app.refresh_veil = RefreshVeil::default();
+    app.refresh_veil.start(started);
+    let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
+    assert!(!app.sync_loading && app.refresh_veil.shows_loading(app.fx_now), "held");
+    assert!(max_channel_diff(fill(&app), primary) <= 1, "during the hold: {:?}", fill(&app));
 }
 
 #[test]

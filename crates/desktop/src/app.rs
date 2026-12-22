@@ -3306,7 +3306,7 @@ impl App {
         })
     }
 
-    fn step_sync_props(&self) -> StepSyncProps<'_, Message> {
+    pub(crate) fn step_sync_props(&self) -> StepSyncProps<'_, Message> {
         StepSyncProps {
             auth_mode: self.auth_mode,
             username_input: self.effective_username(),
@@ -3316,6 +3316,7 @@ impl App {
             current_year: self.today.year(),
             sync_loading: self.sync_loading,
             loading_label: self.refresh_veil.shows_loading(self.fx_now),
+            year_loading: self.sync_loading && self.cascade_pending_year.is_some(),
             status: self.refresh_veil.status(self.fx_now),
             status_alpha: self
                 .refresh_veil
@@ -7196,6 +7197,15 @@ pub mod tests {
             .refresh_veil
             .shows_loading(app.fx_now + Duration::from_millis(200)));
         assert!(app.needs_animation_frames());
+    }
+
+    #[test]
+    fn a_slow_refresh_dims_the_heatmap() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SubmitFetch);
+        assert_eq!(app.heatmap_program().veil.dim, 0.0);
+        tick_frames(&mut app, 25);
+        assert!(app.heatmap_program().veil.dim > 0.0);
     }
 
     #[test]

@@ -48,6 +48,8 @@ pub struct StepSyncProps<'a, Message> {
     pub sync_loading: bool,
     /// True while the refresh veil shows loading: late to appear, held a moment past the reply.
     pub loading_label: bool,
+    /// True while another year is being fetched, so its missing readout needs no card.
+    pub year_loading: bool,
     pub status: RefreshStatus,
     pub status_alpha: f32,
     /// Local time of the last successful fetch, `HH:MM:SS`.
@@ -83,14 +85,15 @@ fn status_line<'a, Message: 'a>(props: &StepSyncProps<'_, Message>) -> Element<'
             format!("Đang tải {}…", props.year_option.label()),
             role::SECONDARY_LABEL,
         ),
-        (RefreshStatus::Updated, Some(at)) => {
+        // Only while the readout matches the selection: the time belongs to that data.
+        (RefreshStatus::Updated, Some(at)) if props.matched_sync.is_some() => {
             (format!("Đã cập nhật lúc {at}"), role::TERTIARY_LABEL)
         }
         (RefreshStatus::Failed, _) => (
             "Không tải được — thử lại".to_string(),
             glass::readable_accent_text(role::DANGER),
         ),
-        (RefreshStatus::Idle, _) | (RefreshStatus::Updated, None) => {
+        (RefreshStatus::Idle, _) | (RefreshStatus::Updated, _) => {
             (String::new(), role::TERTIARY_LABEL)
         }
     };
@@ -152,8 +155,9 @@ pub fn sync_detail<'a, Message: Clone + 'a>(
         ));
     }
 
-    // While the status line says loading, it speaks for the missing readout.
-    if props.matched_sync.is_none() && !props.loading_label {
+    // While the status line says loading, it speaks for the missing readout. A year fetch
+    // counts from the press, as its own status line is still 150 ms away.
+    if props.matched_sync.is_none() && !(props.loading_label || props.year_loading) {
         blocks.push(sub_card(
             text("Chưa có dữ liệu đóng góp — hãy bấm 'Tải lại biểu đồ' ở cột bên phải.")
                 .size(12)

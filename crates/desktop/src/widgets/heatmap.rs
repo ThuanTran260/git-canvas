@@ -272,8 +272,8 @@ pub struct HeatmapState {
     pub modifiers: keyboard::Modifiers,
 }
 
-/// Loading veil painted above the in-range cells, under the overlay, while contributions are
-/// refreshed.
+/// Loading veil of the in-range cells while contributions are refreshed: they fade toward the
+/// glass behind them, and a sheen sweeps across them under the overlay.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HeatmapVeil {
     /// `0.0` leaves the grid untouched, `1.0` dims cells to `DIMMED_OPACITY`.
@@ -626,15 +626,19 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
 
         let affected_cells = live.and_then(|view| view.fx.modified_cells(view.now, self.grid.weeks.len()));
         // A wave reaches any cell, so the whole grid is drawn live while one is in the frame.
+        // The veil fades every cell's own alpha, which the cached grid cannot do.
         let waving = motion::frame_waves_alive();
-        let full_grid_live = waving || (live.is_some() && affected_cells.is_none());
+        let full_grid_live =
+            waving || self.veil.dim > 0.0 || (live.is_some() && affected_cells.is_none());
+        let veil_alpha = 1.0 - (1.0 - DIMMED_OPACITY) * self.veil.dim;
 
         let grid_geometry = if full_grid_live {
             let mut frame = canvas::Frame::new(renderer, bounds.size());
             draw_grid_layer(&mut frame, self.grid, self.pending_dates, layout, |cell| {
-                let m = live.map_or(CellModifier::IDENTITY, |view| {
+                let mut m = live.map_or(CellModifier::IDENTITY, |view| {
                     view.fx.modifier(view.now, cell, geo)
                 });
+                m.alpha *= veil_alpha;
                 if !waving {
                     return m;
                 }
@@ -709,7 +713,7 @@ impl<Message> canvas::Program<Message> for HeatmapCanvas<'_, Message> {
 
         let mut layers = vec![grid_geometry];
         if self.veil.dim > 0.0 {
-            // The veil dims the live effects too, but never the tooltip or the focus/hover rings.
+            // The sheen crosses the live effects too, but never the tooltip or focus/hover rings.
             let mut frame = canvas::Frame::new(renderer, bounds.size());
             draw_veil_layer(&mut frame, self.grid, layout, bounds.size(), self.veil);
             layers.extend(fx_geometry);
@@ -877,8 +881,8 @@ fn draw_in_range_cell(
     }
 }
 
-/// Dims the in-range cells toward the surface and sweeps the sheen across them; gaps, labels
-/// and out-of-range cells stay as they are.
+/// Sweeps the sheen across the in-range cells; gaps, labels and out-of-range cells stay as
+/// they are. The dim itself is the cells' alpha, so no paint covers the glass behind them.
 fn draw_veil_layer(
     frame: &mut canvas::Frame,
     grid: &CalendarGrid,
@@ -915,8 +919,6 @@ fn draw_veil_layer(
             }
         }
     });
-    let wash = role::SURFACE_SOLID.scale_alpha((1.0 - DIMMED_OPACITY) * veil.dim);
-    frame.fill(&cells, wash);
     if let Some(phase) = veil.sheen_phase {
         frame.fill(&cells, sheen_gradient(bounds_size, phase, veil.dim));
     }

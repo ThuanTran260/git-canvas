@@ -628,8 +628,9 @@ impl CellFx {
     }
 
     /// Returns all `(week_idx, day_idx)` cells whose appearance can differ from
-    /// `CellModifier::IDENTITY` at `now`, or `None` if a full-grid effect
-    /// (`Cascade` or `Celebration`) is currently active.
+    /// `CellModifier::IDENTITY` at `now`, or `None` if the whole grid must be redrawn: a
+    /// `Cascade` or `Celebration` reaches all of it, and a `Refresh` cross-fade must not be
+    /// drawn over a painted-out cell.
     pub fn modified_cells(&self, now: Instant, weeks: usize) -> Option<Vec<CellKey>> {
         if weeks == 0 {
             return Some(Vec::new());
@@ -641,7 +642,7 @@ impl CellFx {
                 continue;
             }
             match &entry.body {
-                Body::Cascade { .. } | Body::Celebration(_) => return None,
+                Body::Cascade { .. } | Body::Celebration(_) | Body::Refresh(_) => return None,
                 Body::Paint(p) => {
                     if p.origin == PaintOrigin::Drag {
                         if !p.cancelled && p.cell.0 < weeks && p.cell.1 <= LAST_DAY_IDX {
@@ -681,12 +682,6 @@ impl CellFx {
                         }
                     }
                 }
-                Body::Refresh(refreshed) => cells.extend(
-                    refreshed
-                        .iter()
-                        .map(|c| c.cell)
-                        .filter(|c| c.0 < weeks && c.1 <= LAST_DAY_IDX),
-                ),
             }
         }
         cells.sort_unstable();
@@ -1336,15 +1331,14 @@ mod tests {
     }
 
     #[test]
-    fn refresh_is_localized() {
+    fn refresh_redraws_the_whole_grid() {
         let t0 = Instant::now();
         let mut fx = CellFx::new(7);
         fx.spawn_refresh(t0, vec![((2, 1), 0, 2), ((40, 6), 3, 1)]);
         assert_eq!(fx.live_kinds(), vec![FxKind::Refresh]);
-        assert_eq!(
-            fx.modified_cells(t0 + ms(50), 53),
-            Some(vec![(2, 1), (40, 6)])
-        );
+        // A local redraw would have to paint over the cell, and nothing can stand in for the
+        // glass behind it.
+        assert_eq!(fx.modified_cells(t0 + ms(50), 53), None);
         assert_eq!(
             fx.modifier(t0 + ms(50), (3, 1), GEO),
             CellModifier::IDENTITY
