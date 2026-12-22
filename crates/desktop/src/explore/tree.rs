@@ -4,8 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{FixedOffset, NaiveDate};
+use git_canvas_core::browse::patch::unsafe_to_draw;
 use git_canvas_core::browse::{
-    Ci, CommentEntry, CommentPage, CommitDetail, FileDiff, History, PrState, RepoEntry, RepoId, Sha,
+    Ci,CommentEntry, CommentPage, CommitDetail, FileDiff, History, PrState, RepoEntry, RepoId, Sha,
 };
 use iced::Size;
 
@@ -488,8 +489,12 @@ impl Tree {
     }
 
     fn count_days(&mut self) {
-        for node in self.nodes.iter_mut().filter(|node| node.kind == Kind::Day) {
-            node.detail = format!("{} commit", node.children.len());
+        for at in 0..self.nodes.len() {
+            if self.nodes[at].kind == Kind::Day {
+                let children = self.nodes[at].children.iter();
+                let commits = children.filter(|&&c| self.nodes[c].kind == Kind::Commit).count();
+                self.nodes[at].detail = format!("{commits} commit");
+            }
         }
     }
 }
@@ -501,13 +506,10 @@ fn date_of(key: &Key) -> Option<NaiveDate> {
     }
 }
 
-/// Control characters and bidirectional controls become U+FFFD, so text from GitHub can never
-/// reorder what is around it.
+/// Characters unsafe to draw become U+FFFD, so text from GitHub can never break or reorder
+/// what is around it.
 fn clean(text: &str) -> String {
-    let unsafe_char = |c: char| {
-        c.is_control() || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-    };
-    text.chars().map(|c| if unsafe_char(c) { '\u{fffd}' } else { c }).collect()
+    text.chars().map(|c| if unsafe_to_draw(c) { '\u{fffd}' } else { c }).collect()
 }
 
 /// Free text as one short line: runs of white space become one space, and it ends in "…" when
@@ -745,6 +747,32 @@ mod tests {
         // The key keeps the path as it is; only what is drawn is cleaned.
         let file = tree.get(&file_key("a", 1, "p\u{2066}.rs")).unwrap();
         assert_eq!(file.title, "p\u{fffd}.rs");
+    }
+
+    #[test]
+    fn invisible_marks_and_separators_never_reach_a_title_or_a_path() {
+        let mut tree = Tree::new();
+        tree.set_repos(repos(&["a"]));
+        let mut entry = commit(1, 20);
+        entry.title = "a\u{2028}b\u{2029}c\u{200e}d\u{202e}e\u{200d}f".into();
+        tree.add_history(&repo_id("a"), history(vec![entry], None), true, utc());
+        // A separator is white space in free text.
+        let title = &tree.get(&commit_key("a", 1)).unwrap().title;
+        assert_eq!(title, "a b c\u{fffd}d\u{fffd}e\u{200d}f");
+        let path = "a\u{2028}b\u{2029}c\u{200e}d\u{202e}e\u{200d}f.rs";
+        tree.set_detail(&repo_id("a"), &sha(1), &detail(&[], &[], &[path], false));
+        let file = tree.get(&file_key("a", 1, path)).unwrap();
+        assert_eq!(file.title, "a\u{fffd}b\u{fffd}c\u{fffd}d\u{fffd}e\u{200d}f.rs");
+    }
+
+    #[test]
+    fn a_day_counts_its_commits_only() {
+        let mut tree = loaded();
+        let day = day_key("a", 19);
+        tree.set_branch(&day, Branch::Failed("x".into()));
+        assert_eq!(tree.get(&day).unwrap().detail, "1 commit");
+        tree.set_branch(&day, Branch::Empty);
+        assert_eq!(tree.get(&day).unwrap().detail, "0 commit");
     }
 
     #[test]
