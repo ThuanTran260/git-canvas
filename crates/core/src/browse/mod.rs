@@ -152,7 +152,7 @@ pub struct Line {
     pub old: Option<u32>,
     pub new: Option<u32>,
     pub text: String,
-    /// The whole line when `text` was cut.
+    /// The whole line when `text` was cut or had characters replaced.
     pub full: Option<String>,
 }
 
