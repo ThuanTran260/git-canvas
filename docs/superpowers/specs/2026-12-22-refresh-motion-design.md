@@ -3,6 +3,13 @@
 Date: 2026-12-22. Status: chosen by the owner after comparing three options in a live prototype
 (`docs/superpowers/notes/2026-12-22-refresh-motion-prototype.html`, panel "Option 1").
 
+**Note, 2026-12-22 (port onto `origin/main`).** Two points below are superseded by upstream:
+
+- "distinct pressed shade" (Behaviour 1): upstream's press dip replaces it. The pressed colour
+  equals the hover colour.
+- "the boot overlay keeps its own checklist" (Removed): upstream's boot screen replaced the boot
+  checklist.
+
 ## Problem
 
 Pressing "Tải lại biểu đồ" (or any post-boot contributions fetch) makes the UI snap: the button turns
@@ -137,12 +144,27 @@ measured), 4 reloads and 3 year switches each way per build:
 No sample exceeded 16.7 ms. Idle cost matches the baseline (0–2.7% of one core against 0–2.0%,
 private working set 84.2 MB against 84.3 MB).
 
+Found and fixed after that run (same day, checked live below):
+
+- On a year change, the card "Chưa có dữ liệu đóng góp…" showed for about 150 ms under the previous
+  year's "Đã cập nhật" line; after a username or source change the two stayed on screen together. The
+  card now stays hidden while a year is fetched, and "Đã cập nhật" shows only when the readout
+  matches the selection.
+- The veil and the cross-fade painted `SURFACE_SOLID` over the glass, so empty cells turned slate
+  grey and the gaps around a fading cell greyed. The dim is now the cells' own alpha, and a
+  cross-fade redraws the whole grid without an underlay.
+
+Live on that build (window and method as above):
+
+- Dimmed empty cell `(23,52,122)` against idle `(32,60,128)`; sampled gaps unchanged.
+- Cross-fades revealing about +740, +1140 and +1540 ms after the click: no pixel hugging a cell
+  turned grey.
+- Year change: no card and no old timestamp before "Đang tải 2025…".
+
 Found, not fixed:
 
-- On a year change to a year without data, the card "Chưa có dữ liệu đóng góp…" shows for about
-  150 ms, under the previous year's "Đã cập nhật" line. `origin/main` shows its checklist there, so
-  this comes from the feature. `step_sync.rs` hides the card only once the loading label is up; it
-  does not look at `sync_loading`.
+- CPU while loading is still higher than the baseline: median 78–89% of one core against 52–55%
+  (`WM_NULL` p95 5.4–5.6 ms against 5.0–5.1 ms, no sample above 16.7 ms).
 
 Not covered live: count-up (no way to change one account's total without pushing), the 300 ms minimum
 hold, a reply faster than 150 ms, and the layer order of the tooltip and focus ring over the veil (the
@@ -151,6 +173,5 @@ click blocker also stops hover while loading).
 Needs the owner:
 
 - Motion feel: dim-in, sheen, un-dim, cross-fade, press dip and wave.
-- Dimmed empty cells turn slate grey against the blue glass (the veil is `SURFACE_SOLID`).
 - The higher CPU use while loading.
 - Count-up, on the next real data change.
