@@ -52,6 +52,8 @@ pub enum IconKind {
     CloudUpload,
     ChevronDown,
     ChevronUp,
+    /// A small tree of joined nodes, for the Explore map.
+    Explore,
 }
 
 impl IconKind {
@@ -275,6 +277,13 @@ impl<Message> canvas::Program<Message> for IconProgram {
                 }
                 IconKind::ChevronUp => {
                     stroke_d(frame, "m18 15-6-6-6 6");
+                }
+                IconKind::Explore => {
+                    stroke_circle(frame, 5.0, 12.0, 3.0);
+                    stroke_circle(frame, 19.0, 5.0, 3.0);
+                    stroke_circle(frame, 19.0, 19.0, 3.0);
+                    stroke_line(frame, 8.0, 11.0, 16.0, 6.0);
+                    stroke_line(frame, 8.0, 13.0, 16.0, 18.0);
                 }
             }
         })]

@@ -1,4 +1,5 @@
-//! Three-column window shell: sidebar (or icon rail) / center / inspector.
+//! Window shell of glass columns: sidebar (or icon rail) / center / inspector, or for Explore the
+//! full sidebar and one main panel.
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{tree, Operation, Tree, Widget};
@@ -17,9 +18,45 @@ pub const RAIL_BREAKPOINT: f32 = 1280.0;
 /// The inspector narrows before the center gets thinner than this.
 const CENTER_MIN_W: f32 = 700.0;
 
-// Child slots. Only one of `SIDEBAR` and `RAIL` is live for a given width.
+// Child slots of the three columns. Only one of `SIDEBAR` and `RAIL` is live for a given width.
 const SIDEBAR: usize = 0;
 const RAIL: usize = 1;
+
+/// Which columns the shell has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Columns {
+    /// `[sidebar, rail, center, inspector]`; every direct child of the center is a panel.
+    Three,
+    /// `[sidebar, main]`, each one panel; the sidebar never becomes the rail.
+    Two,
+}
+
+impl Columns {
+    /// Whether the child in `slot` is on screen in a window this wide.
+    fn shows(self, slot: usize, window_width: f32) -> bool {
+        self == Columns::Two || slot != hidden_slot(window_width)
+    }
+
+    /// Widths of the live columns in order; unused entries are zero.
+    fn widths(self, window_width: f32) -> [f32; 3] {
+        if self == Columns::Two {
+            let used = 2.0 * space::WINDOW_PAD + space::COLUMN_GAP + SIDEBAR_W;
+            return [SIDEBAR_W, (window_width - used).max(0.0), 0.0];
+        }
+        let side_w = if sidebar_is_rail(window_width) {
+            RAIL_W
+        } else {
+            SIDEBAR_W
+        };
+        let inspector_w = inspector_width(window_width, side_w);
+        let center_w = (window_width
+            - 2.0 * (space::WINDOW_PAD + space::COLUMN_GAP)
+            - side_w
+            - inspector_w)
+            .max(0.0);
+        [side_w, center_w, inspector_w]
+    }
+}
 
 /// Whether the sidebar collapses to the icon rail at this window width.
 pub fn sidebar_is_rail(window_width: f32) -> bool {
@@ -57,32 +94,54 @@ pub fn three_column<'a, M: 'a>(
     scale: f32,
     surface: SurfaceInput<'a>,
 ) -> Element<'a, M> {
-    Element::new(ThreeColumn {
-        children: [sidebar, rail, center, inspector],
+    Element::new(GlassShell {
+        columns: Columns::Three,
+        children: vec![sidebar, rail, center, inspector],
         scale,
         surface,
     })
 }
 
-/// The glass panels of a laid out shell: both side columns and each child of the center.
-fn panel_rects(layout: Layout<'_>) -> impl Iterator<Item = Rectangle> + '_ {
-    let mut columns = layout.children();
-    let (side, center, inspector) = (columns.next(), columns.next(), columns.next());
+/// [`three_column`] for a screen with one wide panel: the sidebar keeps its full width at every
+/// window width, and `main` takes the rest.
+pub fn two_column<'a, M: 'a>(
+    sidebar: Element<'a, M>,
+    main: Element<'a, M>,
+    scale: f32,
+    surface: SurfaceInput<'a>,
+) -> Element<'a, M> {
+    Element::new(GlassShell {
+        columns: Columns::Two,
+        children: vec![sidebar, main],
+        scale,
+        surface,
+    })
+}
+
+/// The glass panels of a laid out shell: the side columns, and each child of the center or the
+/// whole main column.
+fn panel_rects(columns: Columns, layout: Layout<'_>) -> impl Iterator<Item = Rectangle> + '_ {
+    let mut parts = layout.children();
+    let (side, center, inspector) = (parts.next(), parts.next(), parts.next());
     side.into_iter()
         .map(|side| side.bounds())
-        .chain(center.into_iter().flat_map(|center| center.children().map(|panel| panel.bounds())))
+        .chain(center.into_iter().flat_map(move |center| {
+            let whole = (columns == Columns::Two).then(|| center.bounds());
+            let split = (columns == Columns::Three).then(|| center.children().map(|panel| panel.bounds()));
+            whole.into_iter().chain(split.into_iter().flatten())
+        }))
         .chain(inspector.into_iter().map(|inspector| inspector.bounds()))
 }
 
-fn panel_bounds(layout: Layout<'_>) -> Vec<Rectangle> {
-    panel_rects(layout).collect()
+fn panel_bounds(columns: Columns, layout: Layout<'_>) -> Vec<Rectangle> {
+    panel_rects(columns, layout).collect()
 }
 
 /// The same panels without a heap allocation, for the GPU frame; extra ones are dropped.
-fn panel_array(layout: Layout<'_>) -> ([Rectangle; MAX_PANELS], usize) {
+fn panel_array(columns: Columns, layout: Layout<'_>) -> ([Rectangle; MAX_PANELS], usize) {
     let mut panels = [Rectangle::default(); MAX_PANELS];
     let mut count = 0;
-    for (slot, panel) in panels.iter_mut().zip(panel_rects(layout)) {
+    for (slot, panel) in panels.iter_mut().zip(panel_rects(columns, layout)) {
         *slot = panel;
         count += 1;
     }
@@ -99,14 +158,15 @@ struct ShellState {
     surface: SurfaceState,
 }
 
-struct ThreeColumn<'a, M> {
-    /// `[sidebar, rail, center, inspector]`; the layout node has one child per live slot.
-    children: [Element<'a, M>; 4],
+struct GlassShell<'a, M> {
+    columns: Columns,
+    /// In the slots of `columns`; the layout node has one child per live slot.
+    children: Vec<Element<'a, M>>,
     scale: f32,
     surface: SurfaceInput<'a>,
 }
 
-impl<M> ThreeColumn<'_, M> {
+impl<M> GlassShell<'_, M> {
     /// The pointer as the panels see it: nowhere while they are blocked.
     fn cursor_under(&self, cursor: mouse::Cursor) -> mouse::Cursor {
         if self.surface.blocked {
@@ -147,7 +207,7 @@ impl<M> ThreeColumn<'_, M> {
     }
 }
 
-impl<M> Widget<M, Theme, Renderer> for ThreeColumn<'_, M> {
+impl<M> Widget<M, Theme, Renderer> for GlassShell<'_, M> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<ShellState>()
     }
@@ -175,18 +235,7 @@ impl<M> Widget<M, Theme, Renderer> for ThreeColumn<'_, M> {
         limits: &layout::Limits,
     ) -> layout::Node {
         let size = limits.max();
-        let hidden = hidden_slot(size.width);
-        let side_w = if sidebar_is_rail(size.width) {
-            RAIL_W
-        } else {
-            SIDEBAR_W
-        };
-        let inspector_w = inspector_width(size.width, side_w);
-        let center_w = (size.width
-            - 2.0 * (space::WINDOW_PAD + space::COLUMN_GAP)
-            - side_w
-            - inspector_w)
-            .max(0.0);
+        let columns = self.columns;
         let height = (size.height - 2.0 * space::WINDOW_PAD).max(0.0);
 
         let mut x = space::WINDOW_PAD;
@@ -195,8 +244,8 @@ impl<M> Widget<M, Theme, Renderer> for ThreeColumn<'_, M> {
             .iter_mut()
             .zip(&mut tree.children)
             .enumerate()
-            .filter(|(slot, _)| *slot != hidden)
-            .zip([side_w, center_w, inspector_w])
+            .filter(|(slot, _)| columns.shows(*slot, size.width))
+            .zip(columns.widths(size.width))
             .map(|((_, (child, state)), width)| {
                 let exact = Size::new(width, height);
                 let node = child
@@ -229,7 +278,7 @@ impl<M> Widget<M, Theme, Renderer> for ThreeColumn<'_, M> {
         if cover < 1.0 {
             if gpu {
                 // The moving glass is one shader. A layer of its own keeps it under the content.
-                let (panels, count) = panel_array(layout);
+                let (panels, count) = panel_array(self.columns, layout);
                 let uniforms = Uniforms::new(state.surface.frame(), &panels[..count]);
                 renderer.with_layer(bounds, |renderer| {
                     glass_gpu::draw(renderer, bounds, uniforms, false);
@@ -238,10 +287,9 @@ impl<M> Widget<M, Theme, Renderer> for ThreeColumn<'_, M> {
                 // Tiny-skia draws nothing for a shader: the static image stays its fallback.
                 state
                     .cache
-                    .draw(renderer, bounds, self.scale, panel_bounds(layout), 1.0);
+                    .draw(renderer, bounds, self.scale, panel_bounds(self.columns, layout), 1.0);
             }
 
-            let hidden = hidden_slot(bounds.width);
             let cursor = self.cursor_under(cursor);
             // A layer of its own: the scene image would otherwise cover the content.
             renderer.with_layer(bounds, |renderer| {
@@ -249,7 +297,7 @@ impl<M> Widget<M, Theme, Renderer> for ThreeColumn<'_, M> {
                     .iter()
                     .zip(&tree.children)
                     .enumerate()
-                    .filter(|(slot, _)| *slot != hidden)
+                    .filter(|(slot, _)| self.columns.shows(*slot, bounds.width))
                     .zip(layout.children())
                     .for_each(|((_, (child, state)), layout)| {
                         child
@@ -285,14 +333,14 @@ impl<M> Widget<M, Theme, Renderer> for ThreeColumn<'_, M> {
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        let hidden = hidden_slot(layout.bounds().width);
+        let (columns, width) = (self.columns, layout.bounds().width);
         operation.container(None, layout.bounds());
         operation.traverse(&mut |operation| {
             self.children
                 .iter_mut()
                 .zip(&mut tree.children)
                 .enumerate()
-                .filter(|(slot, _)| *slot != hidden)
+                .filter(|(slot, _)| columns.shows(*slot, width))
                 .zip(layout.children())
                 .for_each(|((_, (child, state)), layout)| {
                     child
@@ -322,12 +370,12 @@ impl<M> Widget<M, Theme, Renderer> for ThreeColumn<'_, M> {
             return;
         }
         let cursor = self.cursor_under(cursor);
-        let hidden = hidden_slot(layout.bounds().width);
+        let (columns, width) = (self.columns, layout.bounds().width);
         self.children
             .iter_mut()
             .zip(&mut tree.children)
             .enumerate()
-            .filter(|(slot, _)| *slot != hidden)
+            .filter(|(slot, _)| columns.shows(*slot, width))
             .zip(layout.children())
             .for_each(|((_, (child, state)), layout)| {
                 child.as_widget_mut().update(
@@ -347,12 +395,11 @@ impl<M> Widget<M, Theme, Renderer> for ThreeColumn<'_, M> {
         if self.surface.blocked {
             return mouse::Interaction::default();
         }
-        let hidden = hidden_slot(layout.bounds().width);
         self.children
             .iter()
             .zip(&tree.children)
             .enumerate()
-            .filter(|(slot, _)| *slot != hidden)
+            .filter(|(slot, _)| self.columns.shows(*slot, layout.bounds().width))
             .zip(layout.children())
             .map(|((_, (child, state)), layout)| {
                 child
@@ -374,13 +421,13 @@ impl<M> Widget<M, Theme, Renderer> for ThreeColumn<'_, M> {
         if self.surface.blocked {
             return None;
         }
-        let hidden = hidden_slot(layout.bounds().width);
+        let (columns, width) = (self.columns, layout.bounds().width);
         let overlays: Vec<_> = self
             .children
             .iter_mut()
             .zip(&mut tree.children)
             .enumerate()
-            .filter(|(slot, _)| *slot != hidden)
+            .filter(|(slot, _)| columns.shows(*slot, width))
             .zip(layout.children())
             .filter_map(|((_, (child, state)), layout)| {
                 child
@@ -404,7 +451,12 @@ mod tests {
 
     /// What `drive_surface` asks of the shell for one `RedrawRequested` at `now`.
     fn redraw_asked_after(surface: SurfaceInput<'_>, now: Instant) -> window::RedrawRequest {
-        let column = ThreeColumn { children: [filler(0), filler(1), filler(2), filler(3)], scale: 1.0, surface };
+        let column = GlassShell {
+            columns: Columns::Three,
+            children: vec![filler(0), filler(1), filler(2), filler(3)],
+            scale: 1.0,
+            surface,
+        };
         let mut messages = Vec::new();
         let mut shell = Shell::new(&mut messages);
         let mut state = SurfaceState::default();
@@ -505,7 +557,7 @@ mod tests {
         .spacing(space::COLUMN_GAP);
         let shell = three_column(filler(0), filler(1), center.into(), filler(3), 1.0, SurfaceInput::STILL);
         let node = overlay_harness::layout(shell, Size::new(1360.0, 860.0));
-        let heights: Vec<f32> = panel_bounds(Layout::new(&node))
+        let heights: Vec<f32> = panel_bounds(Columns::Three, Layout::new(&node))
             .iter()
             .map(|panel| panel.height)
             .collect();
@@ -526,8 +578,8 @@ mod tests {
         let shell = three_column(filler(0), filler(1), center.into(), filler(3), 1.0, SurfaceInput::STILL);
         let node = overlay_harness::layout(shell, Size::new(1360.0, 860.0));
         let layout = Layout::new(&node);
-        let (panels, count) = panel_array(layout);
-        let widgets = panel_bounds(layout);
+        let (panels, count) = panel_array(Columns::Three, layout);
+        let widgets = panel_bounds(Columns::Three, layout);
         assert_eq!(widgets.len(), 4);
         assert_eq!(&panels[..count], &widgets[..], "same panels, no allocation");
         for scale in [1.0_f32, 1.25, 1.5] {
@@ -549,6 +601,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn two<'a>() -> Element<'a, u8> {
+        two_column(filler(0), filler(1), 1.0, SurfaceInput::STILL)
+    }
+
+    #[test]
+    fn two_columns_keep_the_full_sidebar_and_give_the_rest_to_the_main_panel() {
+        for (width, height) in [(1120.0, 720.0), (1360.0, 860.0), (1900.0, 980.0)] {
+            let node = overlay_harness::layout(two(), Size::new(width, height));
+            let bounds: Vec<Rectangle> = node.children().iter().map(layout::Node::bounds).collect();
+            assert_eq!(
+                bounds,
+                vec![
+                    Rectangle::new(Point::new(12.0, 12.0), Size::new(232.0, height - 24.0)),
+                    Rectangle::new(Point::new(256.0, 12.0), Size::new(width - 268.0, height - 24.0)),
+                ],
+                "at {width}"
+            );
+        }
+        let points = [Point::new(30.0, 30.0), Point::new(1090.0, 30.0)];
+        let hits = overlay_harness::click_each(two(), Size::new(1120.0, 720.0), points);
+        assert_eq!(hits, vec![0, 1]);
+    }
+
+    /// The main column is one glass panel, whatever is in it.
+    #[test]
+    fn two_columns_make_two_glass_panels() {
+        let main = iced::widget::column![
+            container(gap()).width(Length::Fill).height(200),
+            container(gap()).width(Length::Fill).height(Length::Fill),
+        ];
+        let shell = two_column(filler(0), main.into(), 1.0, SurfaceInput::STILL);
+        let node = overlay_harness::layout(shell, Size::new(1360.0, 860.0));
+        let panels = panel_bounds(Columns::Two, Layout::new(&node));
+        let expected: Vec<Rectangle> = node.children().iter().map(layout::Node::bounds).collect();
+        assert_eq!(panels, expected);
+        let (array, count) = panel_array(Columns::Two, Layout::new(&node));
+        assert_eq!(&array[..count], &expected[..]);
     }
 
     #[test]
