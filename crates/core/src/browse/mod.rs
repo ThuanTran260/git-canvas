@@ -152,7 +152,8 @@ pub struct Line {
     pub old: Option<u32>,
     pub new: Option<u32>,
     pub text: String,
-    /// The whole line when `text` was cut.
+    /// The line as GitHub sent it, without its prefix, whenever `text` differs
+    /// from it (tabs, replaced characters or a cut).
     pub full: Option<String>,
 }
 
