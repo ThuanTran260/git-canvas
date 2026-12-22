@@ -39,7 +39,7 @@ Four worktrees, each with its own `target`. The coordinator merges a lane into `
 | Wave | explore-core | explore-build | explore-lane-b | explore-lane-c |
 |---|---|---|---|---|
 | 0 | | Task 1 | | |
-| 1 | Task 2 | Task 3 | Task 4 | Tasks 5, 6 |
+| 1 | Task 2 | Task 3, then 6 | Task 4 | Task 5 |
 | 2 | Task 10 | Task 9 | Task 7 | Task 8 |
 | 3 | | Task 11, then 12 | test pass | |
 
@@ -94,7 +94,7 @@ impl Key { pub fn repo(&self) -> Option<&RepoId>; pub fn commit(&self) -> Option
 
 - [ ] **Step 1:** Write tests: `RepoId::parse` accepts `a/b`, `Ab-1/c.d_e`; rejects `""`, `a`, `a/b/c`, `../x`, `a/..`, `a/b?x`, `a b/c`, names over 100 characters. `Sha::parse` accepts 40 hex (upper case is lowered), rejects 39, 41 and `g`. `Key::File(..).commit()` is the commit's key; `Key::Repo(..).commit()` is `None`; `is_item` is true only for the three item kinds.
 - [ ] **Step 2:** Run `cargo test -p git-canvas-core --locked browse` and see them fail to compile.
-- [ ] **Step 3:** Implement the types above exactly. `explore/mod.rs` holds only `pub mod key;` and `#![allow(dead_code)]` on the module, removed in Task 11.
+- [ ] **Step 3:** Implement the types above exactly. So that later lanes never edit the same lines, also create now, each with only its module comment and declared in its `mod.rs`: `browse/{query,patch,cache}.rs` (`patch.rs` with a temporary `pub fn parse_patch(_patch: &str) -> Vec<Line> { Vec::new() }`) and `explore/{tree,layout,camera,sample,diff_text,cards,frame,state,map,scene,backdrop,shaped,card_view,card_input,card_body,chrome,minimap,side,load}.rs`; the feature `explore-bench = []` in `crates/desktop/Cargo.toml`; and `theme::explore` with these constants: `KIND_ROOT` 0071e3/5fb0ff, `KIND_REPO` 2b4a92/6f9bff, `KIND_DAY` 17506a/37b4d3, `KIND_COMMIT` 22345f/7088bd, `KIND_PR` 43367f/a08bf0, `KIND_COMMENT` 5a4320/ffb340, `KIND_FILE` 17503f/35d08f, `KIND_HELPER` 1c2a4e/5a6b95 (each a `(fill, rim)` pair of `Color`), `EDGE` 8faff0 at 0.40, `PATH` 8fc4ff, `DOT` aac8ff at 0.30, `LIGHT` 5496ff at 0.38, `CHIP` 0e1a46 at 0.88, `CARD` 101d45, `CARD_HEADER` 1a2b5f, `CARD_SECTION` 152450, `CARD_RIM` aac8ff at 0.38, `ADDED` 4fd67c, `REMOVED` ff7b72, `HUNK` 3c82ff, each tint alpha `TINT` 0.16 and `MARK_TINT` 0.35. `explore/mod.rs` holds the module lines and `#![allow(dead_code)]`, which Task 11 removes. In `ui_audit_tests.rs` allow the mono font in `explore/{scene,card_view,card_body,diff_text,side}.rs`.
 - [ ] **Step 4:** Both crates' tests for these modules pass; clippy is clean.
 - [ ] **Step 5:** Commit `feat: add the shared types of Explore`.
 
@@ -103,7 +103,7 @@ impl Key { pub fn repo(&self) -> Option<&RepoId>; pub fn commit(&self) -> Option
 **Files:**
 - Modify: `crates/core/src/gh_cli.rs`; Create: `crates/core/src/browse/query.rs`; Modify: `crates/core/src/browse/mod.rs` (`mod query;`)
 
-**Interfaces — Consumes:** Task 1 types; `browse::patch::parse_patch(&str) -> Vec<Line>` from Task 3 (until it is merged, keep a private stub returning no lines and say so in the report; the coordinator joins them).
+**Interfaces — Consumes:** Task 1 types; `browse::patch::parse_patch(&str) -> Vec<Line>`, which returns no lines until Task 3 is merged, so no test here may depend on the parsed lines.
 **Produces:**
 
 ```rust
@@ -255,7 +255,7 @@ impl Cards {
 
 ### Task 7: Map widget
 
-**Files:** Create: `crates/desktop/src/explore/map.rs` (widget, input), `crates/desktop/src/explore/state.rs` (`MapState`), `crates/desktop/src/explore/scene.rs` (nodes, edges, effects), `crates/desktop/src/explore/backdrop.rs` (dots, light), `crates/desktop/src/explore/shaped.rs` (text cache); Modify: `theme.rs` (an `explore` colour module)
+**Files:** Fill: `crates/desktop/src/explore/map.rs` (widget, input), `crates/desktop/src/explore/state.rs` (`MapState`), `crates/desktop/src/explore/scene.rs` (nodes, edges, effects), `crates/desktop/src/explore/backdrop.rs` (dots, light), `crates/desktop/src/explore/shaped.rs` (text cache)
 
 **Interfaces — Consumes:** Tasks 4 and 6. **Produces:**
 
