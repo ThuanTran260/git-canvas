@@ -102,3 +102,55 @@ Needs the owner:
 - Veil tint on the glass card, including the 1 px edge line above.
 - Slow-network look (throttled, or a year switch).
 - Reduce Motion look.
+
+## Verified on origin/main base
+
+Release build of branch `ThuanTran260/refresh-v2` at `1066946` (GPU renderer) on Windows 11, client
+area 1360×860 at 96 DPI, 2026-12-22. Clicks were real mouse events from a script; frames were
+captured with `PrintWindow` every ~30 ms. Baseline: the `origin/main` `f3de152` portable build.
+
+Passed:
+
+- Reload with unchanged data: no scrim, no grey button. Old label at +154 ms, spinner and "Đang tải…"
+  at +186 ms. A bright cell dims `(62,224,122)` → `(46,126,95)` by about +345 ms, the sheen moves, and
+  the un-dim has intermediate frames (about +890 to +1110 ms). The sync readout does not move.
+- No 1 px edge line and no tint box: gaps between cells and the card around the grid did not change.
+- Cross-fade from an empty grid to another user's data: intermediate frames between about +770 and
+  +980 ms. The total appears at once because there was no previous total.
+- Failure (unknown public username): grid un-dims, "Không tải được — thử lại", banner and toast.
+- Year change while loading: "Đang tải 2026…" becomes "Đang tải 2025…" with no "Đã cập nhật" in
+  between, then the year cascade.
+- Press on the primary button: upstream press dip. The pressed colour equals the hover colour.
+- A heatmap click during loading paints nothing.
+- Reduce Motion: dim and un-dim are single steps, no sheen, no cross-fade.
+- The success toast fades in with the reveal, not while the button still says "Đang tải…".
+
+Frame cost, as `WM_NULL` latency while a fetch runs (UI-thread proxy; present times were not
+measured), 4 reloads and 3 year switches each way per build:
+
+| Trace | origin/main p95 / max | this branch p95 / max | CPU, % of one core |
+| --- | --- | --- | --- |
+| Reload | 5.0 / 5.5 ms | 6.6 / 8.2 ms | 53 → 82 |
+| 2026 → 2025 | 4.9 / 5.2 ms | 7.4 / 7.9 ms | 60 → 89 |
+| 2025 → 2026 | 4.8 / 5.1 ms | 5.8 / 7.8 ms | 60 → 91 |
+
+No sample exceeded 16.7 ms. Idle cost matches the baseline (0–2.7% of one core against 0–2.0%,
+private working set 84.2 MB against 84.3 MB).
+
+Found, not fixed:
+
+- On a year change to a year without data, the card "Chưa có dữ liệu đóng góp…" shows for about
+  150 ms, under the previous year's "Đã cập nhật" line. `origin/main` shows its checklist there, so
+  this comes from the feature. `step_sync.rs` hides the card only once the loading label is up; it
+  does not look at `sync_loading`.
+
+Not covered live: count-up (no way to change one account's total without pushing), the 300 ms minimum
+hold, a reply faster than 150 ms, and the layer order of the tooltip and focus ring over the veil (the
+click blocker also stops hover while loading).
+
+Needs the owner:
+
+- Motion feel: dim-in, sheen, un-dim, cross-fade, press dip and wave.
+- Dimmed empty cells turn slate grey against the blue glass (the veil is `SURFACE_SOLID`).
+- The higher CPU use while loading.
+- Count-up, on the next real data change.
