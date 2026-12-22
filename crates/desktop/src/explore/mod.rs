@@ -17,6 +17,7 @@ pub mod layout;
 pub mod load;
 pub mod map;
 pub mod minimap;
+#[cfg(any(test, feature = "explore-bench"))]
 pub mod sample;
 pub mod scene;
 pub mod shaped;
