@@ -56,20 +56,20 @@ fn hunk_start(header: &str) -> Option<(u32, u32)> {
 
 /// One line made safe to draw: tabs reach the next multiple of 4, characters
 /// that could break or reorder the screen become U+FFFD, and no more than
-/// [`LINE_LIMIT`] characters are kept. `full` holds `code` when something of it
-/// is missing from `text`.
+/// [`LINE_LIMIT`] characters are kept. `full` holds `code` whenever `text`
+/// differs from it.
 fn line(kind: LineKind, old: Option<u32>, new: Option<u32>, code: &str) -> Line {
     let mut text = String::with_capacity(code.len().min(LINE_LIMIT));
     let mut count = 0;
-    let mut replaced = false;
     let mut cut = false;
     for c in code.chars() {
         let (shown, times) = match c {
             '\t' => (' ', 4 - count % 4),
-            c if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') => {
-                replaced = true;
+            // Direction marks and line separators. U+200D stays: emoji need it.
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
                 ('\u{fffd}', 1)
             }
+            c if c.is_control() => ('\u{fffd}', 1),
             c => (c, 1),
         };
         let fits = times.min(LINE_LIMIT - count);
@@ -85,7 +85,7 @@ fn line(kind: LineKind, old: Option<u32>, new: Option<u32>, code: &str) -> Line 
         text.pop();
         text.push('…');
     }
-    let full = (replaced || cut).then(|| code.to_owned());
+    let full = (text != code).then(|| code.to_owned());
     Line { kind, old, new, text, full }
 }
 
@@ -157,12 +157,27 @@ mod tests {
         let lines = parse_patch("@@ -1 +1,3 @@\n+\ta\n+ab\tc\td\n+é漢😀\tx\n");
         let texts: Vec<&str> = lines[1..].iter().map(|l| l.text.as_str()).collect();
         assert_eq!(texts, ["    a", "ab  c   d", "é漢😀 x"]);
-        assert!(lines.iter().all(|l| l.full.is_none()));
+        let fulls: Vec<Option<&str>> = lines[1..].iter().map(|l| l.full.as_deref()).collect();
+        assert_eq!(fulls, [Some("\ta"), Some("ab\tc\td"), Some("é漢😀\tx")]);
+    }
+
+    #[test]
+    fn a_makefile_line_copies_back_with_its_tab() {
+        let lines = parse_patch("@@ -1 +1 @@\n+\tcargo build\n");
+        assert_eq!(lines[1].text, "    cargo build");
+        assert_eq!(lines[1].full.as_deref().unwrap_or(&lines[1].text), "\tcargo build");
+    }
+
+    #[test]
+    fn a_zero_width_joiner_stays() {
+        let family = "👨\u{200d}👩\u{200d}👧";
+        let lines = parse_patch(&format!("@@ -1 +1 @@\n+{family}\n"));
+        assert_eq!((lines[1].text.as_str(), &lines[1].full), (family, &None));
     }
 
     #[test]
     fn control_and_bidi_characters_are_replaced_in_text_and_kept_in_full() {
-        for bad in ['\0', '\u{1b}', '\r', '\u{7f}', '\u{85}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}'] {
+        for bad in ['\0', '\u{1b}', '\r', '\u{7f}', '\u{85}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{200e}', '\u{200f}', '\u{061c}', '\u{2028}', '\u{2029}'] {
             let lines = parse_patch(&format!("@@ -1 +1 @@ h{bad}\n+a{bad}b\n"));
             assert_eq!(lines[1].text, "a\u{fffd}b", "{bad:?}");
             assert_eq!(lines[1].full, Some(format!("a{bad}b")), "{bad:?}");
