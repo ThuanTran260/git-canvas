@@ -44,6 +44,7 @@ use crate::glass::{self, glass_panel, glass_panel_fit};
 use crate::widgets::wave_link::wave_scope;
 use crate::motion::{self, WaveField};
 use crate::pending::PendingPush;
+use crate::refresh::{level_changes, RefreshOutcome, RefreshVeil, TotalTween};
 use crate::theme::{self, radii, role};
 use crate::views::autofill_modal::{
     autofill_modal_overlay, compute_autofill_preview_and_draft, default_modal_state,
@@ -54,7 +55,7 @@ use crate::views::hero::{hero, HeroProps};
 use crate::views::inspector::{action_row, inspector, scrolling_body};
 use crate::views::boot::{self, BootScreen, BootStatus};
 use crate::views::loading::{
-    activity_status_strip, heatmap_loading_overlay, preview_skeleton, top_shimmer_bar,
+    activity_status_strip, heatmap_input_blocker, preview_skeleton, top_shimmer_bar,
 };
 use crate::views::paint_toolbar::{
     draft_action_row, resolve_next_action, step_brush_count, BrushProps, DraftActionProps,
@@ -63,7 +64,7 @@ use crate::views::paint_toolbar::{
 use crate::views::glass_gpu::SurfaceInput;
 use crate::views::shell::three_column;
 use crate::views::sidebar::{
-    authenticated_login, icon_rail, repo_chip_label, sidebar, RepoChipTone,
+    authenticated_login, icon_rail, sidebar, RepoChipTone,
     SidebarProps, StepGlyph, StepRow,
 };
 use crate::views::steps::step_commits::{commits_detail, step_commits, StepCommitsProps};
@@ -80,6 +81,7 @@ use crate::views::steps::step_sync::{
 };
 use crate::widgets::heatmap::{
     find_cell_coords, heatmap_canvas, heatmap_fitted_height, FxView, HeatmapCaches, HeatmapCanvas,
+    HeatmapVeil,
 };
 use crate::widgets::hold_button::HoldConfirmState;
 use crate::widgets::timeline::step_badge_display;
@@ -432,6 +434,15 @@ pub struct App {
     pub cell_fx: CellFx,
     /// The instant the heatmap samples `cell_fx` at: the latest frame or spawn.
     pub fx_now: Instant,
+    /// Loading veil and status line of the latest refresh.
+    pub refresh_veil: RefreshVeil,
+    /// Count-up of the headline total while a refresh reveals; dropped once it lands.
+    pub total_tween: Option<TotalTween>,
+    /// Wall-clock time of the last successful fetch.
+    pub last_synced_at: Option<chrono::NaiveTime>,
+    /// Reveal instant of the latest reply. A fetch started before it cancels what was
+    /// scheduled for that instant.
+    pending_reveal: Option<Instant>,
     /// The year whose fetch should play the cascade once its data lands.
     pub cascade_pending_year: Option<YearOption>,
     pub heatmap_focus_active: bool,
@@ -441,7 +452,6 @@ pub struct App {
     /// The preview the modal showed when it was closed, drawn while it leaves.
     pub autofill_leaving_preview: Option<AutoFillPlan>,
     pub year_label_cache: String,
-    pub repo_label_cache: String,
     pub clear_draft_hold: HoldConfirmState,
     pub undo_hold: HoldConfirmState,
     pub action_hold: HoldConfirmState,
@@ -709,6 +719,10 @@ impl App {
             heatmap_caches: HeatmapCaches::new(),
             cell_fx: CellFx::new(0x9E37_79B9),
             fx_now: Instant::now(),
+            refresh_veil: RefreshVeil::default(),
+            total_tween: None,
+            last_synced_at: None,
+            pending_reveal: None,
             cascade_pending_year: None,
             heatmap_focus_active: false,
             focused_date,
@@ -716,7 +730,6 @@ impl App {
             autofill_preview_cache: None,
             autofill_leaving_preview: None,
             year_label_cache: year_option.label(),
-            repo_label_cache: "Chưa có repo".to_string(),
             clear_draft_hold: HoldConfirmState::new(CLEAR_DRAFT_HOLD_DURATION),
             undo_hold: HoldConfirmState::new(UNDO_HOLD_DURATION),
             action_hold: HoldConfirmState::new(ACTION_HOLD_DURATION),
@@ -858,6 +871,7 @@ impl App {
         token: Option<String>,
         persist_username: bool,
     ) -> Task<Message> {
+        self.begin_refresh();
         self.sync_loading = true;
         self.sync_error = None;
         self.session.activity_start(ActivityKind::Sync);
@@ -869,6 +883,62 @@ impl App {
             token,
             persist_username,
         )
+    }
+
+    /// Nothing covers the app, so a fetch may show its refresh motion.
+    fn refresh_visible(&self) -> bool {
+        !self.boot_screen_up()
+    }
+
+    /// Starts the loading veil for a fetch. One under the boot screen, a retry included, is
+    /// covered by it, and starts its veil only if the screen is left before the reply.
+    fn begin_refresh(&mut self) {
+        if !self.refresh_visible() {
+            return;
+        }
+        let now = self.fx_spawn_now();
+        if self.pending_reveal.take().is_some_and(|reveal| now < reveal) {
+            self.total_tween = None;
+            self.cell_fx.cancel_refresh();
+        }
+        self.refresh_veil.start(now);
+    }
+
+    /// Schedules what a successful reply changed to appear at the veil's reveal instant.
+    /// `before`, `old_total` and `visible` describe the screen when the reply arrived.
+    fn reveal_refresh(
+        &mut self,
+        now: Instant,
+        before: &CalendarGrid,
+        old_total: Option<u64>,
+        cascade: bool,
+        visible: bool,
+    ) {
+        let reveal = self.refresh_veil.finish(now, RefreshOutcome::Success);
+        self.pending_reveal = Some(reveal);
+        self.last_synced_at = Some(chrono::Local::now().time());
+        self.total_tween = None;
+        if !visible || self.anim.reduced_motion {
+            return;
+        }
+        // A year change has its cascade; `level_changes` rejects any other change of range.
+        if !cascade {
+            if let Some(changes) = level_changes(before, &self.heatmap_grid) {
+                self.cell_fx.spawn_refresh(reveal, changes);
+            }
+        }
+        if let (Some(from), Some(to)) = (old_total, self.displayed_total(now)) {
+            if from != to {
+                self.total_tween = Some(TotalTween::new(from, to, reveal));
+            }
+        }
+    }
+
+    /// The headline total as shown at `now`: mid count-up while a refresh reveals.
+    fn displayed_total(&self, now: Instant) -> Option<u64> {
+        let total = u64::from(self.matched_sync()?.total_contributions);
+        let running = self.total_tween.filter(|tween| !tween.is_done(now));
+        Some(running.map_or(total, |tween| tween.value(now)))
     }
 
     /// Fetches the newly selected year without user input. PAT mode cannot: the token
@@ -1306,7 +1376,7 @@ impl App {
                 || (self.boot_fetch_dispatched && self.sync_loading))
     }
 
-    /// The activity shown in the stage card's status strip; a sync has the heatmap overlay.
+    /// The activity shown in the stage card's status strip; a sync dims the heatmap instead.
     fn stage_activity(&self) -> Option<ActivityKind> {
         self.session
             .running_activity()
@@ -1413,7 +1483,6 @@ impl App {
         let templates_joined = resp.config.message_templates.join("\n");
         self.saved_config = Some(resp.config);
         self.repo_status = Some(resp.status);
-        self.sync_repo_label();
 
         if was_unconfigured || prev_repo_path != next_repo_path || schedule_changed {
             self.invalidate_preview();
@@ -1516,12 +1585,6 @@ impl App {
         self.refresh_autofill_preview();
     }
 
-    fn sync_repo_label(&mut self) {
-        let target_meta = resolve_target_repo_meta(self.repo_status.as_ref(), &self.repos);
-        let is_git_repo = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
-        self.repo_label_cache = repo_chip_label(&target_meta, is_git_repo);
-    }
-
     fn refresh_autofill_preview(&mut self) {
         if !self.autofill_modal.open && self.autofill_preview_cache.is_some() {
             self.autofill_leaving_preview = self.autofill_preview_cache.take();
@@ -1610,6 +1673,12 @@ impl App {
             || self.session.running_activity().is_some()
             || self.is_any_holding()
             || !self.cell_fx.is_empty()
+            || self
+                .refresh_veil
+                .is_animating(self.fx_now, self.anim.reduced_motion)
+            || self
+                .total_tween
+                .is_some_and(|tween| !tween.is_done(self.fx_now))
     }
 
     /// Drift runs: there is a GPU, the switch is on and the window is focused, visible and not in
@@ -1781,6 +1850,7 @@ impl App {
                 self.anim.set_reduced_motion(!self.anim.reduced_motion);
                 self.cell_fx.set_reduced_motion(self.anim.reduced_motion);
                 self.waves.set_reduced_motion(self.anim.reduced_motion);
+                self.total_tween = None;
             }
             Message::ToggleMotionBackground => {
                 self.heatmap_focus_active = false;
@@ -2176,6 +2246,9 @@ impl App {
                         self.today.year(),
                     ) {
                         self.boot_fetch_dispatched = true;
+                        // Usually still under the splash, but a later account reload
+                        // can also get here.
+                        self.begin_refresh();
                         self.sync_loading = true;
                         self.session.activity_start(ActivityKind::Sync);
                         tasks.push(Self::fetch_contributions_task(
@@ -2250,7 +2323,11 @@ impl App {
                 self.heatmap_focus_active = false;
                 self.user_interacted_sync = true;
                 let username = self.effective_username().trim().to_string();
-                if self.sync_loading || username.is_empty() {
+                // The veil's hold keeps the button busy after the reply, so a press in it is ignored.
+                if self.sync_loading
+                    || self.refresh_veil.shows_loading(self.fx_now)
+                    || username.is_empty()
+                {
                     return Task::none();
                 }
                 let token = if self.auth_mode == AuthMode::Pat {
@@ -2270,8 +2347,17 @@ impl App {
                 // RAM-only PAT invariant: clear immediately on completion regardless of outcome.
                 self.pat_input.clear();
                 self.sync_loading = false;
-                match result {
+                let now = self.fx_spawn_now();
+                // Read before handling: the boot reply must not cross-fade, even though
+                // handling it takes the boot screen down.
+                let visible = self.refresh_visible();
+                // A year picked mid-fetch gets its own fetch below, so this reply must not
+                // end the loading that fetch continues.
+                let superseded = self.year_refetch_pending;
+                let outcome = match result {
                     Ok(resp) => {
+                        let before = self.heatmap_grid.clone();
+                        let old_total = self.displayed_total(now);
                         self.session.activity_end(ActivityKind::Sync, true);
                         self.sync_error = None;
                         if self.sync_username_input.trim().is_empty()
@@ -2296,10 +2382,18 @@ impl App {
                             self.cascade_pending_year = None;
                             self.spawn_cascade_now();
                         }
+                        if !superseded {
+                            self.reveal_refresh(now, &before, old_total, cascade, visible);
+                        }
                         self.toasts.push(ToastKind::Success, msg, Instant::now());
+                        RefreshOutcome::Success
                     }
                     Err(err) => {
                         self.session.activity_end(ActivityKind::Sync, false);
+                        if !superseded {
+                            let reveal = self.refresh_veil.finish(now, RefreshOutcome::Failure);
+                            self.pending_reveal = Some(reveal);
+                        }
                         self.cascade_pending_year = None;
                         self.sync_error = Some(err.clone());
                         if self.boot_screen_up() {
@@ -2307,13 +2401,18 @@ impl App {
                         } else {
                             self.toasts.push(ToastKind::Error, err, Instant::now());
                         }
+                        RefreshOutcome::Failure
                     }
-                }
+                };
                 let follow_up = if std::mem::take(&mut self.year_refetch_pending) {
                     self.refetch_selected_year()
                 } else {
                     Task::none()
                 };
+                // The follow-up did not start, so nothing else would ever end the loading.
+                if superseded && !self.sync_loading {
+                    self.refresh_veil.finish(now, outcome);
+                }
                 self.maybe_settle_startup();
                 return follow_up;
             }
@@ -2538,7 +2637,6 @@ impl App {
                     self.anim
                         .set_repo_counters(status.total_commit_count, status.ahead_count);
                     self.repo_status = Some(status);
-                    self.sync_repo_label();
                     self.author_name_draft = None;
                     self.author_email_draft = None;
                     self.remote_url_draft = None;
@@ -2574,7 +2672,6 @@ impl App {
                     Ok(repos) => {
                         self.repos = repos;
                         self.repos_error = None;
-                        self.sync_repo_label();
                     }
                     Err(err) => {
                         self.repos_error = Some(err);
@@ -2779,7 +2876,6 @@ impl App {
                     self.anim
                         .set_repo_counters(resp.status.total_commit_count, resp.status.ahead_count);
                     self.repo_status = Some(resp.status);
-                    self.sync_repo_label();
                     self.rebuild_heatmap_grid();
                     let prev_step = self.session.selected_step_id;
                     self.session.advance_after_execute();
@@ -2829,7 +2925,6 @@ impl App {
                     self.anim
                         .set_repo_counters(resp.status.total_commit_count, resp.status.ahead_count);
                     self.repo_status = Some(resp.status);
-                    self.sync_repo_label();
                     self.toasts.push(
                         ToastKind::Success,
                         format!("Đã hoàn tác đợt {count} commit gần nhất."),
@@ -2876,7 +2971,6 @@ impl App {
                         self.anim
                             .set_repo_counters(status.total_commit_count, status.ahead_count);
                         self.repo_status = Some(status);
-                        self.sync_repo_label();
                     }
                     Err(err) => {
                         self.toasts.push(ToastKind::Error, err, Instant::now());
@@ -2897,7 +2991,6 @@ impl App {
                     let at = self.links.push.take().unwrap_or(middle);
                     self.spawn_wave(at, FULL_WAVE);
                     self.repo_status = Some(resp.status.clone());
-                    self.sync_repo_label();
                     let pushed: Vec<(CellKey, u8)> = self
                         .on_push_success_pending()
                         .iter()
@@ -2984,12 +3077,21 @@ impl App {
             Message::BootEnter => {
                 if self.boot_screen_up() && self.boot_screen.offers_entry() {
                     self.leave_boot_screen();
+                    if self.sync_loading {
+                        self.begin_refresh();
+                    }
                 }
             }
-            Message::AnimationTick(now) => {
-                self.fx_now = now;
+            Message::AnimationTick(frame_at) => {
+                // A frame instant can arrive late, older than a clock a reply has already
+                // used. Keep the clock monotonic so a stale frame cannot reopen the veil.
+                self.fx_now = self.fx_now.max(frame_at);
+                let now = self.fx_now;
                 self.waves.prune(now);
                 self.cell_fx.prune(now);
+                if self.total_tween.is_some_and(|tween| tween.is_done(now)) {
+                    self.total_tween = None;
+                }
                 let mut tasks = Vec::new();
                 if self.clear_draft_hold.advance(now) && !self.year_draft_is_empty() {
                     let (start, end) = get_range_for_year(self.year_option, self.today);
@@ -3069,8 +3171,10 @@ impl App {
                     self.spawn_wave(boot::mark_center(self.window_size), boot::PULSE_STRENGTH);
                 }
                 // The boot splash spinner keeps turning while startup is pending.
-                let has_running_activity =
-                    self.session.running_activity().is_some() || self.is_boot_pending();
+                // The reload button's spinner outlasts the sync activity by the veil's hold.
+                let has_running_activity = self.session.running_activity().is_some()
+                    || self.is_boot_pending()
+                    || self.refresh_veil.shows_loading(now);
                 self.anim.tick(now, has_running_activity);
                 if !tasks.is_empty() {
                     return Task::batch(tasks);
@@ -3094,6 +3198,14 @@ impl App {
                 fx: &self.cell_fx,
                 now: self.fx_now,
             }),
+            veil: HeatmapVeil {
+                dim: self
+                    .refresh_veil
+                    .dim(self.fx_now, self.anim.reduced_motion),
+                sheen_phase: self
+                    .refresh_veil
+                    .sheen_phase(self.fx_now, self.anim.reduced_motion),
+            },
             pending_dates: &self.pending_dates,
             on_paint: Box::new(Message::HeatmapPaint),
             on_erase: Box::new(Message::HeatmapErase),
@@ -3159,13 +3271,10 @@ impl App {
         })
         .height(Length::Shrink);
         let mut heatmap = Stack::new().width(Length::Fill).push(heatmap);
-        // The boot fetch is covered by the boot screen; later year loads get a local overlay.
-        if self.boot_splash_dismissed && self.sync_loading {
-            heatmap = heatmap.push(heatmap_loading_overlay(
-                self.anim.spinner_phase,
-                self.anim.reduced_motion,
-                self.year_option.label(),
-            ));
+        // The boot fetch is covered by the boot screen. Later fetches block input from the
+        // press, before the veil shows.
+        if self.refresh_visible() && self.sync_loading {
+            heatmap = heatmap.push(heatmap_input_blocker());
         }
 
         let draft_cells = self
@@ -3177,9 +3286,7 @@ impl App {
             .count();
         let entries = self.year_entries();
         hero(HeroProps {
-            total: self
-                .matched_sync()
-                .map(|sync| u64::from(sync.total_contributions)),
+            total: self.displayed_total(self.fx_now),
             year_label: self.year_option.label(),
             draft_cells,
             years: entries
@@ -3199,7 +3306,7 @@ impl App {
         })
     }
 
-    fn step_sync_props(&self) -> StepSyncProps<'_, Message> {
+    pub(crate) fn step_sync_props(&self) -> StepSyncProps<'_, Message> {
         StepSyncProps {
             auth_mode: self.auth_mode,
             username_input: self.effective_username(),
@@ -3208,11 +3315,18 @@ impl App {
             year_option: self.year_option,
             current_year: self.today.year(),
             sync_loading: self.sync_loading,
+            loading_label: self.refresh_veil.shows_loading(self.fx_now),
+            year_loading: self.sync_loading && self.cascade_pending_year.is_some(),
+            status: self.refresh_veil.status(self.fx_now),
+            status_alpha: self
+                .refresh_veil
+                .status_alpha(self.fx_now, self.anim.reduced_motion),
+            synced_at: self
+                .last_synced_at
+                .map(|at| at.format("%H:%M:%S").to_string()),
             account_loading: self.account_loading,
-            config_loading: self.config_loading,
             spinner_phase: self.anim.spinner_phase,
             reduced_motion: self.anim.reduced_motion,
-            repo_label: &self.repo_label_cache,
             account: self.account_status.as_ref(),
             matched_sync: self.matched_sync(),
             sync_error: self.sync_error.as_deref(),
@@ -3735,6 +3849,7 @@ pub mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    use crate::refresh::RefreshStatus;
     use crate::views::steps::step_repo::unsafe_config_refusal;
 
     use git_canvas_core::gh_cli::GhService;
@@ -3761,9 +3876,11 @@ pub mod tests {
         })
     }
 
-    /// Ticks 16 ms frames from a fresh instant; returns the time of the last frame.
+    /// Ticks 16 ms frames from the later of the real clock and the app's clock; returns the
+    /// time of the last frame. The app's clock may already be ahead of real time after an
+    /// earlier run of frames, and a frame older than it is clamped away.
     pub fn tick_frames(app: &mut App, frames: u64) -> Instant {
-        let t0 = Instant::now();
+        let t0 = Instant::now().max(app.fx_now);
         for i in 0..=frames {
             let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(i * 16)));
         }
@@ -4377,7 +4494,7 @@ pub mod tests {
         let _ = app.update(Message::SelectStep(StepId::Paint));
         assert!(app.needs_animation_frames());
 
-        let t0 = Instant::now();
+        let t0 = Instant::now().max(app.fx_now);
         for i in 0..=50 {
             let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(i * 16)));
         }
@@ -5712,6 +5829,19 @@ pub mod tests {
     }
 
     #[test]
+    fn reload_ignores_presses_through_the_minimum_hold() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SubmitFetch);
+        backdate_refresh(&mut app, 200);
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
+        assert!(app.refresh_veil.shows_loading(app.fx_now), "still holding");
+        assert_eq!(action_row_messages(&app), names(&[]));
+
+        tick_frames(&mut app, 40);
+        assert_eq!(action_row_messages(&app), names(&["SubmitFetch"]));
+    }
+
+    #[test]
     fn repo_action_row_carries_the_step_main_action() {
         let (mut app, _) = app_with_ready_repo_and_draft();
         app.session.selected_step_id = StepId::Repo;
@@ -5768,9 +5898,13 @@ pub mod tests {
             app.session.selected_step_id = StepId::Sync;
             app.sync_loading = false;
             check_text(&app, width, "Tải lại biểu đồ");
+            // The label follows the veil, which shows 150 ms into a fetch.
+            let started = app.fx_now.checked_sub(Duration::from_millis(200));
+            app.refresh_veil.start(started.expect("instant in range"));
             app.sync_loading = true;
             check_text(&app, width, "Đang tải…");
             app.sync_loading = false;
+            app.refresh_veil = RefreshVeil::default();
 
             app.session.selected_step_id = StepId::Repo;
             app.editing_origin = false;
@@ -6668,6 +6802,7 @@ pub mod tests {
         sync.total_contributions = 1234;
         let _ = app.update(Message::SyncUsernameInput("octocat".to_string()));
         let _ = app.update(Message::SyncCompleted(Ok(sync)));
+        tick_frames(&mut app, 40); // let the count-up land
         let _ = app.update(Message::HeatmapPaint(day, PaintOrigin::Press));
         assert!(app.matched_sync().is_some(), "sample sync must match");
 
@@ -6998,6 +7133,7 @@ pub mod tests {
 
         let _ = app.update(Message::SyncCompleted(Ok(sync_for_year("octocat", year - 2))));
         assert_eq!(app.cell_fx.live_kinds(), vec![FxKind::Cascade]);
+        assert!(!app.cell_fx.live_kinds().contains(&FxKind::Refresh));
         assert_eq!(app.cascade_pending_year, None);
     }
 
@@ -7035,6 +7171,284 @@ pub mod tests {
         let _ = app.update(Message::SubmitFetch);
         let _ = app.update(Message::SyncCompleted(Ok(sample_sync("me", &[]))));
         assert_eq!(app.cell_fx.live_kinds(), vec![FxKind::Cascade]);
+    }
+
+    /// Moves the current refresh's start into the past: `update` reads the real clock, so
+    /// ticking frames cannot make a reply count as slow.
+    fn backdate_refresh(app: &mut App, ago_ms: u64) {
+        let started = Instant::now()
+            .checked_sub(Duration::from_millis(ago_ms))
+            .expect("instant in range");
+        app.refresh_veil = RefreshVeil::default();
+        app.refresh_veil.start(started);
+    }
+
+    /// A reply for "octocat" that adds three contributions yesterday.
+    fn changed_sync(app: &App) -> ContributionsResponse {
+        let date = days_ago(app, 1);
+        sample_sync("octocat", &[(&date, 3)])
+    }
+
+    #[test]
+    fn refresh_veil_starts_on_submit_fetch_after_boot() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SubmitFetch);
+        assert!(app
+            .refresh_veil
+            .shows_loading(app.fx_now + Duration::from_millis(200)));
+        assert!(app.needs_animation_frames());
+    }
+
+    #[test]
+    fn a_slow_refresh_dims_the_heatmap() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SubmitFetch);
+        assert_eq!(app.heatmap_program().veil.dim, 0.0);
+        tick_frames(&mut app, 25);
+        assert!(app.heatmap_program().veil.dim > 0.0);
+    }
+
+    #[test]
+    fn fast_refresh_crossfades_changed_cells_without_cascade() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SubmitFetch);
+        let reply = changed_sync(&app);
+        let _ = app.update(Message::SyncCompleted(Ok(reply)));
+
+        assert_eq!(app.cell_fx.live_kinds(), vec![FxKind::Refresh]);
+        assert!(app.last_synced_at.is_some());
+        assert_eq!(app.refresh_veil.status(app.fx_now), RefreshStatus::Updated);
+    }
+
+    #[test]
+    fn unchanged_refresh_spawns_nothing() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SubmitFetch);
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
+
+        assert!(app.cell_fx.is_empty());
+        assert!(app.total_tween.is_none());
+    }
+
+    #[test]
+    fn refresh_counts_total_up() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SubmitFetch);
+        let reply = changed_sync(&app);
+        let _ = app.update(Message::SyncCompleted(Ok(reply)));
+
+        assert!(app.total_tween.is_some());
+        assert_eq!(app.displayed_total(app.fx_now), Some(0));
+        tick_frames(&mut app, 40);
+        assert_eq!(app.displayed_total(app.fx_now), Some(3));
+        assert!(app.total_tween.is_none());
+    }
+
+    #[test]
+    fn year_change_keeps_cascade_and_skips_crossfade() {
+        let mut app = synced_ready_app();
+        let year = app.today.year() - 1;
+        let _ = app.update(choose_year(year));
+        let date = format!("{year}-06-10");
+        let reply = ContributionsResponse {
+            year: year.to_string(),
+            ..sample_sync("octocat", &[(&date, 3)])
+        };
+        let _ = app.update(Message::SyncCompleted(Ok(reply)));
+
+        assert_eq!(app.cell_fx.live_kinds(), vec![FxKind::Cascade]);
+        assert!(app.total_tween.is_none(), "no previous total for this year");
+        assert_eq!(app.displayed_total(app.fx_now), Some(3));
+    }
+
+    #[test]
+    fn failed_refresh_undims_and_reports_failed() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SubmitFetch);
+        backdate_refresh(&mut app, 1000);
+        let _ = app.update(Message::SyncCompleted(Err("network error".to_string())));
+
+        assert_eq!(app.refresh_veil.status(app.fx_now), RefreshStatus::Failed);
+        assert_eq!(app.refresh_veil.dim(app.fx_now, false), 1.0);
+        assert!(app.cell_fx.is_empty());
+        assert!(app.last_synced_at.is_none());
+        tick_frames(&mut app, 40);
+        assert_eq!(app.refresh_veil.dim(app.fx_now, false), 0.0);
+        assert!(!app.needs_animation_frames());
+    }
+
+    #[test]
+    fn reduced_motion_refresh_snaps() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::ToggleReducedMotion);
+        let _ = app.update(Message::SubmitFetch);
+        let reply = changed_sync(&app);
+        let _ = app.update(Message::SyncCompleted(Ok(reply)));
+
+        assert!(app.cell_fx.is_empty());
+        assert!(app.total_tween.is_none());
+        assert_eq!(app.displayed_total(app.fx_now), Some(3));
+    }
+
+    #[test]
+    fn enabling_reduced_motion_ends_a_running_count_up() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SubmitFetch);
+        let reply = changed_sync(&app);
+        let _ = app.update(Message::SyncCompleted(Ok(reply)));
+        let _ = app.update(Message::ToggleReducedMotion);
+
+        assert!(app.total_tween.is_none());
+        assert_eq!(app.displayed_total(app.fx_now), Some(3));
+    }
+
+    #[test]
+    fn refresh_settles_to_zero_idle_frames() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SubmitFetch);
+        backdate_refresh(&mut app, 200);
+        let reply = changed_sync(&app);
+        let _ = app.update(Message::SyncCompleted(Ok(reply)));
+        assert!(app.needs_animation_frames());
+
+        tick_frames(&mut app, 60);
+        assert!(!app.needs_animation_frames());
+    }
+
+    #[test]
+    fn year_change_during_refresh_keeps_loading() {
+        let replies: [fn(i32) -> Result<ContributionsResponse, String>; 2] = [
+            |year| Ok(sync_for_year("octocat", year)),
+            |_| Err("network error".to_string()),
+        ];
+        for reply in replies {
+            let mut app = synced_ready_app();
+            let year = app.today.year();
+            let _ = app.update(Message::SubmitFetch);
+            backdate_refresh(&mut app, 1000);
+            let _ = app.update(choose_year(year - 1));
+            assert!(app.year_refetch_pending);
+
+            let _ = app.update(Message::SyncCompleted(reply(year)));
+
+            assert!(app.sync_loading, "follow-up fetch for the selected year");
+            for at in (0..=200).step_by(10) {
+                let now = app.fx_now + Duration::from_millis(at);
+                assert!(app.refresh_veil.shows_loading(now), "{at} ms");
+                assert_eq!(app.refresh_veil.status(now), RefreshStatus::Loading, "{at} ms");
+                assert_eq!(app.refresh_veil.dim(now, false), 1.0, "{at} ms");
+            }
+        }
+    }
+
+    #[test]
+    fn superseded_reply_without_follow_up_settles() {
+        let replies: [fn(i32) -> Result<ContributionsResponse, String>; 2] = [
+            |year| Ok(sync_for_year("octocat", year)),
+            |_| Err("network error".to_string()),
+        ];
+        for reply in replies {
+            let mut app = synced_ready_app();
+            let year = app.today.year();
+            let _ = app.update(Message::SubmitFetch);
+            backdate_refresh(&mut app, 1000);
+            let _ = app.update(choose_year(year - 1));
+            // PAT mode cannot refetch on its own: the token is gone.
+            app.auth_mode = AuthMode::Pat;
+
+            let _ = app.update(Message::SyncCompleted(reply(year)));
+
+            assert!(!app.sync_loading);
+            assert!(!app.refresh_veil.shows_loading(app.fx_now));
+            tick_frames(&mut app, 60);
+            assert!(!app.needs_animation_frames());
+        }
+    }
+
+    #[test]
+    fn restart_before_reveal_cancels_scheduled_crossfade() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SubmitFetch);
+        backdate_refresh(&mut app, 200);
+        let reply = changed_sync(&app);
+        let _ = app.update(Message::SyncCompleted(Ok(reply)));
+        assert!(app.pending_reveal.is_some_and(|reveal| reveal > app.fx_now));
+        assert_eq!(app.cell_fx.live_kinds(), vec![FxKind::Refresh]);
+        assert!(app.total_tween.is_some());
+
+        // SubmitFetch is ignored during the hold, so the restart uses the unguarded refetch
+        // path. It leaves cell FX alone, unlike a year change, which clears them first.
+        let _ = app.update(Message::RefetchAfterPush);
+
+        assert!(app.sync_loading);
+        assert!(!app.cell_fx.live_kinds().contains(&FxKind::Refresh));
+        assert!(app.total_tween.is_none());
+        assert!(app.refresh_veil.shows_loading(app.fx_now));
+    }
+
+    #[test]
+    fn spinner_keeps_turning_through_the_minimum_hold() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SubmitFetch);
+        backdate_refresh(&mut app, 200);
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
+        tick_frames(&mut app, 5);
+
+        assert!(app.refresh_veil.shows_loading(app.fx_now), "still holding");
+        assert!(app.anim.spinner_phase > 0.0);
+    }
+
+    #[test]
+    fn stale_frame_tick_does_not_rewind_reveal() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SubmitFetch);
+        backdate_refresh(&mut app, 1000);
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
+        // A frame instant delivered late, from before the reply, must not move the clock back.
+        let _ = app.update(Message::AnimationTick(app.fx_now - Duration::from_millis(5)));
+
+        assert!(!app.refresh_veil.shows_loading(app.fx_now));
+    }
+
+    #[test]
+    fn submit_fetch_is_ignored_during_the_hold() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SubmitFetch);
+        backdate_refresh(&mut app, 200);
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
+        assert!(app.refresh_veil.shows_loading(app.fx_now), "the hold is still running");
+
+        let _ = app.update(Message::SubmitFetch);
+
+        assert!(!app.sync_loading, "a press during the hold starts no fetch");
+    }
+
+    #[test]
+    fn account_fetch_after_the_splash_starts_the_veil() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(Some("me"))));
+        assert!(app.sync_loading, "late boot fetch dispatched");
+        assert!(app
+            .refresh_veil
+            .shows_loading(app.fx_now + Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn boot_sync_with_data_does_not_crossfade() {
+        let (mut app, _) = App::boot(test_services());
+        pin_mid_year(&mut app);
+        let _ = app.update(Message::RepoConfigLoaded(Ok(sample_config_and_status(
+            r"C:\ContribFillerTests\default-repo",
+            0,
+        ))));
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(Some("me"))));
+        let date = days_ago(&app, 1);
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("me", &[(&date, 3)]))));
+
+        assert!(app.boot_splash_dismissed);
+        assert_eq!(app.displayed_total(app.fx_now), Some(3), "the reply changed the grid");
+        assert_eq!(app.cell_fx.live_kinds(), vec![FxKind::Cascade]);
+        assert!(app.total_tween.is_none());
     }
 
     #[test]

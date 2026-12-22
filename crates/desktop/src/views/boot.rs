@@ -635,6 +635,54 @@ mod tests {
         assert_eq!(app.anim.boot_splash_target, 0.0, "the screen does not come back");
     }
 
+    /// The fetch outlived the boot screen, so the app says it is loading: the button label,
+    /// no card asking to press that button, and a heatmap that takes no paint.
+    fn assert_shows_loading(app: &mut App, path: &str) {
+        assert!(app.sync_loading, "{path}");
+        let later = app.fx_now + Duration::from_millis(200);
+        let _ = app.update(Message::AnimationTick(later));
+        assert!(app.refresh_veil.shows_loading(app.fx_now), "{path}");
+        let texts = texts(app);
+        assert!(texts.iter().any(|(_, text)| text == "Đang tải…"), "{path}");
+        assert!(
+            !texts.iter().any(|(_, text)| text.contains("hãy bấm")),
+            "{path}: asks for a press the busy button ignores"
+        );
+        let painted = overlay_harness::click_each(app.view(), WINDOW, everywhere())
+            .into_iter()
+            .any(|message| matches!(message, Message::HeatmapPaint(..)));
+        assert!(!painted, "{path}: painted under a fetch");
+    }
+
+    #[test]
+    fn going_in_during_the_boot_fetch_shows_loading() {
+        let (mut app, t0) = waiting();
+        config_loaded(&mut app);
+        signed_in(&mut app);
+        frames(&mut app, t0, 336, 5000);
+        let _ = app.update(Message::BootEnter);
+        assert_shows_loading(&mut app, "enter during the fetch");
+    }
+
+    #[test]
+    fn going_in_before_the_account_reply_shows_loading() {
+        let mut app = gone_in_while_loading();
+        signed_in(&mut app);
+        assert_shows_loading(&mut app, "enter before the account reply");
+    }
+
+    #[test]
+    fn going_in_after_a_retry_shows_loading() {
+        let (mut app, _) = waiting();
+        config_loaded(&mut app);
+        signed_in(&mut app);
+        fetch_failed(&mut app);
+        let _ = app.update(Message::BootRetry);
+        let _ = app.update(Message::BootEnter);
+        assert_eq!(app.anim.boot_splash_target, 0.0);
+        assert_shows_loading(&mut app, "retry then enter");
+    }
+
     // ---- errors: retry and a way in ---------------------------------------------------
 
     #[test]
@@ -695,6 +743,37 @@ mod tests {
         assert!(app.sync_loading && !app.account_loading);
         fetched(&mut app);
         assert_eq!(app.anim.boot_splash_target, 0.0);
+    }
+
+    /// A fetch started from the boot screen is still the boot fetch: no veil behind the screen,
+    /// and its data does not cross-fade under the arrival.
+    #[test]
+    fn a_retried_fetch_under_the_screen_runs_no_veil_and_no_crossfade() {
+        // Retrying the account, then retrying the fetch itself.
+        for account_failed in [true, false] {
+            let (mut app, _) = if account_failed { offline() } else { waiting() };
+            if !account_failed {
+                config_loaded(&mut app);
+                signed_in(&mut app);
+                fetch_failed(&mut app);
+            }
+            let _ = app.update(Message::BootRetry);
+            if account_failed {
+                signed_in(&mut app);
+            }
+            assert!(app.sync_loading && app.boot_splash_dismissed);
+            let later = app.fx_now + Duration::from_millis(200);
+            assert!(!app.refresh_veil.shows_loading(later), "account {account_failed}");
+
+            let today = app.today.format("%Y-%m-%d").to_string();
+            let reply = sample_sync("me", &[(&today, 3)]);
+            let _ = app.update(Message::SyncCompleted(Ok(reply)));
+            assert!(
+                !app.cell_fx.live_kinds().contains(&FxKind::Refresh),
+                "account {account_failed}"
+            );
+            assert!(app.total_tween.is_none(), "account {account_failed}");
+        }
     }
 
     fn key(named: keyboard::key::Named, repeat: bool) -> Option<Message> {
