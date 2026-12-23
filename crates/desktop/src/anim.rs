@@ -2,7 +2,9 @@ use std::time::Instant;
 
 use git_canvas_core::workflow::Direction;
 
-use crate::motion::{Progress, Spring, CLOSE_STIFFNESS, GLIDE_STIFFNESS, OPEN_STIFFNESS};
+use crate::motion::{
+    Progress, Spring, CLOSE_STIFFNESS, GLIDE_STIFFNESS, GROW_STIFFNESS, OPEN_STIFFNESS,
+};
 
 const SETTLE_EPSILON: f32 = 0.002;
 const PUSH_GLOW_DURATION_SECS: f32 = 1.0;
@@ -34,6 +36,10 @@ pub struct AnimState {
     /// The counters of the repository card, on their way to the numbers of the repository.
     pub commits: Spring,
     pub ahead: Spring,
+    /// The number on the draft badge, on its way to the draft's total.
+    pub draft: Spring,
+    /// How far the draft badge is there.
+    pub draft_badge: Progress,
     pub push_glow: f32,
     pub spinner_phase: f32,
     pub shimmer_phase: f32,
@@ -55,6 +61,8 @@ impl Default for AnimState {
             stage_sign: 0.0,
             commits: Spring::new(0.0, GLIDE_STIFFNESS),
             ahead: Spring::new(0.0, GLIDE_STIFFNESS),
+            draft: Spring::new(0.0, GLIDE_STIFFNESS),
+            draft_badge: Progress::new(0.0, GROW_STIFFNESS),
             push_glow: 0.0,
             spinner_phase: 0.0,
             shimmer_phase: 0.0,
@@ -146,6 +154,8 @@ impl AnimState {
         self.is_stage_staggering()
             || !self.commits.is_settled()
             || !self.ahead.is_settled()
+            || !self.draft.is_settled()
+            || !self.draft_badge.is_settled()
             || self.glow_moving()
             || self.boot_splash_moving()
             || !self.drawer.is_settled()
@@ -165,6 +175,8 @@ impl AnimState {
                 self.step_stage(dt);
                 self.commits.step(dt);
                 self.ahead.step(dt);
+                self.draft.step(dt);
+                self.draft_badge.step(dt);
                 self.step_glow(dt);
                 self.step_boot_splash(dt);
                 self.drawer.step(dt);
@@ -221,6 +233,37 @@ impl AnimState {
             self.commits.snap();
             self.ahead.snap();
         }
+    }
+
+    /// Heads the draft badge for the draft's `total`. While squares are `in_air` its number
+    /// only goes down: what they carry is counted as they land.
+    pub fn aim_draft(&mut self, total: u32, in_air: bool) {
+        let rested = !self.is_active();
+        let total = total as f32;
+        let target = if in_air { self.draft.target.min(total) } else { total };
+        self.draft.set_target(target);
+        if target > 0.0 {
+            self.draft_badge.aim_with(1.0, GROW_STIFFNESS);
+        } else {
+            self.draft_badge.aim_with(0.0, CLOSE_STIFFNESS);
+        }
+        if self.reduced_motion {
+            self.snap_draft();
+        }
+        if rested && self.is_active() {
+            // The clock may be from before a long rest, which is no part of this count.
+            self.last_tick = None;
+        }
+    }
+
+    /// Puts the draft badge where it is heading.
+    pub fn snap_draft(&mut self) {
+        self.draft.snap();
+        self.draft_badge.snap();
+    }
+
+    pub fn draft_display(&self) -> u32 {
+        self.draft.value.round().max(0.0) as u32
     }
 
     pub fn trigger_push_glow(&mut self) {
@@ -359,6 +402,7 @@ impl AnimState {
         self.stage_elapsed = None;
         self.commits.snap();
         self.ahead.snap();
+        self.snap_draft();
         self.push_glow = 0.0;
         self.shimmer_phase = 0.0;
         self.boot_splash_alpha = self.boot_splash_target;
@@ -744,6 +788,63 @@ mod tests {
         assert!(!anim.is_drawer_visible() && !anim.is_modal_visible());
         assert_eq!((anim.commits_display(), anim.ahead_display()), (70, 1));
         assert!(!anim.is_active());
+    }
+
+    #[test]
+    fn the_draft_badge_waits_for_squares_in_the_air_and_leaves_quicker_than_it_grows() {
+        let mut anim = AnimState::default();
+        let t0 = Instant::now();
+        let mut frame = 0;
+        let mut run = |anim: &mut AnimState, frames: u32| {
+            for _ in 0..frames {
+                anim.tick(t0 + Duration::from_millis(16 * frame), false);
+                frame += 1;
+            }
+        };
+        anim.aim_draft(10, false);
+        assert!(anim.is_active());
+        run(&mut anim, 13);
+        let grown = anim.draft_badge.value();
+        assert!(grown > 0.6 && grown < 0.95, "{grown}");
+        run(&mut anim, 100);
+        assert_eq!((anim.draft_display(), anim.draft_badge.value()), (10, 1.0));
+        assert!(!anim.is_active());
+
+        // With a square in the air the number only goes down.
+        anim.aim_draft(14, true);
+        assert_eq!(anim.draft.target, 10.0);
+        anim.aim_draft(6, true);
+        assert_eq!(anim.draft.target, 6.0);
+        anim.aim_draft(14, false);
+        assert_eq!(anim.draft.target, 14.0);
+
+        anim.aim_draft(0, false);
+        run(&mut anim, 14);
+        let left = anim.draft_badge.value();
+        assert!(left < 0.07, "gone sooner than it came: {left}");
+        run(&mut anim, 100);
+        assert_eq!((anim.draft_display(), anim.draft_badge.value()), (0, 0.0));
+        assert!(!anim.is_active());
+
+        anim.set_reduced_motion(true);
+        anim.aim_draft(3, false);
+        assert_eq!((anim.draft_display(), anim.draft_badge.value()), (3, 1.0));
+        assert!(!anim.is_active());
+    }
+
+    #[test]
+    fn a_count_that_starts_after_a_long_rest_does_not_jump() {
+        let mut anim = AnimState::default();
+        let t0 = Instant::now();
+        anim.aim_draft(10, false);
+        anim.tick(t0, false);
+        anim.tick(t0 + Duration::from_millis(16), false);
+        // Put in place between two frames: no further frame comes to forget the clock.
+        anim.snap_draft();
+        anim.aim_draft(50, false);
+        anim.tick(t0 + Duration::from_secs(60), false);
+        anim.tick(t0 + Duration::from_secs(60) + Duration::from_millis(16), false);
+        assert!(anim.draft_display() < 20, "{}", anim.draft_display());
     }
 
     #[test]

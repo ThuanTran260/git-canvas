@@ -16,6 +16,7 @@ mod anim;
 mod app;
 mod cell_fx;
 mod explore;
+mod flight;
 mod glass;
 mod icons;
 mod motion;
