@@ -34,6 +34,7 @@ const LEFT: mouse::Button = mouse::Button::Left;
 /// More messages than any of these tests leads to.
 const MOST: usize = 400;
 
+mod choice;
 mod failures;
 mod walk;
 
