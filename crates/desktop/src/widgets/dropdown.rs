@@ -531,9 +531,14 @@ impl<M> Menu<'_, M> {
     }
 
     /// `cursor` as the resting menu would see it, so that a row is hit where it is drawn.
+    /// On its way the menu lies over an edge of the field: the pointer there stays the field's,
+    /// so that a second click on it closes the menu and picks nothing.
     fn at_rest(&self, menu: Rectangle, cursor: mouse::Cursor) -> mouse::Cursor {
         let shown = self.swing.shown.value();
         match cursor {
+            mouse::Cursor::Available(at) if shown < 1.0 && self.field.contains(at) => {
+                mouse::Cursor::Unavailable
+            }
             mouse::Cursor::Available(at) if shown < 1.0 => {
                 let drawn = placed(menu, self.is_below(menu), shown);
                 mouse::Cursor::Available(at * drawn.inverse())
@@ -767,11 +772,16 @@ impl<T: ToString + Clone, M> Widget<M, Theme, Renderer> for Rows<'_, T, M> {
                 shell.capture_event();
                 self.chosen.set(true);
             }
-        } else if let Event::Mouse(mouse::Event::CursorMoved { .. }) = event {
-            if row.is_some() && *self.hovered != row {
-                *self.hovered = row;
-                shell.request_redraw();
-            }
+        } else if matches!(
+            event,
+            // A redraw too: a wheel turn brings another row under a pointer that did not move.
+            Event::Mouse(mouse::Event::CursorMoved { .. })
+                | Event::Window(window::Event::RedrawRequested(_))
+        ) && row.is_some()
+            && *self.hovered != row
+        {
+            *self.hovered = row;
+            shell.request_redraw();
         }
 
         let over = cursor.is_over(bounds);
@@ -1136,6 +1146,165 @@ mod tests {
         rig.frame(3000, hundreds());
         // 2760 px are 100 rows: y 100 shows row (100 - 47.6 + 2760) / 27.6.
         assert_eq!(click(&mut rig, hundreds, (100.0, 100.0)), vec![Msg::Chose("Mục 101".into())]);
+    }
+
+    /// `hundreds` with a lit row in blue, so that it can be told from the others.
+    fn hundreds_lit_blue() -> Element<'static, Msg> {
+        let names = (0..300).map(|n| format!("Mục {n}")).collect();
+        let lit_blue = |theme: &Theme| menu::Style {
+            selected_background: Background::Color(Color::from_rgb(0.0, 0.0, 1.0)),
+            ..red_menu(theme)
+        };
+        container(choice(names, None).menu_style(lit_blue)).padding(20).into()
+    }
+
+    #[test]
+    fn after_a_wheel_turn_the_lit_row_is_the_one_under_the_pointer() {
+        let lit = |shot: &Shot, y: u32| shot.pixel(CLEAR, y)[2] > 200;
+        let mut rig = rig();
+        open(&mut rig, hundreds_lit_blue, FIELD);
+        rig.point(100.0, 100.0);
+        rig.send(hundreds_lit_blue(), &[moved(100.0, 100.0)]);
+        // The second row, y 75.2..102.8.
+        let before = rig.frame(3000, hundreds_lit_blue());
+        assert!(lit(&before, 80) && !lit(&before, 115));
+        // 100 rows down with the pointer still: another row is in that place now.
+        let delta = mouse::ScrollDelta::Pixels { x: 0.0, y: -2760.0 };
+        rig.send(hundreds_lit_blue(), &[Event::Mouse(mouse::Event::WheelScrolled { delta })]);
+        let after = rig.frame(3016, hundreds_lit_blue());
+        assert!(lit(&after, 80) && !lit(&after, 115), "lit under the pointer");
+        let published = rig.send(hundreds_lit_blue(), &[press()]).0;
+        assert_eq!(published, vec![Msg::Chose("Mục 101".into())]);
+    }
+
+    #[test]
+    fn a_double_click_on_the_edge_of_the_field_closes_and_picks_nothing() {
+        type View = fn() -> Element<'static, Msg>;
+        // The menu starts 8 px nearer its field, so at first it lies over the field's edge.
+        let cases: [(View, (f32, f32)); 2] =
+            [(plain, (100.0, 46.0)), (at_the_bottom, (100.0, 254.0))];
+        for (view, edge) in cases {
+            for wait in [0, 32] {
+                let mut rig = rig();
+                assert_eq!(click(&mut rig, view, edge), vec![]);
+                rig.frame(1000, view());
+                rig.frame(1000 + wait, view());
+                assert_eq!(click(&mut rig, view, edge), vec![], "after {wait} ms");
+                settle(&mut rig, view, 1100);
+                rig.leave();
+                let gone = rig.frame(4000, view());
+                let closed = self::rig().frame(0, view());
+                assert!(worst(gone.pixels(), closed.pixels()) <= 8, "left closed: {edge:?}");
+            }
+        }
+    }
+
+    fn named(count: usize) -> Element<'static, Msg> {
+        let names = (0..count).map(|n| format!("Mục {n}")).collect();
+        container(choice(names, None)).padding(20).into()
+    }
+
+    #[test]
+    fn options_that_shrink_under_an_open_menu_leave_no_row_behind() {
+        for left in [2, 0] {
+            let mut rig = rig();
+            open(&mut rig, hundreds, FIELD);
+            rig.point(100.0, 100.0);
+            rig.send(hundreds(), &[moved(100.0, 100.0)]);
+            let delta = mouse::ScrollDelta::Pixels { x: 0.0, y: -2760.0 };
+            rig.send(hundreds(), &[Event::Mouse(mouse::Event::WheelScrolled { delta })]);
+            rig.frame(3000, hundreds());
+            // Scrolled and lit a hundred rows down, the list is then cut short.
+            let shot = rig.frame(3016, named(left));
+            assert!(alpha(&shot, CLEAR, 200) < 0.02, "the menu shrinks with its {left} rows");
+            if left == 2 {
+                assert!(alpha(&shot, CLEAR, 90) > 0.98);
+                rig.point(100.0, 90.0);
+                let published = rig.send(named(left), &[moved(100.0, 90.0), press()]).0;
+                assert_eq!(published, vec![Msg::Chose("Mục 1".into())]);
+            } else {
+                rig.point(100.0, 90.0);
+                assert_eq!(rig.send(named(left), &[press()]).0, vec![]);
+            }
+        }
+    }
+
+    /// What can stand where the dropdown of `with_a_button_under` stood.
+    fn a_button_in_its_place() -> Element<'static, Msg> {
+        let button = pressable(iced::widget::space(), ButtonKind::Secondary, Some(Msg::Under))
+            .width(160)
+            .height(120);
+        container(column![button]).padding(20).into()
+    }
+
+    #[test]
+    fn a_dropdown_that_goes_away_takes_its_menu_with_it() {
+        for closing in [false, true] {
+            let mut rig = rig();
+            open(&mut rig, with_a_button_under, FIELD);
+            if closing {
+                click(&mut rig, with_a_button_under, OUTSIDE);
+                assert!(rig.frame(3000, with_a_button_under()).asks, "on its way out");
+            }
+            rig.leave();
+            let shot = rig.frame(3016, a_button_in_its_place());
+            let bare = self::rig().frame(0, a_button_in_its_place());
+            assert!(worst(shot.pixels(), bare.pixels()) <= 8, "closing {closing}");
+            assert!(!shot.asks, "closing {closing}");
+            let published = click(&mut rig, a_button_in_its_place, (100.0, 90.0));
+            assert_eq!(published, vec![Msg::Under]);
+            // Back again, it is a closed dropdown.
+            rig.leave();
+            let back = rig.frame(6000, with_a_button_under());
+            let fresh = self::rig().frame(0, with_a_button_under());
+            assert!(worst(back.pixels(), fresh.pixels()) <= 8, "closing {closing}");
+        }
+    }
+
+    fn in_a_panel() -> Element<'static, Msg> {
+        let content = column![
+            iced::widget::space().height(100),
+            choice(options(), None),
+            iced::widget::space().height(400),
+        ];
+        container(iced::widget::scrollable(content).height(200)).padding(20).into()
+    }
+
+    #[test]
+    fn a_menu_in_a_scrolled_panel_opens_at_its_field_on_screen() {
+        let mut rig = rig();
+        rig.frame(0, in_a_panel());
+        rig.point(100.0, 100.0);
+        let delta = mouse::ScrollDelta::Pixels { x: 0.0, y: -80.0 };
+        rig.send(in_a_panel(), &[Event::Mouse(mouse::Event::WheelScrolled { delta })]);
+        rig.frame(16, in_a_panel());
+        // The field, at y 120 in the panel, now shows at 40..67.6, and its menu under it.
+        let shot = open(&mut rig, in_a_panel, (100.0, 53.0));
+        assert!(alpha(&shot, CLEAR, 70) > 0.98 && alpha(&shot, CLEAR, 149) > 0.98);
+        assert!(alpha(&shot, CLEAR, 153) < 0.02);
+        let published = click(&mut rig, in_a_panel, (100.0, 105.0));
+        assert_eq!(published, vec![Msg::Chose("Hai".into())]);
+    }
+
+    fn at_the_right_edge() -> Element<'static, Msg> {
+        container(choice(options(), None))
+            .width(Length::Fill)
+            .align_right(Length::Fill)
+            .padding(iced::Padding { top: 20.0, ..iced::Padding::ZERO })
+            .into()
+    }
+
+    #[test]
+    fn a_field_at_the_right_edge_opens_a_whole_menu() {
+        // The field is at x 80..240, the window's edge.
+        let mut rig = rig();
+        let shot = open(&mut rig, at_the_right_edge, (200.0, 33.0));
+        for x in [81, 238] {
+            assert!(alpha(&shot, x, 100) > 0.98, "x {x}");
+        }
+        assert!(alpha(&shot, 78, 100) < 0.02);
+        let published = click(&mut rig, at_the_right_edge, (232.0, 90.0));
+        assert_eq!(published, vec![Msg::Chose("Hai".into())]);
     }
 
     #[test]
