@@ -435,6 +435,7 @@ mod tests {
             on_toggle_drawer: |_| Msg::Other,
             on_select_step: |_| Msg::Other,
             steps: StepId::all().map(row),
+            handover: None,
             explore: ExploreEntry {
                 selected: true,
                 on_select: Msg::Other,

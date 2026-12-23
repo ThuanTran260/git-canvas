@@ -886,12 +886,12 @@ fn layout_bounds_pass_across_all_states_and_viewports() {
             }
 
             if *name == "drawer_repo_long_names" && size == MIN_VIEWPORT {
-                // `root` (Stack: workspace, overlays) -> `Stack[shell, drawer]`
+                // `root` (Stack: workspace, overlays) -> `Stack[shell, flights, drawer]`
                 let content_stack = &_node.children()[0].children()[0];
                 let columns = &content_stack.children()[0];
                 let rail = columns.children()[0].bounds();
                 assert_eq!(rail.width, shell_stage::RAIL_W, "long names must not widen the rail");
-                let drawer = content_stack.children()[1].bounds();
+                let drawer = content_stack.children()[2].bounds();
                 assert_eq!(
                     (drawer.y, drawer.height),
                     (0.0, size.height),
@@ -2207,7 +2207,7 @@ const MONO_DATA_SITES: &[(&str, &str, usize)] = &[
     ("views/steps/step_commits.rs", "commits_detail", 7),
     ("views/steps/step_commits.rs", "step_commits", 3),
     // Planned dates and counts.
-    ("views/steps/step_paint.rs", "draft_list", 2),
+    ("views/steps/step_paint.rs", "day_rows", 2),
     ("views/steps/step_paint.rs", "stat_row", 1),
     // Path, HEAD, remote URL and commit counts.
     ("views/steps/step_repo.rs", "repo_detail", 7),

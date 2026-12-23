@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use iced::{Point, Size, Vector};
+use iced::{Point, Rectangle, Size, Vector};
 
 /// Stiffness of the one spring that carries the selection bar (critically damped, no overshoot).
 pub const SELECTION_STIFFNESS: f32 = 380.0;
@@ -12,9 +12,12 @@ pub const SELECTION_STIFFNESS: f32 = 380.0;
 pub const GLIDE_STIFFNESS: f32 = 130.0;
 /// Zoom-like growth.
 pub const GROW_STIFFNESS: f32 = 170.0;
+/// The painted square on its way to the draft badge.
+pub const FLIGHT_STIFFNESS: f32 = 110.0;
 /// Switches and marks.
-#[allow(dead_code)] // for the transitions built on this
 pub const MARK_STIFFNESS: f32 = 420.0;
+/// The point of light from a finished step to the next.
+pub const LIGHT_STIFFNESS: f32 = 60.0;
 /// Opening and closing of the drawer, the modal and menus.
 pub const OPEN_STIFFNESS: f32 = 300.0;
 pub const CLOSE_STIFFNESS: f32 = 500.0;
@@ -365,6 +368,9 @@ fn hit_of(waves: impl Iterator<Item = Wave>, at: Point) -> f32 {
 thread_local! {
     /// Where the person last acted, in window coordinates, until the app takes it.
     static ACTED_AT: std::cell::Cell<Option<Point>> = const { std::cell::Cell::new(None) };
+    /// Where each `Place` was last drawn.
+    static PLACES: std::cell::Cell<[Option<Rectangle>; 2]> =
+        const { std::cell::Cell::new([None; 2]) };
     /// How far the scrollables around the widget being driven are scrolled.
     static SCROLLED: std::cell::Cell<Vector> = const { std::cell::Cell::new(Vector::ZERO) };
     /// The waves of the frame being drawn.
@@ -395,6 +401,28 @@ pub fn with_scroll<T>(translation: Vector, inside: impl FnOnce() -> T) -> T {
 /// Where a point of a widget's layout is in the window.
 pub fn window_point(at: Point) -> Point {
     at - SCROLLED.with(std::cell::Cell::get)
+}
+
+/// A thing on screen that something else moves from or to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    DraftBadge,
+    /// The cell the person last painted.
+    PaintedCell,
+}
+
+/// A widget says where it draws `place`, in window coordinates.
+pub fn note_place(place: Place, bounds: Rectangle) {
+    PLACES.with(|cell| {
+        let mut places = cell.get();
+        places[place as usize] = Some(bounds);
+        cell.set(places);
+    });
+}
+
+/// Where `place` was last drawn.
+pub fn place(place: Place) -> Option<Rectangle> {
+    PLACES.with(|cell| cell.get()[place as usize])
 }
 
 /// Lets widgets read the waves of one frame as they draw; `None` ends it.
@@ -992,6 +1020,18 @@ mod tests {
         });
         assert_eq!(seen, Point::new(45.0, 200.0));
         assert_eq!(window_point(Point::new(1.0, 1.0)), Point::new(1.0, 1.0));
+    }
+
+    #[test]
+    fn each_place_keeps_where_it_was_last_drawn() {
+        let badge = Rectangle::new(Point::new(10.0, 20.0), Size::new(90.0, 18.0));
+        let cell = Rectangle::new(Point::new(300.0, 40.0), Size::new(12.0, 12.0));
+        note_place(Place::DraftBadge, cell);
+        note_place(Place::DraftBadge, badge);
+        note_place(Place::PaintedCell, cell);
+        assert_eq!(place(Place::DraftBadge), Some(badge));
+        assert_eq!(place(Place::PaintedCell), Some(cell), "reading takes nothing");
+        assert_eq!(place(Place::DraftBadge), Some(badge));
     }
 
     #[test]

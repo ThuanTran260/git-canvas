@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use git_canvas_core::draft::{is_batch_pushed, validate_schedule};
 use git_canvas_core::git::unsafe_repo_config_message;
 use git_canvas_core::models::{PlannedCommit, PreviewResponse, RepoStatus};
@@ -8,7 +10,9 @@ use iced::{Alignment, Border, Element, Length};
 use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::glass;
 use crate::icons::{self, IconKind};
+use crate::commit_ticks::CommitTicks;
 use crate::theme::{self, role, radii, tokens};
+use crate::widgets::moving_list::{row_key, screen_ticked_list, Cell, Look, Row};
 use crate::widgets::notice::{with_notice, Notice};
 use crate::views::steps::{
     input_style, status_pill, sub_card, text_editor_style, Stagger,
@@ -106,6 +110,22 @@ pub fn visible_preview_rows(preview: &PreviewResponse) -> (&[PlannedCommit], Opt
     (&preview.commits[..shown], caption)
 }
 
+/// What each row of the dry run is known by: its date, its time, and its running number among
+/// the commits of that same second.
+fn commit_keys(commits: &[PlannedCommit]) -> Vec<u64> {
+    let mut equals: HashMap<(&str, &str), usize> = HashMap::new();
+    commits
+        .iter()
+        .map(|commit| {
+            let time = format_commit_time(&commit.iso_timestamp);
+            let before = equals.entry((&commit.date, time)).or_default();
+            let key = row_key(&[&commit.date, time, &before.to_string()]);
+            *before += 1;
+            key
+        })
+        .collect()
+}
+
 pub fn format_commit_time(iso_timestamp: &str) -> &str {
     iso_timestamp
         .split('T')
@@ -175,6 +195,8 @@ pub struct StepCommitsProps<'a, Message> {
     pub on_schedule_templates_action: fn(text_editor::Action) -> Message,
     pub on_save_schedule: Message,
     pub stagger: Stagger,
+    /// The ticks running down the rows of a dry run whose commits now exist.
+    pub ticks: Option<&'a CommitTicks>,
 }
 
 /// Preview table columns, sized to their mono text so the message takes the rest of the row.
@@ -324,44 +346,50 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
                 .style(glass::hairline_style)
         };
 
-        let mut list = column![].spacing(0).width(Length::Fill);
-        for (idx, item) in rows.iter().enumerate() {
-            if idx > 0 {
-                list = list.push(row_divider());
-            }
-            list = list.push(
-                container(
-                    row![
-                        text(&item.date)
-                            .font(theme::MONO_FONT)
-                            .size(12)
-                            .color(role::LABEL)
-                            .width(Length::Fixed(DATE_COLUMN_W)),
-                        text(format_commit_time(&item.iso_timestamp))
-                            .font(theme::MONO_FONT)
-                            .size(12)
-                            .color(role::SECONDARY_LABEL)
-                            .width(Length::Fixed(TIME_COLUMN_W)),
-                        text(&item.message)
-                            .font(theme::MONO_FONT)
-                            .size(12)
-                            .color(role::LABEL)
-                            .width(Length::Fill)
-                            .wrapping(text::Wrapping::WordOrGlyph),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .padding([10, 12])
-                .width(Length::Fill),
-            );
-        }
+        let list_rows = rows
+            .iter()
+            .zip(commit_keys(rows))
+            .enumerate()
+            .map(|(index, (item, key))| {
+                let time = format_commit_time(&item.iso_timestamp);
+                Row {
+                    key,
+                    cells: vec![
+                        Cell {
+                            text: item.date.clone(),
+                            font: theme::MONO_FONT,
+                            size: 12.0,
+                            color: role::LABEL,
+                            width: Length::Fixed(DATE_COLUMN_W),
+                            wrap: false,
+                        },
+                        Cell {
+                            text: time.to_string(),
+                            font: theme::MONO_FONT,
+                            size: 12.0,
+                            color: role::SECONDARY_LABEL,
+                            width: Length::Fixed(TIME_COLUMN_W),
+                            wrap: false,
+                        },
+                        Cell {
+                            text: item.message.clone(),
+                            font: theme::MONO_FONT,
+                            size: 12.0,
+                            color: role::LABEL,
+                            width: Length::Fill,
+                            wrap: true,
+                        },
+                    ],
+                    ticked: props.ticks.map(|ticks| ticks.row(index)),
+                }
+            })
+            .collect();
 
         let table_card = container(
             column![
                 table_header,
                 row_divider(),
-                list,
+                screen_ticked_list(list_rows, Look::Table),
             ]
             .spacing(0)
             .width(Length::Fill),
@@ -718,6 +746,27 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_is_known_by_its_second_and_its_number_among_the_equal_ones() {
+        let commit = |date: &str, time: &str, message: &str| PlannedCommit {
+            date: date.to_string(),
+            iso_timestamp: format!("{date}T{time}+07:00"),
+            unix_seconds: 0,
+            tz_offset_no_colon: "+0700".to_string(),
+            message: message.to_string(),
+        };
+        let first = commit("2026-01-10", "10:00:00", "a");
+        let twin = commit("2026-01-10", "10:00:00", "b");
+        let later = commit("2026-01-10", "10:00:01", "a");
+        let next_day = commit("2026-01-11", "10:00:00", "a");
+        let keys = commit_keys(&[first.clone(), twin.clone(), later.clone(), next_day.clone()]);
+        let distinct: std::collections::HashSet<u64> = keys.iter().copied().collect();
+        assert_eq!(distinct.len(), 4, "{keys:?}");
+        // Neither the words nor what else is in the list change a commit's key.
+        let reworded = commit("2026-01-10", "10:00:00", "other words");
+        assert_eq!(commit_keys(&[reworded, later, next_day]), [keys[0], keys[2], keys[3]]);
+    }
+
+    #[test]
     fn visible_preview_rows_truncates_above_250_with_caption() {
         let small = sample_preview(40, false);
         let (rows_small, cap_small) = visible_preview_rows(&small);
@@ -926,6 +975,7 @@ mod tests {
             on_schedule_templates_action: |_| (),
             on_save_schedule: (),
             stagger: Stagger::settled(),
+            ticks: None,
         });
         blocks.len()
     }
@@ -987,6 +1037,7 @@ mod tests {
             on_schedule_templates_action: |_| Hit::Other,
             on_save_schedule: Hit::Other,
             stagger: Stagger::settled(),
+            ticks: None,
         });
 
         let hits = overlay_harness::click_each(
@@ -1058,6 +1109,7 @@ mod tests {
             on_schedule_templates_action: TestMsg::TemplatesAction,
             on_save_schedule: TestMsg::SaveSchedule,
             stagger: Stagger::settled(),
+            ticks: None,
         });
 
         // The tools lead the inspector body.
@@ -1127,6 +1179,7 @@ mod tests {
             on_schedule_templates_action: TestMsg::TemplatesAction,
             on_save_schedule: TestMsg::SaveSchedule,
             stagger: Stagger::settled(),
+            ticks: None,
         });
 
         // Inspector width: the confirmation sits under the warning, at the callout's left edge.

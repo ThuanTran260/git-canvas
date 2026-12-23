@@ -951,7 +951,7 @@ fn sheen_start_ms(cells: usize) -> f32 {
     stagger(CELEB_STAGGER_MS, cells) + SHEEN_DELAY_MS
 }
 
-fn level_color(level: u8) -> Color {
+pub(crate) fn level_color(level: u8) -> Color {
     HEAT[usize::from(level.min(4))]
 }
 

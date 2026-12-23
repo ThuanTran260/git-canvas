@@ -1,10 +1,11 @@
 //! Center hero: the year's headline, the year segmented control and the heatmap.
 
 use iced::widget::{column, container, pick_list, row, space, text};
-use iced::{Alignment, Border, Element, Length, Theme};
+use iced::{Alignment, Border, Color, Element, Length, Theme};
 
 use git_canvas_core::calendar::YearOption;
 
+use crate::flight::{badge_slot, pill};
 use crate::widgets::dropdown::dropdown;
 use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::glass;
@@ -35,8 +36,20 @@ pub struct HeroProps<'a, Message> {
     pub reduced_motion: bool,
     /// The grid with its month and weekday axes.
     pub heatmap: Element<'a, Message>,
-    /// Draft and pending counters, left of the legend.
-    pub badges: Vec<Element<'a, Message>>,
+    /// The draft counter, left of the legend.
+    pub draft: DraftBadge,
+    /// The counter of commits waiting for a push, right of the draft's.
+    pub pending: Option<Element<'a, Message>>,
+}
+
+/// The draft counter, which keeps its place while it is not there.
+pub struct DraftBadge {
+    pub label: String,
+    pub accent: Color,
+    /// How far it is there, `0.0..=1.0`.
+    pub shown: f32,
+    /// Whether it is meant to be.
+    pub there: bool,
 }
 
 /// Splits the years into the segments on show and the ones left for the overflow menu.
@@ -200,9 +213,13 @@ pub fn hero<'a, Message: Clone + 'a>(props: HeroProps<'a, Message>) -> Element<'
         props.on_select_year,
     );
 
-    let mut badges = row![].spacing(8).align_y(Alignment::Center);
-    for badge in props.badges {
-        badges = badges.push(badge);
+    // The gap between the two counters is the draft's, which may take no room.
+    let gap = if props.pending.is_some() { 8.0 } else { 0.0 };
+    let DraftBadge { label, accent, shown, there } = props.draft;
+    let draft = |share| pill(label.clone(), accent, share);
+    let mut badges = row![badge_slot(draft, shown, there, gap)].align_y(Alignment::Center);
+    if let Some(pending) = props.pending {
+        badges = badges.push(pending);
     }
 
     let body = column![

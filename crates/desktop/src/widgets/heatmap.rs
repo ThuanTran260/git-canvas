@@ -173,13 +173,16 @@ pub fn swell(m: CellModifier, hit: f32) -> CellModifier {
     }
 }
 
-/// Says where the person acted: on `cell` of the canvas at `bounds`.
+/// Says where the person acted, and how big what they acted on is: `cell` of the canvas at
+/// `bounds`.
 fn note_cell(bounds: Rectangle, layout: HeatmapLayout, cell: CellKey) {
-    let centre = cell_center_point(layout, cell);
-    motion::note_action(motion::window_point(Point::new(
-        bounds.x + centre.x,
-        bounds.y + centre.y,
-    )));
+    let corner = layout.cell_top_left(cell.0, cell.1);
+    let drawn = Rectangle::new(
+        motion::window_point(Point::new(bounds.x + corner.x, bounds.y + corner.y)),
+        Size::new(layout.cell_size, layout.cell_size),
+    );
+    motion::note_place(motion::Place::PaintedCell, drawn);
+    motion::note_action(drawn.center());
 }
 
 /// A running effect pool and the instant to sample it at.
@@ -2010,10 +2013,19 @@ mod tests {
         let press = |button| canvas::Event::Mouse(mouse::Event::ButtonPressed(button));
         let moved = |at| canvas::Event::Mouse(mouse::Event::CursorMoved { position: at });
 
+        // And how big it is, for the square that flies off it.
+        let side = compute_heatmap_layout(bounds.size(), grid.weeks.len()).cell_size;
+        let painted = |week| {
+            let at = on_screen(week) - Vector::new(side / 2.0, side / 2.0);
+            Some(Rectangle::new(at, Size::new(side, side)))
+        };
+
         let got = run(&program, &mut state, press(mouse::Button::Left), on_screen(w));
         assert_eq!(got, Some(on_screen(w)), "press");
+        assert_eq!(motion::place(motion::Place::PaintedCell), painted(w), "press");
         let got = run(&program, &mut state, moved(on_screen(w + 1)), on_screen(w + 1));
         assert_eq!(got, Some(on_screen(w + 1)), "drag");
+        assert_eq!(motion::place(motion::Place::PaintedCell), painted(w + 1), "drag");
 
         let date = grid.weeks[w][d].date.clone();
         let focused = HeatmapCanvas {
@@ -2024,6 +2036,7 @@ mod tests {
         let space = key_pressed_event(keyboard::key::Named::Space);
         let got = run(&focused, &mut HeatmapState::default(), space, Point::ORIGIN);
         assert_eq!(got, Some(on_screen(w)), "keyboard");
+        assert_eq!(motion::place(motion::Place::PaintedCell), painted(w), "keyboard");
 
         let mut shift = HeatmapState { modifiers: keyboard::Modifiers::SHIFT, ..HeatmapState::default() };
         let got = run(&program, &mut shift, lines_wheel(0.0, 1.0), on_screen(w + 1));

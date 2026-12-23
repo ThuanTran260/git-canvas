@@ -28,7 +28,7 @@ pub mod step_sync;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Stagger {
     poses: [BlockPose; ARRIVE_MAX],
-    /// The content is the old step's: it takes no input.
+    /// The content is the old step's, or held: it takes no input.
     leaving: bool,
 }
 
@@ -42,6 +42,11 @@ impl Stagger {
 
     pub fn settled() -> Self {
         Self { poses: [BlockPose::REST; ARRIVE_MAX], leaving: false }
+    }
+
+    /// The same poses for content that takes no input.
+    pub fn inert(self) -> Self {
+        Self { leaving: true, ..self }
     }
 
     fn slot(block: usize) -> usize {
@@ -336,10 +341,18 @@ pub(crate) fn status_pill<'a, Message: 'a>(
 pub(crate) fn sub_card<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
+    sub_card_faded(content, 1.0)
+}
+
+/// [`sub_card`] with its fill and border at `alpha`; the content fades itself.
+pub(crate) fn sub_card_faded<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    alpha: f32,
+) -> Element<'a, Message> {
     container(content)
         .padding(12)
         .width(Length::Fill)
-        .style(glass::sub_card_style)
+        .style(move |theme| glass::faded(glass::sub_card_style(theme), alpha))
         .into()
 }
 

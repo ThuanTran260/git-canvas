@@ -39,12 +39,15 @@ use iced::widget::{
 use iced::{Element, Length, Point, Size, Subscription, Task};
 
 use crate::anim::AnimState;
-use crate::cell_fx::{CellFx, CellKey, FxKind, PaintOrigin};
+use crate::cell_fx::{level_color, CellFx, CellKey, FxKind, PaintOrigin};
+use crate::commit_ticks::CommitTicks;
 use crate::explore::{self, Explore};
-use crate::glass::{self, glass_panel, glass_panel_fit};
+use crate::flight::{flight_layer, pill, Flights};
+use crate::glass::{glass_panel, glass_panel_fit};
+use crate::handover::HandOver;
 use crate::widgets::notice::with_strip;
 use crate::widgets::wave_link::wave_scope;
-use crate::motion::{self, WaveField};
+use crate::motion::{self, FrameClock, WaveField};
 use crate::pending::PendingPush;
 use crate::refresh::{level_changes, RefreshOutcome, RefreshVeil, TotalTween};
 use crate::theme::{self, radii, role};
@@ -53,7 +56,7 @@ use crate::views::autofill_modal::{
     AutoFillModalProps, AutoFillModalState, AutoFillMode, AutoFillPlan,
 };
 use crate::views::guide_zone::{drawer_overlay, DrawerOverlayProps, DrawerTab, DRAWER_WIDTH_PX};
-use crate::views::hero::{hero, HeroProps};
+use crate::views::hero::{hero, DraftBadge, HeroProps};
 use crate::views::inspector::{action_row, inspector, scrolling_body};
 use crate::views::boot::{self, BootScreen, BootStatus};
 use crate::views::loading::{
@@ -347,6 +350,8 @@ pub enum Message {
     EscapePressed,
     DismissToast(u64),
     AnimationTick(Instant),
+    /// A press, a touch, a wheel turn or a key while new commits are ticked.
+    EndCommitTicks,
     /// "Thử lại" on the boot screen.
     BootRetry,
     /// "Vào app" on the boot screen.
@@ -443,6 +448,8 @@ pub struct App {
     pub cell_fx: CellFx,
     /// The instant the heatmap samples `cell_fx` at: the latest frame or spawn.
     pub fx_now: Instant,
+    /// The painted squares on their way to the draft badge.
+    pub flights: Flights,
     /// Loading veil and status line of the latest refresh.
     pub refresh_veil: RefreshVeil,
     /// Count-up of the headline total while a refresh reveals; dropped once it lands.
@@ -469,6 +476,12 @@ pub struct App {
     pub last_drawer_tab: DrawerTab,
     pub toasts: ToastStack,
     pub explore: Explore,
+    /// The marks of finished steps, and the light from one to the next.
+    pub handover: HandOver,
+    /// New commits being ticked: step 4 is drawn from the preview they keep.
+    pub commit_ticks: Option<CommitTicks>,
+    /// The time between the frames of those two.
+    mark_clock: FrameClock,
     /// Where the interactions that reach the moving glass happened.
     links: WaveLinks,
 }
@@ -617,6 +630,22 @@ fn window_event(
     }
 }
 
+/// While new commits are ticked, any press, touch, wheel turn or key ends the ticks.
+fn commit_ticks_event(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    matches!(
+        event,
+        iced::Event::Mouse(
+            iced::mouse::Event::ButtonPressed(_) | iced::mouse::Event::WheelScrolled { .. }
+        ) | iced::Event::Touch(iced::touch::Event::FingerPressed { .. })
+            | iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { .. })
+    )
+    .then_some(Message::EndCommitTicks)
+}
+
 /// Panel padding around a vertical scrollable, whose gutter is part of the right padding.
 fn scrolling_panel_body(content: Element<'_, Message>) -> container::Container<'_, Message> {
     scrolling_body(
@@ -733,6 +762,7 @@ impl App {
             heatmap_grid,
             heatmap_caches: HeatmapCaches::new(),
             cell_fx: CellFx::new(0x9E37_79B9),
+            flights: Flights::default(),
             fx_now: Instant::now(),
             refresh_veil: RefreshVeil::default(),
             total_tween: None,
@@ -752,6 +782,9 @@ impl App {
             last_drawer_tab: DrawerTab::Repo,
             toasts: ToastStack::default(),
             explore: Explore::new(),
+            handover: HandOver::default(),
+            commit_ticks: None,
+            mark_clock: FrameClock::default(),
             links: WaveLinks::default(),
         };
         // The probe is for the adapters wgpu would use: a forced software backend says itself.
@@ -792,6 +825,7 @@ impl App {
         self.software_gpu = true;
         self.anim.software_gpu = true;
         self.anim.land();
+        self.commit_ticks = None;
         self.waves.clear();
     }
 
@@ -908,6 +942,10 @@ impl App {
         persist_username: bool,
     ) -> Task<Message> {
         self.begin_refresh();
+        // A retry under the boot screen is still the first fetch.
+        if !self.boot_screen_up() {
+            self.handover.arm(StepId::Sync);
+        }
         self.sync_loading = true;
         self.sync_error = None;
         self.session.activity_start(ActivityKind::Sync);
@@ -1098,9 +1136,67 @@ impl App {
         }
     }
 
-    /// The step whose controls and lists are on screen: the old one while it leaves.
+    /// The step whose controls and lists are on screen: the old one while it leaves, and step 4
+    /// while its new commits are ticked.
     fn shown_step(&self) -> StepId {
-        self.anim.shown_step(self.session.selected_step_id)
+        match &self.commit_ticks {
+            Some(ticks) if !ticks.is_over() => StepId::Commits,
+            _ => self.anim.shown_step(self.session.selected_step_id),
+        }
+    }
+
+    /// The ticks whose preview step 4 is drawn from, while it is on screen.
+    fn held_step_4(&self) -> Option<&CommitTicks> {
+        self.commit_ticks.as_ref().filter(|_| self.shown_step() == StepId::Commits)
+    }
+
+    /// The poses of the step's blocks. Step 4 held for its ticks takes no input.
+    fn stagger(&self) -> Stagger {
+        let stagger = Stagger::from_anim(&self.anim);
+        if self.held_step_4().is_some() {
+            stagger.inert()
+        } else {
+            stagger
+        }
+    }
+
+    /// Ends the ticks: step 4 hands over to the selected step, as at any step change.
+    fn end_commit_ticks(&mut self) {
+        if self.commit_ticks.as_ref().is_none_or(CommitTicks::is_over) {
+            return;
+        }
+        // While the ticks still hold step 4, so that its activity strip leaves with it.
+        self.hand_over_stage(StepId::Commits, Direction::Forward);
+        if let Some(ticks) = &mut self.commit_ticks {
+            ticks.finish();
+        }
+    }
+
+    /// The sidebar's marks, with every unfinished step as its number: a dot or a warning over it
+    /// does not say that.
+    fn hand_over_marks(&self) -> [StepGlyph; 5] {
+        let workflow = self.compute_workflow();
+        self.step_rows_of(&workflow).map(|row| {
+            if workflow.steps[row.id.index()].state == StepState::Done {
+                row.glyph
+            } else {
+                StepGlyph::Number(row.id.as_u8())
+            }
+        })
+    }
+
+    /// Lets the finished steps hand over, as far as this window shows motion.
+    fn watch_marks(&mut self) {
+        // With nothing painted, only commits can finish step 3, and no painting made those.
+        if self.heatmap_grid.total_planned == 0 {
+            self.handover.disarm(StepId::Paint);
+        }
+        self.handover.observe(self.hand_over_marks());
+        if self.anim.reduced_motion || self.window_minimized {
+            self.handover.snap();
+        } else if self.software_gpu {
+            self.handover.drop_light();
+        }
     }
 
     /// A heatmap stroke brings up the Paint step, so the brush is on screen.
@@ -1439,6 +1535,9 @@ impl App {
 
     /// The activity shown in the stage card's status strip; a sync dims the heatmap instead.
     fn stage_activity(&self) -> Option<ActivityKind> {
+        if self.held_step_4().is_some() {
+            return Some(ActivityKind::Execute);
+        }
         self.session
             .running_activity()
             .filter(|&kind| kind != ActivityKind::Sync)
@@ -1730,10 +1829,13 @@ impl App {
 
     pub fn needs_animation_frames(&self) -> bool {
         self.anim.is_active()
+            || self.commit_ticks.is_some()
+            || self.handover.is_active()
             || self.boot_waiting()
             || self.session.running_activity().is_some()
             || self.is_any_holding()
             || !self.cell_fx.is_empty()
+            || !self.flights.is_empty()
             || self
                 .refresh_veil
                 .is_animating(self.fx_now, self.anim.reduced_motion)
@@ -1843,7 +1945,7 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let mut subs = Vec::with_capacity(4);
+        let mut subs = Vec::with_capacity(5);
         subs.push(iced::event::listen_with(window_event));
         subs.push(iced::window::close_requests().map(Message::CloseRequested));
         if self.needs_animation_frames() {
@@ -1857,6 +1959,9 @@ impl App {
         if self.boot_takes_enter() {
             subs.push(iced::event::listen_with(boot::key_event));
         }
+        if self.commit_ticks.as_ref().is_some_and(|ticks| !ticks.is_over()) {
+            subs.push(iced::event::listen_with(commit_ticks_event));
+        }
         Subscription::batch(subs)
     }
 
@@ -1868,7 +1973,12 @@ impl App {
         let person = from_the_person(&message);
         let link = person && !makes_its_own_wave(&message);
         self.links.acted_at = person.then(motion::take_action).flatten();
+        // Whatever the person does ends the ticks first, and then acts on the step change.
+        if person {
+            self.end_commit_ticks();
+        }
         let mut task = self.handle_message(message);
+        self.settle_flights();
         // The map takes the keys when the drawer goes, and when it replaces the panel that asks
         // for an account.
         let mut uncovered = drawer;
@@ -1899,6 +2009,16 @@ impl App {
             let status = self.boot_status();
             self.boot_screen.say(status);
         }
+        // The kept preview goes once step 4 has left the screen.
+        if self.commit_ticks.as_ref().is_some_and(CommitTicks::is_over)
+            && !self.anim.is_stage_leaving()
+        {
+            self.commit_ticks = None;
+        }
+        self.watch_marks();
+        if self.commit_ticks.is_none() && !self.handover.is_active() {
+            self.mark_clock = FrameClock::default();
+        }
         // Whatever the message stopped, with no frames to come the clock stops with it.
         if !self.needs_animation_frames() {
             self.anim.rest_clock();
@@ -1914,6 +2034,33 @@ impl App {
             task,
             operation::snap_to(DETAIL_SCROLL_ID, scrollable::RelativeOffset::START),
         ])
+    }
+
+    /// The painted square's flight to the draft badge, for what the person painted.
+    fn launch_square(&mut self, now: Instant, level: u8, drag: bool) {
+        let places =
+            motion::place(motion::Place::PaintedCell).zip(motion::place(motion::Place::DraftBadge));
+        if let Some((from, to)) = places.filter(|_| self.links.acted_at.is_some()) {
+            self.flights.launch(now, from, to, level_color(level), drag);
+        }
+    }
+
+    /// The squares and the draft badge after a message. Nothing travels where it cannot be
+    /// seen, without motion, or to a badge that is leaving.
+    fn settle_flights(&mut self) {
+        let unseen = self.explore.is_open() || self.window_minimized;
+        let emptied = self.heatmap_grid.total_planned == 0;
+        if unseen || emptied || self.software_gpu || self.anim.reduced_motion {
+            self.flights.clear();
+        }
+        self.anim
+            .aim_draft(self.heatmap_grid.total_planned, !self.flights.is_empty());
+        if unseen {
+            self.anim.snap_draft();
+        } else if self.software_gpu {
+            // The number counts there too; the badge itself is just there or not.
+            self.anim.draft_badge.snap();
+        }
     }
 
     fn handle_message(&mut self, message: Message) -> Task<Message> {
@@ -2008,6 +2155,8 @@ impl App {
             Message::WindowUnfocused => self.window_focused = false,
             Message::WindowResized(size) => {
                 let minimized = size.width < 1.0 || size.height < 1.0;
+                // The places the squares fly between have moved.
+                self.flights.clear();
                 if minimized {
                     // Old waves must not wait for the window to come back.
                     self.waves.clear();
@@ -2015,6 +2164,8 @@ impl App {
                 // Nothing travels through a resize, and nothing moves off screen.
                 if minimized || size != self.window_size {
                     self.anim.land();
+                    self.commit_ticks = None;
+                    self.handover.snap();
                 }
                 if !minimized {
                     self.window_size = size;
@@ -2045,12 +2196,14 @@ impl App {
                     brush,
                     self.session.is_repo_busy(),
                 ) {
+                    self.handover.arm(StepId::Paint);
                     self.invalidate_preview();
                     self.rebuild_heatmap_grid();
                     if let Some((cell, old_level)) = before {
                         let new_level = self.cell_level(cell);
                         let now = self.fx_spawn_now();
                         self.cell_fx.spawn_paint(now, cell, old_level, new_level, origin);
+                        self.launch_square(now, new_level, origin == PaintOrigin::Drag);
                         if origin == PaintOrigin::Drag {
                             self.stroke_wave();
                         } else if let Some(at) = self.links.acted_at {
@@ -2089,6 +2242,7 @@ impl App {
                 let before = self.visible_cell(&date);
                 if !self.session.is_repo_busy() && adjust_cell(&mut self.draft_counts, &date, delta)
                 {
+                    self.handover.arm(StepId::Paint);
                     self.invalidate_preview();
                     self.rebuild_heatmap_grid();
                     if let Some((cell, old_level)) = before {
@@ -2247,6 +2401,7 @@ impl App {
                             );
                         } else {
                             self.draft_counts = plan.next_draft;
+                            self.handover.arm(StepId::Paint);
                             self.invalidate_preview();
                             self.autofill_modal.open = false;
                             self.autofill_modal.validation_error = None;
@@ -2410,6 +2565,7 @@ impl App {
                 self.invalidate_preview();
                 // Effects are keyed by grid position, so old ones would draw on the new year.
                 self.cell_fx.clear();
+                self.flights.clear();
                 self.rebuild_heatmap_grid();
                 let mut task = Task::none();
                 let fetches_year = if self.auth_mode == AuthMode::Pat {
@@ -2504,6 +2660,8 @@ impl App {
                     }
                     Err(err) => {
                         self.session.activity_end(ActivityKind::Sync, false);
+                        // Before the follow-up fetch below, which arms again.
+                        self.handover.disarm(StepId::Sync);
                         if !superseded {
                             let reveal = self.refresh_veil.finish(now, RefreshOutcome::Failure);
                             self.pending_reveal = Some(reveal);
@@ -2593,6 +2751,7 @@ impl App {
                 if !self.config_loaded || self.session.is_repo_busy() || path.is_empty() {
                     return Task::none();
                 }
+                self.handover.arm(StepId::Repo);
                 self.session.activity_start(ActivityKind::Repo);
                 let services = Arc::clone(&self.services);
                 return Task::perform(
@@ -2609,6 +2768,7 @@ impl App {
                 if !self.config_loaded || self.session.is_repo_busy() || path.is_empty() {
                     return Task::none();
                 }
+                self.handover.arm(StepId::Repo);
                 self.session.activity_start(ActivityKind::Repo);
                 let services = Arc::clone(&self.services);
                 return Task::perform(
@@ -2639,6 +2799,7 @@ impl App {
                 }
                 Err(err) => {
                     self.session.activity_end(ActivityKind::Repo, false);
+                    self.handover.disarm(StepId::Repo);
                     self.toasts.push(ToastKind::Error, err, Instant::now());
                 }
             },
@@ -2675,6 +2836,7 @@ impl App {
                 let name = self.current_author_name().trim().to_string();
                 if !disabled && !name.is_empty() {
                     let repo_path = self.bound_repo_path().to_string();
+                    self.handover.arm(StepId::Repo);
                     self.session.activity_start(ActivityKind::Repo);
                     let services = Arc::clone(&self.services);
                     return Task::perform(
@@ -2700,6 +2862,7 @@ impl App {
                 let repo_path = self.bound_repo_path().to_string();
                 let name = self.current_author_name().trim().to_string();
                 let email = self.current_author_email().trim().to_string();
+                self.handover.arm(StepId::Repo);
                 self.session.activity_start(ActivityKind::Repo);
                 let services = Arc::clone(&self.services);
                 return Task::perform(
@@ -2738,6 +2901,7 @@ impl App {
                     return Task::none();
                 }
                 let repo_path = self.bound_repo_path().to_string();
+                self.handover.arm(StepId::Repo);
                 self.session.activity_start(ActivityKind::Repo);
                 let services = Arc::clone(&self.services);
                 return Task::perform(
@@ -2763,6 +2927,7 @@ impl App {
                 }
                 Err(err) => {
                     self.session.activity_end(ActivityKind::Repo, false);
+                    self.handover.disarm(StepId::Repo);
                     self.toasts.push(ToastKind::Error, err, Instant::now());
                 }
             },
@@ -2960,6 +3125,7 @@ impl App {
                     *self.executing_counts.entry(commit.date.clone()).or_insert(0) += 1;
                 }
                 let repo_path = self.bound_repo_path().to_string();
+                self.handover.arm(StepId::Commits);
                 self.session.activity_start(ActivityKind::Execute);
                 let services = Arc::clone(&self.services);
                 return Task::perform(
@@ -2977,6 +3143,14 @@ impl App {
                     let executed = std::mem::take(&mut self.executing_counts);
                     self.draft_counts.retain(|date, _| !executed.contains_key(date));
                     self.pending_push.record_batch(&resp.batch.id, executed);
+                    // Step 4 stays for its ticks if it was seen when the reply came.
+                    let seen = self.session.selected_step_id == StepId::Commits
+                        && !self.explore.is_open()
+                        && !self.anim.is_stage_leaving();
+                    let moves = !(self.anim.reduced_motion
+                        || self.software_gpu
+                        || self.window_minimized);
+                    let kept = self.preview.take().filter(|_| seen && moves);
                     self.invalidate_preview();
                     self.just_pushed = false;
                     self.last_push_summary = None;
@@ -2989,9 +3163,15 @@ impl App {
                     self.rebuild_heatmap_grid();
                     let prev_step = self.session.selected_step_id;
                     self.session.advance_after_execute();
-                    self.hand_over_stage(prev_step, Direction::Forward);
-                    // As on the way back: step 4 has no preview left to leave with.
-                    self.anim.skip_stage_leave();
+                    match kept {
+                        // The hand-over follows the ticks.
+                        Some(preview) => self.commit_ticks = Some(CommitTicks::new(preview)),
+                        None => {
+                            self.hand_over_stage(prev_step, Direction::Forward);
+                            // As on the way back: step 4 has no preview left to leave with.
+                            self.anim.skip_stage_leave();
+                        }
+                    }
                     self.toasts.push(
                         ToastKind::Success,
                         format!("Đã tạo {count} commit cục bộ (chỉ local, chưa push)."),
@@ -3000,6 +3180,7 @@ impl App {
                 }
                 Err(err) => {
                     self.session.activity_end(ActivityKind::Execute, false);
+                    self.handover.disarm(StepId::Commits);
                     self.executing_counts.clear();
                     return self.recover_failed_mutation(err);
                 }
@@ -3119,6 +3300,7 @@ impl App {
                 }
                 Err(err) => {
                     self.session.activity_end(ActivityKind::Push, false);
+                    self.handover.disarm(StepId::Push);
                     return self.recover_failed_mutation(err);
                 }
             },
@@ -3189,6 +3371,7 @@ impl App {
                     }
                 }
             }
+            Message::EndCommitTicks => {}
             Message::AnimationTick(frame_at) => {
                 // A frame instant can arrive late, older than a clock a reply has already
                 // used. Keep the clock monotonic so a stale frame cannot reopen the veil.
@@ -3196,6 +3379,10 @@ impl App {
                 let now = self.fx_now;
                 self.waves.prune(now);
                 self.cell_fx.prune(now);
+                if self.flights.step(now) > 0 {
+                    // A square has landed: the badge counts up to the draft.
+                    self.anim.aim_draft(self.heatmap_grid.total_planned, false);
+                }
                 if self.total_tween.is_some_and(|tween| tween.is_done(now)) {
                     self.total_tween = None;
                 }
@@ -3258,6 +3445,7 @@ impl App {
                     {
                         self.links.push = self.links.hold;
                         self.hold_wave();
+                        self.handover.arm(StepId::Push);
                         self.session.activity_start(ActivityKind::Push);
                         let services = Arc::clone(&self.services);
                         let repo_path = self.bound_repo_path().to_string();
@@ -3273,6 +3461,13 @@ impl App {
                         );
                     }
                 }
+                let dt = self.mark_clock.dt(now);
+                self.handover.step(dt);
+                if self.commit_ticks.as_mut().is_some_and(|t| !t.is_over() && !t.step(dt)) {
+                    self.end_commit_ticks();
+                }
+                self.mark_clock
+                    .mark(now, self.commit_ticks.is_some() || self.handover.is_active());
                 self.toasts.tick(now);
                 if self.boot_waiting() && self.boot_screen.wait(now) {
                     self.spawn_wave(boot::mark_center(self.window_size), boot::PULSE_STRENGTH);
@@ -3281,7 +3476,9 @@ impl App {
                 // The reload button's spinner outlasts the sync activity by the veil's hold.
                 let has_running_activity = self.session.running_activity().is_some()
                     || self.is_boot_pending()
-                    || self.refresh_veil.shows_loading(now);
+                    || self.refresh_veil.shows_loading(now)
+                    // The held step 4 keeps its spinner turning.
+                    || self.commit_ticks.is_some();
                 self.anim.tick(now, has_running_activity);
                 if !tasks.is_empty() {
                     return Task::batch(tasks);
@@ -3323,48 +3520,38 @@ impl App {
         }
     }
 
-    /// Draft and local-commit counters shown beside the legend.
-    fn heatmap_badges<'a>(&self) -> Vec<Element<'a, Message>> {
-        let badge = |label: String, accent| -> Element<'a, Message> {
-            container(
-                text(label)
-                    .font(theme::UI_FONT_MEDIUM)
-                    .size(11)
-                    .color(crate::glass::readable_accent_text(accent)),
-            )
-            .padding([2, 8])
-            .style(glass::pill_style(accent))
-            .into()
+    /// Draft and local-commit counters shown beside the legend. The draft's number is the
+    /// badge's own, on its way to the total; everything else goes by the total.
+    fn heatmap_badges<'a>(&self) -> (DraftBadge, Option<Element<'a, Message>>) {
+        let draft_exceeds_safe = self.heatmap_grid.total_planned
+            > SAFE_BATCH_WARNING_THRESHOLD as u32
+            || self
+                .preview
+                .as_ref()
+                .filter(|_| self.preview_matches_inputs())
+                .is_some_and(|p| p.exceeds_safe_threshold);
+        let accent = if draft_exceeds_safe {
+            role::WARNING
+        } else {
+            role::PRIMARY
         };
-        let mut badges = Vec::new();
-        if self.heatmap_grid.total_planned > 0 {
-            let draft_exceeds_safe = self.heatmap_grid.total_planned
-                > SAFE_BATCH_WARNING_THRESHOLD as u32
-                || self
-                    .preview
-                    .as_ref()
-                    .filter(|_| self.preview_matches_inputs())
-                    .is_some_and(|p| p.exceeds_safe_threshold);
-            let accent = if draft_exceeds_safe {
-                role::WARNING
-            } else {
-                role::PRIMARY
-            };
-            badges.push(badge(
-                format!("Nháp: {} commit", self.heatmap_grid.total_planned),
-                accent,
-            ));
-        }
+        let draft = DraftBadge {
+            label: format!("Nháp: {} commit", self.anim.draft_display()),
+            accent,
+            shown: self.anim.draft_badge.value(),
+            there: self.anim.draft_badge.target() > 0.0,
+        };
         let pending_total = self
             .pending_push
             .pending_total_between(&self.heatmap_grid.range_start, &self.heatmap_grid.range_end);
-        if pending_total > 0 {
-            badges.push(badge(
+        let pending = (pending_total > 0).then(|| {
+            pill(
                 format!("Local: {pending_total} commit chờ push"),
                 role::SUCCESS,
-            ));
-        }
-        badges
+                1.0,
+            )
+        });
+        (draft, pending)
     }
 
     /// Headline, year control, heatmap and legend.
@@ -3392,6 +3579,7 @@ impl App {
             .filter(|cell| cell.in_range && cell.planned_count > 0)
             .count();
         let entries = self.year_entries();
+        let (draft, pending) = self.heatmap_badges();
         hero(HeroProps {
             total: self.displayed_total(self.fx_now),
             year_label: self.year_option.label(),
@@ -3409,7 +3597,8 @@ impl App {
             on_select_year: Message::SelectYear,
             reduced_motion: self.anim.reduced_motion,
             heatmap: heatmap.into(),
-            badges: self.heatmap_badges(),
+            draft,
+            pending,
         })
     }
 
@@ -3448,7 +3637,9 @@ impl App {
         }
     }
 
+    /// While step 4 is held for its ticks it reads as it did when its commits were sent off.
     fn step_commits_props(&self) -> StepCommitsProps<'_, Message> {
+        let held = self.held_step_4();
         let lock = self.current_lock();
         let planned_entries = self.planned_entries();
         let planned_commit_total: u32 = planned_entries
@@ -3459,17 +3650,21 @@ impl App {
 
         StepCommitsProps {
             config_loaded: self.config_loaded,
-            busy: self.session.is_repo_busy(),
+            busy: held.is_some() || self.session.is_repo_busy(),
             status_unconfirmed: self.status_unconfirmed,
             reloading_status: self.reloading_status,
-            repo_ready: self.repo_ready(),
+            repo_ready: held.is_some() || self.repo_ready(),
             email_mismatch: self.email_mismatch(),
-            lock_unverified: lock.lock_unverified,
-            planned_entries_empty: planned_entries.is_empty(),
+            lock_unverified: held.is_none() && lock.lock_unverified,
+            planned_entries_empty: held.is_none() && planned_entries.is_empty(),
             planned_commit_total,
             repo_status: self.repo_status.as_ref(),
-            preview: self.preview.as_ref(),
-            confirmed_large_batch: self.is_large_batch_confirmed_now(),
+            preview: held.map(CommitTicks::preview).or(self.preview.as_ref()),
+            // A batch over the threshold was sent off with its box ticked.
+            confirmed_large_batch: held.map_or_else(
+                || self.is_large_batch_confirmed_now(),
+                |ticks| ticks.preview().exceeds_safe_threshold,
+            ),
             undo_hold: &self.undo_hold,
             ahead_count: self.repo_status.as_ref().map_or(0, |s| s.ahead_count),
             schedule_expanded: self.schedule_expanded,
@@ -3491,7 +3686,8 @@ impl App {
             on_schedule_end_input: Message::ScheduleEndInput,
             on_schedule_templates_action: Message::ScheduleTemplatesAction,
             on_save_schedule: Message::SaveSchedule,
-            stagger: Stagger::from_anim(&self.anim),
+            stagger: self.stagger(),
+            ticks: held,
         }
     }
 
@@ -3534,7 +3730,7 @@ impl App {
     /// The panel under the hero: the lists and tables of `step`. Controls stay in
     /// the inspector.
     fn view_detail_area(&self, step: StepId) -> Element<'_, Message> {
-        let stagger = Stagger::from_anim(&self.anim);
+        let stagger = self.stagger();
         let (title, content) = match step {
             StepId::Sync => (
                 Some("Chi tiết đồng bộ".to_string()),
@@ -3561,7 +3757,11 @@ impl App {
             // The checklist carries its own title.
             StepId::Push => (
                 None,
-                push_detail(self.repo_status.as_ref(), self.just_pushed),
+                push_detail(
+                    self.repo_status.as_ref(),
+                    self.just_pushed,
+                    self.anim.reduced_motion,
+                ),
             ),
         };
 
@@ -3666,7 +3866,7 @@ impl App {
 
     /// The right column: the controls of `step` over the selected step's action row.
     fn view_inspector(&self, step: StepId) -> Element<'_, Message> {
-        let stagger = Stagger::from_anim(&self.anim);
+        let stagger = self.stagger();
 
         let (title, help, inner): (_, _, Element<'_, Message>) = match step {
             StepId::Sync => (
@@ -3753,7 +3953,11 @@ impl App {
 
     /// The five rows of the sidebar, from the same state the workflow is computed from.
     pub(crate) fn step_rows(&self) -> [StepRow; 5] {
-        let workflow = self.compute_workflow();
+        self.step_rows_of(&self.compute_workflow())
+    }
+
+    /// [`Self::step_rows`] for a caller that has the workflow already.
+    fn step_rows_of(&self, workflow: &ComputedWorkflow) -> [StepRow; 5] {
         let running = self.session.running_activity();
         let warning_step = self.warning_step();
         StepId::all().map(|id| {
@@ -3857,6 +4061,7 @@ impl App {
             on_toggle_drawer: Message::ToggleDrawer,
             on_select_step: Message::SelectStep,
             steps: steps.clone(),
+            handover: Some(&self.handover),
             explore: ExploreEntry {
                 selected: exploring,
                 on_select: Message::Explore(explore::Message::Enter),
@@ -3881,7 +4086,10 @@ impl App {
         let mut content_stack = Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
-            .push(shell);
+            .push(shell)
+            // Over the panels and under all that covers them. Always there, so that the
+            // drawer keeps its place in the stack, and with it its state.
+            .push(flight_layer(&self.flights));
         let drawer = drawer_overlay(DrawerOverlayProps {
             // While sliding closed the drawer keeps showing the tab it was closed on.
             active_tab: self.active_drawer.unwrap_or(self.last_drawer_tab),
@@ -3973,12 +4181,19 @@ impl App {
 
     pub fn rebuild_heatmap_grid_for_test(&mut self) {
         self.rebuild_heatmap_grid();
+        // A draft put in place by a test is one that was there all along.
+        self.anim.aim_draft(self.heatmap_grid.total_planned, false);
+        self.anim.snap_draft();
     }
 
     pub fn current_preview_input_key_for_test(&self) -> String {
         self.current_preview_input_key()
     }
 }
+
+#[cfg(test)]
+#[path = "app_handover_tests.rs"]
+mod handover_tests;
 
 #[cfg(test)]
 pub mod tests {
@@ -4909,6 +5124,9 @@ pub mod tests {
         app.preview = Some(sample_preview_with_commit());
         app.session.activity_start(ActivityKind::Execute);
         let _ = app.update(Message::ExecuteCommitsCompleted(Ok(sample_execute_response())));
+        // Past the ticks and the leaving of step 4.
+        let _ = app.update(Message::EndCommitTicks);
+        tick_frames(&mut app, 8);
         assert_nothing_of_step_4(&app, "Bước 5 — Push lên GitHub");
     }
 
@@ -5795,9 +6013,11 @@ pub mod tests {
         assert_eq!(app.last_created_batch, Some(batch));
         assert_eq!(app.repo_status, Some(status));
         assert_eq!(app.session.selected_step_id, StepId::Push);
-        // Step 4 has nothing left to leave: step 5 comes from the right at once.
+        // Step 4 stays for the ticks of its commits, then hands over: step 5 comes from the right.
+        assert_eq!(app.shown_step(), StepId::Commits);
+        let _ = app.update(Message::EndCommitTicks);
+        tick_frames(&mut app, 8);
         assert_eq!(app.shown_step(), StepId::Push);
-        tick_frames(&mut app, 6);
         assert!(app.anim.stage_block(0).x > 0.0);
     }
 
@@ -5852,7 +6072,7 @@ pub mod tests {
         }
     }
 
-    fn sample_execute_response() -> ExecuteResponse {
+    pub fn sample_execute_response() -> ExecuteResponse {
         ExecuteResponse {
             batch: BatchRecord {
                 id: "b1".to_string(),
@@ -5894,7 +6114,7 @@ pub mod tests {
     }
 
     /// A bound, ready repo with one drafted day that is inside the "last year" range.
-    fn app_with_ready_repo_and_draft() -> (App, String) {
+    pub fn app_with_ready_repo_and_draft() -> (App, String) {
         let (mut app, _) = App::boot(test_services());
         pin_mid_year(&mut app);
         let _ = app.update(Message::RepoConfigLoaded(Ok(sample_config_and_status(
@@ -7701,6 +7921,8 @@ pub mod tests {
 
         let _ = app.update(Message::AnimationTick(now + Duration::from_secs(2)));
         assert!(app.cell_fx.is_empty());
+        // The draft badge counts up after it.
+        let _ = app.update(Message::AnimationTick(now + Duration::from_secs(4)));
         assert!(!app.needs_animation_frames());
     }
 
