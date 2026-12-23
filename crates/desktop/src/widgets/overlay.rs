@@ -11,12 +11,16 @@ use iced::{touch, Border, Element, Event, Length, Rectangle, Renderer, Size, The
 const GROW_FROM: f32 = 0.94;
 /// The progress at which the panel is opaque and its content starts to show.
 const OPAQUE_AT: f32 = 0.4;
+/// A layer on its way out keeps new presses and wheel turns from what is under it while at
+/// least this much of its way is left; after that it is nearly invisible and lets them through.
+pub const SWALLOWS_FROM: f32 = 0.1;
 
 /// How a transparent wrapper treats what it holds.
 #[derive(Debug, Clone, Copy)]
 enum Mode {
-    /// Passes everything through, or keeps every click to itself: drawn, but out of reach.
-    Inert(bool),
+    /// Passes everything through, or (`inert`) is drawn but out of reach. An inert layer that
+    /// `swallows` keeps every new click to itself; one that does not lets it reach what is under.
+    Inert { inert: bool, swallows: bool },
     /// A panel that grows and fades in as `progress` goes to 1, its content veiled.
     Reveal {
         progress: f32,
@@ -76,17 +80,19 @@ fn release<K: PartialEq + Copy>(held: &mut Vec<K>, key: K) -> bool {
     held.len() < before
 }
 
-/// While `inert`, `content` is still drawn but takes no input and shows no hover. The layer
-/// then swallows every mouse press, touch press and wheel turn over it, and the releases of
-/// those presses, so that nothing under it is hit through it; it publishes nothing. The
-/// keyboard passes by, as do the releases of presses made before it turned inert.
+/// While `inert`, `content` is still drawn but takes no input, shows no hover and publishes
+/// nothing. While it also `swallows`, the layer takes every mouse press, touch press and wheel
+/// turn over it, so that nothing under it is hit through it; otherwise those act below as if
+/// the layer were not there. The releases of presses it took are eaten either way. The keyboard
+/// passes by, as do the releases of presses made before it turned inert.
 pub fn inert<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     inert: bool,
+    swallows: bool,
 ) -> Element<'a, Message> {
     Element::new(Wrap {
         content: content.into(),
-        mode: Mode::Inert(inert),
+        mode: Mode::Inert { inert, swallows },
     })
 }
 
@@ -121,7 +127,7 @@ fn scaled(bounds: Rectangle, scale: f32) -> Rectangle {
 
 impl<Message> Wrap<'_, Message> {
     fn is_inert(&self) -> bool {
-        matches!(self.mode, Mode::Inert(true))
+        matches!(self.mode, Mode::Inert { inert: true, .. })
     }
 }
 
@@ -179,7 +185,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Wrap<'_, Message> {
             );
         };
         match self.mode {
-            Mode::Inert(true) => content(renderer, mouse::Cursor::Unavailable),
+            Mode::Inert { inert: true, .. } => content(renderer, mouse::Cursor::Unavailable),
             Mode::Reveal { progress, card } => {
                 let style = card(theme);
                 let bounds = layout.bounds();
@@ -249,8 +255,8 @@ impl<Message> Widget<Message, Theme, Renderer> for Wrap<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        if matches!(self.mode, Mode::Inert(_)) {
-            let over = cursor.is_over(layout.bounds());
+        if let Mode::Inert { swallows, .. } = self.mode {
+            let over = swallows && cursor.is_over(layout.bounds());
             let swallowed = tree.state.downcast_mut::<Swallowed>();
             if swallowed.takes(event, over, self.is_inert()) {
                 shell.capture_event();
@@ -415,7 +421,7 @@ mod tests {
             .on_right_release(Under::Release)
             .on_scroll(|_| Under::Wheel);
         let layer = space::Space::new().width(Length::Fill).height(Length::Fill);
-        Stack::new().push(under).push(inert(layer, closing)).into()
+        Stack::new().push(under).push(inert(layer, closing, true)).into()
     }
 
     fn mouse_rig() -> Rig {

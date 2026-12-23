@@ -1,8 +1,11 @@
+pub mod check;
 pub mod heatmap;
 pub mod hold_button;
 pub mod notice;
 pub mod overlay;
 pub mod selection_bar;
+pub mod switch;
+pub mod tick;
 pub mod timeline;
 pub mod toast;
 pub mod wave_link;
