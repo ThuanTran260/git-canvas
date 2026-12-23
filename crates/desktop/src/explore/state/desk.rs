@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use iced::{mouse, Event, Point, Rectangle};
 
+use super::super::camera::CameraState;
 use super::super::card_input::{cancel, edge_interaction, handle, Outcome};
 use super::super::card_zone::{hover, Zone};
 use super::super::cards::CardId;
@@ -84,8 +85,7 @@ impl MapState {
         }
         let mut taken = Taken { captured: true, redraw: true, events: Vec::new() };
         if let (None, Some(card)) = (filled, self.cards.filled()) {
-            self.let_go();
-            self.before_fill = Some(BeforeFill { camera, view: self.view, card });
+            self.begin_fill(camera, card);
         }
         let ended = filled.is_some() && self.cards.filled().is_none();
         if ended {
@@ -149,6 +149,12 @@ impl MapState {
             self.sync_cards(tree, details);
             self.select(key);
         }
+    }
+
+    /// `card` has just been filled, with the map at `camera` until then.
+    pub(super) fn begin_fill(&mut self, camera: CameraState, card: CardId) {
+        self.let_go();
+        self.before_fill = Some(BeforeFill { camera, view: self.view, card });
     }
 
     /// The camera returns to where it was before a card was filled. From there it may miss the

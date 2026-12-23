@@ -60,16 +60,17 @@ pub trait Details {
     fn section(&self, key: &Key) -> SectionText;
 }
 
-/// The map of `tree`. `still` ends every motion at once, for reduced motion; without `awake` the
-/// map leaves the keys to what lies over it.
+/// The map of `tree`. `still` ends every motion at once, for reduced motion, and
+/// `still_in_software` does so for the software renderer; without `awake` the map leaves the
+/// keys to what lies over it.
 pub fn map<'a>(
     tree: &'a Tree,
     state: &'a RefCell<MapState>,
     details: &'a dyn Details,
     still: bool,
+    still_in_software: bool,
     awake: bool,
 ) -> Element<'a, MapEvent> {
-    let still_in_software = true;
     Element::new(MapView { tree, state, details, still, awake, still_in_software, now: None })
 }
 
@@ -1617,9 +1618,9 @@ mod tests {
         let state = RefCell::new(MapState::new());
         let mut rig = crate::widgets::test_rig::Rig::new(400.0, 300.0);
         for ms in [0, 16] {
-            rig.frame(ms, map(&tree, &state, &Known::default(), false, true));
+            rig.frame(ms, map(&tree, &state, &Known::default(), false, true, true));
         }
-        assert!(!rig.frame(32, map(&tree, &state, &Known::default(), false, true)).asks);
+        assert!(!rig.frame(32, map(&tree, &state, &Known::default(), false, true, true)).asks);
         assert_eq!(state.borrow().drawn().iter().flatten().count(), tree.nodes().len());
     }
 

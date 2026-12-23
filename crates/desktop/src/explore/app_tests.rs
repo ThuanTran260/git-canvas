@@ -11,14 +11,13 @@ use git_canvas_core::gh_cli::{GhRunError, GhRunner, GhService};
 use git_canvas_core::models::AuthMode;
 use git_canvas_core::workflow::StepId;
 use iced::advanced::clipboard;
-use iced::futures::StreamExt;
+use iced::futures::{FutureExt, StreamExt};
 use iced::{keyboard, mouse, window, Event, Point, Rectangle, Renderer, Size, Task, Vector};
 use iced_runtime::user_interface::{Cache, State, UserInterface};
 use iced_runtime::{task, Action};
 
 use super::cards::Card;
 use super::key::Key;
-
 use super::load::Loader;
 use super::map::MapEvent;
 use super::state::Command;
@@ -45,6 +44,8 @@ struct Gh {
     /// `me/r0` is not listed any more.
     gone: AtomicBool,
     offline: AtomicBool,
+    /// Calls that have begun do not end.
+    stuck: AtomicBool,
 }
 
 impl Gh {
@@ -97,6 +98,15 @@ impl Gh {
     }
 }
 
+/// A call that has begun, until it ends or is stopped.
+struct Running<'a>(&'a AtomicUsize);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl GhRunner for Gh {
     fn run<'a>(
         &'a self,
@@ -105,11 +115,17 @@ impl GhRunner for Gh {
         Box::pin(async move {
             let running = self.running.fetch_add(1, Ordering::SeqCst) + 1;
             self.most_running.fetch_max(running, Ordering::SeqCst);
+            let running = Running(&self.running);
             // Lets every other call that may run at the same time begin.
             for _ in 0..3 {
                 tokio::task::yield_now().await;
             }
-            self.running.fetch_sub(1, Ordering::SeqCst);
+            for _ in 0..MOST {
+                if self.stuck.load(Ordering::SeqCst) {
+                    tokio::task::yield_now().await;
+                }
+            }
+            drop(running);
             let query = args.iter().find(|arg| arg.starts_with("query=")).map_or("", |q| q.as_str());
             let asked: Vec<&str> =
                 args.iter().map(String::as_str).filter(|arg| !arg.starts_with("query=")).collect();
@@ -156,6 +172,7 @@ fn start(repos: usize) -> Desk {
         most_running: AtomicUsize::new(0),
         gone: AtomicBool::new(false),
         offline: AtomicBool::new(false),
+        stuck: AtomicBool::new(false),
     });
     let mut services = test_services();
     Arc::get_mut(&mut services).expect("not shared yet").gh = GhService::with_runner(gh.clone());
@@ -269,12 +286,26 @@ impl Desk {
 
     /// Frames until none is asked for and nothing is said.
     fn settle(&mut self) {
-        for _ in 0..200 {
+        self.frames_to_rest();
+    }
+
+    /// [`Self::settle`], and how many frames it took.
+    fn frames_to_rest(&mut self) -> usize {
+        for count in 1..=300 {
             if self.frame() == 0 && !self.asks {
-                return;
+                return count;
             }
         }
         panic!("the screen never comes to rest");
+    }
+
+    /// Checks that the screen, once at rest, asks for no frame and says nothing.
+    fn rests(&mut self, what: &str) {
+        self.settle();
+        for _ in 0..5 {
+            assert_eq!(self.frame(), 0, "{what}: no message");
+            assert!(!self.asks, "{what}: no frame");
+        }
     }
 
     fn mouse(&mut self, event: mouse::Event) {
@@ -578,19 +609,19 @@ fn another_account_starts_over_and_late_answers_of_the_old_one_are_dropped() {
     let mut desk = exploring(2);
     desk.open_commit();
     desk.click_node(&file(1, "src/a.rs"));
-    // Two answers are on their way when the account changes.
+    // Two answers have come, but the app has not seen them, when the account changes.
     desk.held = Some(Vec::new());
     desk.tell(explored(MapEvent::Load(repo(1))));
     desk.tell(explored(MapEvent::Load(commit(0, 2))));
-    let late = desk.held.take().expect("held back");
+    let tasks = desk.held.take().expect("held back");
+    let late = desk.finish(Task::batch(tasks));
+    assert_eq!(late.len(), 2);
     desk.tell(Message::AccountStatusLoaded(gh_account(Some("other"))));
     assert!(desk.cards().is_empty());
     assert_eq!(desk.asked(REPOS), 2);
     let fresh = desk.app.explore.tree.clone();
-    for task in late {
-        for message in desk.finish(task) {
-            desk.tell(message);
-        }
+    for message in late {
+        desk.tell(message);
     }
     assert_eq!(desk.app.explore.tree, fresh);
     assert_eq!(desk.app.explore.tree.get(&repo(1)).map(|node| &node.branch), Some(&Branch::NotLoaded));
@@ -620,18 +651,87 @@ fn at_most_four_calls_run_at_once_and_all_of_them_come_through() {
 }
 
 #[test]
-fn what_waits_in_line_is_dropped_when_the_account_goes() {
+fn calls_stop_and_leave_their_places_when_the_account_goes() {
     let mut desk = exploring(9);
     desk.held = Some(Vec::new());
     for n in 0..9 {
         desk.tell(explored(MapEvent::Load(repo(n))));
     }
+    let tasks = desk.held.take().expect("held back");
+    let mut calls = task::into_stream(Task::batch(tasks)).expect("calls");
+    let running = |desk: &Desk| desk.gh.running.load(Ordering::SeqCst);
+    desk.gh.stuck.store(true, Ordering::SeqCst);
+    for _ in 0..20 {
+        assert!(calls.next().now_or_never().is_none(), "no answer yet");
+    }
+    assert_eq!(running(&desk), 4);
     desk.tell(Message::AccountStatusLoaded(gh_account(None)));
+    let ended = (0..20).any(|_| calls.next().now_or_never().is_some_and(|end| end.is_none()));
+    assert!(ended, "without an answer");
+    assert_eq!(running(&desk), 0);
+    assert_eq!(desk.asked("name=r"), 0, "none was brought to its end");
+    desk.gh.stuck.store(false, Ordering::SeqCst);
+    // The next account has all four places.
+    desk.held = Some(Vec::new());
+    desk.tell(Message::AccountStatusLoaded(gh_account(Some("other"))));
     let tasks = desk.held.take().expect("held back");
     for message in desk.finish(Task::batch(tasks)) {
         desk.tell(message);
     }
-    assert_eq!(desk.asked("name=r"), 4, "only those that had begun");
+    desk.gh.most_running.store(0, Ordering::SeqCst);
+    desk.held = Some(Vec::new());
+    for n in 0..9 {
+        desk.tell(explored(MapEvent::Load(repo(n))));
+    }
+    let tasks = desk.held.take().expect("held back");
+    for message in desk.finish(Task::batch(tasks)) {
+        desk.tell(message);
+    }
+    assert_eq!(desk.gh.most_running.load(Ordering::SeqCst), 4);
+    assert_eq!(desk.asked("name=r"), 9);
+}
+
+#[test]
+fn an_account_that_comes_while_the_panel_shows_gives_the_map_the_keys() {
+    use keyboard::key::Named::ArrowRight;
+    let mut desk = exploring(2);
+    desk.tell(Message::AccountStatusLoaded(gh_account(None)));
+    desk.settle();
+    assert!(desk.find("Mở bước đăng nhập").is_some());
+    desk.tell(Message::AccountStatusLoaded(gh_account(Some("me"))));
+    desk.press(ArrowRight);
+    assert_eq!(desk.app.explore.state.borrow().selected, Some(Key::Root));
+}
+
+#[test]
+fn a_filled_card_that_goes_with_a_refresh_or_the_account_leaves_no_trace_on_the_map() {
+    let camera = |desk: &Desk| desk.app.explore.state.borrow().camera.state();
+    let mut desk = exploring(2);
+    let start = camera(&desk);
+    let fill = |desk: &mut Desk| {
+        desk.open_commit();
+        desk.click_node(&file(1, "src/a.rs"));
+        let before = camera(desk);
+        desk.click_text("⤢");
+        assert!(desk.app.explore.state.borrow().cards.filled().is_some());
+        assert_ne!(camera(desk), before);
+        before
+    };
+    let before = fill(&mut desk);
+    desk.gh.gone.store(true, Ordering::SeqCst);
+    desk.tell(Message::Explore(Explored::Refresh));
+    desk.settle();
+    assert!(desk.cards().is_empty());
+    assert_eq!(camera(&desk), before);
+    assert!(desk.find("Vừa khung").is_some());
+
+    let mut desk = exploring(2);
+    fill(&mut desk);
+    desk.tell(Message::AccountStatusLoaded(gh_account(Some("other"))));
+    desk.settle();
+    assert!(desk.cards().is_empty());
+    assert_eq!(camera(&desk), start, "as for a new session");
+    assert!(desk.find("Vừa khung").is_some());
 }
 
 #[test]
@@ -748,8 +848,7 @@ fn a_filled_card_hides_the_controls_and_esc_undoes_one_thing_at_a_time() {
     desk.open_commit();
     desk.click_node(&file(1, "src/a.rs"));
     let id = desk.cards()[0].id;
-    desk.app.explore.state.borrow_mut().fill(id);
-    desk.settle();
+    desk.click_text("⤢");
     assert!(desk.find("Vừa khung").is_none() && desk.find("Làm mới").is_none());
     let filled = |desk: &Desk| desk.app.explore.state.borrow().cards.filled();
     // A smaller window fits the frame again.
@@ -793,17 +892,51 @@ fn the_map_has_the_keys_as_soon_as_it_opens_and_after_a_press_beside_it() {
     assert_eq!(selected(&desk), Some(repo(1)));
 }
 
-#[test]
-fn a_map_at_rest_asks_for_nothing() {
+/// Explore as on a real GPU, where the map moves, with a file on its way into view.
+fn in_motion(reduced: bool) -> Desk {
     let mut desk = exploring(2);
+    desk.app.explore.still_in_software = false;
+    if reduced {
+        desk.tell(Message::ToggleReducedMotion);
+    }
     desk.open_commit();
     desk.click_node(&file(1, "src/a.rs"));
+    desk.tell(Message::Explore(Explored::Show(repo(1))));
+    desk
+}
+
+#[test]
+fn a_map_that_has_moved_comes_to_rest_and_then_asks_for_nothing() {
+    let mut desk = in_motion(false);
+    let took = desk.frames_to_rest();
+    assert!(took > 10, "{took} frames: the map was to fly");
     let calls = desk.gh.calls.lock().expect("calls").len();
-    for _ in 0..5 {
-        assert_eq!(desk.frame(), 0, "no message");
-        assert!(!desk.asks, "no frame");
-    }
+    desk.rests("the map");
+    desk.tell(Message::Explore(Explored::Show(file(1, "src/a.rs"))));
+    desk.settle();
+    desk.click_text("⤢");
+    desk.rests("a filled card");
+    desk.press(keyboard::key::Named::Escape);
+    desk.tell(Message::ToggleDrawer(DrawerTab::Guide));
+    tick_frames(&mut desk.app, 45);
+    desk.rests("under the drawer");
+    desk.tell(Message::EscapePressed);
+    tick_frames(&mut desk.app, 45);
+    // Left in the middle of a flight.
+    desk.tell(Message::Explore(Explored::Show(repo(0))));
+    desk.frame();
+    assert!(desk.asks);
+    desk.tell(Message::SelectStep(StepId::Repo));
+    tick_frames(&mut desk.app, 45);
+    desk.rests("another screen");
     assert_eq!(desk.gh.calls.lock().expect("calls").len(), calls);
+}
+
+#[test]
+fn with_reduced_motion_the_map_is_there_at_once() {
+    let mut desk = in_motion(true);
+    let took = desk.frames_to_rest();
+    assert!(took <= 2, "{took} frames");
 }
 
 #[test]
@@ -831,6 +964,15 @@ fn every_state_of_explore_passes_the_audit_at_every_size() {
     desk.open_commit();
     desk.click_node(&file(1, "src/a.rs"));
     check(&desk, "explore_card");
+    assert!(desk.find("a.rs").is_some(), "the audit sees the words on a card");
+    let b = desk.node(&file(1, "src/b.rs"));
+    desk.ctrl_click(b);
+    desk.click_text("⧉");
+    assert_eq!(desk.cards().len(), 2);
+    check(&desk, "explore_two_cards");
+    desk.click_text("⤢");
+    check(&desk, "explore_filled");
+    desk.click_text("Thu lại");
     desk.tell(Message::ToggleDrawer(DrawerTab::Repo));
     tick_frames(&mut desk.app, 45);
     check(&desk, "explore_drawer");

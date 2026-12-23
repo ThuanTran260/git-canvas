@@ -163,7 +163,6 @@ impl ShapedText {
         self.cuts.borrow_mut().get(&key, fitted)
     }
 
-
     fn shaped(&self, id: u64, content: &str, font: Font) -> Arc<Paragraph> {
         self.texts.borrow_mut().get(&(id, font), || Arc::new(shape(content, font)))
     }

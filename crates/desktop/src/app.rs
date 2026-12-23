@@ -1813,12 +1813,17 @@ impl App {
         let link = person && !makes_its_own_wave(&message);
         self.links.acted_at = person.then(motion::take_action).flatten();
         let mut task = self.handle_message(message);
+        // The map takes the keys when the drawer goes, and when it replaces the panel that asks
+        // for an account.
+        let mut uncovered = drawer;
         if self.explore.login() != self.gh_login() {
             let login = self.gh_login().map(str::to_string);
+            uncovered |= login.is_some();
             let load = self.explore.set_login(login, &self.services);
             task = Task::batch([task, load.map(Message::Explore)]);
         }
-        if drawer && self.active_drawer.is_none() && self.explore.is_open() {
+        let covered = self.active_drawer.is_some() || self.autofill_modal.open;
+        if uncovered && !covered && self.explore.is_open() {
             task = Task::batch([task, Explore::focus().map(Message::Explore)]);
         }
         self.anim.set_modal_open(self.autofill_modal.open);

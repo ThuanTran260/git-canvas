@@ -1,12 +1,12 @@
 //! "Khám phá": a zoomable map of the owner's repositories.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use git_canvas_core::services::AppServices;
 use iced::widget::operation;
-use iced::Task;
+use iced::{task, Task};
 
 mod backdrop;
 mod camera;
@@ -80,10 +80,15 @@ pub struct Explore {
     state: RefCell<MapState>,
     loader: Loader,
     queue: Queue,
+    /// What stops a call that has begun, by ticket. Dropping one does.
+    calls: HashMap<u64, task::Handle>,
     /// The chosen items as the loader was last told.
     held: Vec<Key>,
     /// Changes whenever a card may have something else to show.
     stamp: u64,
+    /// The software renderer follows the reduced-motion rules. Tests can draw with no other, and
+    /// turn this off to see the map in motion.
+    still_in_software: bool,
 }
 
 impl Details for Explore {
@@ -105,8 +110,10 @@ impl Explore {
             state: RefCell::new(MapState::new()),
             loader: Loader::new(),
             queue: Queue::default(),
+            calls: HashMap::new(),
             held: Vec::new(),
             stamp: 0,
+            still_in_software: true,
         }
     }
 
@@ -131,6 +138,9 @@ impl Explore {
     /// Another account, or none: nothing of the one before may stay.
     pub fn set_login(&mut self, login: Option<String>, services: &Arc<AppServices>) -> Task<Message> {
         self.loader.set_account(None, &mut self.tree);
+        // Every call of the old account ends here, so all places are free.
+        self.calls.clear();
+        self.queue = Queue::default();
         self.state = RefCell::new(MapState::new());
         self.held.clear();
         self.stamp += 1;
@@ -213,6 +223,7 @@ impl Explore {
 
     fn receive(&mut self, id: u64, reply: Reply) -> Vec<Ticket> {
         self.queue.done(id);
+        self.calls.remove(&id);
         let offset = *chrono::Local::now().offset();
         match self.loader.receive(id, reply, offset, &mut self.tree) {
             Received::Stale => Vec::new(),
@@ -253,12 +264,17 @@ impl Explore {
         self.queue.add(tickets);
         self.queue.add(chosen);
         let start = self.queue.start(|id| self.loader.is_pending(id));
-        Task::batch(start.into_iter().map(|Ticket { id, request }| {
+        let mut tasks = Vec::with_capacity(start.len());
+        for Ticket { id, request } in start {
             let services = Arc::clone(services);
-            Task::perform(
+            let call = Task::perform(
                 async move { load::run(&services.gh, request).await },
                 move |reply| Message::Reply(id, reply),
-            )
-        }))
+            );
+            let (call, handle) = call.abortable();
+            self.calls.insert(id, handle.abort_on_drop());
+            tasks.push(call);
+        }
+        Task::batch(tasks)
     }
 }
