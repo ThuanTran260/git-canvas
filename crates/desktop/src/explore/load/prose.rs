@@ -1,7 +1,7 @@
 //! The text of pull requests and comments, for the cards. Private text: kept in memory only,
 //! never formatted or logged, and gone with the `Loader` of an account.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use git_canvas_core::browse::patch::unsafe_to_draw;
@@ -13,6 +13,7 @@ use super::{Branch, Key, Loader, Request, Ticket, Tree};
 /// What the card of a pull request or a comment shows. No `Debug`: it holds private text.
 pub enum Prose {
     /// `title` is one line; `body` keeps its line breaks. Both are safe to draw.
+    /// `url` is as GitHub sent it: open it only if `is_allowed_external_url` passes it.
     Text { title: String, body: String, url: String },
     Loading,
     /// With the message to show; `need` tries again.
@@ -90,11 +91,20 @@ impl Bodies {
         self.held.keys().any(|key| pr_of(key).as_ref() == Some(pr))
     }
 
-    /// The pull requests with a comment a card still waits for.
-    pub(super) fn wanted(&self) -> Vec<Key> {
-        let wanted = self.held.iter().filter(|(_, held)| matches!(held, Held::Wanted));
-        let prs: HashSet<Key> = wanted.filter_map(|(key, _)| pr_of(key)).collect();
-        prs.into_iter().collect()
+    /// The pull requests with a comment on a card that GitHub may still have.
+    pub(super) fn prs(&self) -> BTreeSet<Key> {
+        let live = self.held.iter().filter(|(_, held)| !matches!(held, Held::Gone));
+        live.filter_map(|(key, _)| pr_of(key)).collect()
+    }
+
+    /// Whether a card still waits for the text of a comment of this pull request.
+    pub(super) fn awaits(&self, pr: &Key) -> bool {
+        let mut wanted = self.held.iter().filter(|(_, held)| matches!(held, Held::Wanted));
+        wanted.any(|(key, _)| pr_of(key).as_ref() == Some(pr))
+    }
+
+    pub(super) fn retain_depth(&mut self, keep: impl Fn(&Key) -> bool) {
+        self.depth.retain(|pr, _| keep(pr));
     }
 
     fn hold(&mut self, chosen: &[Key]) {
@@ -168,14 +178,14 @@ impl Loader {
         if self.in_flight(branch) {
             return Some(Prose::Loading);
         }
-        self.failed.get(branch).map(|(_, message)| Prose::Failed(message.clone()))
+        self.failed.get(branch).map(|(_, message)| failed(message))
     }
 
     /// Why an item is not in its commit's detail.
     fn not_in(&self, commit: &Key, detail: Option<Arc<CommitDetail>>) -> Option<Prose> {
         self.on_its_way(commit).or_else(|| {
             let gap = detail?.gaps.iter().find_map(|gap| match gap {
-                Gap::Extras(error) => Some(Prose::Failed(error.message.clone())),
+                Gap::Extras(error) => Some(failed(&error.message)),
                 _ => None,
             });
             Some(gap.unwrap_or(Prose::Gone))
@@ -193,18 +203,25 @@ impl Loader {
             return;
         }
         self.bodies.held.entry(key.clone()).or_insert(Held::Wanted);
-        if !self.in_flight(pr) {
+        if self.in_flight(pr) {
+            self.raise_to_depth(pr);
+        } else {
             self.search(pr.clone(), tree, out);
         }
     }
 
     /// Loads a pull request's comments from the start, as many pages as it ever had.
     pub(super) fn search(&mut self, pr: Key, tree: &mut Tree, out: &mut Vec<Ticket>) {
-        let depth = self.bodies.depth(&pr);
-        if depth > 1 {
-            self.target.insert(pr.clone(), depth);
-        }
+        self.raise_to_depth(&pr);
         self.issue(Request::Comments(pr, None), tree, out);
+    }
+
+    fn raise_to_depth(&mut self, pr: &Key) {
+        let depth = self.bodies.depth(pr);
+        if depth > 1 {
+            let target = self.target.entry(pr.clone()).or_default();
+            *target = depth.max(*target);
+        }
     }
 
     /// Drops the pages of the pull requests whose nodes are gone or forgotten.
@@ -219,6 +236,11 @@ impl Loader {
 
 fn of(comment: &CommentEntry) -> Prose {
     text(&format!("Bình luận của {}", comment.author), &comment.body, &comment.url)
+}
+
+/// An error can quote what `gh` printed, so it is made safe like the rest.
+fn failed(message: &str) -> Prose {
+    Prose::Failed(one_line(message))
 }
 
 /// Line breaks stay; everything else unsafe to draw is replaced, as in titles.

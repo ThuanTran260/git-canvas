@@ -15,23 +15,23 @@ use super::super::key::Note;
 use super::super::tree::Branch;
 use super::*;
 
-fn repo(name: &str) -> RepoId {
+pub(super) fn repo(name: &str) -> RepoId {
     RepoId::parse(&format!("me/{name}")).expect("repo")
 }
 
-fn sha(n: u32) -> Sha {
+pub(super) fn sha(n: u32) -> Sha {
     Sha::parse(&format!("{n:040x}")).expect("sha")
 }
 
-fn repo_key() -> Key {
+pub(super) fn repo_key() -> Key {
     Key::Repo(repo("a"))
 }
 
-fn commit_key(n: u32) -> Key {
+pub(super) fn commit_key(n: u32) -> Key {
     Key::Commit(repo("a"), sha(n))
 }
 
-fn pr_key(n: u32) -> Key {
+pub(super) fn pr_key(n: u32) -> Key {
     Key::Pr(repo("a"), sha(n), 7)
 }
 
@@ -47,13 +47,13 @@ fn offset() -> FixedOffset {
     FixedOffset::east_opt(7 * 3600).expect("offset")
 }
 
-fn repos(names: &[&str]) -> Reply {
+pub(super) fn repos(names: &[&str]) -> Reply {
     let entry = |name: &&str| RepoEntry { id: repo(name), private: false, url: String::new() };
     Reply::Repos(Ok(names.iter().map(entry).collect()))
 }
 
 /// Commits `ns`, on December day `n` each.
-fn history(ns: &[u32], next: Option<&str>) -> Reply {
+pub(super) fn history(ns: &[u32], next: Option<&str>) -> Reply {
     let commit = |&n: &u32| CommitEntry {
         sha: sha(n),
         title: format!("commit {n}"),
@@ -69,7 +69,7 @@ fn history(ns: &[u32], next: Option<&str>) -> Reply {
     Reply::History(repo("a"), true, Ok(History { commits, next: next.map(Into::into) }))
 }
 
-fn file(path: &str) -> Arc<FileDiff> {
+pub(super) fn file(path: &str) -> Arc<FileDiff> {
     let line = Line {
         kind: LineKind::Add,
         old: None,
@@ -88,7 +88,7 @@ fn file(path: &str) -> Arc<FileDiff> {
     })
 }
 
-fn detail(files: &[&str], next_files: Option<u32>) -> CommitDetail {
+pub(super) fn detail(files: &[&str], next_files: Option<u32>) -> CommitDetail {
     CommitDetail {
         files: files.iter().map(|path| file(path)).collect(),
         next_files,
@@ -116,7 +116,7 @@ fn files_reply(n: u32, paths: &[&str], next: Option<u32>) -> Reply {
     Reply::Files(repo("a"), sha(n), Ok((files, next)))
 }
 
-fn comments(n: u32, ids: &[&str], next: Option<&str>) -> Reply {
+pub(super) fn comments(n: u32, ids: &[&str], next: Option<&str>) -> Reply {
     let comment = |id: &&str| CommentEntry {
         id: (*id).into(),
         author: "you".into(),
@@ -128,7 +128,7 @@ fn comments(n: u32, ids: &[&str], next: Option<&str>) -> Reply {
     Reply::Comments(pr_key(n), true, Ok(CommentPage { comments, next: next.map(Into::into) }))
 }
 
-fn error(kind: BrowseErrorKind, message: &str) -> BrowseError {
+pub(super) fn error(kind: BrowseErrorKind, message: &str) -> BrowseError {
     BrowseError { kind, message: message.into() }
 }
 
@@ -140,14 +140,14 @@ fn requests(tickets: &[Ticket]) -> Vec<Request> {
     tickets.iter().map(|ticket| ticket.request.clone()).collect()
 }
 
-struct Rig {
-    loader: Loader,
-    tree: Tree,
+pub(super) struct Rig {
+    pub(super) loader: Loader,
+    pub(super) tree: Tree,
 }
 
 impl Rig {
     /// Signed in, with repos "a" and "b" listed.
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut rig = Self { loader: Loader::new(), tree: Tree::new() };
         let tickets = rig.loader.set_account(Some("me"), &mut rig.tree);
         assert_eq!(requests(&tickets), [Request::Repos]);
@@ -156,26 +156,26 @@ impl Rig {
     }
 
     /// With repo "a" open and these commits on its only page.
-    fn with_commits(ns: &[u32]) -> Self {
+    pub(super) fn with_commits(ns: &[u32]) -> Self {
         let mut rig = Self::new();
         rig.expand(&repo_key(), history(ns, None));
         rig
     }
 
-    fn open(&mut self, key: &Key) -> Vec<Ticket> {
+    pub(super) fn open(&mut self, key: &Key) -> Vec<Ticket> {
         self.loader.open(key, &mut self.tree)
     }
 
-    fn refresh(&mut self) -> Vec<Ticket> {
+    pub(super) fn refresh(&mut self) -> Vec<Ticket> {
         self.loader.refresh(&mut self.tree)
     }
 
-    fn receive(&mut self, ticket: &Ticket, reply: Reply) -> Received {
+    pub(super) fn receive(&mut self, ticket: &Ticket, reply: Reply) -> Received {
         self.loader.receive(ticket.id, reply, offset(), &mut self.tree)
     }
 
     /// Answers the only ticket; gives back what is asked next and whether a reload ended.
-    fn answered(&mut self, tickets: &[Ticket], reply: Reply) -> (Vec<Ticket>, bool) {
+    pub(super) fn answered(&mut self, tickets: &[Ticket], reply: Reply) -> (Vec<Ticket>, bool) {
         assert_eq!(tickets.len(), 1, "{tickets:?}");
         match self.receive(&tickets[0], reply) {
             Received::Applied { more, reloaded } => (more, reloaded),
@@ -183,37 +183,37 @@ impl Rig {
         }
     }
 
-    fn answer(&mut self, tickets: &[Ticket], reply: Reply) -> Vec<Ticket> {
+    pub(super) fn answer(&mut self, tickets: &[Ticket], reply: Reply) -> Vec<Ticket> {
         self.answered(tickets, reply).0
     }
 
     /// Opens a node as the map does, and answers its request.
-    fn expand(&mut self, key: &Key, reply: Reply) -> Vec<Ticket> {
+    pub(super) fn expand(&mut self, key: &Key, reply: Reply) -> Vec<Ticket> {
         let tickets = self.open(key);
         self.tree.set_open(key, true);
         self.answer(&tickets, reply)
     }
 
-    fn branch(&self, key: &Key) -> Branch {
+    pub(super) fn branch(&self, key: &Key) -> Branch {
         self.tree.get(key).expect("node").branch.clone()
     }
 
-    fn children(&self, key: &Key) -> Vec<Key> {
+    pub(super) fn children(&self, key: &Key) -> Vec<Key> {
         let node = self.tree.get(key).expect("node");
         node.children.iter().map(|&c| self.tree.nodes()[c].key.clone()).collect()
     }
 
-    fn has(&self, key: &Key) -> bool {
+    pub(super) fn has(&self, key: &Key) -> bool {
         self.tree.find(key).is_some()
     }
 
-    fn files(&self, n: u32) -> Vec<String> {
+    pub(super) fn files(&self, n: u32) -> Vec<String> {
         let detail = self.loader.detail(&repo("a"), &sha(n)).expect("detail");
         detail.files.iter().map(|file| file.path.clone()).collect()
     }
 
     /// A cache so small that it keeps one short detail only.
-    fn small_cache(&mut self) {
+    pub(super) fn small_cache(&mut self) {
         let one = {
             let mut cache = DetailCache::new(usize::MAX);
             cache.insert(repo("a"), sha(0), Arc::new(detail(&["x"], None)));
@@ -223,7 +223,7 @@ impl Rig {
     }
 }
 
-fn more(key: Key) -> Key {
+pub(super) fn more(key: Key) -> Key {
     Key::More(Box::new(key))
 }
 
@@ -409,7 +409,10 @@ fn the_file_after_the_last_page_is_said_to_be_missing() {
         assert!(!rig.has(&note), "page {page}");
         let tickets = rig.open(&more(commit_key(1)));
         let next = (page < MAX_FILE_PAGE).then(|| page + 1);
-        rig.answer(&tickets, files_reply(1, &[&format!("p{page}")], next));
+        let full: Vec<String> = (0..300).map(|n| format!("p{page}-{n}")).collect();
+        let full: Vec<&str> = full.iter().map(String::as_str).collect();
+        let paths = if page < MAX_FILE_PAGE { &full[..1] } else { &full[..] };
+        rig.answer(&tickets, files_reply(1, paths, next));
     }
     assert!(rig.tree.get(&note).expect("note").title.contains("3.000 file"));
     assert!(rig.open(&note).is_empty());
@@ -568,6 +571,7 @@ fn refresh_loads_open_branches_again_and_forgets_closed_ones() {
     let expected = [
         Request::Repos,
         Request::History(repo("a"), None),
+        Request::Commit(repo("a"), sha(1)),
         Request::Comments(pr_key(1), None),
     ];
     assert_eq!(requests(&tickets), expected);
@@ -580,7 +584,7 @@ fn refresh_loads_open_branches_again_and_forgets_closed_ones() {
     assert!(!reloaded);
     let (_, reloaded) = rig.answered(&tickets[0..1], repos(&["a", "b"]));
     assert!(reloaded);
-    let (_, reloaded) = rig.answered(&tickets[2..], comments(1, &["2"], None));
+    let (_, reloaded) = rig.answered(&tickets[3..], comments(1, &["2"], None));
     assert!(!reloaded, "said once");
     assert!(rig.has(&file_key(1, "x")), "a commit never changes");
     assert_eq!(rig.children(&pr_key(1)), [comment_key(1, "2")]);
@@ -593,7 +597,7 @@ fn a_closed_pull_request_is_forgotten_by_refresh() {
     rig.expand(&pr_key(1), comments(1, &["1"], None));
     rig.tree.set_open(&pr_key(1), false);
     let tickets = rig.refresh();
-    assert_eq!(tickets.len(), 2, "{tickets:?}");
+    assert_eq!(tickets.len(), 3, "{tickets:?}");
     assert_eq!(rig.branch(&pr_key(1)), Branch::NotLoaded);
 }
 
@@ -616,9 +620,12 @@ fn refresh_asks_for_as_many_pages_as_were_loaded_and_brings_them_back() {
     let tickets = rig.refresh();
     let (listing, rest): (Vec<Ticket>, Vec<Ticket>) =
         tickets.into_iter().partition(|t| t.request == Request::Repos);
-    let (history_tickets, pr_tickets): (Vec<Ticket>, Vec<Ticket>) =
+    let (history_tickets, rest): (Vec<Ticket>, Vec<Ticket>) =
         rest.into_iter().partition(|t| matches!(t.request, Request::History(..)));
+    let (commit_tickets, pr_tickets): (Vec<Ticket>, Vec<Ticket>) =
+        rest.into_iter().partition(|t| matches!(t.request, Request::Commit(..)));
     rig.answer(&listing, repos(&["a", "b"]));
+    rig.answer(&commit_tickets, commit_reply(2, detail(&["x"], Some(2))));
     let (next, reloaded) = rig.answered(&history_tickets, history(&[3], Some("n1")));
     assert_eq!(requests(&next), [Request::History(repo("a"), Some("n1".into()))]);
     assert!(!reloaded);
@@ -660,11 +667,12 @@ fn a_later_page_of_files_never_stands_alone_on_a_commit_listed_again() {
     for reply in replies {
         let mut rig = second_page_rig();
         let listing = rig.refresh();
+        rig.answer(&listing[2..3], commit_reply(2, detail(&["x"], Some(2))));
         // Asked while the old commit is still on screen.
         let files = rig.open(&more(commit_key(2)));
         let next = rig.answer(&listing[1..2], history(&[3], Some("n1")));
         rig.answer(&next, history(&[2], None));
-        assert_eq!(rig.branch(&commit_key(2)), Branch::NotLoaded);
+        assert_eq!(rig.branch(&commit_key(2)), Branch::Loading, "waits for the reply");
 
         assert!(rig.answer(&files, reply).iter().all(|t| !matches!(t.request, Request::Files(..))));
         assert!(rig.has(&file_key(2, "x")) && rig.has(&pr_key(2)));
@@ -743,9 +751,11 @@ fn refresh_after_a_failed_page_of_files_gets_more_back() {
     let lost = Reply::Files(repo("a"), sha(1), Err(error(BrowseErrorKind::Other, "no")));
     rig.answer(&tickets, lost);
     assert!(!rig.has(&more(commit_key(1))));
-    rig.refresh();
+    let tickets = rig.refresh();
+    assert!(!rig.has(&failed(commit_key(1))));
+    rig.answer(&tickets[2..], commit_reply(1, detail(&["x"], Some(2))));
     assert_eq!(rig.branch(&commit_key(1)), Branch::Loaded);
-    assert!(rig.has(&more(commit_key(1))) && !rig.has(&failed(commit_key(1))));
+    assert!(rig.has(&more(commit_key(1))));
 }
 
 #[test]
@@ -848,7 +858,7 @@ async fn run_maps_each_request_to_its_call() {
 }
 
 /// What a card would show, in one line.
-fn shown(rig: &Rig, key: &Key) -> String {
+pub(super) fn shown(rig: &Rig, key: &Key) -> String {
     match rig.loader.prose(key) {
         None => "none".into(),
         Some(Prose::Loading) => "loading".into(),
@@ -880,9 +890,10 @@ fn need(rig: &mut Rig, key: &Key) -> Vec<Ticket> {
 fn refresh_closed(rig: &mut Rig) {
     rig.tree.set_open(&pr_key(1), false);
     let tickets = rig.refresh();
-    assert_eq!(tickets.len(), 2, "{tickets:?}");
+    assert_eq!(tickets.len(), 3, "{tickets:?}");
     rig.answer(&tickets[0..1], repos(&["a"]));
-    rig.answer(&tickets[1..], history(&[1], None));
+    rig.answer(&tickets[1..2], history(&[1], None));
+    rig.answer(&tickets[2..], commit_reply(1, detail(&["x"], None)));
     assert_eq!(rig.branch(&pr_key(1)), Branch::NotLoaded);
 }
 
@@ -930,14 +941,20 @@ fn a_pr_whose_query_failed_says_why() {
 fn bodies_go_with_their_pages_or_their_node_unless_held() {
     // A closed PR loses its node.
     let mut rig = two_pages();
-    rig.loader.hold(&[comment_key(1, "2")]);
     refresh_closed(&mut rig);
-    assert_eq!(shown(&rig, &comment_key(1, "1")), "none");
+    rig.loader.hold(&[comment_key(1, "2")]);
+    assert_eq!(shown(&rig, &comment_key(1, "2")), "none", "let go with the node");
+
+    let mut rig = two_pages();
+    rig.loader.hold(&[comment_key(1, "2")]);
+    rig.tree.set_open(&pr_key(1), false);
+    rig.refresh();
+    assert_eq!(shown(&rig, &comment_key(1, "1")), "loading");
     assert_eq!(shown(&rig, &comment_key(1, "2")), text("2"));
     assert!(keeps(&rig.tree, &comment_key(1, "2")));
     assert!(need(&mut rig, &comment_key(1, "2")).is_empty(), "the body is here");
     rig.loader.hold(&[]);
-    assert_eq!(shown(&rig, &comment_key(1, "2")), "none", "let go");
+    assert_eq!(shown(&rig, &comment_key(1, "2")), "loading", "let go; the search goes on");
 
     // An open PR's pages are replaced.
     let mut rig = two_pages();
@@ -981,6 +998,7 @@ fn a_comment_github_no_longer_has_is_said_to_be_gone() {
     // Not in the pages there were, though GitHub has more.
     let mut rig = two_pages();
     refresh_closed(&mut rig);
+
     let key = comment_key(1, "2");
     let tickets = need(&mut rig, &key);
     let next = rig.answer(&tickets, comments(1, &["1"], Some("p1")));
@@ -1006,8 +1024,12 @@ fn a_comment_github_no_longer_has_is_said_to_be_gone() {
 fn a_first_page_loaded_again_by_hand_does_not_lose_a_held_comment() {
     let mut rig = two_pages();
     let key = comment_key(1, "2");
-    rig.loader.hold(std::slice::from_ref(&key));
     refresh_closed(&mut rig);
+    rig.expand(&pr_key(1), comments(1, &["1"], Some("p1")));
+    let tickets = rig.open(&more(pr_key(1)));
+    rig.answer(&tickets, comments(1, &["2"], Some("p2")));
+    rig.loader.hold(std::slice::from_ref(&key));
+    rig.tree.set_branch(&pr_key(1), Branch::NotLoaded);
     // Opening the PR loads page 1 alone, which says nothing about page 2.
     rig.expand(&pr_key(1), comments(1, &["1"], Some("p1")));
     assert_eq!(shown(&rig, &key), text("2"));
@@ -1036,6 +1058,7 @@ fn a_refresh_asks_again_for_a_body_that_was_on_its_way() {
     let tickets = rig.refresh();
     assert!(requests(&tickets).contains(&Request::Comments(pr_key(1), None)));
     assert_eq!(rig.receive(&old[0], comments(1, &["2"], None)), Received::Stale);
+    assert!(need(&mut rig, &key).is_empty(), "already asked");
     assert_eq!(shown(&rig, &key), "loading");
 }
 
@@ -1068,4 +1091,352 @@ fn the_extras_retry_reads_loading_while_it_is_in_flight() {
     let lost = Err(error(BrowseErrorKind::Other, "no"));
     rig.answer(&tickets, Reply::Commit(repo("a"), sha(1), lost));
     assert_eq!(title(&rig), "Thử lại");
+}
+
+// Review round 1: the reviewer's probes, and the ruling that a commit's PRs and comments change.
+
+/// A refresh's tickets: repos, history, commits, comments.
+fn split(tickets: Vec<Ticket>) -> [Vec<Ticket>; 4] {
+    let mut split: [Vec<Ticket>; 4] = Default::default();
+    for ticket in tickets {
+        let kind = match ticket.request {
+            Request::Repos => 0,
+            Request::History(..) => 1,
+            Request::Commit(..) => 2,
+            Request::Comments(..) => 3,
+            Request::Files(..) => panic!("{ticket:?}"),
+        };
+        split[kind].push(ticket);
+    }
+    split
+}
+
+fn no() -> BrowseError {
+    error(BrowseErrorKind::Other, "no")
+}
+
+/// The details of commit 2 as `second_page_rig` has them.
+fn second_detail() -> Reply {
+    commit_reply(2, detail(&["x"], Some(2)))
+}
+
+#[test]
+fn an_error_for_a_later_file_page_of_an_absent_commit_is_not_asked_again_alone() {
+    let mut rig = second_page_rig();
+    let [_, h, c, _] = split(rig.refresh());
+    rig.answer(&c, second_detail());
+    let files = rig.open(&more(commit_key(2)));
+    let next = rig.answer(&h, history(&[3], Some("n1")));
+    assert!(!rig.has(&commit_key(2)));
+    rig.answer(&files, Reply::Files(repo("a"), sha(2), Err(no())));
+    let asked = rig.answer(&next, history(&[2], None));
+    assert!(asked.iter().all(|t| !matches!(t.request, Request::Files(..))), "{asked:?}");
+    assert!(rig.has(&file_key(2, "x")) && rig.has(&pr_key(2)), "{:?}", rig.children(&commit_key(2)));
+}
+
+#[test]
+fn an_error_for_a_later_comment_page_of_an_absent_pr_does_not_lose_a_held_comment() {
+    let mut rig = second_page_rig();
+    rig.loader.hold(&[comment_key(2, "1")]);
+    let [_, h, c, p] = split(rig.refresh());
+    rig.answer(&c, second_detail());
+    rig.answer(&p, comments(2, &["1"], Some("p1")));
+    let late = rig.open(&more(pr_key(2)));
+    let next = rig.answer(&h, history(&[3], Some("n1")));
+    rig.answer(&late, Reply::Comments(pr_key(2), false, Err(no())));
+    let asked = rig.answer(&next, history(&[2], None));
+    assert_eq!(requests(&asked), [Request::Comments(pr_key(2), None)]);
+    rig.answer(&asked, comments(2, &["1"], Some("p1")));
+    assert!(rig.has(&comment_key(2, "1")));
+    assert_eq!(shown(&rig, &comment_key(2, "1")), text("1"));
+}
+
+#[test]
+fn refresh_keeps_a_pr_open_below_a_commit_that_was_loading_or_failed() {
+    for fail in [true, false] {
+        let mut rig = Rig::with_commits(&[1]);
+        rig.expand(&commit_key(1), commit_reply(1, detail(&["x"], Some(2))));
+        rig.expand(&pr_key(1), comments(1, &["1"], None));
+        let tickets = rig.open(&more(commit_key(1)));
+        if fail {
+            rig.answer(&tickets, Reply::Files(repo("a"), sha(1), Err(no())));
+        }
+        let tickets = rig.refresh();
+        assert!(rig.tree.get(&pr_key(1)).expect("pr").open, "fail {fail}");
+        assert!(rig.has(&comment_key(1, "1")) && rig.has(&file_key(1, "x")), "fail {fail}");
+        assert!(requests(&tickets).contains(&Request::Comments(pr_key(1), None)));
+    }
+}
+
+#[test]
+fn a_restored_pr_gets_all_its_pages_when_they_came_back_before_the_history() {
+    let mut rig = second_page_rig();
+    let tickets = rig.open(&more(pr_key(2)));
+    rig.answer(&tickets, comments(2, &["2"], None));
+    let [_, h, c, p] = split(rig.refresh());
+    rig.answer(&c, second_detail());
+    let p = rig.answer(&p, comments(2, &["1"], Some("p1")));
+    assert!(rig.answer(&p, comments(2, &["2"], None)).is_empty());
+    let next = rig.answer(&h, history(&[3], Some("n1")));
+    let again = rig.answer(&next, history(&[2], None));
+    assert_eq!(requests(&again), [Request::Comments(pr_key(2), None)]);
+    let next = rig.answer(&again, comments(2, &["1"], Some("p1")));
+    assert_eq!(requests(&next), [Request::Comments(pr_key(2), Some("p1".into()))]);
+}
+
+#[test]
+fn a_restored_node_that_still_waits_says_so_and_is_asked_by_the_next_refresh() {
+    let mut rig = second_page_rig();
+    let [_, h, _, _] = split(rig.refresh());
+    let next = rig.answer(&h, history(&[3], Some("n1")));
+    rig.answer(&next, history(&[2], None));
+    assert_eq!(rig.branch(&commit_key(2)), Branch::Loading);
+    let tickets = requests(&rig.refresh());
+    assert!(tickets.contains(&Request::Commit(repo("a"), sha(2))), "{tickets:?}");
+}
+
+#[test]
+fn need_tries_again_when_the_extras_failed() {
+    let mut rig = Rig::with_commits(&[1]);
+    let mut broken = detail(&["x"], None);
+    broken.prs.clear();
+    broken.gaps = vec![Gap::Extras(error(BrowseErrorKind::Timeout, "Hết giờ"))];
+    let tickets = need(&mut rig, &pr_key(1));
+    rig.answer(&tickets, commit_reply(1, broken));
+    assert_eq!(shown(&rig, &pr_key(1)), "failed: Hết giờ");
+    assert_eq!(need(&mut rig, &pr_key(1)).len(), 1);
+}
+
+#[test]
+fn a_closed_repo_forgets_the_commits_a_reload_took_away() {
+    let mut rig = second_page_rig();
+    let [_, h, _, _] = split(rig.refresh());
+    rig.answer(&h, history(&[3], Some("n1")));
+    rig.tree.set_open(&repo_key(), false);
+    rig.refresh();
+    let tickets = rig.open(&repo_key());
+    assert!(rig.answer(&tickets, history(&[3, 2], None)).is_empty());
+    assert!(!rig.tree.get(&commit_key(2)).expect("commit").open, "opened by itself");
+}
+
+#[test]
+fn nothing_is_asked_when_signed_out() {
+    let mut rig = Rig::with_commits(&[1]);
+    rig.loader.set_account(None, &mut rig.tree);
+    assert!(rig.open(&Key::Root).is_empty());
+    assert!(need(&mut rig, &file_key(1, "x")).is_empty());
+    assert!(need(&mut rig, &comment_key(1, "1")).is_empty());
+}
+
+#[test]
+fn no_limit_note_when_the_last_page_is_not_full() {
+    let mut rig = Rig::with_commits(&[1]);
+    rig.expand(&commit_key(1), commit_reply(1, detail(&["p1"], Some(2))));
+    for page in 2..=MAX_FILE_PAGE {
+        let tickets = rig.open(&more(commit_key(1)));
+        let next = (page < MAX_FILE_PAGE).then(|| page + 1);
+        rig.answer(&tickets, files_reply(1, &[&format!("p{page}")], next));
+    }
+    assert!(!rig.has(&Key::Note(Box::new(commit_key(1)), Note::FileLimit)));
+}
+
+#[test]
+fn need_while_a_first_page_is_loading_still_reaches_the_second() {
+    let mut rig = two_pages();
+    refresh_closed(&mut rig);
+    let tickets = rig.open(&pr_key(1));
+    let key = comment_key(1, "2");
+    assert!(need(&mut rig, &key).is_empty());
+    assert_eq!(shown(&rig, &key), "loading");
+    let next = rig.answer(&tickets, comments(1, &["1"], Some("p1")));
+    assert_eq!(requests(&next), [Request::Comments(pr_key(1), Some("p1".into()))]);
+}
+
+#[test]
+fn a_failed_message_is_safe_to_draw() {
+    let mut rig = Rig::with_commits(&[1]);
+    let mut broken = detail(&["x"], None);
+    broken.prs.clear();
+    broken.gaps = vec![Gap::Extras(error(BrowseErrorKind::Other, "a\u{202e}\nb"))];
+    rig.expand(&commit_key(1), commit_reply(1, broken));
+    assert_eq!(shown(&rig, &pr_key(1)), "failed: a\u{fffd} b");
+    let tickets = need(&mut rig, &comment_key(1, "1"));
+    let lost = Err(error(BrowseErrorKind::Other, "c\u{202e}\nd"));
+    rig.answer(&tickets, Reply::Comments(pr_key(1), true, lost));
+    assert_eq!(shown(&rig, &comment_key(1, "1")), "failed: c\u{fffd} d");
+}
+
+#[test]
+fn no_more_than_five_empty_pages_are_followed_when_pages_are_loaded_again() {
+    let mut rig = Rig::with_commits(&[1]);
+    rig.expand(&commit_key(1), commit_reply(1, detail(&[], None)));
+    let mut tickets = rig.expand(&pr_key(1), comments(1, &[], Some("c")));
+    // Twelve empty pages by hand and by itself, then the comment.
+    for page in 2..=12 {
+        if tickets.is_empty() {
+            tickets = rig.open(&more(pr_key(1)));
+        }
+        tickets = rig.answer(&tickets, comments(1, &[], Some(&format!("c{page}"))));
+    }
+    if tickets.is_empty() {
+        tickets = rig.open(&more(pr_key(1)));
+    }
+    assert!(rig.answer(&tickets, comments(1, &["x"], None)).is_empty());
+    rig.tree.set_branch(&pr_key(1), Branch::NotLoaded);
+    let key = comment_key(1, "x");
+    rig.loader.sweep(&rig.tree);
+    let mut tickets = need(&mut rig, &key);
+    let mut asked = 0;
+    for page in 1..=20 {
+        if tickets.is_empty() {
+            break;
+        }
+        asked += 1;
+        tickets = rig.answer(&tickets, comments(1, &[], Some(&format!("c{page}"))));
+    }
+    assert_eq!(asked, 6, "the first and five more");
+    assert!(shown(&rig, &key).starts_with("failed: "), "{}", shown(&rig, &key));
+}
+
+#[test]
+fn a_repo_that_leaves_the_list_leaves_nothing_behind() {
+    let mut rig = second_page_rig();
+    let [r, h, _, _] = split(rig.refresh());
+    rig.answer(&h, history(&[3], Some("n1")));
+    rig.answer(&r, repos(&["b"]));
+    let gone = |key: &Key| key.repo() == Some(&repo("a"));
+    assert!(!rig.loader.next.keys().any(gone));
+    assert!(!rig.loader.pages.keys().any(gone));
+    assert!(!rig.loader.target.keys().any(gone));
+    assert!(!rig.loader.lost.keys().any(gone));
+    assert!(!rig.loader.failed.keys().any(gone));
+}
+
+/// Commit 1 open with its PR, a commit comment and a second page of files.
+fn open_commit() -> Rig {
+    let mut rig = Rig::with_commits(&[1]);
+    rig.expand(&commit_key(1), commit_reply(1, noted("old")));
+    let tickets = rig.open(&more(commit_key(1)));
+    rig.answer(&tickets, files_reply(1, &["y"], None));
+    rig
+}
+
+/// Commit 1's details, its PR and commit comment reading `text`.
+fn noted(text: &str) -> CommitDetail {
+    let mut detail = detail(&["x"], Some(2));
+    detail.prs[0].title = text.into();
+    detail.comments = vec![CommentEntry {
+        id: "k".into(),
+        author: "me".into(),
+        body: text.into(),
+        at: Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+        url: "u".into(),
+    }];
+    detail
+}
+
+fn note_key() -> Key {
+    Key::Comment(repo("a"), sha(1), None, "k".into())
+}
+
+fn title(rig: &Rig, key: &Key) -> String {
+    rig.tree.get(key).expect("node").title.clone()
+}
+
+#[test]
+fn refresh_asks_an_open_commit_again_and_shows_the_old_until_then() {
+    let mut rig = open_commit();
+    let [r, h, c, _] = split(rig.refresh());
+    assert_eq!(requests(&c), [Request::Commit(repo("a"), sha(1))]);
+    assert_eq!(title(&rig, &pr_key(1)), "#7 old");
+    assert!(rig.has(&file_key(1, "y")));
+    assert_eq!(shown(&rig, &note_key()), "Bình luận của me | old | u");
+
+    rig.answer(&r, repos(&["a"]));
+    let (_, reloaded) = rig.answered(&h, history(&[1], None));
+    assert!(reloaded, "the details are not waited for");
+    assert!(rig.answer(&c, commit_reply(1, noted("new"))).is_empty());
+    assert_eq!(title(&rig, &pr_key(1)), "#7 new");
+    assert_eq!(shown(&rig, &note_key()), "Bình luận của me | new | u");
+    assert!(rig.has(&file_key(1, "y")), "later pages are kept");
+    assert_eq!(rig.files(1), ["x", "y"]);
+}
+
+#[test]
+fn a_commit_that_cannot_be_asked_again_keeps_what_it_had() {
+    let mut rig = open_commit();
+    let [_, _, c, _] = split(rig.refresh());
+    rig.answer(&c, Reply::Commit(repo("a"), sha(1), Err(no())));
+    assert_eq!(title(&rig, &pr_key(1)), "#7 old");
+    assert!(rig.has(&file_key(1, "y")) && rig.has(&failed(commit_key(1))));
+    assert_eq!(shown(&rig, &note_key()), "Bình luận của me | old | u");
+
+    // The same when only the PRs and comments could not be had.
+    let mut rig = open_commit();
+    let [_, _, c, _] = split(rig.refresh());
+    let mut broken = detail(&["x"], Some(2));
+    broken.prs.clear();
+    broken.gaps = vec![Gap::Extras(error(BrowseErrorKind::Timeout, "Hết giờ"))];
+    rig.answer(&c, commit_reply(1, broken));
+    assert_eq!(title(&rig, &pr_key(1)), "#7 old");
+    assert!(rig.has(&Key::Note(Box::new(commit_key(1)), Note::Extras)));
+    assert_eq!(shown(&rig, &note_key()), "Bình luận của me | old | u");
+    assert_eq!(rig.files(1), ["x", "y"]);
+}
+
+#[test]
+fn a_closed_commit_leaves_the_cache_at_a_refresh() {
+    let mut rig = open_commit();
+    rig.tree.set_open(&commit_key(1), false);
+    let tickets = rig.refresh();
+    assert_eq!(tickets.len(), 2, "{tickets:?}");
+    assert_eq!(rig.branch(&commit_key(1)), Branch::NotLoaded);
+    assert!(rig.loader.detail(&repo("a"), &sha(1)).is_none());
+    let tickets = rig.open(&commit_key(1));
+    assert_eq!(requests(&tickets), [Request::Commit(repo("a"), sha(1))]);
+}
+
+#[test]
+fn what_a_card_holds_is_asked_again_and_gets_its_new_text() {
+    for repo_closed in [false, true] {
+        let mut rig = open_commit();
+        rig.loader.hold(&[pr_key(1), note_key()]);
+        let closed = if repo_closed { repo_key() } else { commit_key(1) };
+        rig.tree.set_open(&closed, false);
+        let tickets = rig.refresh();
+        assert_eq!(shown(&rig, &pr_key(1)), "#7 old |  | ", "stays for its card");
+        let c: Vec<Ticket> =
+            tickets.into_iter().filter(|t| matches!(t.request, Request::Commit(..))).collect();
+        rig.answer(&c, commit_reply(1, noted("new")));
+        assert_eq!(shown(&rig, &pr_key(1)), "#7 new |  | ", "repo closed: {repo_closed}");
+        assert_eq!(shown(&rig, &note_key()), "Bình luận của me | new | u");
+    }
+}
+
+#[test]
+fn a_held_comment_of_a_closed_pr_gets_its_new_text() {
+    let mut rig = two_pages();
+    let key = comment_key(1, "2");
+    rig.loader.hold(std::slice::from_ref(&key));
+    rig.tree.set_open(&pr_key(1), false);
+    let [_, _, _, p] = split(rig.refresh());
+    assert_eq!(shown(&rig, &key), text("2"), "the old one until then");
+    let p = rig.answer(&p, comments(1, &["1"], Some("p1")));
+    let mut edited = comments(1, &["2"], None);
+    if let Reply::Comments(_, _, Ok(page)) = &mut edited {
+        page.comments[0].body = "edited".into();
+    }
+    rig.answer(&p, edited);
+    assert_eq!(shown(&rig, &key), "Bình luận của you | edited | url 2");
+}
+
+#[test]
+fn a_commit_reply_from_before_a_refresh_does_not_overwrite_the_newer_one() {
+    let mut rig = open_commit();
+    let [_, _, old, _] = split(rig.refresh());
+    let [_, _, new, _] = split(rig.refresh());
+    rig.answer(&new, commit_reply(1, noted("new")));
+    assert_eq!(rig.receive(&old[0], commit_reply(1, noted("older"))), Received::Stale);
+    assert_eq!(shown(&rig, &note_key()), "Bình luận của me | new | u");
+    assert_eq!(title(&rig, &pr_key(1)), "#7 new");
 }

@@ -18,6 +18,7 @@ use super::key::{Key, Note};
 use super::tree::{Branch, Kind, Tree};
 
 mod prose;
+mod refresh;
 use prose::Bodies;
 // Unused until Task 11 wires the app, like the rest of Explore.
 #[allow(unused_imports)]
@@ -25,6 +26,8 @@ pub use prose::Prose;
 
 /// Empty comment pages followed without being asked, in a row.
 const EMPTY_PAGES: u8 = 5;
+/// Files GitHub puts on a page; a shorter page is the last.
+const FILES_PER_PAGE: usize = 300;
 /// Details the cache refuses (too large, or without their extras) that are still kept.
 const SPARE: usize = 4;
 
@@ -168,7 +171,9 @@ impl Loader {
     /// Loads the node, loads its next page or tries again; nothing while that is in flight.
     pub fn open(&mut self, key: &Key, tree: &mut Tree) -> Vec<Ticket> {
         let mut out = Vec::new();
-        self.start(key, tree, &mut out);
+        if self.account.is_some() {
+            self.start(key, tree, &mut out);
+        }
         out
     }
 
@@ -177,77 +182,23 @@ impl Loader {
     /// frame: it asks again after a failure too.
     pub fn need(&mut self, key: &Key, tree: &mut Tree) -> Vec<Ticket> {
         let mut out = Vec::new();
+        if self.account.is_none() {
+            return out;
+        }
         if let Key::Comment(repo, sha, Some(number), _) = key {
             let pr = Key::Pr(repo.clone(), sha.clone(), *number);
             self.need_comment(key, &pr, tree, &mut out);
         } else if let Some(Key::Commit(repo, sha)) = key.commit() {
-            let branch = Key::Commit(repo.clone(), sha.clone());
-            if self.detail(&repo, &sha).is_none() && !self.in_flight(&branch) {
+            let missing = match key {
+                Key::Pr(..) | Key::Comment(..) => {
+                    matches!(self.prose(key), None | Some(Prose::Failed(_)))
+                }
+                _ => self.detail(&repo, &sha).is_none(),
+            };
+            if missing && !self.in_flight(&Key::Commit(repo.clone(), sha.clone())) {
                 self.issue(Request::Commit(repo, sha), tree, &mut out);
             }
         }
-        out
-    }
-
-    /// Loads the repositories and every open branch again, as many pages as there were;
-    /// closed ones are forgotten. Commits never change, so their details stay.
-    pub fn refresh(&mut self, tree: &mut Tree) -> Vec<Ticket> {
-        let mut out = Vec::new();
-        if self.account.is_none() {
-            return out;
-        }
-        self.pending.clear();
-        self.failed.clear();
-        let mut reload = HashSet::from([Key::Root]);
-        self.issue(Request::Repos, tree, &mut out);
-        // Keys, not indices: the tree changes underneath.
-        let nodes: Vec<(Key, Kind)> =
-            tree.nodes().iter().map(|node| (node.key.clone(), node.kind)).collect();
-        for (key, kind) in nodes {
-            let Some(node) = tree.get(&key) else { continue };
-            let (open, branch) = (node.open, node.branch.clone());
-            match (kind, &key) {
-                (Kind::Repo, Key::Repo(repo)) => {
-                    if open && branch != Branch::NotLoaded {
-                        self.raise_target(&key);
-                        reload.insert(key.clone());
-                        self.issue(Request::History(repo.clone(), None), tree, &mut out);
-                    } else if open {
-                        reload.insert(key.clone());
-                        self.start(&key, tree, &mut out);
-                    } else {
-                        self.forget(&key);
-                        tree.set_branch(&key, Branch::NotLoaded);
-                    }
-                }
-                (Kind::Commit, _) => {
-                    // Its request is gone, so it starts over.
-                    if matches!(branch, Branch::Loading | Branch::Failed(_)) {
-                        tree.set_branch(&key, Branch::NotLoaded);
-                        self.restore_commit(&key, open, tree, &mut out);
-                    }
-                }
-                (Kind::Pr, Key::Pr(..)) => {
-                    if open && branch != Branch::NotLoaded {
-                        self.raise_target(&key);
-                        let request = Request::Comments(key.clone(), None);
-                        self.issue(request, tree, &mut out);
-                    } else if !open {
-                        self.forget(&key);
-                        tree.set_branch(&key, Branch::NotLoaded);
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.reload = Some(reload);
-        // The searches for bodies went with the other requests.
-        for pr in self.bodies.wanted() {
-            if !self.in_flight(&pr) {
-                self.search(pr, tree, &mut out);
-            }
-        }
-        self.sweep(tree);
         out
     }
 
@@ -274,7 +225,14 @@ impl Loader {
         // alone, so the node is loaded from its start instead.
         let later = matches!(pending.request, Request::Files(..))
             || (!pending.first && matches!(pending.request, Request::Comments(..)));
-        if later && tree.get(&branch).is_some_and(|node| node.branch == Branch::NotLoaded) {
+        let bare = tree.get(&branch).is_some_and(|node| {
+            node.branch == Branch::NotLoaded
+                || node.children.first().is_some_and(|&child| {
+                    matches!(tree.nodes()[child].key, Key::Pending(..))
+                })
+        });
+        if later && bare {
+            tree.set_branch(&branch, Branch::NotLoaded);
             self.raise_target(&branch);
             self.start(&branch, tree, &mut out);
             return Received::Applied { more: out, reloaded: false };
@@ -285,6 +243,7 @@ impl Loader {
                 if let Some(reload) = &mut self.reload {
                     reload.retain(|key| *key != Key::Root && tree.find(key).is_some());
                 }
+                self.forget_gone(tree);
             }),
             (Request::History(repo, _), Reply::History(_, _, result)) => result.map(|page| {
                 self.add_history(repo, page, pending.first, offset, tree, &mut out);
@@ -370,9 +329,19 @@ impl Loader {
             },
             _ => {
                 let Some(node) = tree.get(key) else { return };
-                if !matches!(node.branch, Branch::NotLoaded | Branch::Failed(_))
-                    || self.in_flight(key)
-                {
+                match node.branch {
+                    Branch::Failed(_) => {}
+                    Branch::NotLoaded => {
+                        // What failed for a node that is new since then, such as a later
+                        // page, is not where it starts.
+                        self.failed.remove(key);
+                        if self.in_flight(key) {
+                            tree.set_branch(key, Branch::Loading);
+                        }
+                    }
+                    _ => return,
+                }
+                if self.in_flight(key) {
                     return;
                 }
                 if let Some((request, _)) = self.failed.get(key) {
@@ -419,29 +388,11 @@ impl Loader {
         }
     }
 
-    fn raise_target(&mut self, branch: &Key) {
-        let loaded = self.pages.get(branch).copied().unwrap_or(1);
-        let target = self.target.entry(branch.clone()).or_insert(loaded);
-        *target = loaded.max(*target);
-    }
-
     fn set_next(&mut self, branch: Key, request: Option<Request>) {
         match request {
             Some(request) => self.next.insert(branch, request),
             None => self.next.remove(&branch),
         };
-    }
-
-    /// Forgets how far a repository or a PR was loaded.
-    fn forget(&mut self, key: &Key) {
-        let under = |other: &Key| match key {
-            Key::Repo(repo) => other.repo() == Some(repo) && !matches!(other, Key::Commit(..)),
-            _ => other == key,
-        };
-        self.next.retain(|other, _| !under(other));
-        self.pages.retain(|other, _| !under(other));
-        self.target.retain(|other, _| !under(other));
-        self.lost.retain(|other, _| !under(other));
     }
 
     fn add_history(
@@ -479,35 +430,6 @@ impl Loader {
         }
     }
 
-    /// Brings back what a reload took away, in the repositories that have all their pages.
-    fn restore(&mut self, tree: &mut Tree, out: &mut Vec<Ticket>) {
-        let lost: Vec<(Key, bool)> =
-            self.lost.iter().map(|(key, open)| (key.clone(), *open)).collect();
-        for (key, open) in lost {
-            let loading = key.repo().is_some_and(|repo| {
-                self.target.contains_key(&Key::Repo(repo.clone()))
-            });
-            if loading || tree.find(&key).is_none() {
-                continue;
-            }
-            self.lost.remove(&key);
-            tree.set_open(&key, open);
-            match key {
-                Key::Commit(..) => self.restore_commit(&key, open, tree, out),
-                Key::Pr(..) if open => self.start(&key, tree, out),
-                _ => {}
-            }
-        }
-    }
-
-    /// An open commit is loaded again; a closed one only from what is still at hand.
-    fn restore_commit(&mut self, key: &Key, open: bool, tree: &mut Tree, out: &mut Vec<Ticket>) {
-        let Key::Commit(repo, sha) = key else { return };
-        if open || self.detail(repo, sha).is_some_and(|detail| !without_extras(&detail)) {
-            self.start(key, tree, out);
-        }
-    }
-
     fn add_detail(
         &mut self,
         repo: &RepoId,
@@ -518,8 +440,21 @@ impl Loader {
     ) {
         let branch = Key::Commit(repo.clone(), sha.clone());
         let loaded = self.pages.get(&branch).copied().unwrap_or(1);
-        let detail = match self.detail(repo, sha) {
-            // A commit never changes, so the later pages already here are still good.
+        let old = self.detail(repo, sha);
+        // Pull requests and comments that could not be had keep what was there.
+        let detail = match &old {
+            Some(old) if without_extras(&detail) => {
+                let mut detail = (*detail).clone();
+                detail.prs = old.prs.clone();
+                detail.comments = old.comments.clone();
+                let lasting = old.gaps.iter().filter(|gap| !matches!(gap, Gap::Extras(_)));
+                detail.gaps.extend(lasting.cloned());
+                Arc::new(detail)
+            }
+            _ => detail,
+        };
+        let detail = match old {
+            // The files of a commit never change, so the later pages already here are good.
             Some(old) if loaded > 1 => {
                 let mut detail = (*detail).clone();
                 append(&mut detail.files, &old.files);
@@ -544,7 +479,10 @@ impl Loader {
     fn show_detail(&mut self, repo: &RepoId, sha: &Sha, detail: &CommitDetail, tree: &mut Tree) {
         let branch = Key::Commit(repo.clone(), sha.clone());
         tree.set_detail(repo, sha, detail);
-        if *self.pages.entry(branch.clone()).or_insert(1) >= MAX_FILE_PAGE {
+        let pages = *self.pages.entry(branch.clone()).or_insert(1);
+        // Only when the last page GitHub serves was full can there be more.
+        if pages >= MAX_FILE_PAGE && detail.files.len() >= MAX_FILE_PAGE as usize * FILES_PER_PAGE
+        {
             tree.add_file_limit(repo, sha);
         }
         let next = detail.next_files.map(|page| Request::Files(repo.clone(), sha.clone(), page));
@@ -564,7 +502,7 @@ impl Loader {
         self.pages.insert(branch.clone(), number);
         self.set_next(branch.clone(), next.map(|page| Request::Files(repo.clone(), sha.clone(), page)));
         tree.add_files(repo, sha, &files, next.is_some());
-        if number >= MAX_FILE_PAGE {
+        if number >= MAX_FILE_PAGE && files.len() >= FILES_PER_PAGE {
             tree.add_file_limit(repo, sha);
         }
         if let Some(old) = self.detail(repo, sha) {
@@ -615,8 +553,17 @@ impl Loader {
             }
             _ => {
                 tree.add_comments(pr, &page, pending.first);
-                // As far as there ever was: what is not here by now is not there any more.
-                if !self.advance(pr, tree, out) && (last || pages >= self.bodies.depth(pr)) {
+                if page.comments.is_empty() && !last {
+                    // Enough empty pages in a row: the rest is for the person to ask.
+                    self.target.remove(pr);
+                    if self.bodies.awaits(pr) {
+                        let ask = Request::Comments(pr.clone(), None);
+                        let message = "Chưa tìm thấy bình luận".to_string();
+                        self.failed.insert(pr.clone(), (ask, message));
+                    }
+                } else if !self.advance(pr, tree, out) && (last || pages >= self.bodies.depth(pr))
+                {
+                    // As far as there ever was: what is not here by now is not there any more.
                     self.bodies.close(pr);
                 }
             }
@@ -691,3 +638,7 @@ fn message(error: BrowseError, offset: FixedOffset) -> String {
 #[cfg(test)]
 #[path = "load_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "load_walk.rs"]
+mod walk;
