@@ -1,4 +1,5 @@
 use super::super::card_body::tests::{
+    without_patch,
     details_of, file, key, numbered, open, shared, VIEW,
 };
 use super::super::card_body::{SectionText, HEAD, INFO, SEC};
@@ -839,7 +840,7 @@ fn the_scrollbar_shows_the_place_and_can_be_dragged() {
 #[test]
 fn a_patch_that_is_not_there_cannot_be_copied() {
     let mut map = Map::new(1);
-    map.bodies.sync(&mut map.cards, &|_| SectionText::NoPatch { url: "u".into() });
+    map.bodies.sync(&mut map.cards, &|_| without_patch("u"));
     map.cards.snap();
     let copy = map.section_button(&Zone::Copy(key(0)));
     assert_eq!(map.click(copy), Outcome::Captured);

@@ -69,7 +69,6 @@ impl<K: Clone + Eq + Hash, V: Clone> Recent<K, V> {
         }
     }
 
-
     fn get(&mut self, key: &K, make: impl FnOnce() -> V) -> V {
         self.clock += 1;
         if let Some((value, used)) = self.entries.get_mut(key) {

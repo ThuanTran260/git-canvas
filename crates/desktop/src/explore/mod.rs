@@ -119,6 +119,11 @@ impl Explore {
         self.open = false;
     }
 
+    /// Gives the keys to the map, when what lay over it is gone.
+    pub fn focus() -> Task<Message> {
+        operation::focus(MAP_ID)
+    }
+
     pub fn login(&self) -> Option<&str> {
         self.login.as_deref()
     }
@@ -194,7 +199,7 @@ impl Explore {
             Message::Reply(id, reply) => self.receive(id, reply),
         };
         let load = self.run(tickets, services);
-        let focus = if focus { operation::focus(MAP_ID) } else { Task::none() };
+        let focus = if focus { Self::focus() } else { Task::none() };
         (Task::batch([load, copy, focus]), effect)
     }
 

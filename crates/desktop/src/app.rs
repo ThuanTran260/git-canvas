@@ -1818,6 +1818,9 @@ impl App {
             let load = self.explore.set_login(login, &self.services);
             task = Task::batch([task, load.map(Message::Explore)]);
         }
+        if drawer && self.active_drawer.is_none() && self.explore.is_open() {
+            task = Task::batch([task, Explore::focus().map(Message::Explore)]);
+        }
         self.anim.set_modal_open(self.autofill_modal.open);
         if link {
             self.link_wave(step, drawer, modal);
@@ -1839,7 +1842,10 @@ impl App {
     fn handle_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Explore(message) => {
-                self.heatmap_focus_active = false;
+                // An answer may come when another screen is up.
+                if !matches!(message, explore::Message::Reply(..)) {
+                    self.heatmap_focus_active = false;
+                }
                 let (task, effect) = self.explore.update(message, &self.services);
                 let task = task.map(Message::Explore);
                 match effect {

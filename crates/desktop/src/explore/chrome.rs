@@ -199,6 +199,19 @@ mod tests {
         assert!(hits.is_empty(), "{hits:?}");
     }
 
+    #[test]
+    fn a_long_name_is_cut_between_the_characters_a_reader_sees() {
+        let family = "👨\u{200d}👩\u{200d}👧";
+        let names = family.repeat(40);
+        assert_eq!(short(&names, false), format!("{}…", family.repeat(CRUMB_CHARS - 1)));
+        assert_eq!(short(&names, true), format!("…{}", family.repeat(CRUMB_CHARS - 1)));
+        // As many as fit stay whole, however many code points they are made of.
+        let fits = "e\u{302}\u{301}".repeat(CRUMB_CHARS);
+        assert_eq!(short(&fits, false), fits);
+        assert_eq!(short(&fits, true), fits);
+        assert_eq!(short("", true), "");
+    }
+
     fn repo() -> RepoId {
         RepoId::parse("owner/repo").expect("valid repo")
     }

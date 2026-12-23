@@ -27,6 +27,12 @@ pub fn file(n: usize, patch: &str) -> Arc<FileDiff> {
     })
 }
 
+/// A file GitHub sends no patch for.
+pub fn without_patch(url: &str) -> SectionText {
+    let bare = FileDiff { lines: None, url: url.into(), ..(*file(0, "")).clone() };
+    SectionText::Diff(Arc::new(bare))
+}
+
 /// A patch of `lines` context lines, each naming `tag` and its number.
 pub fn numbered(tag: &str, lines: usize) -> String {
     let mut patch = format!("@@ -1,{lines} +1,{lines} @@\n");
@@ -213,7 +219,7 @@ fn a_file_without_a_patch_says_so_and_keeps_its_link() {
     cards.toggle(key(0));
     let url = "https://github.com/a/b/blob/main/logo.png".to_string();
     let mut bodies = CardBodies::default();
-    bodies.sync(&mut cards, &|_| SectionText::NoPatch { url: url.clone() });
+    bodies.sync(&mut cards, &|_| without_patch(&url));
     let body = bodies.get(shared(&cards).id).expect("body");
     let note = body.slots[0].source.note();
     assert_eq!(note, Some("GitHub không gửi nội dung thay đổi cho file này"));

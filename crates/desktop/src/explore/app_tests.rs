@@ -660,6 +660,25 @@ fn copy_reaches_the_clipboard_and_links_go_the_checked_way() {
 }
 
 #[test]
+fn an_answer_that_comes_after_explore_is_left_changes_nothing_on_the_other_screen() {
+    let mut desk = exploring(2);
+    desk.held = Some(Vec::new());
+    desk.tell(explored(MapEvent::Load(repo(0))));
+    let late = desk.held.take().expect("held back");
+    desk.tell(Message::SelectStep(StepId::Paint));
+    desk.app.heatmap_focus_active = true;
+    for task in late {
+        for message in desk.finish(task) {
+            desk.tell(message);
+        }
+    }
+    assert!(desk.app.heatmap_focus_active);
+    assert_eq!(desk.app.session.selected_step_id, StepId::Paint);
+    assert!(!desk.app.explore.is_open());
+    assert_eq!(desk.app.explore.tree.get(&repo(0)).map(|node| &node.branch), Some(&Branch::Loaded));
+}
+
+#[test]
 fn a_notice_of_the_map_becomes_a_toast() {
     let mut desk = exploring(1);
     desk.tell(explored(MapEvent::Notice("Tối đa 3 thẻ")));
@@ -727,9 +746,11 @@ fn a_filled_card_hides_the_controls_and_esc_undoes_one_thing_at_a_time() {
     drop(state);
 
     // The drawer is over the map, so it goes first.
-    desk.tell(Message::ToggleDrawer(DrawerTab::Guide));
+    desk.click_text("Hướng dẫn");
+    assert!(desk.app.active_drawer.is_some());
     desk.press(Escape);
     assert_eq!(filled(&desk), Some(id), "the key was the drawer's");
+    // What the app's own subscription makes of that key; the map has the keys again after it.
     desk.tell(Message::EscapePressed);
     desk.press(Escape);
     assert_eq!(filled(&desk), None);

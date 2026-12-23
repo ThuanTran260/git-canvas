@@ -11,8 +11,7 @@ use super::key::Key;
 /// The most characters of a path or title that are kept.
 const TITLE_LIMIT: usize = 300;
 
-/// What the map knows about a chosen item. A file without a patch can also be a `Diff` without
-/// lines, which keeps the old name of a rename.
+/// What the map knows about a chosen item. A file without a patch is a `Diff` without lines.
 #[derive(Clone)]
 pub enum SectionText {
     Loading,
@@ -20,7 +19,6 @@ pub enum SectionText {
     Failed { message: String },
     /// GitHub no longer has it.
     Gone,
-    NoPatch { url: String },
     Diff(Arc<FileDiff>),
     Prose { title: String, text: Arc<str>, url: String },
 }
@@ -32,7 +30,7 @@ impl std::fmt::Debug for SectionText {
             Self::Loading => "Loading",
             Self::Failed { .. } => "Failed",
             Self::Gone => "Gone",
-            Self::NoPatch { .. } => "NoPatch",
+
             Self::Diff(_) => "Diff",
             Self::Prose { .. } => "Prose",
         })
@@ -45,7 +43,7 @@ impl SectionText {
         match (self, other) {
             (Self::Loading, Self::Loading) | (Self::Gone, Self::Gone) => true,
             (Self::Failed { message: a }, Self::Failed { message: b }) => a == b,
-            (Self::NoPatch { url: a }, Self::NoPatch { url: b }) => a == b,
+
             (Self::Diff(a), Self::Diff(b)) => Arc::ptr_eq(a, b),
             (
                 Self::Prose { title: a, text: b, url: c },
@@ -81,10 +79,9 @@ impl Source {
         };
         let (mut added, mut removed, mut old_path) = (0, 0, None);
         let (title, text) = match &raw {
-            SectionText::Loading
-            | SectionText::Failed { .. }
-            | SectionText::Gone
-            | SectionText::NoPatch { .. } => (name, diff_of(Vec::new())),
+            SectionText::Loading | SectionText::Failed { .. } | SectionText::Gone => {
+                (name, diff_of(Vec::new()))
+            }
             SectionText::Diff(file) => {
                 (added, removed) = (file.added, file.removed);
                 old_path = file.old_path.as_deref().map(clean);
@@ -103,7 +100,7 @@ impl Source {
     pub fn url(&self) -> Option<&str> {
         match &self.raw {
             SectionText::Loading | SectionText::Failed { .. } | SectionText::Gone => None,
-            SectionText::NoPatch { url } | SectionText::Prose { url, .. } => Some(url),
+            SectionText::Prose { url, .. } => Some(url),
             SectionText::Diff(file) => Some(&file.url),
         }
     }

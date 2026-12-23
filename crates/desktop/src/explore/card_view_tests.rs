@@ -9,7 +9,9 @@ use iced::mouse::{self, ScrollDelta};
 use iced::{Element, Event, Length, Theme};
 
 use super::*;
-use crate::explore::card_body::tests::{details_of, file, key, numbered, open, shared, VIEW};
+use crate::explore::card_body::tests::{
+    details_of, file, key, numbered, open, shared, without_patch, VIEW,
+};
 use crate::explore::card_above::draw_above;
 use crate::explore::card_body::{CardBodies, SectionText, HEAD, INFO, SEC};
 use crate::explore::card_zone::scrollbar;
@@ -565,9 +567,7 @@ fn render_the_cards_to_png() {
     save("summary.png", &pulled, None);
     let note = state(vec![file(0, PATCH)]);
     change(&note, &|state| {
-        state.bodies.sync(&mut state.cards, &|_| SectionText::NoPatch {
-            url: "https://github.com/a/b".into(),
-        });
+        state.bodies.sync(&mut state.cards, &|_| without_patch("https://github.com/a/b"));
     });
     save("no-patch.png", &note, None);
 }

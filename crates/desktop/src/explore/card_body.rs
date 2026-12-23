@@ -151,13 +151,8 @@ impl CardBody {
         self.slots.iter().find(|slot| slot.key == *key)
     }
 
-    /// How many rows of code a card of `height` shows at once.
-    pub fn visible_lines(&self, height: f32) -> usize {
-        self.lines_at(height, 0.0)
-    }
-
-    /// The same for a card scrolled to `scroll`: the rows that are there, under the headers
-    /// that take room.
+    /// How many rows of code a card of `height` shows when it is scrolled to `scroll`: the rows
+    /// that are there, under the headers that take room.
     pub(super) fn lines_at(&self, height: f32, scroll: f32) -> usize {
         let view = Self::view_height(height);
         let (slots, scroll) = self.shown(scroll);

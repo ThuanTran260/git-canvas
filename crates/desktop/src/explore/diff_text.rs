@@ -20,13 +20,26 @@ const MEASURE_SIZE: f32 = 100.0;
 /// What rounding may add to a sum of advances.
 const SLACK: f32 = 1e-3;
 
-/// Advance of `c`, drawn on its own, in advances of one [`MONO_FONT`] character.
-pub fn advance(c: char) -> f32 {
-    cluster_width(c.encode_utf8(&mut [0; 4]))
+/// Most widths of clusters that are kept. Few texts have more than some hundred clusters the
+/// font lacks, but a file may be made of nothing else.
+const MOST_WIDTHS: usize = 4096;
+
+/// The clusters measured so far.
+#[derive(Default)]
+struct Widths(HashMap<Box<str>, f32>);
+
+impl Widths {
+    fn keep(&mut self, cluster: &str, wide: f32) {
+        if self.0.len() >= MOST_WIDTHS {
+            // Starting over costs a few measurements; what is on screen is wrapped already.
+            self.0.clear();
+        }
+        self.0.insert(cluster.into(), wide);
+    }
 }
 
-/// Width of one cluster as it is drawn. Fallback fonts differ between PCs, so what the bundled
-/// font does not cover is measured, once, and kept.
+/// Width of one cluster as it is drawn, in advances of one [`MONO_FONT`] character. Fallback
+/// fonts differ between PCs, so what the bundled font does not cover is measured, and kept.
 fn cluster_width(cluster: &str) -> f32 {
     let mut chars = cluster.chars();
     let Some(first) = chars.next() else { return 0.0 };
@@ -46,13 +59,13 @@ fn cluster_width(cluster: &str) -> f32 {
             _ => {}
         }
     }
-    static MEASURED: LazyLock<Mutex<HashMap<Box<str>, f32>>> = LazyLock::new(Default::default);
+    static MEASURED: LazyLock<Mutex<Widths>> = LazyLock::new(Default::default);
     let cached = || MEASURED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let known = cached().get(key).copied();
+    let known = cached().0.get(key).copied();
     known.unwrap_or_else(|| {
         // Not under the lock: shaping takes the font system's.
         let wide = measure(key);
-        cached().insert(key.into(), wide);
+        cached().keep(key, wide);
         wide
     })
 }
@@ -472,6 +485,21 @@ mod tests {
 
     fn texts(content: &str, room: f32) -> Vec<String> {
         wrap(content, room).into_iter().map(|(text, _)| text).collect()
+    }
+
+    /// Advance of `c`, drawn on its own.
+    fn advance(c: char) -> f32 {
+        cluster_width(c.encode_utf8(&mut [0; 4]))
+    }
+
+    #[test]
+    fn the_kept_widths_have_a_limit() {
+        let mut widths = Widths::default();
+        for n in 0..3 * MOST_WIDTHS {
+            widths.keep(&n.to_string(), n as f32);
+            assert!(widths.0.len() <= MOST_WIDTHS);
+            assert_eq!(widths.0.get(n.to_string().as_str()), Some(&(n as f32)));
+        }
     }
 
     #[test]
