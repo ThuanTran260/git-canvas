@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use iced::{Point, Rectangle, Size, Vector};
+use iced::{Point, Rectangle, Renderer, Size, Vector};
 
 /// Stiffness of the one spring that carries the selection bar (critically damped, no overshoot).
 pub const SELECTION_STIFFNESS: f32 = 380.0;
@@ -246,6 +246,34 @@ pub fn set_software_gpu(software: bool) {
 /// True when widgets that redraw large areas as they move must show their end state.
 pub fn software_gpu() -> bool {
     SOFTWARE_GPU.with(std::cell::Cell::get)
+}
+
+/// Whether `renderer` shows at once what would redraw large areas as it moves: it draws on the
+/// CPU.
+pub fn stands_still(renderer: &Renderer) -> bool {
+    matches!(renderer, Renderer::Secondary(_)) && !moving_in_software()
+}
+
+#[cfg(not(test))]
+fn moving_in_software() -> bool {
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    static MOVING_IN_SOFTWARE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn moving_in_software() -> bool {
+    MOVING_IN_SOFTWARE.with(std::cell::Cell::get)
+}
+
+/// Tests draw with tiny-skia: this lets the widgets of this thread act there as they do on the
+/// GPU.
+#[cfg(test)]
+pub fn set_moving_in_software(moving: bool) {
+    MOVING_IN_SOFTWARE.with(|flag| flag.set(moving));
 }
 
 /// What a widget shows while it blends towards a new look. A new target starts from what is
@@ -609,6 +637,16 @@ impl WaveField {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn the_software_renderer_stands_still_unless_a_test_lets_it_move() {
+        let renderer = crate::theme::test_renderer(13.0);
+        assert!(stands_still(&renderer));
+        set_moving_in_software(true);
+        assert!(!stands_still(&renderer));
+        set_moving_in_software(false);
+        assert!(stands_still(&renderer));
+    }
 
     /// Steps a spring from rest over `dist` px at `hz` and returns (path, value after `secs`).
     fn run(dist: f32, hz: f32, secs: f32) -> (Vec<f32>, f32) {

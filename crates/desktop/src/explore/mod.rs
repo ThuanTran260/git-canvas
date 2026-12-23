@@ -120,6 +120,12 @@ impl Explore {
         }
     }
 
+    /// How many nodes are on the map.
+    #[cfg(all(test, feature = "explore-bench"))]
+    pub fn node_count(&self) -> usize {
+        self.tree.nodes().len()
+    }
+
     pub fn is_open(&self) -> bool {
         self.open
     }

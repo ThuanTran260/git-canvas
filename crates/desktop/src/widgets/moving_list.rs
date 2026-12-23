@@ -629,7 +629,7 @@ impl<M> Widget<M, Theme, Renderer> for MovingList<'_, M> {
         let width = limits.max().width;
         let still = motion::reduced_motion()
             || motion::software_gpu()
-            || (self.still_in_software && matches!(renderer, Renderer::Secondary(_)));
+            || (self.still_in_software && motion::stands_still(renderer));
 
         let state = tree.state.downcast_mut::<State>();
         let jump = still || !state.placed || (state.width - width).abs() > 0.5;
@@ -1515,6 +1515,20 @@ mod tests {
         rig.frame(5000, moving(&["a", "b"]));
         let mid = marker_top(&rig.frame(5064, moving(&["a", "b"])));
         assert!(mid > start && mid < marker_top(&fresh(&["a", "b"])), "{mid}");
+    }
+
+    #[test]
+    fn rows_that_are_there_from_the_start_are_in_place_at_once() {
+        // A draft the app already holds when its list is first shown.
+        let names = numbered(370);
+        let names = refs(&names);
+        let mut rig = rig();
+        let first = rig.frame(0, moving(&names));
+        assert_eq!((on_the_way(), first.asks), (vec![], false));
+        let places = probe().places;
+        let later = rig.frame(200, moving(&names));
+        assert_eq!(probe().places, places);
+        assert!(later.pixels() == first.pixels(), "nothing moved");
     }
 
     #[test]

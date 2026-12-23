@@ -1094,7 +1094,7 @@ mod tests {
         Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
-            .push(mouse_area(below).on_scroll(|_| TestMsg::Under))
+            .push(mouse_area(below).on_release(TestMsg::Under).on_scroll(|_| TestMsg::Under))
             .push(modal_layer(state, left, true))
             .into()
     }

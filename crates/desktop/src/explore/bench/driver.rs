@@ -12,7 +12,7 @@ use iced::advanced::{mouse, renderer, Clipboard, Shell};
 use iced::window::{self, RedrawRequest};
 use iced::{Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, Vector};
 
-use super::script::{csv, Bench, Phase, Run, Step, REST_GRACE_SECS};
+use super::script::{csv, Bench, Phase, Phases, Run, Step, REST_GRACE_SECS};
 use super::{chosen, Explore, Message};
 use crate::explore::card_zone::divider_x;
 
@@ -282,10 +282,10 @@ fn scene(explore: &Explore) -> Vec<f32> {
 }
 
 /// When the driver wants the next frame.
-fn pace(software: bool, phase: Phase, now: Instant, ends: Instant) -> RedrawRequest {
+pub(crate) fn pace<P: Phases>(software: bool, phase: P, now: Instant, ends: Instant) -> RedrawRequest {
     match phase {
-        Phase::Done => RedrawRequest::Wait,
-        Phase::Rest => RedrawRequest::At(ends),
+        _ if phase == P::DONE => RedrawRequest::Wait,
+        _ if phase == P::REST => RedrawRequest::At(ends),
         _ if software => RedrawRequest::At(now + SOFTWARE_PACE),
         // The GPU presents at the display's pace.
         _ => RedrawRequest::NextFrame,
@@ -293,7 +293,12 @@ fn pace(software: bool, phase: Phase, now: Instant, ends: Instant) -> RedrawRequ
 }
 
 /// [`pace`] at rest, where the frames the view asks for are let through.
-fn rest_pace(software: bool, asked: RedrawRequest, now: Instant, ends: Instant) -> RedrawRequest {
+pub(crate) fn rest_pace(
+    software: bool,
+    asked: RedrawRequest,
+    now: Instant,
+    ends: Instant,
+) -> RedrawRequest {
     // The earlier of two requests is the lesser one, and "none" is the last of all.
     let spaced = if software { asked.max(RedrawRequest::At(now + SOFTWARE_PACE)) } else { asked };
     let spaced = if asked == RedrawRequest::Wait { asked } else { spaced };
@@ -301,7 +306,7 @@ fn rest_pace(software: bool, asked: RedrawRequest, now: Instant, ends: Instant) 
 }
 
 /// `view` with the script played on it.
-pub fn driver<'a>(
+pub(super) fn driver<'a>(
     view: Element<'a, Message, Theme, Renderer>,
     explore: &'a Explore,
     drive: &'a RefCell<Drive>,
@@ -516,7 +521,7 @@ mod tests {
 
     use iced::{mouse, window, Event};
 
-    use super::super::script::{total_secs, HEADER};
+    use super::super::script::HEADER;
     use super::super::{chosen, sample_explore};
     use super::*;
     use crate::explore::ViewProps;
@@ -589,7 +594,7 @@ mod tests {
             let focused = Event::Window(window::Event::Focused);
             rig.send(view(&explore, &drive), &[focused]);
             let mut seen = Vec::new();
-            let frames = (total_secs() / 0.025) as u64 + 40;
+            let frames = (Phase::DONE.start() / 0.025) as u64 + 40;
             for frame in 0..frames {
                 let now = start + Duration::from_millis(frame * 25);
                 let redraw = Event::Window(window::Event::RedrawRequested(now));

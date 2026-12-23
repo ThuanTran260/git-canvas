@@ -4700,30 +4700,57 @@ pub mod tests {
         assert!(app.anim.is_stage_leaving());
     }
 
-    /// The window's first frame after step 4 is gone: the panels of step `title` and `detail`,
-    /// none of step 4's.
-    fn assert_nothing_of_step_4(app: &App, title: &str) {
+    /// What a first frame of the window draws inside `place`.
+    fn drawn_in(app: &App, place: iced::Rectangle) -> Vec<[u8; 3]> {
+        let size = DEFAULT_WINDOW_SIZE;
+        let shot = crate::widgets::test_rig::Rig::new(size.width, size.height).frame(0, app.view());
+        let columns = place.x as u32..(place.x + place.width) as u32;
+        (place.y as u32..(place.y + place.height) as u32)
+            .flat_map(|y| columns.clone().map(move |x| (x, y)))
+            .map(|(x, y)| shot.pixel(x, y))
+            .collect()
+    }
+
+    /// Step 4 with a preview on screen, past the boot screen, which would cover all of it.
+    fn step4_past_boot() -> App {
+        let mut app = app_on_step4_with_commits_ahead();
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(None)));
+        tick_frames(&mut app, 25);
+        app.session.selected_step_id = StepId::Commits;
+        app.preview = Some(sample_preview_with_commit());
+        app
+    }
+
+    /// Makes `change` on step 4 and checks the window's first frame after it: the controls of
+    /// step `title`, and step 4's list gone from where its title stood. A leaving block takes no
+    /// part in `operate`, so only the pixels say whether the list is still drawn.
+    fn assert_nothing_of_step_4(app: &mut App, title: &str, change: Message) {
+        let dry_run = window_texts(app)
+            .into_iter()
+            .find(|(_, text)| text == "Danh sách dry-run")
+            .expect("step 4 is on screen")
+            .0;
+        let before = drawn_in(app, dry_run);
+        let _ = app.update(change);
         let texts = window_texts(app);
         let has = |label: &str| texts.iter().any(|(_, text)| text == label);
         assert!(has(title), "{texts:?}");
-        assert!(!has("Bước 4 — Xem trước & kiểm tra") && !has("Danh sách dry-run"), "{texts:?}");
+        assert!(!has("Bước 4 — Xem trước & kiểm tra"), "{texts:?}");
+        assert!(drawn_in(app, dry_run) != before, "step 4's list is still drawn");
     }
 
     #[test]
     fn back_to_the_draft_shows_nothing_of_step_4() {
-        let mut app = app_on_step4_with_commits_ahead();
-        app.preview = Some(sample_preview_with_commit());
-        let _ = app.update(Message::BackToEditDraft);
-        assert_nothing_of_step_4(&app, "Bước 3 — Tô & Auto-fill");
+        let mut app = step4_past_boot();
+        assert_nothing_of_step_4(&mut app, "Bước 3 — Tô & Auto-fill", Message::BackToEditDraft);
     }
 
     #[test]
     fn after_the_commits_nothing_of_step_4_is_shown() {
-        let mut app = app_on_step4_with_commits_ahead();
-        app.preview = Some(sample_preview_with_commit());
+        let mut app = step4_past_boot();
         app.session.activity_start(ActivityKind::Execute);
-        let _ = app.update(Message::ExecuteCommitsCompleted(Ok(sample_execute_response())));
-        assert_nothing_of_step_4(&app, "Bước 5 — Push lên GitHub");
+        let done = Message::ExecuteCommitsCompleted(Ok(sample_execute_response()));
+        assert_nothing_of_step_4(&mut app, "Bước 5 — Push lên GitHub", done);
     }
 
     /// The inspector's texts after the frame at `at`, on a widget tree that lives on in `cache`.

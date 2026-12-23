@@ -283,7 +283,7 @@ where
         let width = limits.max().width;
         let still = motion::reduced_motion()
             || motion::software_gpu()
-            || (self.still_in_software && matches!(renderer, Renderer::Secondary(_)));
+            || (self.still_in_software && motion::stands_still(renderer));
 
         let state = tree.state.downcast_mut::<State<K>>();
         // Only a first layout and a resize go past a press; `still` takes the travel out of

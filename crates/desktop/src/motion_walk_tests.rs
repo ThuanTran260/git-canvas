@@ -1,0 +1,883 @@
+//! A bounded random walk through the whole app with fixed seeds: steps, Explore, drawer, modal,
+//! painting, erasing, clearing, Auto-fill, preview, good and bad replies, sizes, minimising and
+//! reduced motion, 0 to 400 ms apart. It goes through the app's messages and its view only, so
+//! that it holds whatever the shell is made of.
+//!
+//! No task of the app is run but those of Explore, which reach a `gh` in memory.
+//!
+//! `MOTION_WALK_SEEDS` and `MOTION_WALK_STEPS` make a longer run.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::Datelike as _;
+use git_canvas_core::calendar::YearOption;
+use git_canvas_core::gh_cli::{GhRunError, GhRunner, GhService};
+use git_canvas_core::models::{
+    AuthMode, BatchRecord, ContributionsResponse, ExecuteResponse, PlannedCommit, PreviewResponse,
+    PushRepoResponse, RepoStatus, UndoResponse,
+};
+use git_canvas_core::workflow::{ActivityKind, RepoFocusTarget, StepId};
+use iced::advanced::widget::operation::{focusable, Operation};
+use iced::futures::StreamExt;
+use iced::widget::Id;
+use iced::{mouse, window, Event, Point, Rectangle, Size, Task};
+use iced_runtime::{task, Action};
+
+use crate::app::tests::{
+    gh_account, pin_mid_year, sample_config_and_status, sample_repo_status_for_app, sample_sync,
+    test_services,
+};
+use crate::app::{App, Message};
+use crate::cell_fx::PaintOrigin;
+use crate::explore;
+use crate::motion::{self, Place};
+use crate::views::autofill_modal::AutoFillMode;
+use crate::views::guide_zone::DrawerTab;
+use crate::views::steps::step_sync::YearChoice;
+use crate::widgets::test_rig::{Rig, Shot};
+
+const REPO: &str = r"C:\ContribFillerTests\default-repo";
+/// Both sides of the 1280 px where the sidebar turns into a rail.
+const SIZES: [(f32, f32); 5] =
+    [(1120.0, 720.0), (1279.0, 800.0), (1280.0, 800.0), (1360.0, 860.0), (1900.0, 980.0)];
+const FRAME_MS: u64 = 16;
+/// The longest wait between two actions.
+const GAP_MS: u64 = 400;
+/// How long every session is left alone before it is checked.
+const REST_MS: u64 = 3000;
+const TOAST_FADE_MS: u64 = 500;
+/// The most commits a made-up preview lists.
+const MOST_COMMITS: usize = 300;
+/// The most messages and answers any one thing leads to.
+const MOST: usize = 100;
+
+/// A `gh` with one repository and nothing in it.
+struct Gh;
+
+impl GhRunner for Gh {
+    fn run<'a>(
+        &'a self,
+        args: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<String, GhRunError>> + Send + 'a>> {
+        Box::pin(async move {
+            let path = args.get(1).map_or("", String::as_str);
+            Ok(if !path.starts_with("user/repos") {
+                "{}".into()
+            } else if path.ends_with("&page=1") {
+                r#"[{"full_name":"me/r0","private":true,"html_url":"https://github.com/me/r0"}]"#
+                    .into()
+            } else {
+                "[]".into()
+            })
+        })
+    }
+}
+
+/// Runs a task of Explore to its end and returns what it answers.
+fn answers_of(task: Task<Message>) -> Vec<Message> {
+    let Some(stream) = task::into_stream(task) else { return Vec::new() };
+    let runtime = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+    let actions: Vec<Action<Message>> = runtime.block_on(stream.take(MOST).collect());
+    actions
+        .into_iter()
+        .filter_map(|action| match action {
+            Action::Output(message @ Message::Explore(_)) => Some(message),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Every box, text and field of a view with the place its layout gives it.
+struct Places(Arc<Mutex<Vec<(Rectangle, String)>>>);
+
+impl Places {
+    fn of(rig: &mut Rig, app: &App) -> Vec<(Rectangle, String)> {
+        let found = Arc::default();
+        rig.operate(app.view(), Places(Arc::clone(&found)));
+        let found = std::mem::take(&mut *found.lock().expect("places"));
+        found
+    }
+
+    fn note(&self, bounds: Rectangle, what: &str) {
+        self.0.lock().expect("places").push((bounds, what.to_string()));
+    }
+}
+
+impl Operation for Places {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+
+    fn container(&mut self, _: Option<&Id>, bounds: Rectangle) {
+        self.note(bounds, "");
+    }
+
+    fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
+        self.note(bounds, text);
+    }
+
+    fn focusable(&mut self, _: Option<&Id>, bounds: Rectangle, _: &mut dyn focusable::Focusable) {
+        self.note(bounds, "field");
+    }
+}
+
+/// How the walk's time goes by.
+#[derive(Clone, Copy, PartialEq)]
+enum Clock {
+    /// By the walk's own count.
+    Virtual,
+    /// Slept through: what reads the time of day for itself, such as a flying square, is then
+    /// met in mid-way.
+    Real,
+}
+
+struct Walk {
+    app: App,
+    rig: Rig,
+    /// The walk's time, in ms after the rig's start.
+    ms: u64,
+    clock: Clock,
+    seed: u64,
+    rng: fastrand::Rng,
+    /// Answers of `gh` on their way to the app.
+    late: Vec<Message>,
+    /// What the made-up repository holds: commits ahead, and the batch that can be undone.
+    ahead: u32,
+    batch: Option<BatchRecord>,
+    log: Vec<String>,
+}
+
+impl Drop for Walk {
+    fn drop(&mut self) {
+        // With one test thread the next test runs on this one.
+        motion::set_moving_in_software(false);
+        if std::thread::panicking() {
+            let from = self.log.len().saturating_sub(40);
+            eprintln!("seed {}, the last steps:\n{}", self.seed, self.log[from..].join("\n"));
+        }
+    }
+}
+
+fn step_of(at: usize) -> StepId {
+    StepId::all()[at]
+}
+
+impl Walk {
+    /// A booted app with an account, a ready repository and the year's chart, at rest.
+    fn new(seed: u64, clock: Clock) -> Self {
+        motion::set_moving_in_software(true);
+        let mut services = test_services();
+        Arc::get_mut(&mut services).expect("not shared yet").gh =
+            GhService::with_runner(Arc::new(Gh));
+        let (mut app, _) = App::boot(services);
+        pin_mid_year(&mut app);
+        let _ = app.update(Message::RepoConfigLoaded(Ok(sample_config_and_status(REPO, 0))));
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(Some("me"))));
+        let _ = app.update(Message::SyncCompleted(Ok(sample_sync("me", &[]))));
+        let mut walk = Walk {
+            app,
+            rig: Rig::new(SIZES[3].0, SIZES[3].1),
+            ms: 0,
+            clock,
+            seed,
+            rng: fastrand::Rng::with_seed(seed),
+            late: Vec::new(),
+            ahead: 0,
+            batch: None,
+            log: Vec::new(),
+        };
+        walk.answer_all();
+        walk.run_for(REST_MS);
+        assert!(!walk.app.needs_animation_frames(), "boot settled");
+        walk
+    }
+
+    fn now(&self) -> std::time::Instant {
+        self.rig.at(self.ms)
+    }
+
+    fn tell(&mut self, message: Message) {
+        // A link clicked in the view must never open a browser.
+        if matches!(message, Message::OpenExternalUrl(_)) {
+            return;
+        }
+        let explore = matches!(message, Message::Explore(_));
+        let task = self.app.update(message);
+        if explore {
+            self.late.extend(answers_of(task));
+        }
+    }
+
+    /// Hands an event to the view as the window would.
+    fn send(&mut self, event: &[Event]) -> (usize, bool) {
+        let (messages, asks) = self.rig.send(self.app.view(), event);
+        let said = messages.len();
+        for message in messages {
+            self.tell(message);
+        }
+        (said, asks)
+    }
+
+    /// One frame `dt` ms on: the app's tick when it subscribes to one, then the redraw.
+    fn frame(&mut self, dt: u64) -> (usize, bool) {
+        if self.clock == Clock::Real {
+            std::thread::sleep(Duration::from_millis(dt));
+        }
+        // Never behind the time of day, which the app reads for itself to stamp what it starts:
+        // on a busy machine those would otherwise lie ahead of every frame and never end.
+        let real = self.rig.at(0).elapsed().as_millis() as u64 + 1;
+        self.ms = match self.clock {
+            Clock::Virtual => (self.ms + dt).max(real),
+            Clock::Real => real,
+        };
+        if self.app.needs_animation_frames() || self.app.needs_toast_expiry_ticks() {
+            self.tell(Message::AnimationTick(self.now()));
+        }
+        // A minimised window is not redrawn.
+        if self.app.window_minimized {
+            return (0, false);
+        }
+        self.send(&[Event::Window(window::Event::RedrawRequested(self.now()))])
+    }
+
+    /// Frames for `ms`: the first ones a display's apart, later ones also as far apart as a
+    /// busy machine's.
+    fn run_for(&mut self, ms: u64) {
+        let mut left = ms;
+        let mut count = 0;
+        while left > 0 {
+            let slow = if count < 2 { FRAME_MS } else { self.rng.u64(FRAME_MS..100) };
+            let dt = slow.min(left);
+            left -= dt;
+            count += 1;
+            self.frame(dt);
+        }
+    }
+
+    fn mouse(&mut self, event: mouse::Event) {
+        self.send(&[Event::Mouse(event)]);
+    }
+
+    fn click_at(&mut self, at: Point) {
+        self.rig.point(at.x, at.y);
+        self.mouse(mouse::Event::CursorMoved { position: at });
+        self.mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let held = self.rng.u64(0..50);
+        self.run_for(held);
+        self.mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+    }
+
+    /// The status of the made-up repository.
+    fn status(&self) -> RepoStatus {
+        RepoStatus {
+            latest_batch: self.batch.clone(),
+            ..sample_repo_status_for_app(self.ahead)
+        }
+    }
+
+    fn chart(&mut self) -> ContributionsResponse {
+        let mut sync = sample_sync("me", &[]);
+        sync.year = self.app.year_option.as_api_string();
+        sync
+    }
+
+    /// Answers one thing the app waits for, well or with an error; false when it waits for
+    /// nothing.
+    fn answer(&mut self, well: bool) -> bool {
+        let failure = || "lỗi mạng".to_string();
+        let message = if self.app.config_loading {
+            let config = sample_config_and_status(REPO, self.ahead);
+            Message::RepoConfigLoaded(if well { Ok(config) } else { Err(failure()) })
+        } else if self.app.account_loading {
+            Message::AccountStatusLoaded(gh_account(Some("me")))
+        } else if self.app.sync_loading {
+            let chart = self.chart();
+            Message::SyncCompleted(if well { Ok(chart) } else { Err(failure()) })
+        } else if self.app.repos_loading {
+            let repos = if well { Ok(Vec::new()) } else { Err(failure()) };
+            Message::ReposLoaded(self.app.repos_seq, repos)
+        } else if self.app.reloading_status {
+            let status = self.status();
+            Message::ReloadRepoStatusCompleted {
+                seq: self.app.reload_seq,
+                target_repo: self.app.reload_target_repo.clone().unwrap_or_default(),
+                result: if well { Ok(status) } else { Err(failure()) },
+            }
+        } else {
+            let Some(activity) = self.app.session.running_activity() else {
+                return false;
+            };
+            match activity {
+                ActivityKind::Preview => {
+                    Message::PreviewCompleted(if well { Ok(self.preview()) } else { Err(failure()) })
+                }
+                ActivityKind::Execute => Message::ExecuteCommitsCompleted(if well {
+                    Ok(self.executed())
+                } else {
+                    Err(failure())
+                }),
+                ActivityKind::Undo => Message::UndoCommitsCompleted(match self.batch.clone() {
+                    Some(undone_batch) if well => {
+                        self.ahead = self.ahead.saturating_sub(undone_batch.commit_count);
+                        self.batch = None;
+                        Ok(UndoResponse { undone_batch, status: self.status() })
+                    }
+                    _ => Err(failure()),
+                }),
+                ActivityKind::Push => Message::PushCompleted(if well {
+                    let pushed_commit_count = self.ahead;
+                    self.ahead = 0;
+                    self.batch = None;
+                    Ok(PushRepoResponse {
+                        pushed_branch: "main".into(),
+                        pushed_commit_count,
+                        remote_repo_label: Some("octo/repo".into()),
+                        status: self.status(),
+                    })
+                } else {
+                    Err(failure())
+                }),
+                ActivityKind::Repo => Message::RepoStatusUpdated(if well {
+                    Ok(self.status())
+                } else {
+                    Err(failure())
+                }),
+                ActivityKind::Schedule => Message::ScheduleSaved(if well {
+                    Ok(sample_config_and_status(REPO, self.ahead))
+                } else {
+                    Err(failure())
+                }),
+                ActivityKind::Sync => unreachable!("a sync is answered while `sync_loading`"),
+            }
+        };
+        self.log.push(format!("answer well={well}"));
+        self.tell(message);
+        true
+    }
+
+    fn answer_all(&mut self) {
+        for _ in 0..MOST {
+            if !self.answer(true) {
+                return;
+            }
+        }
+        panic!("the app waits without end: {:?}", self.app.session.running_activity());
+    }
+
+    /// A preview of the draft, as far as it is listed.
+    fn preview(&mut self) -> PreviewResponse {
+        let commits: Vec<PlannedCommit> = self
+            .app
+            .draft_counts
+            .iter()
+            .flat_map(|(date, &count)| {
+                std::iter::repeat_n(date, count as usize).enumerate().map(|(n, date)| {
+                    PlannedCommit {
+                        date: date.clone(),
+                        iso_timestamp: format!("{date}T10:{:02}:00+07:00", n % 60),
+                        unix_seconds: 1_770_000_000 + n as i64 * 60,
+                        tz_offset_no_colon: "+0700".into(),
+                        message: format!("chore: log ({date})"),
+                    }
+                })
+            })
+            .take(MOST_COMMITS)
+            .collect();
+        PreviewResponse {
+            total_commits: commits.len(),
+            exceeds_safe_threshold: self.rng.bool(),
+            threshold: 500,
+            commits,
+        }
+    }
+
+    fn executed(&mut self) -> ExecuteResponse {
+        let commit_count = self.app.executing_counts.values().sum();
+        self.ahead += commit_count;
+        let batch = BatchRecord {
+            id: format!("b{}", self.ms),
+            repo_path: REPO.into(),
+            branch_name: "main".into(),
+            before_head_sha: Some("aaa".into()),
+            after_head_sha: "bbb".into(),
+            commit_count,
+            created_at: "2026-01-10T10:00:00Z".into(),
+            first_date: "2026-01-10".into(),
+            last_date: "2026-01-10".into(),
+        };
+        self.batch = Some(batch.clone());
+        ExecuteResponse { batch, status: self.status() }
+    }
+
+    /// A day the chart lets one paint.
+    fn day(&mut self) -> Option<String> {
+        let days: Vec<&String> = self
+            .app
+            .heatmap_grid
+            .weeks
+            .iter()
+            .flatten()
+            .filter(|cell| cell.in_range && !cell.locked)
+            .map(|cell| &cell.date)
+            .collect();
+        (!days.is_empty()).then(|| days[self.rng.usize(0..days.len())].clone())
+    }
+
+    /// Paints as the heatmap does it: with the place of the pointer and of the cell.
+    fn paint(&mut self, origin: PaintOrigin) {
+        let Some(date) = self.day() else { return };
+        let at = Point::new(300.0 + self.rng.f32() * 600.0, 100.0 + self.rng.f32() * 100.0);
+        motion::note_action(at);
+        motion::note_place(Place::PaintedCell, Rectangle::new(at, Size::new(12.0, 12.0)));
+        self.tell(Message::HeatmapPaint(date, origin));
+    }
+
+    fn resize(&mut self, (width, height): (f32, f32)) {
+        self.log.push(format!("resize {width}x{height}"));
+        let size = Size::new(width, height);
+        if size != self.app.window_size || self.app.window_minimized {
+            self.rig.size = size;
+            self.tell(Message::WindowResized(size));
+            assert!(!self.app.anim.is_stage_staggering(), "a step change travels through a resize");
+        }
+    }
+
+    /// Words of the view that can be clicked at.
+    fn click_a_text(&mut self) {
+        let texts: Vec<(Rectangle, String)> = Places::of(&mut self.rig, &self.app)
+            .into_iter()
+            .filter(|(_, text)| !text.is_empty())
+            .collect();
+        if !texts.is_empty() {
+            let (at, text) = texts[self.rng.usize(0..texts.len())].clone();
+            self.log.push(format!("click text {text:?}"));
+            self.click_at(at.center());
+        }
+    }
+
+    fn hold(&mut self, start: Message) {
+        let at = Point::new(self.rng.f32() * 1000.0, self.rng.f32() * 700.0);
+        motion::note_action(at);
+        self.log.push(format!("{start:?}"));
+        self.tell(start);
+        let held = self.rng.u64(0..1600);
+        self.run_for(held);
+        self.tell(Message::CancelAllHolds);
+    }
+
+    fn say(&mut self, message: Message) {
+        self.log.push(format!("{message:?}"));
+        // Where the widget that says it would have noted the person's pointer.
+        if self.rng.bool() {
+            let at = Point::new(self.rng.f32() * 1000.0, self.rng.f32() * 700.0);
+            motion::note_action(at);
+        }
+        self.tell(message);
+    }
+
+    fn pick<T: Clone>(&mut self, from: &[T]) -> T {
+        from[self.rng.usize(0..from.len())].clone()
+    }
+
+    /// Waits, now and then not at all, so that what comes next often finds things mid-way.
+    fn pause(&mut self) {
+        let longest = if self.rng.u8(0..100) < 40 { 50 } else { GAP_MS };
+        let wait = self.rng.u64(0..=longest);
+        self.run_for(wait);
+    }
+
+    /// From a painted day to the push, each answer mostly a good one.
+    fn journey(&mut self) {
+        self.log.push("journey".into());
+        // With nothing outstanding and a healthy repository, so that the way is open.
+        self.answer_all();
+        self.say(Message::RepoStatusUpdated(Ok(self.status())));
+        if self.app.status_unconfirmed {
+            self.say(Message::ReloadRepoStatus);
+        }
+        let option = YearOption::Specific(self.app.today.year());
+        self.say(Message::SelectYear(YearChoice { option }));
+        self.answer_all();
+        for _ in 0..self.rng.usize(1..4) {
+            self.paint(PaintOrigin::Press);
+        }
+        self.say(Message::ProceedToCommitsFromDraft);
+        self.pause();
+        self.reply();
+        self.pause();
+        self.execute();
+        self.pause();
+        self.reply();
+        self.pause();
+        if self.rng.u8(0..100) < 20 {
+            self.hold(Message::UndoHoldStart);
+        } else {
+            self.hold(Message::ActionHoldStart);
+        }
+        self.reply();
+    }
+
+    fn reply(&mut self) {
+        let well = self.rng.u8(0..100) < 75;
+        self.answer(well);
+    }
+
+    fn execute(&mut self) {
+        if self.app.preview.as_ref().is_some_and(|p| p.exceeds_safe_threshold) {
+            self.say(Message::ToggleLargeBatchConfirm(true));
+        }
+        self.say(Message::ExecuteCommits);
+    }
+
+    /// Gets the walk out of what would else hold for the rest of a session.
+    fn come_back(&mut self) {
+        if self.app.window_minimized && self.rng.bool() {
+            let size = self.app.window_size;
+            self.resize((size.width, size.height));
+        }
+        if self.app.anim.reduced_motion && self.rng.u8(0..100) < 25 {
+            self.say(Message::ToggleReducedMotion);
+        }
+        if self.app.config_error.is_some() && self.rng.u8(0..100) < 25 {
+            self.say(Message::RetryLoadConfig);
+        }
+        let refused = self.app.repo_status.as_ref().is_some_and(|s| s.unsafe_config_key.is_some());
+        if refused && self.rng.u8(0..100) < 25 {
+            self.say(Message::RepoStatusUpdated(Ok(self.status())));
+        }
+    }
+
+    /// One thing a person or the world does.
+    fn act(&mut self) {
+        let explored = || Message::Explore(explore::Message::Enter);
+        self.come_back();
+        if !self.late.is_empty() && self.rng.u8(0..100) < 40 {
+            let message = self.late.remove(self.rng.usize(0..self.late.len()));
+            self.log.push("answer of gh".into());
+            self.tell(message);
+        }
+        match self.rng.u8(0..100) {
+            0..=9 => {
+                let step = step_of(self.rng.usize(0..5));
+                self.say(Message::SelectStep(step));
+            }
+            10..=14 => {
+                let back = self.app.session.selected_step_id;
+                let open = self.app.explore.is_open();
+                self.say(if open { Message::SelectStep(back) } else { explored() });
+            }
+            // In, out and in again before anything has arrived.
+            15..=17 => {
+                let back = self.app.session.selected_step_id;
+                for message in [explored(), Message::SelectStep(back), explored()] {
+                    self.say(message);
+                    let wait = self.rng.u64(0..100);
+                    self.run_for(wait);
+                }
+            }
+            18..=23 => {
+                let tab = self.pick(&[DrawerTab::Repo, DrawerTab::Guide]);
+                let message = self.pick(&[
+                    Message::ToggleDrawer(tab),
+                    Message::SelectDrawerTab(tab),
+                    Message::CloseDrawer,
+                    Message::EscapePressed,
+                ]);
+                self.say(message);
+            }
+            24..=29 => {
+                let mode = self.pick(&AutoFillMode::ALL);
+                let message = if self.app.autofill_modal.open {
+                    self.pick(&[
+                        Message::CloseAutoFillModal,
+                        Message::ApplyAutoFill,
+                        Message::AutoFillSelectMode(mode),
+                        Message::AutoFillPixelTextInput("HELLO".into()),
+                        Message::AutoFillDensitySlider(90),
+                        Message::EscapePressed,
+                    ])
+                } else {
+                    Message::OpenAutoFillModal
+                };
+                self.say(message);
+            }
+            30..=37 => {
+                let origin = self.pick(&[PaintOrigin::Press, PaintOrigin::Keyboard]);
+                self.log.push("paint".into());
+                self.paint(origin);
+            }
+            38..=41 => {
+                self.log.push("paint by drag".into());
+                for _ in 0..self.rng.usize(3..12) {
+                    self.paint(PaintOrigin::Drag);
+                    let wait = self.rng.u64(0..60);
+                    self.run_for(wait);
+                }
+            }
+            42..=45 => {
+                if let Some(date) = self.day() {
+                    let delta = self.pick(&[-3, 3]);
+                    let message = self.pick(&[
+                        Message::HeatmapErase(date.clone()),
+                        Message::HeatmapAdjustCell(date, delta),
+                    ]);
+                    self.say(message);
+                }
+            }
+            46..=48 => self.hold(Message::ClearDraftHoldStart),
+            49..=55 => {
+                let message = self.pick(&[
+                    Message::ProceedToCommitsFromDraft,
+                    Message::ProceedToCommitsFromDraft,
+                    Message::GeneratePreview,
+                    Message::BackToEditDraft,
+                ]);
+                self.say(message);
+            }
+            56..=58 => self.execute(),
+            59..=60 => self.journey(),
+            61..=63 => self.hold(Message::ActionHoldStart),
+            64 => self.hold(Message::UndoHoldStart),
+            65..=73 => self.reply(),
+            // What opens a banner.
+            74..=76 => {
+                let mut unsafe_status = self.status();
+                unsafe_status.unsafe_config_key = Some("core.hooksPath".into());
+                let message = self.pick(&[
+                    Message::RepoConfigLoaded(Err("không đọc được cấu hình".into())),
+                    Message::RepoStatusUpdated(Ok(unsafe_status)),
+                    Message::RepoStatusUpdated(Ok(self.status())),
+                    Message::RetryLoadConfig,
+                    Message::SubmitFetch,
+                ]);
+                self.say(message);
+            }
+            77..=80 => {
+                let size = self.pick(&SIZES);
+                self.resize(size);
+            }
+            81..=82 => {
+                if self.app.window_minimized {
+                    let size = self.app.window_size;
+                    self.resize((size.width, size.height));
+                } else {
+                    self.log.push("minimise".into());
+                    self.tell(Message::WindowResized(Size::ZERO));
+                    assert!(!self.app.anim.is_stage_staggering(), "a step change off screen");
+                }
+            }
+            83..=84 => self.say(Message::ToggleReducedMotion),
+            85..=86 => {
+                let message = self.pick(&[
+                    Message::ToggleMotionBackground,
+                    Message::WindowUnfocused,
+                    Message::WindowFocused,
+                ]);
+                self.say(message);
+            }
+            87..=91 => {
+                if !self.app.window_minimized {
+                    self.click_a_text();
+                }
+            }
+            92..=94 => {
+                if !self.app.window_minimized {
+                    let size = self.rig.size;
+                    let at =
+                        Point::new(self.rng.f32() * size.width, self.rng.f32() * size.height);
+                    self.log.push(format!("click {at:?}"));
+                    self.click_at(at);
+                }
+            }
+            _ => {
+                let option = YearOption::Specific(self.app.today.year());
+                let target = self.pick(&[RepoFocusTarget::Repo, RepoFocusTarget::Origin]);
+                let message = self.pick(&[
+                    Message::FocusRepoStep(target),
+                    Message::ToggleScheduleSettings,
+                    Message::SaveSchedule,
+                    Message::SaveLocalAuthor,
+                    Message::SelectYear(YearChoice { option }),
+                    Message::SelectYear(YearChoice { option: YearOption::LastYear }),
+                    Message::SetBrushCount(9),
+                    Message::ToggleOnlyEmptyCells,
+                    Message::RefetchAfterPush,
+                    Message::SetAuthMode(AuthMode::Gh),
+                ]);
+                self.say(message);
+            }
+        }
+    }
+
+    /// The step on screen is the selected one, or the one that was there and is still leaving;
+    /// with reduced motion nothing of the app's own is under way.
+    fn check(&self, was_shown: StepId) {
+        let selected = self.app.session.selected_step_id;
+        let shown = self.app.anim.shown_step(selected);
+        if shown != selected {
+            assert!(self.app.anim.is_stage_leaving(), "{shown:?} is shown for {selected:?}");
+            assert_eq!(shown, was_shown, "what leaves was not on screen");
+        }
+        if self.app.anim.reduced_motion {
+            assert!(!self.app.anim.is_active(), "something moves in reduced motion");
+        }
+    }
+
+    fn shown(&self) -> StepId {
+        self.app.anim.shown_step(self.app.session.selected_step_id)
+    }
+
+    /// Lets everything go, answers all work, waits [`REST_MS`] and checks that the app is still
+    /// and looks like one that was never anywhere else.
+    fn rest(&mut self) {
+        self.log.push("rest".into());
+        if self.app.window_minimized {
+            let size = self.app.window_size;
+            self.resize((size.width, size.height));
+        }
+        self.tell(Message::CancelAllHolds);
+        if self.app.motion_background {
+            self.tell(Message::ToggleMotionBackground);
+        }
+        // The pointer goes, and a press beside everything closes what is open and unfocuses.
+        self.rig.leave();
+        self.mouse(mouse::Event::CursorLeft);
+        self.mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        self.mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        self.rig.operate(self.app.view(), focusable::unfocus::<()>());
+        for _ in 0..MOST {
+            self.answer_all();
+            if self.late.is_empty() {
+                break;
+            }
+            let message = self.late.remove(0);
+            self.tell(message);
+        }
+        assert!(self.late.is_empty(), "answers without end");
+
+        for _ in 0..REST_MS / FRAME_MS {
+            self.frame(FRAME_MS);
+        }
+        // A toast that goes by itself lives longer than that: let the last one fade out.
+        for _ in 0..REST_MS / FRAME_MS {
+            if !self.app.needs_toast_expiry_ticks() {
+                break;
+            }
+            self.frame(FRAME_MS);
+        }
+        for _ in 0..TOAST_FADE_MS / FRAME_MS {
+            self.frame(FRAME_MS);
+        }
+        // A wave ages by the time it is asked at; this drops those over by the walk's clock.
+        self.tell(Message::AnimationTick(self.now()));
+        self.frame(FRAME_MS);
+
+        assert!(!self.app.needs_animation_frames(), "the app still asks for frames");
+        assert!(!self.app.surface_needs_frames_at(self.now()), "the glass still asks for frames");
+        assert_eq!(self.frame(FRAME_MS), (0, false), "a redraw asks for more");
+        self.check(self.shown());
+        self.looks_fresh();
+    }
+
+    /// The pixels and the layout are those of a view built now for the first time.
+    fn looks_fresh(&mut self) {
+        let size = self.rig.size;
+        let seen = self.rig.frame(self.ms, self.app.view());
+        let mut fresh = Rig::new(size.width, size.height);
+        let mut twin: Shot = fresh.frame(0, self.app.view());
+        for frame in 1..200 {
+            if !twin.asks {
+                break;
+            }
+            twin = fresh.frame(frame * FRAME_MS, self.app.view());
+        }
+        let (old, new) = (Places::of(&mut self.rig, &self.app), Places::of(&mut fresh, &self.app));
+        let moved = old.iter().zip(&new).find(|(a, b)| a != b);
+        assert!(
+            moved.is_none() && old.len() == new.len(),
+            "the layout differs from a fresh one: {moved:?}, {} and {} places",
+            old.len(),
+            new.len()
+        );
+        let differing: Vec<usize> = seen
+            .pixels()
+            .chunks(4)
+            .zip(twin.pixels().chunks(4))
+            .enumerate()
+            .filter_map(|(at, (a, b))| (a != b).then_some(at))
+            .collect();
+        if let Some(&first) = differing.first() {
+            let width = size.width as usize;
+            let last = differing[differing.len() - 1];
+            panic!(
+                "{} pixels differ from a fresh view, from {:?} to {:?}",
+                differing.len(),
+                (first % width, first / width),
+                (last % width, last / width),
+            );
+        }
+    }
+
+    fn run(&mut self, steps: usize) {
+        for step in 0..steps {
+            let was_shown = self.shown();
+            self.log.push(format!("-- {step} at {} ms", self.ms));
+            self.act();
+            self.check(was_shown);
+            // The view builds and lays out, whatever the wait.
+            self.send(&[]);
+            let shown = self.shown();
+            self.pause();
+            self.check(shown);
+        }
+        self.rest();
+    }
+}
+
+fn number(name: &str, or: u64) -> u64 {
+    std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(or)
+}
+
+/// Test functions the seeds are shared out to, so that they run beside each other.
+const PARTS: u64 = 4;
+
+/// Every [`PARTS`]th seed from `part` on. The last of each four has no real GPU.
+fn walk(part: u64) {
+    let steps = number("MOTION_WALK_STEPS", 120) as usize;
+    let seeds = number("MOTION_WALK_SEEDS", 12);
+    for seed in (part..seeds).step_by(PARTS as usize) {
+        let mut walk = Walk::new(seed, Clock::Virtual);
+        if seed % 4 == 3 {
+            walk.tell(Message::AdaptersProbed { software_only: true });
+        }
+        walk.run(steps);
+    }
+}
+
+#[test]
+fn long_sessions_leave_the_app_still_and_fresh_1() {
+    walk(0);
+}
+
+#[test]
+fn long_sessions_leave_the_app_still_and_fresh_2() {
+    walk(1);
+}
+
+#[test]
+fn long_sessions_leave_the_app_still_and_fresh_3() {
+    walk(2);
+}
+
+#[test]
+fn long_sessions_leave_the_app_still_and_fresh_4() {
+    walk(3);
+}
+
+#[test]
+fn a_session_on_the_real_clock_leaves_the_app_still_and_fresh() {
+    Walk::new(99, Clock::Real).run(40);
+}

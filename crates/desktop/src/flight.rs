@@ -194,29 +194,14 @@ struct Slot<'a, M> {
 #[derive(Default)]
 struct Measured(Size);
 
-/// Whether `renderer` shows a badge's end state at once: it draws on the CPU.
-fn still(renderer: &Renderer) -> bool {
-    matches!(renderer, Renderer::Secondary(_)) && !moving_in_software()
-}
-
-#[cfg(not(test))]
-fn moving_in_software() -> bool {
-    false
-}
-
-#[cfg(test)]
-fn moving_in_software() -> bool {
-    MOVING_IN_SOFTWARE.with(std::cell::Cell::get)
-}
-
 /// Which of a slot's two badges `renderer` uses.
 fn face(renderer: &Renderer) -> usize {
-    usize::from(still(renderer))
+    usize::from(motion::stands_still(renderer))
 }
 
 impl<M> Slot<'_, M> {
     fn shown(&self, renderer: &Renderer) -> f32 {
-        if !still(renderer) {
+        if !motion::stands_still(renderer) {
             self.shown
         } else if self.there {
             1.0
@@ -304,7 +289,7 @@ impl<M> Widget<M, Theme, Renderer> for Slot<'_, M> {
             return;
         }
         // Where no square is to fly, none is told where to.
-        if still(renderer) {
+        if motion::stands_still(renderer) {
             return;
         }
         let at = motion::window_point(layout.position());
@@ -358,17 +343,6 @@ impl<M> Widget<M, Theme, Renderer> for Slot<'_, M> {
 }
 
 #[cfg(test)]
-thread_local! {
-    static MOVING_IN_SOFTWARE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Tests draw with tiny-skia: this lets a badge slot act there as it does on the GPU.
-#[cfg(test)]
-fn set_moving_in_software(moving: bool) {
-    MOVING_IN_SOFTWARE.with(|flag| flag.set(moving));
-}
-
-#[cfg(test)]
 mod tests {
     use iced::widget::{button, container, row, text, Stack};
     use iced::{Length, Point, Size};
@@ -380,7 +354,7 @@ mod tests {
     use crate::app::{App, Message};
     use crate::cell_fx::PaintOrigin;
     use crate::explore;
-    use crate::motion::{self, Place};
+    use crate::motion::{self, set_moving_in_software, Place};
     use crate::theme::role;
     use crate::views::guide_zone::{overlay_harness, DrawerTab};
     use crate::widgets::test_rig::{distance, Rig};
