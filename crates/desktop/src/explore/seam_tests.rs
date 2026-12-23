@@ -349,3 +349,17 @@ fn no_two_nodes_overlap_when_everything_in_a_large_sample_is_open() {
         }
     }
 }
+
+#[test]
+fn a_commit_whose_extras_failed_does_not_say_there_is_nothing() {
+    use git_canvas_core::browse::{BrowseError, BrowseErrorKind, Gap};
+    let mut tree = Tree::new();
+    tree.set_repos(vec![entry(repo(0))]);
+    tree.add_history(&repo(0), history(0, 1, "t", false), true, utc7());
+    let mut got = detail(&[]);
+    let error = BrowseError { kind: BrowseErrorKind::Timeout, message: "Quá hạn".into() };
+    got.gaps = vec![Gap::Extras(error)];
+    tree.set_detail(&repo(0), &sha(0), &got);
+    let commit = Key::Commit(repo(0), sha(0));
+    assert_ne!(tree.get(&commit).expect("commit").branch, Branch::Empty);
+}
