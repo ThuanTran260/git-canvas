@@ -24,3 +24,6 @@ pub mod shaped;
 pub mod side;
 pub mod state;
 pub mod tree;
+
+#[cfg(test)]
+mod seam_tests;
