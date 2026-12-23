@@ -179,7 +179,7 @@ pub fn drawer_overlay<'a, Message: Clone + 'a>(
 
     // On its way out it is still drawn and does nothing: clicks on it are swallowed, so the
     // second press of a double click cannot land on the workspace.
-    Some(inert(blocking, props.anim.drawer_target == 0.0))
+    Some(inert(blocking, props.anim.drawer.target() == 0.0))
 }
 
 /// Segmented `Repo đích` / `Hướng dẫn` tabs and the close button.
@@ -839,6 +839,7 @@ pub(crate) mod overlay_harness {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::motion::{Progress, OPEN_STIFFNESS};
     use iced::widget::Stack;
     use iced::{Element, Point, Size};
 
@@ -857,9 +858,10 @@ mod tests {
 
     /// A drawer opening toward fully open, frozen at `progress`.
     fn anim_at(progress: f32) -> AnimState {
+        let mut drawer = Progress::new(progress, OPEN_STIFFNESS);
+        drawer.aim(1.0);
         AnimState {
-            drawer_progress: progress,
-            drawer_target: 1.0,
+            drawer,
             ..AnimState::default()
         }
     }
@@ -1076,9 +1078,10 @@ mod tests {
 
     #[test]
     fn a_closing_drawer_is_still_drawn_and_swallows_clicks() {
+        let mut drawer = Progress::new(0.9, OPEN_STIFFNESS);
+        drawer.aim(0.0);
         let anim = AnimState {
-            drawer_progress: 0.9,
-            drawer_target: 0.0,
+            drawer,
             ..AnimState::default()
         };
         assert!(drawer_overlay(props(&anim, DrawerTab::Repo)).is_some());
