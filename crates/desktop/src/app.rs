@@ -4909,7 +4909,10 @@ pub mod tests {
 
         // Turned round where they are gone, they are there from the first frame.
         let mut app = opening_explore();
-        while app.anim.explore_stage() < STEPS_GONE {
+        for _ in 0..60 {
+            if app.anim.explore_stage() >= STEPS_GONE {
+                break;
+            }
             tick_frames(&mut app, 1);
         }
         assert_eq!(app.sides(), EXPLORE_ONLY);

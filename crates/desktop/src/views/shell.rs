@@ -603,7 +603,7 @@ mod tests {
     use crate::theme::space;
     use crate::views::glass_gpu::{tests::SUBMITTED, Pass};
     use crate::views::guide_zone::overlay_harness;
-    use crate::views::shell_stage::INSPECTOR_MIN_W;
+    use crate::views::shell_stage::{INSPECTOR_MIN_W, STEPS_GONE};
     use crate::widgets::field::field;
     use crate::widgets::test_rig::{Rig, Shot};
     use crate::widgets::wave_link::scroll_tracked;
@@ -1150,7 +1150,7 @@ mod tests {
     ) -> Element<'a, u8> {
         let steps = steps_of(center_of(Element::new(Watcher(detail))), filler(4), SurfaceInput::STILL);
         moving(ShellProps {
-            steps: steps.steps.filter(|_| !exploring || stage < 1.0),
+            steps: steps.steps.filter(|_| !exploring || stage < STEPS_GONE),
             map: (exploring || stage > 0.0).then(|| Element::new(Watcher(map))),
             stage,
             exploring,
@@ -1326,7 +1326,7 @@ mod tests {
         let inspector = column![input("field"), long("inspector")];
         let steps = steps_of(center_of(long("detail").into()), inspector.into(), SurfaceInput::STILL);
         moving(ShellProps {
-            steps: steps.steps.filter(|_| !exploring || stage < 1.0),
+            steps: steps.steps.filter(|_| !exploring || stage < STEPS_GONE),
             map: (exploring || stage > 0.0).then(|| input("map")),
             stage,
             exploring,
