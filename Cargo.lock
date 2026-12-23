@@ -1223,6 +1223,7 @@ dependencies = [
  "single-instance",
  "tiny-skia",
  "tokio",
+ "unicode-segmentation",
  "wgpu",
  "winresource",
 ]
