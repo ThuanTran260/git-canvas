@@ -17,6 +17,7 @@ mod app;
 mod cell_fx;
 mod commit_ticks;
 mod explore;
+mod flight;
 mod glass;
 mod handover;
 mod icons;

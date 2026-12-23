@@ -39,11 +39,12 @@ use iced::widget::{
 use iced::{Element, Length, Point, Size, Subscription, Task};
 
 use crate::anim::AnimState;
-use crate::cell_fx::{CellFx, CellKey, FxKind, PaintOrigin};
+use crate::cell_fx::{level_color, CellFx, CellKey, FxKind, PaintOrigin};
 use crate::commit_ticks::CommitTicks;
 use crate::explore::{self, Explore};
+use crate::flight::{flight_layer, pill, Flights};
+use crate::glass::{glass_panel, glass_panel_fit};
 use crate::handover::HandOver;
-use crate::glass::{self, glass_panel, glass_panel_fit};
 use crate::widgets::notice::with_strip;
 use crate::widgets::wave_link::wave_scope;
 use crate::motion::{self, FrameClock, WaveField};
@@ -55,7 +56,7 @@ use crate::views::autofill_modal::{
     AutoFillModalProps, AutoFillModalState, AutoFillMode, AutoFillPlan,
 };
 use crate::views::guide_zone::{drawer_overlay, DrawerOverlayProps, DrawerTab, DRAWER_WIDTH_PX};
-use crate::views::hero::{hero, HeroProps};
+use crate::views::hero::{hero, DraftBadge, HeroProps};
 use crate::views::inspector::{action_row, inspector, scrolling_body};
 use crate::views::boot::{self, BootScreen, BootStatus};
 use crate::views::loading::{
@@ -444,6 +445,8 @@ pub struct App {
     pub cell_fx: CellFx,
     /// The instant the heatmap samples `cell_fx` at: the latest frame or spawn.
     pub fx_now: Instant,
+    /// The painted squares on their way to the draft badge.
+    pub flights: Flights,
     /// Loading veil and status line of the latest refresh.
     pub refresh_veil: RefreshVeil,
     /// Count-up of the headline total while a refresh reveals; dropped once it lands.
@@ -755,6 +758,7 @@ impl App {
             heatmap_grid,
             heatmap_caches: HeatmapCaches::new(),
             cell_fx: CellFx::new(0x9E37_79B9),
+            flights: Flights::default(),
             fx_now: Instant::now(),
             refresh_veil: RefreshVeil::default(),
             total_tween: None,
@@ -1823,6 +1827,7 @@ impl App {
             || self.session.running_activity().is_some()
             || self.is_any_holding()
             || !self.cell_fx.is_empty()
+            || !self.flights.is_empty()
             || self
                 .refresh_veil
                 .is_animating(self.fx_now, self.anim.reduced_motion)
@@ -1965,6 +1970,7 @@ impl App {
             self.end_commit_ticks();
         }
         let mut task = self.handle_message(message);
+        self.settle_flights();
         // The map takes the keys when the drawer goes, and when it replaces the panel that asks
         // for an account.
         let mut uncovered = drawer;
@@ -2008,6 +2014,33 @@ impl App {
             task,
             operation::snap_to(DETAIL_SCROLL_ID, scrollable::RelativeOffset::START),
         ])
+    }
+
+    /// The painted square's flight to the draft badge, for what the person painted.
+    fn launch_square(&mut self, now: Instant, level: u8, drag: bool) {
+        let places =
+            motion::place(motion::Place::PaintedCell).zip(motion::place(motion::Place::DraftBadge));
+        if let Some((from, to)) = places.filter(|_| self.links.acted_at.is_some()) {
+            self.flights.launch(now, from, to, level_color(level), drag);
+        }
+    }
+
+    /// The squares and the draft badge after a message. Nothing travels where it cannot be
+    /// seen, without motion, or to a badge that is leaving.
+    fn settle_flights(&mut self) {
+        let unseen = self.explore.is_open() || self.window_minimized;
+        let emptied = self.heatmap_grid.total_planned == 0;
+        if unseen || emptied || self.software_gpu || self.anim.reduced_motion {
+            self.flights.clear();
+        }
+        self.anim
+            .aim_draft(self.heatmap_grid.total_planned, !self.flights.is_empty());
+        if unseen {
+            self.anim.snap_draft();
+        } else if self.software_gpu {
+            // The number counts there too; the badge itself is just there or not.
+            self.anim.draft_badge.snap();
+        }
     }
 
     fn handle_message(&mut self, message: Message) -> Task<Message> {
@@ -2107,6 +2140,8 @@ impl App {
             Message::WindowUnfocused => self.window_focused = false,
             Message::WindowResized(size) => {
                 let minimized = size.width < 1.0 || size.height < 1.0;
+                // The places the squares fly between have moved.
+                self.flights.clear();
                 if minimized {
                     // Old waves must not wait for the window to come back.
                     self.waves.clear();
@@ -2153,6 +2188,7 @@ impl App {
                         let new_level = self.cell_level(cell);
                         let now = self.fx_spawn_now();
                         self.cell_fx.spawn_paint(now, cell, old_level, new_level, origin);
+                        self.launch_square(now, new_level, origin == PaintOrigin::Drag);
                         if origin == PaintOrigin::Drag {
                             self.stroke_wave();
                         } else if let Some(at) = self.links.acted_at {
@@ -2514,6 +2550,7 @@ impl App {
                 self.invalidate_preview();
                 // Effects are keyed by grid position, so old ones would draw on the new year.
                 self.cell_fx.clear();
+                self.flights.clear();
                 self.rebuild_heatmap_grid();
                 let mut task = Task::none();
                 let fetches_year = if self.auth_mode == AuthMode::Pat {
@@ -3327,6 +3364,10 @@ impl App {
                 let now = self.fx_now;
                 self.waves.prune(now);
                 self.cell_fx.prune(now);
+                if self.flights.step(now) > 0 {
+                    // A square has landed: the badge counts up to the draft.
+                    self.anim.aim_draft(self.heatmap_grid.total_planned, false);
+                }
                 if self.total_tween.is_some_and(|tween| tween.is_done(now)) {
                     self.total_tween = None;
                 }
@@ -3464,48 +3505,38 @@ impl App {
         }
     }
 
-    /// Draft and local-commit counters shown beside the legend.
-    fn heatmap_badges<'a>(&self) -> Vec<Element<'a, Message>> {
-        let badge = |label: String, accent| -> Element<'a, Message> {
-            container(
-                text(label)
-                    .font(theme::UI_FONT_MEDIUM)
-                    .size(11)
-                    .color(crate::glass::readable_accent_text(accent)),
-            )
-            .padding([2, 8])
-            .style(glass::pill_style(accent))
-            .into()
+    /// Draft and local-commit counters shown beside the legend. The draft's number is the
+    /// badge's own, on its way to the total; everything else goes by the total.
+    fn heatmap_badges<'a>(&self) -> (DraftBadge, Option<Element<'a, Message>>) {
+        let draft_exceeds_safe = self.heatmap_grid.total_planned
+            > SAFE_BATCH_WARNING_THRESHOLD as u32
+            || self
+                .preview
+                .as_ref()
+                .filter(|_| self.preview_matches_inputs())
+                .is_some_and(|p| p.exceeds_safe_threshold);
+        let accent = if draft_exceeds_safe {
+            role::WARNING
+        } else {
+            role::PRIMARY
         };
-        let mut badges = Vec::new();
-        if self.heatmap_grid.total_planned > 0 {
-            let draft_exceeds_safe = self.heatmap_grid.total_planned
-                > SAFE_BATCH_WARNING_THRESHOLD as u32
-                || self
-                    .preview
-                    .as_ref()
-                    .filter(|_| self.preview_matches_inputs())
-                    .is_some_and(|p| p.exceeds_safe_threshold);
-            let accent = if draft_exceeds_safe {
-                role::WARNING
-            } else {
-                role::PRIMARY
-            };
-            badges.push(badge(
-                format!("Nháp: {} commit", self.heatmap_grid.total_planned),
-                accent,
-            ));
-        }
+        let draft = DraftBadge {
+            label: format!("Nháp: {} commit", self.anim.draft_display()),
+            accent,
+            shown: self.anim.draft_badge.value(),
+            there: self.anim.draft_badge.target() > 0.0,
+        };
         let pending_total = self
             .pending_push
             .pending_total_between(&self.heatmap_grid.range_start, &self.heatmap_grid.range_end);
-        if pending_total > 0 {
-            badges.push(badge(
+        let pending = (pending_total > 0).then(|| {
+            pill(
                 format!("Local: {pending_total} commit chờ push"),
                 role::SUCCESS,
-            ));
-        }
-        badges
+                1.0,
+            )
+        });
+        (draft, pending)
     }
 
     /// Headline, year control, heatmap and legend.
@@ -3533,6 +3564,7 @@ impl App {
             .filter(|cell| cell.in_range && cell.planned_count > 0)
             .count();
         let entries = self.year_entries();
+        let (draft, pending) = self.heatmap_badges();
         hero(HeroProps {
             total: self.displayed_total(self.fx_now),
             year_label: self.year_option.label(),
@@ -3550,7 +3582,8 @@ impl App {
             on_select_year: Message::SelectYear,
             reduced_motion: self.anim.reduced_motion,
             heatmap: heatmap.into(),
-            badges: self.heatmap_badges(),
+            draft,
+            pending,
         })
     }
 
@@ -4030,7 +4063,10 @@ impl App {
         let mut content_stack = Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
-            .push(shell);
+            .push(shell)
+            // Over the panels and under all that covers them. Always there, so that the
+            // drawer keeps its place in the stack, and with it its state.
+            .push(flight_layer(&self.flights));
         let drawer = drawer_overlay(DrawerOverlayProps {
             // While sliding closed the drawer keeps showing the tab it was closed on.
             active_tab: self.active_drawer.unwrap_or(self.last_drawer_tab),
@@ -4122,6 +4158,9 @@ impl App {
 
     pub fn rebuild_heatmap_grid_for_test(&mut self) {
         self.rebuild_heatmap_grid();
+        // A draft put in place by a test is one that was there all along.
+        self.anim.aim_draft(self.heatmap_grid.total_planned, false);
+        self.anim.snap_draft();
     }
 
     pub fn current_preview_input_key_for_test(&self) -> String {
@@ -7640,6 +7679,8 @@ pub mod tests {
 
         let _ = app.update(Message::AnimationTick(now + Duration::from_secs(2)));
         assert!(app.cell_fx.is_empty());
+        // The draft badge counts up after it.
+        let _ = app.update(Message::AnimationTick(now + Duration::from_secs(4)));
         assert!(!app.needs_animation_frames());
     }
 
