@@ -26,6 +26,8 @@ single-instance = "0.3"
 dirs = "6"
 chrono = { version = "0.4", features = ["clock"] }
 fastrand = "2"
+# Grapheme clusters of diff lines; the version iced already brings in.
+unicode-segmentation = "=1.13.3"
 
 [target.'cfg(windows)'.dependencies]
 wgpu = { version = "27", default-features = false, features = ["dx12"] }
