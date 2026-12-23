@@ -409,9 +409,15 @@ impl Widget<MapEvent, Theme, Renderer> for MapView<'_> {
         operation.focusable(Some(&MAP_ID.into()), bounds, local);
         if has_room(bounds) {
             let state = self.state.borrow();
-            let origin = Vector::new(bounds.x, bounds.y);
-            for (place, text) in Scene::new(self.tree, &state, bounds.size(), None).labels() {
-                operation.text(None, place + origin, text);
+            // A filled card covers the nodes.
+            if state.cards.filled().is_none() {
+                let origin = Vector::new(bounds.x, bounds.y);
+                for (place, text) in Scene::new(self.tree, &state, bounds.size(), None).labels() {
+                    operation.text(None, place + origin, text);
+                }
+            }
+            for (place, text) in card_layer::labels(&state, bounds) {
+                operation.text(None, place, &text);
             }
         }
     }
@@ -1293,30 +1299,33 @@ mod tests {
         assert!(moved > 50, "{moved} nodes made room");
     }
 
+    /// What an operation is told of the map.
+    #[derive(Default)]
+    struct Audit {
+        texts: Vec<(Rectangle, String)>,
+        focusable: usize,
+    }
+
+    impl Operation for Audit {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn text(&mut self, _: Option<&iced::widget::Id>, bounds: Rectangle, text: &str) {
+            self.texts.push((bounds, text.to_string()));
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&iced::widget::Id>,
+            _: Rectangle,
+            _: &mut dyn Focusable,
+        ) {
+            assert_eq!(id, Some(&MAP_ID.into()));
+            self.focusable += 1;
+        }
+    }
+
     #[test]
     fn labels_and_focus_are_told_to_operations() {
-        #[derive(Default)]
-        struct Audit {
-            texts: Vec<(Rectangle, String)>,
-            focusable: usize,
-        }
-        impl Operation for Audit {
-            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-                operate(self);
-            }
-            fn text(&mut self, _: Option<&iced::widget::Id>, bounds: Rectangle, text: &str) {
-                self.texts.push((bounds, text.to_string()));
-            }
-            fn focusable(
-                &mut self,
-                id: Option<&iced::widget::Id>,
-                _: Rectangle,
-                _: &mut dyn Focusable,
-            ) {
-                assert_eq!(id, Some(&MAP_ID.into()));
-                self.focusable += 1;
-            }
-        }
         let mut map = Drive::new(sample(60).0);
         let (_, files) = three_files(&map.tree);
         map.look_at(&files[0]);

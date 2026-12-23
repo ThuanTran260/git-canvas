@@ -145,6 +145,86 @@ impl Drive {
     }
 }
 
+/// The words an operation is told, with the middle of each from the map's corner.
+fn words(map: &mut Drive) -> Vec<(Point, String)> {
+    let mut audit = Audit::default();
+    map.with_ui(|ui, renderer, _| ui.operate(renderer, &mut audit));
+    let window = Rectangle::new(Point::ORIGIN + OFFSET, map.view);
+    assert!(audit.texts.iter().all(|(at, _)| at.is_within(&window)), "{:?}", audit.texts);
+    audit.texts.into_iter().map(|(at, words)| (at.center() - OFFSET, words)).collect()
+}
+
+/// The place of the only words that read `wanted`.
+fn only(words: &[(Point, String)], wanted: &str) -> Point {
+    let mut found = words.iter().filter(|(_, words)| words == wanted);
+    let (at, _) = found.next().unwrap_or_else(|| panic!("{wanted:?} is not in {words:?}"));
+    assert!(found.next().is_none(), "{wanted:?} is there twice");
+    *at
+}
+
+#[test]
+fn the_words_on_a_card_are_told_where_they_are_seen() {
+    let (mut map, files) = Drive::chose(3);
+    // The card stands at the file that was chosen last.
+    map.state.borrow_mut().command(&map.tree, Command::Show(files[0].clone()));
+    map.rest();
+    let card = map.shared();
+    let told = words(&mut map);
+    assert!(card.target().contains(map.state.borrow().camera.to_world(only(&told, "3 file"))));
+    for (text, zone) in [
+        ("Hai cột", Zone::Columns),
+        ("↑", Zone::Prev),
+        ("↓", Zone::Next),
+        ("A−", Zone::Smaller),
+        ("A+", Zone::Larger),
+        ("⤢", Zone::Fill),
+    ] {
+        let place = map.zone(&card, &zone);
+        assert!(only(&told, text).distance(place) < 0.5, "{text}");
+    }
+    // The header of the first section, with its own buttons.
+    let on_card = |at: &Point| map.state.borrow().card_at(*at).map(|(_, zone)| zone);
+    let title = map.tree.get(&files[0]).unwrap().title.clone();
+    let zones: Vec<_> =
+        told.iter().filter(|(_, text)| *text == title).filter_map(|(at, _)| on_card(at)).collect();
+    assert_eq!(zones, [Zone::Section(files[0].clone())]);
+    let copies = told.iter().filter(|(_, text)| text == "Chép");
+    let zones: Vec<_> = copies.filter_map(|(at, _)| on_card(at)).collect();
+    assert_eq!(zones[0], Zone::Copy(files[0].clone()));
+    assert!(told.iter().any(|(at, text)| text.starts_with('+') && on_card(at) == Some(Zone::Header)));
+
+    // The filled card is all there is to read.
+    let root = map.tree.nodes()[0].title.clone();
+    map.press_zone(&card, &Zone::Fill);
+    map.rest();
+    let told = words(&mut map);
+    only(&told, "Thu lại");
+    assert!(told.iter().all(|(_, text)| *text != root && text != "⤢"));
+
+    // Too small for its header, a card still says the names.
+    map.named(Escape);
+    map.rest();
+    map.centre(card.target().center(), 0.3);
+    let told = words(&mut map);
+    assert!(told.iter().all(|(_, text)| text != "⤢" && text != "Chép"));
+    let name = title.rsplit('/').next().unwrap();
+    let on_card = |at: &Point| map.state.borrow().card_at(*at).is_some();
+    assert!(told.iter().any(|(at, text)| text == name && on_card(at)), "{told:?}");
+}
+
+#[test]
+fn a_card_that_did_not_load_tells_why_and_how_to_try_again() {
+    let mut map = Drive::full(60);
+    let pr = map.first(Kind::Pr);
+    let at = map.look_at(&pr);
+    map.click(at);
+    map.rest();
+    map.centre(map.shared().target().center(), 1.0);
+    let told = words(&mut map);
+    only(&told, "GitHub tạm giới hạn đến 14:05");
+    assert_eq!(map.click(only(&told, "Thử lại")), vec![MapEvent::Retry(pr)]);
+}
+
 /// A filled quad of this colour, in the map's last picture.
 fn pixel(map: &mut Drive, at: Point) -> [u8; 3] {
     let shot = map.draw();

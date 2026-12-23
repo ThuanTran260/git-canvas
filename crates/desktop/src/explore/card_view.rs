@@ -11,13 +11,16 @@ use super::card_body::{
 };
 use super::card_input::CardDrag;
 use super::card_zone::{
-    buttons_show, divider_x, header_buttons, link_zone, scrollbar, section_buttons, summarised,
-    Zone, CORNER, LABEL_PX,
+    divider_x, link_zone, scrollbar, summarised, Zone, CORNER, LABEL_PX,
 };
 use super::cards::{Card, Edge};
 use super::diff_text;
 use super::shaped::{text_id, ShapedText};
 use crate::theme::{explore, role, MONO_FONT, UI_FONT, UI_FONT_MEDIUM, UI_FONT_SEMIBOLD};
+
+mod words;
+pub use words::{labels, Label};
+use words::{Count, Heading};
 
 const RADIUS: f32 = 14.0;
 const TITLE_PX: f32 = 12.0;
@@ -62,17 +65,9 @@ pub struct Look<'a> {
 /// Draws a card. Cards are drawn in the order of `stacked(cards, drag.lifted())`, and
 /// `card_above::draw_above` after the last one.
 pub fn draw(renderer: &mut Renderer, card: &Card, body: &CardBody, look: Look<'_>) {
-    let Look { camera, texts, origin, clip, hover, drag } = look;
-    let scale = camera.scale();
-    let world = card.rect();
-    let size = Size::new(world.width * scale, world.height * scale);
-    let rect = Rectangle::new(camera.to_screen(world.position()) + origin, size);
-    let drawable = rect.width > 0.0 && rect.height > 0.0 && rect.x.is_finite() && rect.y.is_finite();
-    // The shadow reaches past the card.
-    if !(drawable && rect.expand(100.0 * scale).intersects(&clip)) {
-        return;
-    }
-    let view = View { card, body, rect, scale, hover, texts };
+    let Some(view) = View::new(card, body, &look) else { return };
+    let Look { clip, drag, .. } = look;
+    let (world, rect, scale) = (card.rect(), view.rect, view.scale);
     renderer.with_layer(clip, |renderer| {
         view.frame(renderer, drag.lifted() == Some(card.id));
         view.header(renderer, clip);
@@ -100,7 +95,21 @@ pub fn draw(renderer: &mut Renderer, card: &Card, body: &CardBody, look: Look<'_
     renderer.with_layer(inside, |renderer| view.on_top(renderer, drag.label(card.id), inside));
 }
 
-impl View<'_> {
+impl<'a> View<'a> {
+    /// `None` when nothing of the card can be seen.
+    fn new(card: &'a Card, body: &'a CardBody, look: &Look<'a>) -> Option<Self> {
+        let scale = look.camera.scale();
+        let world = card.rect();
+        let size = Size::new(world.width * scale, world.height * scale);
+        let rect = Rectangle::new(look.camera.to_screen(world.position()) + look.origin, size);
+        let drawable =
+            rect.width > 0.0 && rect.height > 0.0 && rect.x.is_finite() && rect.y.is_finite();
+        // The shadow reaches past the card.
+        let seen = drawable && rect.expand(100.0 * scale).intersects(&look.clip);
+        let (hover, texts) = (look.hover, look.texts);
+        seen.then_some(Self { card, body, rect, scale, hover, texts })
+    }
+
     /// The rectangle at `(x, y)` from the card's corner, in world px.
     fn place(&self, x: f32, y: f32, width: f32, height: f32) -> Rectangle {
         Rectangle::new(
@@ -225,57 +234,32 @@ impl View<'_> {
             Border { radius: border::Radius { top_left: top, top_right: top, ..0.0.into() }, ..Border::default() },
         );
         self.fill(renderer, rectangle(RIM, HEAD - 1.0, width - 2.0 * RIM, 1.0), role::SEPARATOR, 0.0);
+        self.heading(renderer, &self.card_heading(), UI_FONT_SEMIBOLD, false, clip);
+    }
 
-        let buttons = if buttons_show(self.scale) { header_buttons(self.card) } else { Vec::new() };
-        let right = buttons.first().map_or(width - PAD, |(_, rect)| rect.x - GAP);
-        for (zone, rect) in &buttons {
+    /// The buttons, the title and the counts of a header.
+    fn heading(
+        &self,
+        renderer: &mut Renderer,
+        heading: &Heading<'_>,
+        font: Font,
+        keep_end: bool,
+        clip: Rectangle,
+    ) {
+        for (zone, rect) in &heading.buttons {
             let (label, off) = self.button_label(zone);
             self.button(renderer, zone, *rect, label, off, clip);
         }
-
-        let Some(first) = self.body.slots.first() else { return };
-        let title = if self.card.sections.len() > 1 {
-            format!("{} file", self.card.sections.len())
-        } else if first.source.is_prose() {
-            first.source.title.clone()
-        } else {
-            let path = first.source.title.as_str();
-            path.rsplit('/').next().unwrap_or(path).to_string()
-        };
-        let sum = |count: fn(&Slot) -> u32| -> u64 {
-            self.body.slots.iter().map(|slot| u64::from(count(slot))).sum()
-        };
-        let (added, removed) = (sum(|slot| slot.source.added), sum(|slot| slot.source.removed));
-        // Nothing to count without a patch, while loading, or on a pull request or comment.
-        let shown: Vec<(String, Color)> = if added + removed > 0 {
-            vec![
-                (format!("+{added}"), explore::ADDED),
-                (format!("−{removed}"), explore::REMOVED),
-            ]
-        } else {
-            Vec::new()
-        };
-        let counts: f32 = shown
-            .iter()
-            .map(|(content, _)| self.measure(content, UI_FONT_MEDIUM, LABEL_PX) + GAP)
-            .sum();
-        let from = 12.0;
-        let y = (HEAD - TITLE_PX * 1.3) / 2.0;
-        let wide = self.measure(&title, UI_FONT_SEMIBOLD, TITLE_PX);
-        let room = right - from - counts;
-        // A pulled-out card says the whole path under its header, so a part of the name is no use.
-        let named = self.card.shared || first.source.is_prose() || wide <= room + 0.5;
-        let to = (from + wide.min(room)).max(from);
-        if named {
+        let Heading { y, height, right, .. } = *heading;
+        if let Some((from, to)) = heading.span {
             let span = (from, to, y);
-            self.fitted(renderer, &title, UI_FONT_SEMIBOLD, TITLE_PX, span, false, role::LABEL, clip);
+            self.fitted(renderer, &heading.title, font, TITLE_PX, span, keep_end, role::LABEL, clip);
         }
-        let Some(clip) = self.place(0.0, 0.0, right, HEAD).intersection(&clip) else { return };
-        let mut x = if named { to + GAP } else { from };
-        for (content, color) in shown {
-            let at = (x, y + 0.5);
-            x += self.write(renderer, &content, UI_FONT_MEDIUM, LABEL_PX, at, Align::Left, color, clip);
-            x += GAP;
+        let beside = self.place(0.0, y - height, right, 3.0 * height);
+        let Some(clip) = beside.intersection(&clip) else { return };
+        for Count { words, color, x, .. } in &heading.counts {
+            let at = (*x, y + 0.5);
+            self.write(renderer, words, UI_FONT_MEDIUM, LABEL_PX, at, Align::Left, *color, clip);
         }
     }
 
@@ -500,14 +484,9 @@ impl View<'_> {
 
     /// Each header that shows gets a layer of its own, over the lines that scroll under it.
     fn section_headers(&self, renderer: &mut Renderer, area: Rectangle) {
-        let size = self.card.rect().size();
-        let (slots, scroll) = self.body.shown(self.card.scroll);
-        for slot in slots {
-            let y = HEAD + slot.header_y(scroll);
-            if slot.head == 0.0 || y + slot.head <= HEAD || y >= size.height - BOTTOM {
-                continue;
-            }
-            let header = self.place(RIM, y, size.width - 2.0 * RIM, slot.head);
+        let width = self.card.rect().width;
+        for (slot, y) in self.headers() {
+            let header = self.place(RIM, y, width - 2.0 * RIM, slot.head);
             if let Some(clip) = header.intersection(&area) {
                 renderer.with_layer(clip, |renderer| {
                     if self.card.shared {
@@ -541,54 +520,19 @@ impl View<'_> {
         let band = rectangle(RIM, y, width - 2.0 * RIM, SEC);
         self.fill(renderer, band, explore::CARD_SECTION, 0.0);
         self.fill(renderer, rectangle(RIM, y + SEC - 1.0, band.width, 1.0), role::SEPARATOR, 0.0);
-        let text_y = y + (SEC - TITLE_PX * 1.3) / 2.0;
+        let heading = self.section_heading(slot, y);
         let caret = if slot.folded { "▸" } else { "▾" };
-        self.write(renderer, caret, UI_FONT, TITLE_PX, (PAD, text_y), Align::Left, role::SECONDARY_LABEL, clip);
-
-        let buttons = if buttons_show(self.scale) {
-            section_buttons(&slot.key, width, y)
-        } else {
-            Vec::new()
-        };
-        let mut right = buttons.first().map_or(width - PAD, |(_, rect)| rect.x - GAP);
-        for (zone, rect) in &buttons {
-            let (label, off) = self.button_label(zone);
-            self.button(renderer, zone, *rect, label, off, clip);
-        }
-        if slot.source.added + slot.source.removed > 0 {
-            let counts = [
-                (format!("−{}", slot.source.removed), explore::REMOVED),
-                (format!("+{}", slot.source.added), explore::ADDED),
-            ];
-            for (content, color) in counts {
-                let at = (right, text_y + 0.5);
-                right -= self.write(renderer, &content, UI_FONT_MEDIUM, LABEL_PX, at, Align::Right, color, clip);
-                right -= GAP;
-            }
-        }
-        let from = PAD + 14.0;
+        let at = (PAD, heading.y);
+        self.write(renderer, caret, UI_FONT, TITLE_PX, at, Align::Left, role::SECONDARY_LABEL, clip);
         let (font, keep_end) =
             if slot.source.is_prose() { (UI_FONT, false) } else { (MONO_FONT, true) };
-        let span = (from, right.max(from), text_y);
-        self.fitted(renderer, &slot.source.title, font, TITLE_PX, span, keep_end, role::LABEL, clip);
+        self.heading(renderer, &heading, font, keep_end, clip);
     }
 
     /// Too small to read: the names, the counts and a sketch of each patch in bars.
     fn summary(&self, renderer: &mut Renderer, area: Rectangle) {
         let inside = area.shrink(6.0);
-        let step = SUMMARY_PX * 3.6 + SUMMARY_BARS as f32 * BAR_STEP;
-        let mut y = inside.y;
-        for slot in &self.body.slots {
-            if y >= inside.y + inside.height {
-                break;
-            }
-            let title = slot.source.title.as_str();
-            let name = title.rsplit('/').next().unwrap_or(title);
-            let counts = if slot.source.added + slot.source.removed > 0 {
-                format!("+{} −{}", slot.source.added, slot.source.removed)
-            } else {
-                String::new()
-            };
+        for (slot, (y, name, counts)) in self.body.slots.iter().zip(self.summary_words(area)) {
             for (content, font, color, down) in [
                 (name, UI_FONT_MEDIUM, role::LABEL, 0.0),
                 (counts.as_str(), UI_FONT, role::SECONDARY_LABEL, SUMMARY_PX * 1.5),
@@ -611,7 +555,6 @@ impl View<'_> {
                 let size = Size::new(inside.width.max(0.0) * share, BAR_STEP * 0.6);
                 quad(renderer, Rectangle::new(at, size), color, border::rounded(1.0));
             }
-            y += step;
         }
     }
 
