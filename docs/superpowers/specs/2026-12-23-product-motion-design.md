@@ -1,7 +1,7 @@
 # Design: one motion for the whole app
 
 **Date:** 2026-12-23
-**Status:** waiting for the owner's approval; read by a fresh builder, whose questions are settled below. The owner tried the mockup and chose the level "Vừa" and a background that stands still at rest. Lines marked **[call]** are the coordinator's, not the owner's.
+**Status:** approved by the owner on 2026-12-23; read by a fresh builder before, whose questions are settled below. The owner tried the mockup and chose the level "Vừa" and a background that stands still at rest. Lines marked **[call]** are the coordinator's, not the owner's.
 **Mockup:** `docs/superpowers/mockups/2026-12-23-product-motion.html` (switches: "Mới", "Vừa", "Đứng yên"). Where this text and the mockup differ, this text wins.
 **Supersedes:** in `2026-12-18-liquid-glass-motion-design.md`: "Nền chuyển động" on by default, and the fixed 250/167 ms of drawer and modal. Its anti-goals, wave strengths and limits stay in force, and its contrast floors with the one exception in section 7. `2026-12-22-refresh-motion-design.md` stays as it is.
 
