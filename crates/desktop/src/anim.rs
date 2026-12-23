@@ -650,11 +650,12 @@ mod tests {
             anim.tick(frame(from + 4), false);
             let carried = value(&anim);
             assert_eq!(carried > before, !open, "the speed carries on: {before} -> {carried}");
+            assert!((carried - before).abs() < 0.04, "{before} -> {carried}");
             let mut previous = carried;
             for ms in (from + 8..=from + 64).step_by(4) {
                 anim.tick(frame(ms), false);
                 let now = value(&anim);
-                assert!((now - previous).abs() < 0.1, "{previous} -> {now}");
+                assert!((now - previous).abs() < 0.04, "{previous} -> {now}");
                 previous = now;
             }
             from += 64;

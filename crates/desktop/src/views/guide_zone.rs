@@ -15,7 +15,7 @@ use crate::anim::AnimState;
 use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::theme::{self, radii, role};
-use crate::widgets::overlay::inert;
+use crate::widgets::overlay::{inert, SWALLOWS_FROM};
 use crate::widgets::wave_link::{acted, scroll_tracked};
 use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::widgets::selection_bar::{selection_list, Axis};
@@ -178,8 +178,9 @@ pub fn drawer_overlay<'a, Message: Clone + 'a>(
     );
 
     // On its way out it is still drawn and does nothing: clicks on it are swallowed, so the
-    // second press of a double click cannot land on the workspace.
-    Some(inert(blocking, props.anim.drawer.target() == 0.0))
+    // second press of a double click cannot land on the workspace, until it is nearly gone.
+    let closing = props.anim.drawer.target() == 0.0;
+    Some(inert(blocking, closing, progress >= SWALLOWS_FROM))
 }
 
 /// Segmented `Repo đích` / `Hướng dẫn` tabs and the close button.
@@ -900,6 +901,72 @@ mod tests {
             .push(under)
             .push(drawer)
             .into()
+    }
+
+    /// A drawer on its way out with `left` of the way still to go, over one button that fills
+    /// the window.
+    fn closing_over_a_button<'a>(anim: &'a AnimState) -> Element<'a, TestMsg> {
+        let below = iced::widget::button(space::Space::new().width(Length::Fill).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .on_press(TestMsg::Under);
+        Stack::new()
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .push(mouse_area(below).on_scroll(|_| TestMsg::Under))
+            .push(drawer_overlay(props(anim, DrawerTab::Repo)).expect("still drawn"))
+            .into()
+    }
+
+    fn closing_at(left: f32) -> AnimState {
+        let mut drawer = Progress::new(left, OPEN_STIFFNESS);
+        drawer.aim(0.0);
+        AnimState {
+            drawer,
+            ..AnimState::default()
+        }
+    }
+
+    #[test]
+    fn a_nearly_gone_drawer_lets_clicks_through_but_keeps_what_it_swallowed() {
+        use crate::widgets::test_rig::Rig;
+        use iced::mouse::{Button, Event as Mouse, ScrollDelta};
+        use iced::{touch, Event};
+
+        let down = Event::Mouse(Mouse::ButtonPressed(Button::Left));
+        let up = Event::Mouse(Mouse::ButtonReleased(Button::Left));
+        let wheel = Event::Mouse(Mouse::WheelScrolled {
+            delta: ScrollDelta::Lines { x: 0.0, y: -1.0 },
+        });
+        let (much, little) = (closing_at(0.12), closing_at(0.08));
+        // The dimmed backdrop, and the sliver of the panel that is still on screen.
+        for x in [100.0, SIZE.width - 10.0] {
+            let mut rig = Rig::new(SIZE.width, SIZE.height);
+            rig.point(x, 400.0);
+            let click = [down.clone(), up.clone()];
+            let (held, _) = rig.send(closing_over_a_button(&much), &click);
+            assert_eq!(held, vec![], "click at {x}, 0.12");
+            let (held, _) = rig.send(closing_over_a_button(&much), std::slice::from_ref(&wheel));
+            assert_eq!(held, vec![], "wheel at {x}, 0.12");
+            let finger = touch::Finger(1);
+            let position = Point::new(x, 400.0);
+            let tap = [
+                Event::Touch(touch::Event::FingerPressed { id: finger, position }),
+                Event::Touch(touch::Event::FingerLifted { id: finger, position }),
+            ];
+            let (held, _) = rig.send(closing_over_a_button(&much), &tap);
+            assert_eq!(held, vec![], "tap at {x}, 0.12");
+
+            let (through, _) = rig.send(closing_over_a_button(&little), &click);
+            assert_eq!(through, vec![TestMsg::Under], "click at {x}, 0.08");
+            let (through, _) = rig.send(closing_over_a_button(&little), std::slice::from_ref(&wheel));
+            assert_eq!(through, vec![TestMsg::Under], "wheel at {x}, 0.08");
+
+            let (held, _) = rig.send(closing_over_a_button(&much), std::slice::from_ref(&down));
+            assert_eq!(held, vec![]);
+            let (held, _) = rig.send(closing_over_a_button(&little), std::slice::from_ref(&up));
+            assert_eq!(held, vec![], "the release of a swallowed press, at {x}");
+        }
     }
 
     #[test]
