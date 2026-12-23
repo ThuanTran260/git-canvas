@@ -296,6 +296,17 @@ impl Tree {
         self.finish();
     }
 
+    /// Shows on a commit's "Thử lại" whether the retry is under way.
+    pub fn set_extras_loading(&mut self, commit: &Key, loading: bool) {
+        let key = Key::Note(Box::new(commit.clone()), Note::Extras);
+        let Some(at) = self.find(&key) else { return };
+        let title = if loading { "Đang tải…" } else { "Thử lại" };
+        if self.nodes[at].title != title {
+            self.nodes[at].title = title.into();
+            self.revision += 1;
+        }
+    }
+
     /// Records how far a branch is loaded and shows it: placeholders while loading, a retry
     /// after a failure. What is already loaded stays, unless the branch is empty or forgotten.
     pub fn set_branch(&mut self, key: &Key, branch: Branch) {
@@ -539,7 +550,7 @@ fn clean(text: &str) -> String {
 
 /// Free text as one short line: runs of white space become one space, and it ends in "…" when
 /// longer than `TITLE_LIMIT`.
-fn one_line(text: &str) -> String {
+pub(super) fn one_line(text: &str) -> String {
     let mut line = String::new();
     let mut length = 0;
     for word in text.split_whitespace() {

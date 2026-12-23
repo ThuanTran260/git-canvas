@@ -120,9 +120,9 @@ fn comments(n: u32, ids: &[&str], next: Option<&str>) -> Reply {
     let comment = |id: &&str| CommentEntry {
         id: (*id).into(),
         author: "you".into(),
-        body: "body".into(),
+        body: format!("body {id}"),
         at: Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
-        url: String::new(),
+        url: format!("url {id}"),
     };
     let comments = ids.iter().map(comment).collect();
     Reply::Comments(pr_key(n), true, Ok(CommentPage { comments, next: next.map(Into::into) }))
@@ -845,4 +845,227 @@ async fn run_maps_each_request_to_its_call() {
     let calls = mock.0.lock().expect("calls").clone();
     assert_eq!(calls.len(), 7, "{calls:?}");
     assert!(calls[5..].iter().any(|c| c.contains(&format!("oid={oid}"))));
+}
+
+/// What a card would show, in one line.
+fn shown(rig: &Rig, key: &Key) -> String {
+    match rig.loader.prose(key) {
+        None => "none".into(),
+        Some(Prose::Loading) => "loading".into(),
+        Some(Prose::Gone) => "gone".into(),
+        Some(Prose::Failed(message)) => format!("failed: {message}"),
+        Some(Prose::Text { title, body, url }) => format!("{title} | {body} | {url}"),
+    }
+}
+
+fn text(id: &str) -> String {
+    format!("Bình luận của you | body {id} | url {id}")
+}
+
+/// Commit 1 open, and its PR open with two pages of comments, "1" and "2"; there are more.
+fn two_pages() -> Rig {
+    let mut rig = Rig::with_commits(&[1]);
+    rig.expand(&commit_key(1), commit_reply(1, detail(&["x"], None)));
+    rig.expand(&pr_key(1), comments(1, &["1"], Some("p1")));
+    let tickets = rig.open(&more(pr_key(1)));
+    rig.answer(&tickets, comments(1, &["2"], Some("p2")));
+    rig
+}
+
+fn need(rig: &mut Rig, key: &Key) -> Vec<Ticket> {
+    rig.loader.need(key, &mut rig.tree)
+}
+
+/// Refreshes with the PR closed and answers what a reload asks.
+fn refresh_closed(rig: &mut Rig) {
+    rig.tree.set_open(&pr_key(1), false);
+    let tickets = rig.refresh();
+    assert_eq!(tickets.len(), 2, "{tickets:?}");
+    rig.answer(&tickets[0..1], repos(&["a"]));
+    rig.answer(&tickets[1..], history(&[1], None));
+    assert_eq!(rig.branch(&pr_key(1)), Branch::NotLoaded);
+}
+
+#[test]
+fn a_card_gets_the_whole_text_of_a_pr_and_of_both_kinds_of_comment() {
+    let mut rig = Rig::with_commits(&[1]);
+    let mut full = detail(&["x"], None);
+    full.prs[0].title = "Fix\u{202e}\nit".into();
+    full.prs[0].body = "why\r\n\tbecause\u{202e}\u{7}".into();
+    full.prs[0].url = "pr url".into();
+    full.comments = vec![CommentEntry {
+        id: "k".into(),
+        author: "me".into(),
+        body: "line\n\nline".into(),
+        at: Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+        url: "k url".into(),
+    }];
+    rig.expand(&commit_key(1), commit_reply(1, full));
+    assert_eq!(shown(&rig, &pr_key(1)), "#7 Fix\u{fffd} it | why\n    because\u{fffd}\u{fffd} | pr url");
+    let note = Key::Comment(repo("a"), sha(1), None, "k".into());
+    assert_eq!(shown(&rig, &note), "Bình luận của me | line\n\nline | k url");
+
+    let tickets = rig.open(&pr_key(1));
+    assert_eq!(shown(&rig, &comment_key(1, "1")), "loading");
+    rig.answer(&tickets, comments(1, &["1"], None));
+    assert_eq!(shown(&rig, &comment_key(1, "1")), text("1"));
+
+    assert_eq!(shown(&rig, &file_key(1, "x")), "none");
+    assert_eq!(shown(&rig, &commit_key(1)), "none");
+    let absent = Key::Comment(repo("a"), sha(1), None, "z".into());
+    assert_eq!(shown(&rig, &absent), "gone", "the commit's comments are complete");
+}
+
+#[test]
+fn a_pr_whose_query_failed_says_why() {
+    let mut rig = Rig::with_commits(&[1]);
+    let mut broken = detail(&["x"], None);
+    broken.prs.clear();
+    broken.gaps = vec![Gap::Extras(error(BrowseErrorKind::Timeout, "Hết giờ"))];
+    rig.expand(&commit_key(1), commit_reply(1, broken));
+    assert_eq!(shown(&rig, &pr_key(1)), "failed: Hết giờ");
+}
+
+#[test]
+fn bodies_go_with_their_pages_or_their_node_unless_held() {
+    // A closed PR loses its node.
+    let mut rig = two_pages();
+    rig.loader.hold(&[comment_key(1, "2")]);
+    refresh_closed(&mut rig);
+    assert_eq!(shown(&rig, &comment_key(1, "1")), "none");
+    assert_eq!(shown(&rig, &comment_key(1, "2")), text("2"));
+    assert!(keeps(&rig.tree, &comment_key(1, "2")));
+    assert!(need(&mut rig, &comment_key(1, "2")).is_empty(), "the body is here");
+    rig.loader.hold(&[]);
+    assert_eq!(shown(&rig, &comment_key(1, "2")), "none", "let go");
+
+    // An open PR's pages are replaced.
+    let mut rig = two_pages();
+    let tickets = rig.refresh();
+    let pr: Vec<Ticket> =
+        tickets.into_iter().filter(|t| matches!(t.request, Request::Comments(..))).collect();
+    let next = rig.answer(&pr, comments(1, &["3"], Some("p1")));
+    assert_eq!(shown(&rig, &comment_key(1, "1")), "loading");
+    rig.answer(&next, comments(1, &["4"], None));
+    assert_eq!(shown(&rig, &comment_key(1, "3")), text("3"));
+    assert_eq!(shown(&rig, &comment_key(1, "1")), "none");
+}
+
+#[test]
+fn a_missing_body_is_asked_for_with_no_more_pages_than_there_were() {
+    for repo_closed in [false, true] {
+        let mut rig = two_pages();
+        if repo_closed {
+            rig.tree.set_open(&repo_key(), false);
+            let tickets = rig.refresh();
+            rig.answer(&tickets, repos(&["a"]));
+            assert!(!rig.has(&pr_key(1)));
+        } else {
+            refresh_closed(&mut rig);
+        }
+        let key = comment_key(1, "2");
+        assert_eq!(shown(&rig, &key), "none");
+        let tickets = need(&mut rig, &key);
+        assert_eq!(requests(&tickets), [Request::Comments(pr_key(1), None)]);
+        assert_eq!(shown(&rig, &key), "loading");
+        assert!(need(&mut rig, &key).is_empty(), "in flight");
+        let next = rig.answer(&tickets, comments(1, &["1"], Some("p1")));
+        assert_eq!(requests(&next), [Request::Comments(pr_key(1), Some("p1".into()))]);
+        assert!(rig.answer(&next, comments(1, &["2"], Some("p2"))).is_empty(), "two pages");
+        assert_eq!(shown(&rig, &key), text("2"), "repo closed: {repo_closed}");
+    }
+}
+
+#[test]
+fn a_comment_github_no_longer_has_is_said_to_be_gone() {
+    // Not in the pages there were, though GitHub has more.
+    let mut rig = two_pages();
+    refresh_closed(&mut rig);
+    let key = comment_key(1, "2");
+    let tickets = need(&mut rig, &key);
+    let next = rig.answer(&tickets, comments(1, &["1"], Some("p1")));
+    rig.answer(&next, comments(1, &["3"], Some("p2")));
+    assert_eq!(shown(&rig, &key), "gone");
+    assert!(need(&mut rig, &key).is_empty());
+    rig.loader.hold(std::slice::from_ref(&key));
+    assert_eq!(shown(&rig, &key), "gone");
+
+    // A held one that a reload no longer brings, on a PR with fewer pages now.
+    let mut rig = two_pages();
+    rig.loader.hold(std::slice::from_ref(&key));
+    let tickets = rig.refresh();
+    let pr: Vec<Ticket> =
+        tickets.into_iter().filter(|t| matches!(t.request, Request::Comments(..))).collect();
+    let next = rig.answer(&pr, comments(1, &["1"], Some("p1")));
+    assert_eq!(shown(&rig, &key), text("2"), "still to come");
+    rig.answer(&next, comments(1, &[], None));
+    assert_eq!(shown(&rig, &key), "gone");
+}
+
+#[test]
+fn a_first_page_loaded_again_by_hand_does_not_lose_a_held_comment() {
+    let mut rig = two_pages();
+    let key = comment_key(1, "2");
+    rig.loader.hold(std::slice::from_ref(&key));
+    refresh_closed(&mut rig);
+    // Opening the PR loads page 1 alone, which says nothing about page 2.
+    rig.expand(&pr_key(1), comments(1, &["1"], Some("p1")));
+    assert_eq!(shown(&rig, &key), text("2"));
+}
+
+#[test]
+fn a_failed_search_for_a_body_says_why_and_can_be_tried_again() {
+    let mut rig = two_pages();
+    refresh_closed(&mut rig);
+    let key = comment_key(1, "2");
+    let tickets = need(&mut rig, &key);
+    let lost = Err(error(BrowseErrorKind::Other, "Mạng lỗi"));
+    rig.answer(&tickets, Reply::Comments(pr_key(1), true, lost));
+    assert_eq!(shown(&rig, &key), "failed: Mạng lỗi");
+    assert_eq!(requests(&need(&mut rig, &key)), [Request::Comments(pr_key(1), None)]);
+    assert_eq!(shown(&rig, &key), "loading");
+}
+
+#[test]
+fn a_refresh_asks_again_for_a_body_that_was_on_its_way() {
+    let mut rig = two_pages();
+    refresh_closed(&mut rig);
+    let key = comment_key(1, "2");
+    let old = need(&mut rig, &key);
+    rig.loader.hold(std::slice::from_ref(&key));
+    let tickets = rig.refresh();
+    assert!(requests(&tickets).contains(&Request::Comments(pr_key(1), None)));
+    assert_eq!(rig.receive(&old[0], comments(1, &["2"], None)), Received::Stale);
+    assert_eq!(shown(&rig, &key), "loading");
+}
+
+#[test]
+fn another_account_sees_none_of_the_text() {
+    let mut rig = two_pages();
+    let keys = [comment_key(1, "1"), pr_key(1)];
+    rig.loader.hold(&keys);
+    assert!(keys.iter().all(|key| shown(&rig, key) != "none"));
+    rig.loader.set_account(Some("other"), &mut rig.tree);
+    for key in &keys {
+        assert_eq!(shown(&rig, key), "none");
+    }
+}
+
+#[test]
+fn the_extras_retry_reads_loading_while_it_is_in_flight() {
+    let mut rig = Rig::with_commits(&[1]);
+    let mut broken = detail(&["x"], None);
+    broken.gaps = vec![Gap::Extras(error(BrowseErrorKind::Timeout, "Hết giờ"))];
+    rig.expand(&commit_key(1), commit_reply(1, broken));
+    let retry = Key::Note(Box::new(commit_key(1)), Note::Extras);
+    let title = |rig: &Rig| rig.tree.get(&retry).expect("note").title.clone();
+
+    let revision = rig.tree.revision();
+    let tickets = rig.open(&retry);
+    assert_eq!(title(&rig), "Đang tải…");
+    assert!(rig.tree.revision() > revision);
+    assert!(rig.open(&retry).is_empty());
+    let lost = Err(error(BrowseErrorKind::Other, "no"));
+    rig.answer(&tickets, Reply::Commit(repo("a"), sha(1), lost));
+    assert_eq!(title(&rig), "Thử lại");
 }

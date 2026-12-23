@@ -17,6 +17,12 @@ use git_canvas_core::gh_cli::GhService;
 use super::key::{Key, Note};
 use super::tree::{Branch, Kind, Tree};
 
+mod prose;
+use prose::Bodies;
+// Unused until Task 11 wires the app, like the rest of Explore.
+#[allow(unused_imports)]
+pub use prose::Prose;
+
 /// Empty comment pages followed without being asked, in a row.
 const EMPTY_PAGES: u8 = 5;
 /// Details the cache refuses (too large, or without their extras) that are still kept.
@@ -98,8 +104,8 @@ pub struct Loader {
     /// Ticket numbers are never used twice, so a reply that is not pending is out of date.
     last_ticket: u64,
     pending: HashMap<u64, Pending>,
-    /// The request a failed branch asks again.
-    failed: HashMap<Key, Request>,
+    /// The request a failed branch asks again, and the message it shows.
+    failed: HashMap<Key, (Request, String)>,
     /// The request for the next page of a branch.
     next: HashMap<Key, Request>,
     /// Pages of a branch that have been loaded.
@@ -115,6 +121,8 @@ pub struct Loader {
     spare: VecDeque<(CommitId, Arc<CommitDetail>)>,
     /// The details of the commits with a chosen file.
     held: HashMap<CommitId, Option<Arc<CommitDetail>>>,
+    /// The text of pull request comments.
+    bodies: Bodies,
 }
 
 impl Loader {
@@ -132,6 +140,7 @@ impl Loader {
             cache: RefCell::new(DetailCache::new(DetailCache::LIMIT)),
             spare: VecDeque::new(),
             held: HashMap::new(),
+            bodies: Bodies::default(),
         }
     }
 
@@ -163,11 +172,15 @@ impl Loader {
         out
     }
 
-    /// Asks again for a chosen file whose detail left the cache. For when a file is chosen or
-    /// shown anew, not for every frame: it asks again after a failure too.
+    /// Asks again for what the card of a chosen item lacks: the detail of its commit, or the
+    /// comments of its pull request. For when an item is chosen or shown anew, not for every
+    /// frame: it asks again after a failure too.
     pub fn need(&mut self, key: &Key, tree: &mut Tree) -> Vec<Ticket> {
         let mut out = Vec::new();
-        if let Some(Key::Commit(repo, sha)) = key.commit() {
+        if let Key::Comment(repo, sha, Some(number), _) = key {
+            let pr = Key::Pr(repo.clone(), sha.clone(), *number);
+            self.need_comment(key, &pr, tree, &mut out);
+        } else if let Some(Key::Commit(repo, sha)) = key.commit() {
             let branch = Key::Commit(repo.clone(), sha.clone());
             if self.detail(&repo, &sha).is_none() && !self.in_flight(&branch) {
                 self.issue(Request::Commit(repo, sha), tree, &mut out);
@@ -228,6 +241,13 @@ impl Loader {
             }
         }
         self.reload = Some(reload);
+        // The searches for bodies went with the other requests.
+        for pr in self.bodies.wanted() {
+            if !self.in_flight(&pr) {
+                self.search(pr, tree, &mut out);
+            }
+        }
+        self.sweep(tree);
         out
     }
 
@@ -242,7 +262,9 @@ impl Loader {
         let Some(pending) = self.pending.remove(&ticket) else { return Received::Stale };
         let branch = pending.request.branch();
         // A commit's details are worth keeping even when its node is gone.
-        let kept = matches!(pending.request, Request::Commit(..) | Request::Files(..));
+        // So are the comments a card waits for.
+        let kept = matches!(pending.request, Request::Commit(..) | Request::Files(..))
+            || self.bodies.wants(&branch);
         if !kept && tree.find(&branch).is_none() {
             return Received::Stale;
         }
@@ -280,14 +302,19 @@ impl Loader {
             _ => return Received::Stale,
         };
         if let Err(error) = applied {
+            if matches!(pending.request, Request::Commit(..)) {
+                tree.set_extras_loading(&branch, false);
+            }
             let retry = match pending.request {
                 // Nothing has replaced the old comments yet, so it starts over.
                 Request::Comments(pr, Some(_)) if pending.first => Request::Comments(pr, None),
                 request => request,
             };
-            self.failed.insert(branch.clone(), retry);
-            tree.set_branch(&branch, Branch::Failed(message(error, offset)));
+            let message = message(error, offset);
+            self.failed.insert(branch.clone(), (retry, message.clone()));
+            tree.set_branch(&branch, Branch::Failed(message));
         }
+        self.sweep(tree);
         let reloaded = waiting && self.reload.as_ref().is_some_and(HashSet::is_empty);
         if reloaded {
             self.reload = None;
@@ -307,22 +334,6 @@ impl Loader {
         self.cache.borrow_mut().get(repo, sha)
     }
 
-    /// Says which files are on cards, whenever that changes: their details stay until then,
-    /// whatever the cache drops.
-    pub fn hold(&mut self, chosen: &[Key]) {
-        let held = chosen
-            .iter()
-            .filter_map(|key| match key.commit()? {
-                Key::Commit(repo, sha) => {
-                    let detail = self.detail(&repo, &sha);
-                    Some(((repo, sha), detail))
-                }
-                _ => None,
-            })
-            .collect();
-        self.held = held;
-    }
-
     fn in_flight(&self, branch: &Key) -> bool {
         self.pending.values().any(|pending| pending.request.branch() == *branch)
     }
@@ -336,6 +347,9 @@ impl Loader {
         let branch = pending.request.branch();
         self.failed.remove(&branch);
         tree.set_branch(&branch, Branch::Loading);
+        if matches!(pending.request, Request::Commit(..)) {
+            tree.set_extras_loading(&branch, true);
+        }
         self.last_ticket += 1;
         out.push(Ticket { id: self.last_ticket, request: pending.request.clone() });
         self.pending.insert(self.last_ticket, pending);
@@ -344,7 +358,9 @@ impl Loader {
     fn start(&mut self, key: &Key, tree: &mut Tree, out: &mut Vec<Ticket>) {
         let (branch, request) = match key {
             Key::More(parent) => ((**parent).clone(), self.next.get(parent).cloned()),
-            Key::Failed(parent) => ((**parent).clone(), self.failed.get(parent).cloned()),
+            Key::Failed(parent) => {
+                ((**parent).clone(), self.failed.get(parent).map(|(request, _)| request.clone()))
+            }
             Key::Note(parent, Note::Extras) => match &**parent {
                 Key::Commit(repo, sha) => {
                     let request = Request::Commit(repo.clone(), sha.clone());
@@ -359,7 +375,7 @@ impl Loader {
                 {
                     return;
                 }
-                if let Some(request) = self.failed.get(key) {
+                if let Some((request, _)) = self.failed.get(key) {
                     (key.clone(), Some(request.clone()))
                 } else {
                     let request = match key {
@@ -585,8 +601,12 @@ impl Loader {
     ) {
         let next = page.next.clone().map(|cursor| Request::Comments(pr.clone(), Some(cursor)));
         self.set_next(pr.clone(), next.clone());
+        let from_start = matches!(pending.request, Request::Comments(_, None));
         let pages = self.pages.entry(pr.clone()).or_default();
-        *pages = if matches!(pending.request, Request::Comments(_, None)) { 1 } else { *pages + 1 };
+        *pages = if from_start { 1 } else { *pages + 1 };
+        let pages = *pages;
+        let last = next.is_none();
+        self.bodies.add_page(pr, from_start, pages, &page.comments);
         match next {
             Some(request) if page.comments.is_empty() && pending.empty < EMPTY_PAGES => {
                 let pending =
@@ -595,7 +615,10 @@ impl Loader {
             }
             _ => {
                 tree.add_comments(pr, &page, pending.first);
-                self.advance(pr, tree, out);
+                // As far as there ever was: what is not here by now is not there any more.
+                if !self.advance(pr, tree, out) && (last || pages >= self.bodies.depth(pr)) {
+                    self.bodies.close(pr);
+                }
             }
         }
     }
