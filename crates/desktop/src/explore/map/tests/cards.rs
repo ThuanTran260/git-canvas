@@ -1,5 +1,7 @@
 //! The cards on the map, through real events.
 
+use git_canvas_core::browse::RepoEntry;
+
 use super::*;
 use crate::explore::card_body::HEAD;
 use crate::explore::card_zone::{header_buttons, section_buttons, Zone};
@@ -120,6 +122,20 @@ impl Drive {
         self.mouse(mouse::Event::ButtonReleased(LEFT), at)
     }
 
+    /// A refresh at the end of which GitHub no longer lists `gone`.
+    fn refresh_without(&mut self, gone: &Key) {
+        let repos = self.tree.nodes().iter().filter(|node| node.kind == Kind::Repo);
+        let left = repos.filter(|node| node.key != *gone).map(|node| RepoEntry {
+            id: node.key.repo().expect("a repository").clone(),
+            private: node.private,
+            url: node.url.clone(),
+        });
+        let left = left.collect();
+        self.tree.set_repos(left);
+        self.state.borrow_mut().prune(&self.tree);
+        self.rest();
+    }
+
     /// Whether all of `rect`, in world px, is on the map.
     fn sees(&self, rect: Rectangle) -> bool {
         let camera = self.state.borrow().camera;
@@ -230,6 +246,68 @@ fn a_filled_card_that_closes_gives_the_camera_back() {
     map.rest();
     assert_eq!(map.count(), 0);
     assert_eq!(map.state.borrow().camera.state(), camera);
+}
+
+#[test]
+fn a_filled_card_that_a_refresh_closes_gives_the_camera_back() {
+    // As the shared card, and as one that was pulled out of it.
+    for pulled in [false, true] {
+        let (mut map, files) = Drive::chose(2);
+        if pulled {
+            map.press_zone(&map.shared(), &Zone::PullOut(files[1].clone()));
+            map.rest();
+        }
+        let camera = map.state.borrow().camera.state();
+        let card = map.card(usize::from(pulled));
+        map.press_zone(&card, &Zone::Fill);
+        map.rest();
+        assert_eq!(map.state.borrow().cards.filled(), Some(card.id));
+        assert_ne!(map.state.borrow().camera.state(), camera);
+        map.refresh_without(&Key::Repo(files[0].repo().unwrap().clone()));
+        assert_eq!(map.count(), 0);
+        assert_eq!(map.state.borrow().camera.state(), camera, "pulled out: {pulled}");
+    }
+}
+
+#[test]
+fn a_refresh_that_closes_only_the_filled_card_gives_the_camera_back_to_the_others() {
+    let mut map = Drive::full(400);
+    map.focus();
+    // A file of the first repository, and one of the last.
+    let mut files = map.tree.nodes().iter().filter(|node| node.kind == Kind::File);
+    let stays = files.next().unwrap().key.clone();
+    let goes = files.next_back().unwrap().key.clone();
+    assert_ne!(stays.repo(), goes.repo());
+    let at = map.look_at(&stays);
+    map.click(at);
+    let at = map.look_at(&goes);
+    map.ctrl_click(at);
+    map.centre(map.shared().target().center(), 1.0);
+    map.press_zone(&map.shared(), &Zone::PullOut(goes.clone()));
+    map.rest();
+    let camera = map.state.borrow().camera.state();
+    map.press_zone(&map.card(1), &Zone::Fill);
+    map.rest();
+    assert!(map.card(1).frame.is_filled());
+    map.refresh_without(&Key::Repo(goes.repo().unwrap().clone()));
+    assert_eq!(map.chosen(), [stays]);
+    assert_eq!(map.state.borrow().camera.state(), camera);
+}
+
+#[test]
+fn a_refresh_leaves_a_filled_card_that_stays_filled() {
+    let (mut map, files) = Drive::chose(2);
+    let at = map.on_card(&map.shared(), 0.0, 0.0);
+    map.press_zone(&map.shared(), &Zone::Fill);
+    map.rest();
+    let other = map.tree.nodes().iter().filter(|node| node.kind == Kind::Repo);
+    let other = other.map(|node| node.key.clone()).find(|key| key.repo() != files[0].repo());
+    map.refresh_without(&other.expect("another repository"));
+    assert!(map.shared().frame.is_filled());
+    map.named(Escape);
+    map.rest();
+    assert!(map.on_card(&map.shared(), 0.0, 0.0).distance(at) < 0.5);
+    assert_eq!(map.scale(), 1.0);
 }
 
 #[test]
@@ -364,15 +442,43 @@ fn up_and_down_pressed_twice_quickly_move_two_files_and_the_card_stays() {
 }
 
 #[test]
-fn with_several_files_down_goes_to_the_next_section() {
+fn with_several_files_up_and_down_go_from_section_to_section() {
     let (mut map, files) = Drive::chose(3);
     let id = map.shared().id;
-    map.state.borrow_mut().cards.get_mut(id).unwrap().scroll = 0.0;
-    map.press_zone(&map.shared(), &Zone::Section(files[0].clone()));
-    map.press_zone(&map.shared(), &Zone::Section(files[0].clone()));
-    map.press_zone(&map.shared(), &Zone::Prev);
+    // Low enough that every section can be scrolled to the top.
+    let from = map.zone(&map.shared(), &Zone::Edge(Edge::Corner));
+    let low = map.on_card(&map.shared(), 560.0, 130.0);
+    map.drag(from, low);
+    map.drop_at(low);
+    map.state.borrow_mut().command(&map.tree, Command::Show(files[0].clone()));
     map.rest();
-    assert_eq!(map.chosen(), files);
+    let camera = map.state.borrow().camera.state();
+    // The section that is current, the one at the top, and how far it is from there.
+    let seen = |map: &Drive| {
+        let state = map.state.borrow();
+        let card = state.cards.get(id).expect("the card");
+        let body = state.bodies.get(id).expect("a body");
+        let current = body.current().expect("a current section").clone();
+
+        let top = body.top_slot(card.scroll).expect("a section").key.clone();
+        (current.clone(), top, card.scroll - body.slot(&current).expect("a section").top)
+    };
+    let place = |at: usize| (files[at].clone(), files[at].clone(), 0.0);
+    assert_eq!(seen(&map), place(0));
+    for (zone, at) in [
+        (Zone::Next, 1),
+        (Zone::Next, 2),
+        (Zone::Next, 0),
+        (Zone::Prev, 2),
+        (Zone::Prev, 1),
+    ] {
+        let events = map.press_zone(&map.shared(), &zone);
+        assert_eq!(events, vec![], "nothing for the app but the change");
+        map.rest();
+        assert_eq!(seen(&map), place(at), "{zone:?} to {at}");
+    }
+    assert_eq!(map.chosen(), files, "all are still chosen");
+    assert_eq!(map.state.borrow().camera.state(), camera, "the map stays");
 }
 
 #[test]
