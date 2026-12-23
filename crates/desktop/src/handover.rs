@@ -44,6 +44,11 @@ impl HandOver {
         self.armed[step.index()] = true;
     }
 
+    /// What was to finish `step` did not: a later `Done` that comes by itself only shows.
+    pub fn disarm(&mut self, step: StepId) {
+        self.armed[step.index()] = false;
+    }
+
     #[cfg(test)]
     pub fn is_armed(&self, step: StepId) -> bool {
         self.armed[step.index()]
@@ -172,6 +177,18 @@ mod tests {
             assert_eq!(hand.tick(step), 1.0, "{step:?}");
         }
         assert_eq!(hand.light(), None);
+        assert!(!hand.is_active());
+    }
+
+    #[test]
+    fn a_disarmed_step_only_shows() {
+        let mut hand = HandOver::default();
+        hand.arm(StepId::Sync);
+        hand.arm(StepId::Commits);
+        hand.disarm(StepId::Commits);
+        assert!(hand.is_armed(StepId::Sync), "the others stay armed");
+        hand.observe(with(StepId::Commits, Done));
+        assert_eq!(hand.tick(StepId::Commits), 1.0);
         assert!(!hand.is_active());
     }
 

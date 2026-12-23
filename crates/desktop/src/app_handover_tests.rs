@@ -4,8 +4,9 @@ use iced::keyboard::{self, key::Named};
 use iced::{mouse, Event, Point, Size};
 
 use super::tests::{
-    app_with_ready_repo_and_draft, days_ago, pin_mid_year, sample_execute_response, sample_sync,
-    settled_boot_app, test_services, tick_frames,
+    app_with_ready_repo_and_draft, days_ago, pin_mid_year, sample_config_and_status,
+    sample_execute_response, sample_repo_status_for_app, sample_sync, settled_boot_app,
+    test_services, tick_frames,
 };
 use super::*;
 use crate::views::guide_zone::overlay_harness;
@@ -108,9 +109,9 @@ fn step_shot(app: &App) -> (Vec<u8>, Vec<u8>) {
 
 #[test]
 fn nothing_on_step_4_changes_when_the_reply_is_in() {
-    for rows in [4, 600] {
-        let mut app = creating(if rows > 500 { 4 } else { rows });
-        if rows > 500 {
+    for large in [false, true] {
+        let mut app = creating(4);
+        if large {
             // A batch over the threshold, confirmed by its box.
             if let Some(preview) = app.preview.as_mut() {
                 preview.exceeds_safe_threshold = true;
@@ -122,8 +123,8 @@ fn nothing_on_step_4_changes_when_the_reply_is_in() {
         reply(&mut app);
         assert!(app.commit_ticks.is_some());
         let after = step_shot(&app);
-        assert!(before.0 == after.0, "the detail area changed ({rows})");
-        assert!(before.1 == after.1, "the inspector changed ({rows})");
+        assert!(before.0 == after.0, "the detail area changed (large batch: {large})");
+        assert!(before.1 == after.1, "the inspector changed (large batch: {large})");
     }
 }
 
@@ -156,15 +157,73 @@ fn nothing_on_the_shown_step_4_can_be_used() {
     assert!(inspector.is_empty(), "{inspector:?}");
 }
 
+/// Where "Tạo 4 commit (Local)" stands on `app`: the primary button of the action row.
+fn create_button(app: &App) -> Point {
+    crate::theme::register_bundled_fonts_for_test();
+    let texts = overlay_harness::layout_with_texts(app.view_action_row(), INSPECTOR).1;
+    let label = texts.iter().find(|(_, text)| text.starts_with("Tạo 4 commit"));
+    let (button, _) = label.unwrap_or_else(|| panic!("no button in {texts:?}"));
+    button.center()
+}
+
+/// The action row with the pointer on `at`, its widgets kept from frame to frame.
+fn action_row_under(app: &App, at: Point) -> Rig {
+    let mut rig = Rig::new(INSPECTOR.width, INSPECTOR.height);
+    rig.point(at.x, at.y);
+    rig.frame(0, app.view_action_row());
+    rig
+}
+
+/// Sends `event` to the action row and hands what it publishes to the app; returns it.
+fn on_action_row(app: &mut App, rig: &mut Rig, event: mouse::Event) -> Vec<String> {
+    let (messages, _) = rig.send(app.view_action_row(), &[Event::Mouse(event)]);
+    let published = messages.iter().map(|m| format!("{m:?}")).collect();
+    for message in messages {
+        let _ = app.update(message);
+    }
+    published
+}
+
+const PRESS: mouse::Event = mouse::Event::ButtonPressed(mouse::Button::Left);
+const RELEASE: mouse::Event = mouse::Event::ButtonReleased(mouse::Button::Left);
+
+/// The place is step 5's hold at once, and a hold started there pushes: it creates nothing.
+#[test]
+fn a_press_held_on_the_buttons_place_does_not_create_again() {
+    let mut app = creating(4);
+    let at = create_button(&app);
+    reply(&mut app);
+    let mut rig = action_row_under(&app, at);
+    assert_eq!(on_action_row(&mut app, &mut rig, PRESS), ["ActionHoldStart"]);
+    let _ = app.update(Message::AnimationTick(Instant::now() + Duration::from_millis(1150)));
+    assert_eq!(app.session.running_activity(), Some(ActivityKind::Push));
+    assert!(app.executing_counts.is_empty(), "no second batch");
+}
+
+#[test]
+fn a_press_begun_before_the_reply_starts_nothing() {
+    let mut app = creating(4);
+    let at = create_button(&app);
+    let mut rig = action_row_under(&app, at);
+    assert!(on_action_row(&mut app, &mut rig, PRESS).is_empty(), "the button is busy");
+    reply(&mut app);
+    rig.frame(16, app.view_action_row());
+    let released = on_action_row(&mut app, &mut rig, RELEASE);
+    assert!(
+        released.iter().all(|m| m != "ActionHoldStart" && m != "ExecuteCommits"),
+        "{released:?}"
+    );
+    assert!(!app.action_hold.is_holding());
+    let _ = app.update(Message::AnimationTick(Instant::now() + Duration::from_millis(1150)));
+    assert_eq!(app.session.running_activity(), None);
+    // The same place does take a press made now.
+    assert_eq!(on_action_row(&mut app, &mut rig, PRESS), ["ActionHoldStart"]);
+}
+
 #[test]
 fn a_second_press_on_create_does_not_create_again() {
     let mut app = creating(4);
-    crate::theme::register_bundled_fonts_for_test();
-    // Where "Tạo 4 commit (Local)" stands: the primary button of the action row.
-    let ready = overlay_harness::layout_with_texts(app.view_action_row(), INSPECTOR).1;
-    let busy_label = ready.iter().find(|(_, text)| text.starts_with("Tạo 4 commit"));
-    let (button, _) = busy_label.unwrap_or_else(|| panic!("no button in {ready:?}"));
-    let at = button.center();
+    let at = create_button(&app);
     reply(&mut app);
     assert_eq!(app.session.selected_step_id, StepId::Push);
 
@@ -200,6 +259,10 @@ fn any_press_key_or_wheel_ends_the_ticks() {
             text: None,
             repeat: false,
         }),
+        Event::Touch(iced::touch::Event::FingerPressed {
+            id: iced::touch::Finger(0),
+            position: Point::ORIGIN,
+        }),
     ];
     for event in events {
         assert!(
@@ -210,6 +273,10 @@ fn any_press_key_or_wheel_ends_the_ticks() {
     for quiet in [
         Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
         Event::Mouse(mouse::Event::CursorMoved { position: Point::ORIGIN }),
+        Event::Touch(iced::touch::Event::FingerLifted {
+            id: iced::touch::Finger(0),
+            position: Point::ORIGIN,
+        }),
     ] {
         assert!(commit_ticks_event(quiet, status, window).is_none());
     }
@@ -415,4 +482,76 @@ fn the_persons_actions_arm_their_step() {
     let _ = app.update(Message::AnimationTick(Instant::now() + Duration::from_millis(1150)));
     assert_eq!(app.session.running_activity(), Some(ActivityKind::Push));
     assert!(app.handover.is_armed(StepId::Push));
+}
+
+/// A reply that failed finished nothing, so a `Done` that comes later by itself only shows.
+#[test]
+fn a_failed_reply_disarms_its_step() {
+    let failures = [
+        (StepId::Sync, Message::SyncCompleted(Err("no".to_string()))),
+        (StepId::Repo, Message::RepoConfigUpdated(Err("no".to_string()))),
+        (StepId::Repo, Message::RepoStatusUpdated(Err("no".to_string()))),
+        (StepId::Commits, Message::ExecuteCommitsCompleted(Err("no".to_string()))),
+        (StepId::Push, Message::PushCompleted(Err("no".to_string()))),
+    ];
+    for (step, reply) in failures {
+        let mut app = settled_boot_app();
+        app.handover.arm(step);
+        let _ = app.update(Message::HeatmapBlur);
+        assert!(app.handover.is_armed(step), "{step:?} is not done here, so it stays armed");
+        let name = format!("{reply:?}");
+        let _ = app.update(reply);
+        assert!(!app.handover.is_armed(step), "{name}");
+    }
+}
+
+/// The year picked during a fetch gets its own once that one is back, failed or not.
+#[test]
+fn the_fetch_that_follows_a_failed_one_is_armed_again() {
+    let mut app = settled_boot_app();
+    let _ = app.update(Message::SyncUsernameInput("me".to_string()));
+    let _ = app.update(Message::SubmitFetch);
+    let year = YearOption::Specific(app.today.year() - 1);
+    let _ = app.update(Message::SelectYear(YearChoice { option: year }));
+    let _ = app.update(Message::SyncCompleted(Err("no".to_string())));
+    assert!(app.sync_loading, "the picked year is being fetched");
+    assert!(app.handover.is_armed(StepId::Sync));
+}
+
+/// Earlier commits are still to be pushed: with its draft gone, step 4 reads as done.
+#[test]
+fn a_failed_batch_is_not_celebrated_once_its_draft_is_cleared() {
+    let mut app = creating(4);
+    app.repo_status = Some(sample_repo_status_for_app(2));
+    let _ = app.update(Message::ExecuteCommitsCompleted(Err("git error".to_string())));
+    let date = app.draft_counts.keys().next().cloned().expect("the draft is kept");
+    let _ = app.update(Message::HeatmapErase(date));
+    assert!(app.draft_counts.is_empty());
+    let _ = app.update(Message::SelectStep(StepId::Push));
+    // The next thing started takes the failed mark off step 4.
+    let _ = app.update(Message::SyncUsernameInput("me".to_string()));
+    let _ = app.update(Message::SubmitFetch);
+    assert_eq!(app.step_rows()[StepId::Commits.index()].glyph, StepGlyph::Done);
+    assert_eq!(app.handover.tick(StepId::Commits), 1.0);
+    assert_eq!(app.handover.light(), None);
+}
+
+#[test]
+fn cells_painted_and_erased_again_hand_nothing_over() {
+    let mut app = super::tests::synced_ready_app();
+    let _ = app.update(Message::SelectStep(StepId::Paint));
+    let day = days_ago(&app, 3);
+    let _ = app.update(Message::HeatmapPaint(day.clone(), PaintOrigin::Press));
+    assert!(app.handover.is_armed(StepId::Paint));
+    let _ = app.update(Message::HeatmapErase(day));
+    assert!(!app.handover.is_armed(StepId::Paint));
+    let _ = app.update(Message::SelectStep(StepId::Sync));
+    // Commits found by a reload: step 3 reads as done with nothing painted.
+    let _ = app.update(Message::RepoConfigLoaded(Ok(sample_config_and_status(
+        r"C:\ContribFillerTests\default-repo",
+        2,
+    ))));
+    assert_eq!(app.step_rows()[StepId::Paint.index()].glyph, StepGlyph::Done);
+    assert_eq!(app.handover.tick(StepId::Paint), 1.0);
+    assert_eq!(app.handover.light(), None);
 }

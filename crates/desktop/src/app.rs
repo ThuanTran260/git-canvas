@@ -348,7 +348,7 @@ pub enum Message {
     EscapePressed,
     DismissToast(u64),
     AnimationTick(Instant),
-    /// A press, a wheel turn or a key while new commits are ticked.
+    /// A press, a touch, a wheel turn or a key while new commits are ticked.
     EndCommitTicks,
     /// "Thử lại" on the boot screen.
     BootRetry,
@@ -624,7 +624,7 @@ fn window_event(
     }
 }
 
-/// While new commits are ticked, any press, wheel turn or key ends the ticks.
+/// While new commits are ticked, any press, touch, wheel turn or key ends the ticks.
 fn commit_ticks_event(
     event: iced::Event,
     _status: iced::event::Status,
@@ -634,7 +634,8 @@ fn commit_ticks_event(
         event,
         iced::Event::Mouse(
             iced::mouse::Event::ButtonPressed(_) | iced::mouse::Event::WheelScrolled { .. }
-        ) | iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { .. })
+        ) | iced::Event::Touch(iced::touch::Event::FingerPressed { .. })
+            | iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { .. })
     )
     .then_some(Message::EndCommitTicks)
 }
@@ -1163,7 +1164,7 @@ impl App {
     /// does not say that.
     fn hand_over_marks(&self) -> [StepGlyph; 5] {
         let workflow = self.compute_workflow();
-        self.step_rows().map(|row| {
+        self.step_rows_of(&workflow).map(|row| {
             if workflow.steps[row.id.index()].state == StepState::Done {
                 row.glyph
             } else {
@@ -1174,6 +1175,10 @@ impl App {
 
     /// Lets the finished steps hand over, as far as this window shows motion.
     fn watch_marks(&mut self) {
+        // With nothing painted, only commits can finish step 3, and no painting made those.
+        if self.heatmap_grid.total_planned == 0 {
+            self.handover.disarm(StepId::Paint);
+        }
         self.handover.observe(self.hand_over_marks());
         if self.anim.reduced_motion || self.window_minimized {
             self.handover.snap();
@@ -2603,6 +2608,8 @@ impl App {
                     }
                     Err(err) => {
                         self.session.activity_end(ActivityKind::Sync, false);
+                        // Before the follow-up fetch below, which arms again.
+                        self.handover.disarm(StepId::Sync);
                         if !superseded {
                             let reveal = self.refresh_veil.finish(now, RefreshOutcome::Failure);
                             self.pending_reveal = Some(reveal);
@@ -2740,6 +2747,7 @@ impl App {
                 }
                 Err(err) => {
                     self.session.activity_end(ActivityKind::Repo, false);
+                    self.handover.disarm(StepId::Repo);
                     self.toasts.push(ToastKind::Error, err, Instant::now());
                 }
             },
@@ -2867,6 +2875,7 @@ impl App {
                 }
                 Err(err) => {
                     self.session.activity_end(ActivityKind::Repo, false);
+                    self.handover.disarm(StepId::Repo);
                     self.toasts.push(ToastKind::Error, err, Instant::now());
                 }
             },
@@ -3119,6 +3128,7 @@ impl App {
                 }
                 Err(err) => {
                     self.session.activity_end(ActivityKind::Execute, false);
+                    self.handover.disarm(StepId::Commits);
                     self.executing_counts.clear();
                     return self.recover_failed_mutation(err);
                 }
@@ -3238,6 +3248,7 @@ impl App {
                 }
                 Err(err) => {
                     self.session.activity_end(ActivityKind::Push, false);
+                    self.handover.disarm(StepId::Push);
                     return self.recover_failed_mutation(err);
                 }
             },
@@ -3894,7 +3905,11 @@ impl App {
 
     /// The five rows of the sidebar, from the same state the workflow is computed from.
     pub(crate) fn step_rows(&self) -> [StepRow; 5] {
-        let workflow = self.compute_workflow();
+        self.step_rows_of(&self.compute_workflow())
+    }
+
+    /// [`Self::step_rows`] for a caller that has the workflow already.
+    fn step_rows_of(&self, workflow: &ComputedWorkflow) -> [StepRow; 5] {
         let running = self.session.running_activity();
         let warning_step = self.warning_step();
         StepId::all().map(|id| {
