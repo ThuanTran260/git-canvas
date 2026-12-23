@@ -3997,10 +3997,11 @@ impl App {
     }
 
     /// Which sides of the shell are on screen or on their way there: the steps, and Explore.
-    /// Only a change from one to the other needs both.
+    /// Only a change from one to the other needs both, and on the way to Explore only until the
+    /// steps are gone.
     fn sides(&self) -> (bool, bool) {
         let (exploring, stage) = (self.explore.is_open(), self.anim.explore_stage());
-        (!exploring || stage < 1.0, exploring || stage > 0.0)
+        (!exploring || stage < STEPS_GONE, exploring || stage > 0.0)
     }
 
     /// The main panel of Explore.
@@ -4891,6 +4892,57 @@ pub mod tests {
         assert_eq!(app.sides(), (true, true));
         tick_frames(&mut app, 80);
         assert_eq!(app.sides(), STEPS_ONLY);
+    }
+
+    #[test]
+    fn on_the_way_to_explore_the_steps_are_built_only_while_they_are_seen() {
+        let mut app = opening_explore();
+        let (mut now, mut without) = (app.fx_now, 0);
+        for _ in 0..80 {
+            now += Duration::from_millis(16);
+            let _ = app.update(Message::AnimationTick(now));
+            let gone = app.anim.explore_stage() >= STEPS_GONE;
+            assert_eq!(app.sides(), (!gone, true));
+            without += usize::from(gone && app.anim.explore_stage() < 1.0);
+        }
+        assert!(without > 10, "{without}");
+
+        // Turned round where they are gone, they are there from the first frame.
+        let mut app = opening_explore();
+        while app.anim.explore_stage() < STEPS_GONE {
+            tick_frames(&mut app, 1);
+        }
+        assert_eq!(app.sides(), EXPLORE_ONLY);
+        let _ = app.update(Message::SelectStep(StepId::Repo));
+        assert_eq!(app.sides(), (true, true));
+    }
+
+    #[test]
+    fn work_that_runs_under_explore_keeps_its_spinner_turning() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SubmitFetch);
+        enter_explore(&mut app);
+        tick_frames(&mut app, 80);
+        assert_eq!(app.sides(), EXPLORE_ONLY);
+        let phase = app.anim.spinner_phase;
+        tick_frames(&mut app, 5);
+        assert_ne!(app.anim.spinner_phase, phase);
+    }
+
+    #[test]
+    fn the_drawer_over_explore_keeps_its_own_motion() {
+        let mut app = settled_boot_app();
+        enter_explore(&mut app);
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Repo));
+        tick_frames(&mut app, 80);
+        assert!(app.anim.is_drawer_visible() && !app.anim.is_active());
+        app.anim.set_repo_counters(400, 30);
+        app.anim.trigger_push_glow();
+        tick_frames(&mut app, 3);
+        assert!(app.anim.commits_display() < 400 && app.anim.is_active());
+        tick_frames(&mut app, 200);
+        assert_eq!(app.anim.commits_display(), 400);
+        assert!(!app.anim.is_active());
     }
 
     #[test]

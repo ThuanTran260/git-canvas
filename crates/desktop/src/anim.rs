@@ -253,13 +253,16 @@ impl AnimState {
         self.rest_clock();
     }
 
-    /// Puts all that only the steps show in place: the selected step, and what moves on the card
-    /// of the repository.
+    /// Puts what nobody sees while Explore covers the steps in place: the selected step, and
+    /// without the drawer what moves on its card of the repository. The clock goes on, for work
+    /// that is still running.
     pub fn settle_steps(&mut self) {
-        self.commits.snap();
-        self.ahead.snap();
-        self.push_glow = 0.0;
-        self.finish_stage_transition();
+        self.stage = None;
+        if !self.is_drawer_visible() {
+            self.commits.snap();
+            self.ahead.snap();
+            self.push_glow = 0.0;
+        }
     }
 
     /// Heads for Explore or for the steps, from where the change is and at the speed it has.
@@ -651,7 +654,7 @@ mod tests {
         run(&mut anim, Instant::now(), 0, 32);
         assert!(anim.is_active());
         anim.settle_steps();
-        assert!(!anim.is_active() && anim.last_tick.is_none());
+        assert!(!anim.is_active() && anim.last_tick.is_some());
         assert_eq!((anim.commits_display(), anim.ahead_display()), (40, 3));
     }
 

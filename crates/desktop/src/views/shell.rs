@@ -27,15 +27,15 @@ pub struct ShellProps<'a, M> {
     pub sidebar: Element<'a, M>,
     /// In the sidebar's place at the steps of a narrow window.
     pub rail: Element<'a, M>,
-    /// Center and inspector, while any of them can be seen (`stage < 1`). The center is the hero
-    /// panel over the detail panel.
+    /// Center and inspector, while any of them can be seen and all the way back to them. The
+    /// center is the hero panel over the detail panel.
     pub steps: Option<(Element<'a, M>, Element<'a, M>)>,
     /// The main panel of Explore, while any of it can be seen (`stage > 0`).
     pub map: Option<Element<'a, M>>,
     /// 0 at the steps, 1 at Explore.
     pub stage: f32,
     /// Explore is where `stage` is going or has come to: it takes the input and the steps do not.
-    /// While it is on its way, both sides are needed.
+    /// What it goes to is needed all the way, what it leaves while that is seen.
     pub exploring: bool,
     /// The display scale the CPU glass image is rendered at; the GPU surface takes the
     /// renderer's own.
