@@ -193,6 +193,14 @@ pub mod explore {
     /// The size label shown while a frame or divider is dragged.
     pub const BADGE: Color = color!(0xffffff);
     pub const BADGE_TEXT: Color = color!(0x11214f);
+    /// Under a card held by its header.
+    pub const HELD_SHADOW: Color = color!(0x02061a, 0.7);
+    /// The name that follows the pointer while a section header is dragged.
+    pub const GHOST: Color = color!(0x24397c);
+    pub const GHOST_SHADOW: Color = color!(0x02061a, 0.6);
+    /// Around the shared card while a pulled-out card is held over it.
+    pub const DROP_OUTLINE: Color = color!(0x8fc4ff);
+    pub const SCROLL_THUMB: Color = color!(0xaac3ff, 0.4);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -7,9 +7,13 @@ use iced::{border, Border, Color, Font, Point, Rectangle, Renderer, Shadow, Size
 use git_canvas_core::browse::LineKind;
 
 use super::camera::Camera;
-use super::card_body::{CardBody, Slot, ADVANCE, BOTTOM, GAP, HEAD, NOTE_ROW, PAD, RIM, SEC};
-use super::card_input::{
-    buttons_show, divider_x, header_buttons, section_buttons, summarised, Zone, CORNER, LABEL_PX,
+use super::card_body::{
+    CardBody, Slot, ADVANCE, BOTTOM, GAP, HEAD, INFO, NOTE_ROW, PAD, RIM, SEC,
+};
+use super::card_input::CardDrag;
+use super::card_zone::{
+    buttons_show, divider_x, header_buttons, scrollbar, section_buttons, summarised, Zone, CORNER,
+    LABEL_PX,
 };
 use super::cards::{Card, Edge};
 use super::diff_text;
@@ -41,7 +45,10 @@ struct View<'a> {
 }
 
 /// Draws a card. `origin` is the map's top-left in the window and nothing is drawn outside
-/// `clip`; `hover` is the zone of this card under the pointer.
+/// `clip`; `hover` is the zone of this card under the pointer, and `drag` says whether the card
+/// is held or aimed at and what its size label reads. Cards are drawn in the order of
+/// `stacked(cards, drag.lifted())`, and `card_above::draw_above` after the last one.
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     renderer: &mut Renderer,
     card: &Card,
@@ -50,6 +57,7 @@ pub fn draw(
     origin: Vector,
     clip: Rectangle,
     hover: Option<&Zone>,
+    drag: &CardDrag,
 ) {
     let scale = camera.scale();
     let world = card.rect();
@@ -57,13 +65,23 @@ pub fn draw(
     let rect = Rectangle::new(camera.to_screen(world.position()) + origin, size);
     let drawable = rect.width > 0.0 && rect.height > 0.0 && rect.x.is_finite() && rect.y.is_finite();
     // The shadow reaches past the card.
-    if !(drawable && rect.expand(48.0 * scale).intersects(&clip)) {
+    if !(drawable && rect.expand(100.0 * scale).intersects(&clip)) {
         return;
     }
     let view = View { card, body, rect, scale, hover };
     renderer.with_layer(clip, |renderer| {
-        view.frame(renderer);
+        view.frame(renderer, drag.lifted() == Some(card.id));
         view.header(renderer, clip);
+        // After the frame, whose shadow would cover it.
+        if drag.drop_target() == Some(card.id) {
+            let ring = view.place(-3.0, -3.0, world.width + 6.0, world.height + 6.0);
+            let border = Border {
+                color: explore::DROP_OUTLINE,
+                width: 3.0 * scale,
+                radius: ((RADIUS + 3.0) * scale).into(),
+            };
+            quad(renderer, ring, Color::TRANSPARENT, border);
+        }
     });
     let Some(inside) = rect.intersection(&clip) else { return };
     let under_header = view.place(0.0, HEAD, world.width, world.height - HEAD - BOTTOM);
@@ -75,7 +93,7 @@ pub fn draw(
             view.section_headers(renderer, area);
         }
     }
-    renderer.with_layer(inside, |renderer| view.on_top(renderer, inside));
+    renderer.with_layer(inside, |renderer| view.on_top(renderer, drag.label(card.id), inside));
 }
 
 impl View<'_> {
@@ -170,7 +188,13 @@ impl View<'_> {
         quad(renderer, bounds, color, border::rounded(radius * self.scale));
     }
 
-    fn frame(&self, renderer: &mut Renderer) {
+    /// `held` gives the card the deeper shadow of one that is lifted.
+    fn frame(&self, renderer: &mut Renderer, held: bool) {
+        let (color, down, blur) = if held {
+            (explore::HELD_SHADOW, 30.0, 70.0)
+        } else {
+            (role::SHADOW, 18.0, 44.0)
+        };
         renderer.fill_quad(
             renderer::Quad {
                 bounds: self.rect,
@@ -180,9 +204,9 @@ impl View<'_> {
                     radius: (RADIUS * self.scale).into(),
                 },
                 shadow: Shadow {
-                    color: role::SHADOW,
-                    offset: Vector::new(0.0, 18.0 * self.scale),
-                    blur_radius: 44.0 * self.scale,
+                    color,
+                    offset: Vector::new(0.0, down * self.scale),
+                    blur_radius: blur * self.scale,
                 },
                 snap: false,
             },
@@ -220,11 +244,20 @@ impl View<'_> {
         let sum = |count: fn(&Slot) -> u32| -> u64 {
             self.body.slots.iter().map(|slot| u64::from(count(slot))).sum()
         };
-        let added = format!("+{}", sum(|slot| slot.source.added));
-        let removed = format!("−{}", sum(|slot| slot.source.removed));
-        let counts = self.measure(&added, UI_FONT_MEDIUM, LABEL_PX)
-            + self.measure(&removed, UI_FONT_MEDIUM, LABEL_PX)
-            + 2.0 * GAP;
+        let (added, removed) = (sum(|slot| slot.source.added), sum(|slot| slot.source.removed));
+        // Nothing to count without a patch, while loading, or on a pull request or comment.
+        let shown: Vec<(String, Color)> = if added + removed > 0 {
+            vec![
+                (format!("+{added}"), explore::ADDED),
+                (format!("−{removed}"), explore::REMOVED),
+            ]
+        } else {
+            Vec::new()
+        };
+        let counts: f32 = shown
+            .iter()
+            .map(|(content, _)| self.measure(content, UI_FONT_MEDIUM, LABEL_PX) + GAP)
+            .sum();
         let from = 12.0;
         let y = (HEAD - TITLE_PX * 1.3) / 2.0;
         let to = from + self.measure(&title, UI_FONT_SEMIBOLD, TITLE_PX).min(right - from - counts);
@@ -232,7 +265,7 @@ impl View<'_> {
         self.fitted(renderer, &title, UI_FONT_SEMIBOLD, TITLE_PX, (from, to, y), false, role::LABEL, clip);
         let Some(clip) = self.place(0.0, 0.0, right, HEAD).intersection(&clip) else { return };
         let mut x = to + GAP;
-        for (content, color) in [(added, explore::ADDED), (removed, explore::REMOVED)] {
+        for (content, color) in shown {
             let at = (x, y + 0.5);
             x += self.write(renderer, &content, UI_FONT_MEDIUM, LABEL_PX, at, Align::Left, color, clip);
             x += GAP;
@@ -250,7 +283,10 @@ impl View<'_> {
             Zone::Larger => ("A+", self.body.text_px >= 20.0),
             Zone::PutBack => ("⇤", false),
             Zone::PullOut(_) => ("⧉", self.body.slots.len() < 2),
-            Zone::Copy(_) => ("Chép", false),
+            Zone::Copy(key) => {
+                let slot = self.body.slot(key);
+                ("Chép", !slot.is_some_and(|slot| slot.source.can_copy()))
+            }
             Zone::Open(_) => ("↗", false),
             Zone::Fill if self.card.frame.is_filled() => ("Thu lại", false),
             Zone::Fill => ("⤢", false),
@@ -284,9 +320,9 @@ impl View<'_> {
     fn lines(&self, renderer: &mut Renderer, area: Rectangle) {
         let card = self.card.rect();
         let end = card.height - BOTTOM;
-        let mut two_columns = false;
-        for slot in &self.body.slots {
-            let top = HEAD + slot.top + slot.head - self.card.scroll;
+        let (slots, scroll) = self.body.shown(self.card.scroll);
+        for slot in slots {
+            let top = HEAD + slot.top + slot.head - scroll;
             if top + slot.body <= HEAD || top >= end {
                 continue;
             }
@@ -305,7 +341,6 @@ impl View<'_> {
             }
             let Some(wrapped) = &slot.wrapped else { continue };
             let two = self.card.two && !slot.source.is_prose();
-            two_columns |= two;
             let height = self.body.row_height();
             let shown = wrapped.visible((HEAD - top) / height, (end - top) / height);
             for row in &wrapped.rows()[shown] {
@@ -338,7 +373,8 @@ impl View<'_> {
                 }
             }
         }
-        if two_columns {
+        // Under the section headers, which take the pointer where they cover it.
+        if self.card.two && self.body.shows_columns(self.card.scroll, card.height) {
             let x = divider_x(self.card, self.body);
             let color = if self.hover == Some(&Zone::Divider) {
                 explore::LINK
@@ -346,6 +382,16 @@ impl View<'_> {
                 explore::DIVIDER
             };
             self.fill(renderer, rectangle(x - 1.0, HEAD, 2.0, end - HEAD), color, 0.0);
+            let handle = rectangle(x - 4.0, HEAD + (card.height - HEAD) * 0.46, 8.0, 34.0);
+            self.fill(renderer, handle, explore::DIVIDER_HANDLE, 4.0);
+        }
+        if let Some(bar) = scrollbar(self.card, self.body) {
+            let color = if self.hover == Some(&Zone::Scrollbar) {
+                explore::GRIP
+            } else {
+                explore::SCROLL_THUMB
+            };
+            self.fill(renderer, bar.thumb, color, 2.0);
         }
     }
 
@@ -448,15 +494,38 @@ impl View<'_> {
     /// Each header that shows gets a layer of its own, over the lines that scroll under it.
     fn section_headers(&self, renderer: &mut Renderer, area: Rectangle) {
         let size = self.card.rect().size();
-        for slot in &self.body.slots {
-            let y = HEAD + slot.header_y(self.card.scroll);
-            if slot.head == 0.0 || y + SEC <= HEAD || y >= size.height - BOTTOM {
+        let (slots, scroll) = self.body.shown(self.card.scroll);
+        for slot in slots {
+            let y = HEAD + slot.header_y(scroll);
+            if slot.head == 0.0 || y + slot.head <= HEAD || y >= size.height - BOTTOM {
                 continue;
             }
-            let header = self.place(RIM, y, size.width - 2.0 * RIM, SEC);
+            let header = self.place(RIM, y, size.width - 2.0 * RIM, slot.head);
             if let Some(clip) = header.intersection(&area) {
-                renderer.with_layer(clip, |renderer| self.section_header(renderer, slot, y, clip));
+                renderer.with_layer(clip, |renderer| {
+                    if self.card.shared {
+                        self.section_header(renderer, slot, y, clip);
+                    }
+                    let below = if self.card.shared { y + SEC } else { y };
+                    self.info(renderer, slot, below, clip);
+                });
             }
+        }
+    }
+
+    /// Where the file is, or was: each path cut at its start, so that its name stays.
+    fn info(&self, renderer: &mut Renderer, slot: &Slot, mut y: f32, clip: Rectangle) {
+        let width = self.card.rect().width;
+        for (words, path) in &slot.info {
+            let band = rectangle(RIM, y, width - 2.0 * RIM, INFO);
+            self.fill(renderer, band, explore::CARD_SECTION, 0.0);
+            let text_y = y + (INFO - LABEL_PX * 1.3) / 2.0;
+            let color = role::SECONDARY_LABEL;
+            let at = (PAD, text_y);
+            let wide = self.write(renderer, words, UI_FONT, LABEL_PX, at, Align::Left, color, clip);
+            let span = (PAD + wide, width - PAD, text_y);
+            self.fitted(renderer, path, MONO_FONT, LABEL_PX, span, true, color, clip);
+            y += INFO;
         }
     }
 
@@ -508,7 +577,11 @@ impl View<'_> {
             }
             let title = slot.source.title.as_str();
             let name = title.rsplit('/').next().unwrap_or(title);
-            let counts = format!("+{} −{}", slot.source.added, slot.source.removed);
+            let counts = if slot.source.added + slot.source.removed > 0 {
+                format!("+{} −{}", slot.source.added, slot.source.removed)
+            } else {
+                String::new()
+            };
             for (content, font, color, down) in [
                 (name, UI_FONT_MEDIUM, role::LABEL, 0.0),
                 (counts.as_str(), UI_FONT, role::SECONDARY_LABEL, SUMMARY_PX * 1.5),
@@ -536,15 +609,9 @@ impl View<'_> {
         }
     }
 
-    /// The divider's handle, the grips and the size label.
-    fn on_top(&self, renderer: &mut Renderer, clip: Rectangle) {
+    /// The grips and the size label.
+    fn on_top(&self, renderer: &mut Renderer, label: Option<&str>, clip: Rectangle) {
         let Size { width, height } = self.card.rect().size();
-        let readable = !summarised(self.body, self.scale);
-        if self.card.two && readable && self.body.has_columns() {
-            let x = divider_x(self.card, self.body);
-            let y = HEAD + (height - HEAD) * 0.46;
-            self.fill(renderer, rectangle(x - 4.0, y, 8.0, 34.0), explore::DIVIDER_HANDLE, 4.0);
-        }
         if !self.card.frame.is_filled() {
             let strip = match self.hover {
                 Some(Zone::Edge(Edge::Right)) => {
@@ -564,7 +631,7 @@ impl View<'_> {
             self.fill(renderer, rectangle(width - 14.0, height - 7.0, 9.0, 2.0), color, 1.0);
             self.fill(renderer, rectangle(width - 7.0, height - 14.0, 2.0, 9.0), color, 1.0);
         }
-        if let Some(label) = &self.body.label {
+        if let Some(label) = label {
             let wide = self.measure(label, UI_FONT_SEMIBOLD, TITLE_PX) + 18.0;
             let badge = rectangle((width - wide) / 2.0, height - 30.0, wide, 22.0);
             self.fill(renderer, badge, explore::BADGE, 7.0);
@@ -588,277 +655,6 @@ fn quad(renderer: &mut Renderer, bounds: Rectangle, color: Color, border: Border
 }
 
 #[cfg(test)]
-mod tests {
-    use std::cell::RefCell;
-    use std::sync::Arc;
+#[path = "card_view_tests.rs"]
+mod tests;
 
-    use git_canvas_core::browse::FileDiff;
-    use iced::advanced::layout::{self, Layout};
-    use iced::advanced::widget::{Tree, Widget};
-    use iced::advanced::{Clipboard, Shell};
-    use iced::mouse::{self, ScrollDelta};
-    use iced::{Element, Event, Length, Theme};
-
-    use super::*;
-    use crate::explore::card_body::tests::{details_of, file, key, numbered, open, shared, VIEW};
-    use crate::explore::card_body::{CardBodies, SectionText};
-    use crate::explore::card_input::{handle, hover, stacked, CardDrag, Outcome};
-    use crate::explore::cards::Cards;
-    use crate::glass::{composite_over, contrast_ratio};
-    use crate::widgets::test_rig::{Rig, Shot};
-
-    struct State {
-        cards: Cards,
-        bodies: CardBodies,
-        camera: Camera,
-        drag: CardDrag,
-    }
-
-    /// The part of the map widget the cards need.
-    struct Host<'a>(&'a RefCell<State>);
-
-    impl Widget<Outcome, Theme, Renderer> for Host<'_> {
-        fn size(&self) -> Size<Length> {
-            Size::new(Length::Fill, Length::Fill)
-        }
-
-        fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
-            layout::Node::new(limits.max())
-        }
-
-        fn update(
-            &mut self,
-            _: &mut Tree,
-            event: &Event,
-            layout: Layout<'_>,
-            cursor: mouse::Cursor,
-            _: &Renderer,
-            _: &mut dyn Clipboard,
-            shell: &mut Shell<'_, Outcome>,
-            _: &Rectangle,
-        ) {
-            let state = &mut *self.0.borrow_mut();
-            let at = cursor.position_from(layout.position());
-            let outcome = handle(
-                event,
-                at,
-                &mut state.cards,
-                &mut state.bodies,
-                &state.camera,
-                layout.bounds().size(),
-                &mut state.drag,
-            );
-            if outcome != Outcome::Ignored {
-                state.cards.snap();
-                shell.request_redraw();
-                shell.publish(outcome);
-            }
-        }
-
-        fn draw(
-            &self,
-            _: &Tree,
-            renderer: &mut Renderer,
-            _: &Theme,
-            _: &renderer::Style,
-            layout: Layout<'_>,
-            cursor: mouse::Cursor,
-            _: &Rectangle,
-        ) {
-            let state = self.0.borrow();
-            let State { cards, bodies, camera, .. } = &*state;
-            let bounds = layout.bounds();
-            let under = cursor
-                .position_from(bounds.position())
-                .and_then(|at| hover(cards, bodies, camera, at));
-            for card in stacked(cards) {
-                let Some(body) = bodies.get(card.id) else { continue };
-                let zone = under.as_ref().filter(|(id, _)| *id == card.id).map(|(_, zone)| zone);
-                let origin = Vector::new(bounds.x, bounds.y);
-                draw(renderer, card, body, camera, origin, bounds, zone);
-            }
-        }
-    }
-
-    fn state(files: Vec<Arc<FileDiff>>) -> RefCell<State> {
-        let (cards, bodies) = open(files);
-        let mut camera = Camera::new();
-        // The card stands at (650, 0); bring it into a smaller window.
-        camera.pan(Vector::new(-630.0, 20.0));
-        RefCell::new(State { cards, bodies, camera, drag: CardDrag::default() })
-    }
-
-    fn view(state: &RefCell<State>) -> Element<'_, Outcome> {
-        Element::new(Host(state))
-    }
-
-    fn shot(rig: &mut Rig, state: &RefCell<State>) -> Shot {
-        rig.frame(0, view(state))
-    }
-
-    fn shaped(state: &RefCell<State>) -> usize {
-        let state = state.borrow();
-        let id = shared(&state.cards).id;
-        state.bodies.get(id).expect("body").shaped()
-    }
-
-    const PATCH: &str = "@@ -10,6 +10,7 @@ impl App {
- fn finish_sync(&mut self, result: SyncResult) -> Task<Message> {
--    self.status = Status::Idle;
-+    self.status = Status::from_result(&result, self.last_good_sync);
-+    self.toasts.retain(|toast| toast.kind != ToastKind::Progress);
-     if let Err(error) = result {
-         // Tiếng Việt có dấu, 漢字 và 👨\u{200d}👩 vẫn đứng đúng chỗ trên một dòng rất dài.
--        return self.fail(error);
-+        return self.fail_and_keep_view(error, self.selected_day);
-\\ No newline at end of file";
-
-    #[test]
-    fn only_the_visible_rows_of_a_large_file_are_shaped() {
-        let state = state(vec![file(0, &numbered("big", 20_000))]);
-        let mut rig = Rig::new(800.0, 600.0);
-        shot(&mut rig, &state);
-        let first = shaped(&state);
-        // 400 px of card hold under 20 rows of 18.6 px: two numbers and one or two pieces each,
-        // and the labels.
-        assert!((20..120).contains(&first), "{first}");
-        {
-            let state = &mut *state.borrow_mut();
-            let id = shared(&state.cards).id;
-            state.bodies.scroll_by(&mut state.cards, id, 100_000.0);
-        }
-        shot(&mut rig, &state);
-        assert!(shaped(&state) - first < 100, "{}", shaped(&state));
-    }
-
-    #[test]
-    fn a_new_text_for_a_file_never_shows_the_old_one() {
-        let mut rig = Rig::new(800.0, 600.0);
-        let reused = state(vec![file(0, "@@ -1 +1 @@\n alpha alpha")]);
-        let before = shot(&mut rig, &reused);
-        {
-            let state = &mut *reused.borrow_mut();
-            let newer = details_of(vec![file(0, "@@ -1 +1 @@\n gamma gamma")]);
-            state.bodies.sync(&mut state.cards, &newer);
-        }
-        let after = shot(&mut rig, &reused);
-        assert_ne!(before.pixels(), after.pixels());
-        let fresh = state(vec![file(0, "@@ -1 +1 @@\n gamma gamma")]);
-        let mut other = Rig::new(800.0, 600.0);
-        assert!(shot(&mut other, &fresh).pixels() == after.pixels());
-    }
-
-    #[test]
-    fn the_wheel_and_the_buttons_work_through_a_widget() {
-        let state = state(vec![file(0, &numbered("alpha", 80))]);
-        let mut rig = Rig::new(800.0, 600.0);
-        let before = shot(&mut rig, &state);
-        rig.point(200.0, 200.0);
-        let delta = ScrollDelta::Lines { x: 0.0, y: -2.0 };
-        let wheel = Event::Mouse(mouse::Event::WheelScrolled { delta });
-        let (messages, asks) = rig.send(view(&state), &[wheel]);
-        assert_eq!((messages, asks), (vec![Outcome::Changed], true));
-        let after = shot(&mut rig, &state);
-        assert_ne!(before.pixels(), after.pixels());
-        assert!(!after.asks, "at rest nothing asks for frames");
-    }
-
-    #[test]
-    fn a_tiny_or_empty_map_draws_without_a_panic() {
-        let state = state(vec![file(0, PATCH)]);
-        {
-            let state = &mut *state.borrow_mut();
-            let id = shared(&state.cards).id;
-            state.cards.fill(id, Size::ZERO);
-            state.bodies.reflow(&mut state.cards);
-            state.cards.snap();
-        }
-        shot(&mut Rig::new(800.0, 600.0), &state);
-        shot(&mut Rig::new(1.0, 1.0), &state);
-    }
-
-    #[test]
-    fn card_text_can_be_read_on_what_is_behind_it() {
-        let tinted = |tint: Color| {
-            let line = composite_over(with_alpha(tint, explore::TINT), explore::CARD);
-            composite_over(with_alpha(tint, explore::MARK_TINT), line)
-        };
-        for behind in [explore::CARD, tinted(explore::ADDED), tinted(explore::REMOVED)] {
-            let text = composite_over(role::LABEL, behind);
-            assert!(contrast_ratio(text, behind) >= 4.5, "{behind:?}");
-        }
-        for tint in [explore::ADDED, explore::REMOVED] {
-            let line = composite_over(with_alpha(tint, explore::TINT), explore::CARD);
-            for text in [explore::FAINT, tint] {
-                assert!(contrast_ratio(text, line) >= 4.5, "{text:?} on {line:?}");
-            }
-        }
-        assert!(contrast_ratio(explore::FAINT, explore::CARD) >= 4.5);
-        let hunk = composite_over(with_alpha(explore::HUNK, explore::TINT), explore::CARD);
-        assert!(contrast_ratio(explore::LINK, hunk) >= 4.5);
-        assert!(contrast_ratio(explore::BADGE_TEXT, explore::BADGE) >= 4.5);
-    }
-
-    /// Writes the pictures looked at by eye into the folder `EXPLORE_SHOTS` names.
-    #[test]
-    #[ignore = "writes files; set EXPLORE_SHOTS"]
-    fn render_the_cards_to_png() {
-        let Some(folder) = std::env::var_os("EXPLORE_SHOTS") else { return };
-        let folder = std::path::PathBuf::from(folder);
-        let save = |name: &str, state: &RefCell<State>, cursor: Option<(f32, f32)>| {
-            let mut rig = Rig::new(1100.0, 620.0);
-            if let Some((x, y)) = cursor {
-                rig.point(x, y);
-            }
-            let shot = shot(&mut rig, state);
-            image::save_buffer(folder.join(name), shot.pixels(), 1100, 620, image::ColorType::Rgba8)
-                .expect("write png");
-        };
-        let long = format!("{PATCH}\n@@ -90,2 +91,2 @@\n let a = 1;\n+let b = 2;");
-        let files = || vec![file(0, &long), file(1, &numbered("second", 30))];
-        let act = |state: &RefCell<State>, change: &dyn Fn(&mut State)| {
-            let state = &mut *state.borrow_mut();
-            change(state);
-            state.bodies.reflow(&mut state.cards);
-            state.cards.snap();
-        };
-
-        let one = state(files());
-        save("one-column.png", &one, Some((200.0, 80.0)));
-        act(&one, &|state| {
-            let id = shared(&state.cards).id;
-            state.cards.get_mut(id).expect("card").two = true;
-        });
-        save("two-columns.png", &one, None);
-        act(&one, &|state| {
-            let id = shared(&state.cards).id;
-            state.cards.pull_out(&key(1), None).expect("pull out");
-            state.cards.place(610.0, 0.0, VIEW);
-            state.bodies.reflow(&mut state.cards);
-            state.cards.get_mut(id).expect("card").two = false;
-            state.bodies.get_mut(id).expect("body").label = None;
-            state.camera.zoom_to(0.72, Point::ORIGIN);
-            state.camera.jump();
-        });
-        save("pulled-out.png", &one, None);
-        act(&one, &|state| {
-            state.camera.zoom_to(0.45, Point::ORIGIN);
-            state.camera.jump();
-        });
-        save("summary.png", &one, None);
-        let note = state(vec![file(0, PATCH)]);
-        act(&note, &|state| {
-            state.bodies.sync(&mut state.cards, &|_| SectionText::NoPatch {
-                url: "https://github.com/a/b".into(),
-            });
-        });
-        save("no-patch.png", &note, None);
-        let dragged = state(files());
-        {
-            let state = &mut *dragged.borrow_mut();
-            let id = shared(&state.cards).id;
-            state.bodies.get_mut(id).expect("body").label = Some("Thấy 17 dòng".into());
-        }
-        save("label.png", &dragged, Some((300.0, 418.0)));
-    }
-}
