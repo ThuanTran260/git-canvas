@@ -243,6 +243,15 @@ impl AnimState {
         self.rest_clock();
     }
 
+    /// Puts all that only the steps show in place: the selected step, and what moves on the card
+    /// of the repository.
+    pub fn settle_steps(&mut self) {
+        self.commits.snap();
+        self.ahead.snap();
+        self.push_glow = 0.0;
+        self.finish_stage_transition();
+    }
+
     /// Heads for Explore or for the steps, from where the change is and at the speed it has.
     pub fn set_exploring(&mut self, open: bool) {
         self.explore.aim(if open { 1.0 } else { 0.0 });
@@ -589,6 +598,19 @@ mod tests {
         assert!(!anim.is_active() && anim.last_tick.is_none());
         anim.set_exploring(true);
         assert!(!anim.is_active(), "told again, it stays");
+    }
+
+    #[test]
+    fn covered_steps_have_nothing_moving() {
+        let mut anim = AnimState::default();
+        anim.start_stage_transition(StepId::Sync, Direction::Forward, None);
+        anim.set_repo_counters(40, 3);
+        anim.trigger_push_glow();
+        run(&mut anim, Instant::now(), 0, 32);
+        assert!(anim.is_active());
+        anim.settle_steps();
+        assert!(!anim.is_active() && anim.last_tick.is_none());
+        assert_eq!((anim.commits_display(), anim.ahead_display()), (40, 3));
     }
 
     #[test]

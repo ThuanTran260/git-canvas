@@ -6,7 +6,7 @@ use iced::advanced::widget::operation::Scrollable;
 use iced::advanced::widget::{tree, Id, Operation, Tree, Widget};
 use iced::advanced::{mouse, overlay, renderer, Clipboard, Renderer as _, Shell};
 use iced::{
-    touch, window, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, Vector,
+    keyboard, window, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, Vector,
 };
 
 use crate::views::glass_gpu::{self, Redraw, SurfaceInput, SurfaceState, Uniforms, MAX_PANELS};
@@ -127,6 +127,11 @@ struct ShellState {
     /// The hero's height when the steps were last laid out.
     hero_h: f32,
     placed: Placed,
+    /// The keys held down now, as the window last told.
+    modifiers: keyboard::Modifiers,
+    /// The slots that took no input for a while, and may think of a button or a key as held down
+    /// that was let go since.
+    behind: [bool; SLOTS],
 }
 
 struct GlassShell<'a, M> {
@@ -251,13 +256,16 @@ impl<'a, M> GlassShell<'a, M> {
     }
 }
 
-/// Whether `event` ends a press. A press under way on what leaves has to end there too.
-fn is_release(event: &Event) -> bool {
-    matches!(
-        event,
-        Event::Mouse(mouse::Event::ButtonReleased(_))
-            | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. })
-    )
+/// What `slot` is told before the first event it takes again: nothing is pressed any more, and
+/// which keys are held down.
+fn catch_up(slot: usize, modifiers: keyboard::Modifiers) -> [Event; 2] {
+    let let_go = if slot == MAP {
+        // The map takes a release for a click wherever the pointer is.
+        Event::Window(window::Event::Unfocused)
+    } else {
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+    };
+    [let_go, Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers))]
 }
 
 impl<M> Widget<M, Theme, Renderer> for GlassShell<'_, M> {
@@ -342,6 +350,9 @@ impl<M> Widget<M, Theme, Renderer> for GlassShell<'_, M> {
             };
             let place = if slot == INSPECTOR { poses.inspector.rect.position() } else { at_rest.position() };
             nodes.push(node.move_to(place));
+        }
+        for slot in 0..SLOTS {
+            state.behind[slot] |= !self.takes_input(&state.placed, slot, size.width);
         }
         layout::Node::with_children(size, nodes)
     }
@@ -474,32 +485,38 @@ impl<M> Widget<M, Theme, Renderer> for GlassShell<'_, M> {
         if matches!(renderer, Renderer::Primary(_)) && layout.bounds().width > 0.0 {
             self.drive_surface(&mut state.surface, event, cursor, shell);
         }
+        if let Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) = event {
+            state.modifiers = *modifiers;
+        }
         // Under the boot screen the widgets still keep their own time, and nothing else.
         if self.surface.blocked && !matches!(event, Event::Window(_)) {
             return;
         }
         let width = layout.bounds().width;
         for (slot, layout) in placed.slots(layout) {
-            // The map takes a release for a click wherever the pointer is. As it leaves, it is
-            // told what makes it drop the press instead.
-            let dropped = slot == MAP && !self.stays(slot, width) && is_release(event);
-            let event = if dropped { &Event::Window(window::Event::Unfocused) } else { event };
+            let takes_input = self.takes_input(&placed, slot, width);
             let heard = match event {
                 // What cannot be seen keeps no time, and so asks for no frames.
                 Event::Window(window::Event::RedrawRequested(_)) => placed.opacity(slot) > 0.0,
                 Event::Window(_) => true,
-                event if is_release(event) => true,
-                _ => self.takes_input(&placed, slot, width),
+                _ => takes_input,
             };
             if !heard {
                 continue;
             }
             let cursor = self.cursor_in(&placed, slot, width, cursor);
-            if let Some(child) = &mut self.slots[slot] {
+            let Some(child) = &mut self.slots[slot] else { continue };
+            let mut tell = |event: &Event, cursor| {
                 child.as_widget_mut().update(
                     &mut tree.children[slot], event, layout, cursor, renderer, clipboard, shell, viewport,
                 );
+            };
+            if takes_input && std::mem::take(&mut state.behind[slot]) {
+                for missed in catch_up(slot, state.modifiers) {
+                    tell(&missed, mouse::Cursor::Unavailable);
+                }
             }
+            tell(event, cursor);
         }
     }
 
@@ -580,7 +597,6 @@ mod tests {
     use iced::advanced::widget::operation::focusable::focus;
     use iced::advanced::widget::operation::scrollable::{scroll_to, snap_to, AbsoluteOffset, RelativeOffset};
     use iced::advanced::widget::operation::Focusable;
-    use iced::keyboard;
     use iced::widget::{button, column, container, scrollable, space as gap, text_input};
 
     use super::*;
@@ -645,7 +661,11 @@ mod tests {
     }
 
     /// The steps at rest, with a sidebar that says 0 and a rail that says 1.
-    fn steps_of<'a>(center: Element<'a, u8>, inspector: Element<'a, u8>, surface: SurfaceInput<'a>) -> ShellProps<'a, u8> {
+    fn steps_of<'a>(
+        center: Element<'a, u8>,
+        inspector: Element<'a, u8>,
+        surface: SurfaceInput<'a>,
+    ) -> ShellProps<'a, u8> {
         ShellProps {
             sidebar: filler(0),
             rail: filler(1),
@@ -907,7 +927,11 @@ mod tests {
             let blocks = (0..8_u32).map(|i| {
                 let block = container(gap()).width(101).height(41).style(|_| container::Style {
                     background: Some(iced::Color::WHITE.into()),
-                    border: iced::Border { color: iced::Color::from_rgb(1.0, 0.0, 0.0), width: 1.0, ..Default::default() },
+                    border: iced::Border {
+                        color: iced::Color::from_rgb(1.0, 0.0, 0.0),
+                        width: 1.0,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 });
                 let seen = if i % 2 == 0 { 1.0 } else { opacity };
@@ -978,10 +1002,9 @@ mod tests {
     const EARLY: [f32; 4] = [0.0, 0.05, 0.15, 0.3];
     const LATE: [f32; 4] = [0.4, 0.6, 0.9, 1.0];
 
-    fn clicks(stage: f32, exploring: bool, size: Size, at: Point) -> Vec<u8> {
+    fn clicks(rig: &mut Rig, stage: f32, exploring: bool, at: Point) -> Vec<u8> {
         let left = mouse::Button::Left;
         let click = [mouse::Event::ButtonPressed(left), mouse::Event::ButtonReleased(left)].map(Event::Mouse);
-        let mut rig = Rig::new(size.width, size.height);
         rig.send(on_the_way(0.0, false), &[]);
         rig.point(at.x, at.y);
         rig.send(on_the_way(stage, exploring), &click).0
@@ -990,13 +1013,14 @@ mod tests {
     #[test]
     fn leaving_panels_take_no_click() {
         for size in WINDOWS {
+            let mut rig = Rig::new(size.width, size.height);
             let steps = poses(size, HERO_H, 0.0);
             let on_steps = [steps.hero.center(), steps.detail.rect.center(), steps.inspector.rect.center()];
             for (stage, at) in EARLY.into_iter().flat_map(|stage| on_steps.map(|at| (stage, at))) {
-                assert_eq!(clicks(stage, true, size, at), NONE, "{size:?} opening at {stage}, {at:?}");
+                assert_eq!(clicks(&mut rig, stage, true, at), NONE, "{size:?} opening at {stage}, {at:?}");
             }
             for (stage, at) in LATE.into_iter().flat_map(|stage| on_steps.map(|at| (stage, at))) {
-                assert_eq!(clicks(stage, false, size, at), NONE, "{size:?} leaving at {stage}, {at:?}");
+                assert_eq!(clicks(&mut rig, stage, false, at), NONE, "{size:?} leaving at {stage}, {at:?}");
             }
         }
     }
@@ -1004,24 +1028,27 @@ mod tests {
     #[test]
     fn what_arrives_takes_clicks_where_it_is_seen() {
         for size in WINDOWS {
+            let mut rig = Rig::new(size.width, size.height);
             for stage in LATE {
                 let now = poses(size, HERO_H, stage);
                 let map = now.hero_or_map.rect;
-                assert_eq!(clicks(stage, true, size, map.center()), [5], "{size:?} at {stage}");
+                assert_eq!(clicks(&mut rig, stage, true, map.center()), [5], "{size:?} at {stage}");
                 let corner = Point::new(map.x + map.width - 3.0, map.y + map.height - 3.0);
-                assert_eq!(clicks(stage, true, size, corner), [5], "{size:?} at {stage}");
+                assert_eq!(clicks(&mut rig, stage, true, corner), [5], "{size:?} at {stage}");
                 // The map is laid out past the growing panel, where it is not seen yet.
                 let beyond = Point::new(corner.x + 6.0, corner.y);
-                assert_eq!(clicks(stage, true, size, beyond), NONE, "{size:?} at {stage}");
-                assert_eq!(clicks(stage, true, size, Point::new(20.0, 100.0)), [0], "{size:?}: the sidebar");
+                assert_eq!(clicks(&mut rig, stage, true, beyond), NONE, "{size:?} at {stage}");
+                let sidebar = Point::new(20.0, 100.0);
+                assert_eq!(clicks(&mut rig, stage, true, sidebar), [0], "{size:?} at {stage}");
             }
             for stage in EARLY {
                 let now = poses(size, HERO_H, stage);
-                let hits = |at| clicks(stage, false, size, at);
+                let mut hits = |at| clicks(&mut rig, stage, false, at);
                 assert_eq!(hits(now.hero.center()), [2], "{size:?} at {stage}");
                 let detail = now.detail_seen().expect("some of the detail panel is seen");
                 assert_eq!(hits(detail.center()), [3], "{size:?} at {stage}");
-                for part in now.inspector_seen().into_iter().flatten().filter(|part| part.width > 2.0 && part.height > 2.0) {
+                let wide = |part: &Rectangle| part.width > 2.0 && part.height > 2.0;
+                for part in now.inspector_seen().into_iter().flatten().filter(wide) {
                     // Off the window there is nothing to click.
                     let x = part.x + (part.width / 2.0).min((size.width - part.x) / 2.0);
                     assert_eq!(hits(Point::new(x, part.center_y())), [4], "{size:?} at {stage}: {part:?}");
@@ -1029,7 +1056,8 @@ mod tests {
                 let side = u8::from(size.width < 1280.0);
                 assert_eq!(hits(Point::new(20.0, 100.0)), [side], "{size:?} at {stage}");
                 // On the hero's panel where it still lies over the detail panel.
-                let over = Point::new(now.hero.center_x(), now.hero_or_map.rect.y + now.hero_or_map.rect.height - 1.0);
+                let bottom = now.hero_or_map.rect.y + now.hero_or_map.rect.height;
+                let over = Point::new(now.hero.center_x(), bottom - 1.0);
                 if !now.hero.contains(over) {
                     assert_eq!(hits(over), NONE, "{size:?} at {stage}");
                 }
@@ -1058,6 +1086,7 @@ mod tests {
         frames: usize,
         releases: usize,
         lost_focus: usize,
+        modifiers: Option<keyboard::Modifiers>,
     }
 
     /// Fills its panel, never rests and writes down what happens to it.
@@ -1089,15 +1118,36 @@ mod tests {
                 seen.places.push(layout.bounds());
                 shell.request_redraw();
             }
-            self.0.borrow_mut().releases += usize::from(is_release(event));
-            let lost = matches!(event, Event::Window(window::Event::Unfocused));
-            self.0.borrow_mut().lost_focus += usize::from(lost);
+            let mut seen = self.0.borrow_mut();
+            match event {
+                Event::Mouse(mouse::Event::ButtonReleased(_)) => seen.releases += 1,
+                Event::Window(window::Event::Unfocused) => seen.lost_focus += 1,
+                Event::Keyboard(keyboard::Event::ModifiersChanged(keys)) => {
+                    seen.modifiers = Some(*keys);
+                }
+                _ => {}
+            }
         }
 
-        fn draw(&self, _: &Tree, _: &mut Renderer, _: &Theme, _: &renderer::Style, _: Layout<'_>, _: mouse::Cursor, _: &Rectangle) {}
+        fn draw(
+            &self,
+            _: &Tree,
+            _: &mut Renderer,
+            _: &Theme,
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Rectangle,
+        ) {
+        }
     }
 
-    fn watched<'a>(stage: f32, exploring: bool, detail: &'a RefCell<Seen>, map: &'a RefCell<Seen>) -> Element<'a, u8> {
+    fn watched<'a>(
+        stage: f32,
+        exploring: bool,
+        detail: &'a RefCell<Seen>,
+        map: &'a RefCell<Seen>,
+    ) -> Element<'a, u8> {
         let steps = steps_of(center_of(Element::new(Watcher(detail))), filler(4), SurfaceInput::STILL);
         moving(ShellProps {
             steps: steps.steps.filter(|_| !exploring || stage < 1.0),
@@ -1127,24 +1177,48 @@ mod tests {
             let rest = poses(size, HERO_H, 0.0).detail.rect;
             let places = &detail.borrow().places;
             assert_eq!(places.len(), 3);
-            assert!(places.iter().all(|place| place.size() == rest.size() && place.x == rest.x), "{size:?}: {places:?}");
+            let same = |place: &Rectangle| place.size() == rest.size() && place.x == rest.x;
+            assert!(places.iter().all(same), "{size:?}: {places:?}");
             assert!(places[1].y > rest.y && places[0].y == rest.y);
         }
     }
 
-    /// It would take the release for a click, and without one it would still be held down when
-    /// it comes back.
+    /// The map, a field and a dropdown remember the button and the keys that are held down. What
+    /// is let go while they are away, or fade, they learn as soon as they are used again.
     #[test]
-    fn a_map_that_leaves_drops_its_press() {
+    fn what_comes_back_knows_what_was_let_go() {
         let (detail, map): (RefCell<Seen>, RefCell<Seen>) = Default::default();
         let mut rig = Rig::new(1360.0, 860.0);
-        rig.point(700.0, 400.0);
-        let release = [Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))];
-        // Below 0.35 it is not seen and has no place any more.
-        for (stage, exploring, told) in [(0.9, true, (1, 0)), (0.9, false, (1, 1)), (0.2, false, (1, 1))] {
-            rig.send(watched(stage, exploring, &detail, &map), &release);
-            assert_eq!((map.borrow().releases, map.borrow().lost_focus), told, "at {stage}");
-        }
+        let ctrl = |held| {
+            let keys = if held { keyboard::Modifiers::CTRL } else { keyboard::Modifiers::empty() };
+            Event::Keyboard(keyboard::Event::ModifiersChanged(keys))
+        };
+        let mut send = |stage, exploring, events: &[Event]| {
+            rig.send(watched(stage, exploring, &detail, &map), events);
+            let told = |seen: &RefCell<Seen>| std::mem::take(&mut *seen.borrow_mut());
+            (told(&detail), told(&map))
+        };
+        let nudge = [Event::Mouse(mouse::Event::CursorMoved { position: Point::ORIGIN })];
+        let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+
+        let (steps, _) = send(0.0, false, &[ctrl(true)]);
+        assert_eq!((steps.releases, steps.modifiers), (0, Some(keyboard::Modifiers::CTRL)));
+        // All of it let go where the steps have no place any more.
+        send(0.2, true, &nudge);
+        let (steps, _) = send(1.0, true, &[ctrl(false), release.clone()]);
+        assert_eq!((steps.releases, steps.modifiers), (0, None));
+        let (steps, _) = send(0.2, false, &nudge);
+        assert_eq!((steps.releases, steps.modifiers), (1, Some(keyboard::Modifiers::empty())));
+        let (steps, _) = send(0.1, false, &nudge);
+        assert_eq!((steps.releases, steps.modifiers), (0, None), "told once");
+
+        // A release would be a click on the map. A lost focus makes it drop the press.
+        send(1.0, true, &nudge);
+        let (_, gone) = send(0.9, false, &[release]);
+        assert_eq!((gone.releases, gone.lost_focus), (0, 0));
+        let (_, back) = send(0.9, true, &nudge);
+        assert_eq!((back.releases, back.lost_focus), (0, 1));
+        assert_eq!(back.modifiers, Some(keyboard::Modifiers::empty()));
     }
 
     #[test]
@@ -1179,18 +1253,9 @@ mod tests {
         for size in WINDOWS {
             for (exploring, end) in [(true, 1.0), (false, 0.0)] {
                 for stage in [0.0, 0.2, 0.7, 1.0] {
-                    let GlassShell { slots, .. } = GlassShell::new(steps_of(center_of(filler(3)), filler(4), SurfaceInput::STILL));
-                    let [sidebar, rail, center, inspector, _] = slots;
-                    let view = shell(ShellProps {
-                        sidebar: sidebar.unwrap(),
-                        rail: rail.unwrap(),
-                        steps: center.zip(inspector),
-                        map: Some(filler(5)),
-                        stage,
-                        exploring,
-                        scale: 1.0,
-                        surface: SurfaceInput::STILL,
-                    });
+                    let steps = steps_of(center_of(filler(3)), filler(4), SurfaceInput::STILL);
+                    let map = Some(filler(5));
+                    let view = shell(ShellProps { map, stage, exploring, ..steps });
                     let (node, placed) = laid_out(view, size);
                     assert_eq!(placed.poses, poses(size, placed.poses.hero.height, end), "{size:?} {stage}");
                     assert!(placed.resting);
@@ -1228,7 +1293,14 @@ mod tests {
             operate(self);
         }
 
-        fn scrollable(&mut self, id: Option<&Id>, _: Rectangle, _: Rectangle, translation: Vector, _: &mut dyn Scrollable) {
+        fn scrollable(
+            &mut self,
+            id: Option<&Id>,
+            _: Rectangle,
+            _: Rectangle,
+            translation: Vector,
+            _: &mut dyn Scrollable,
+        ) {
             self.0.lock().unwrap().scrolled.extend(id.cloned().map(|id| (id, translation.y)));
         }
 
@@ -1263,7 +1335,15 @@ mod tests {
     }
 
     const VISIT: [(f32, bool); 9] = [
-        (0.0, true), (0.1, true), (0.34, true), (0.5, true), (1.0, true), (1.0, true), (0.9, false), (0.2, false), (0.0, false),
+        (0.0, true),
+        (0.1, true),
+        (0.34, true),
+        (0.5, true),
+        (1.0, true),
+        (1.0, true),
+        (0.9, false),
+        (0.2, false),
+        (0.0, false),
     ];
 
     #[test]
@@ -1283,8 +1363,12 @@ mod tests {
     #[test]
     fn a_step_that_opens_as_it_leaves_still_opens_at_its_top() {
         let mut rig = Rig::new(1360.0, 860.0);
-        rig.operate(lived_in(0.0, false), scroll_to(Id::new("detail"), AbsoluteOffset { x: None, y: Some(700.0) }));
-        rig.operate(lived_in(0.1, true), snap_to(Id::new("detail"), RelativeOffset { x: Some(0.0), y: Some(0.0) }));
+        let (down, top) = (
+            AbsoluteOffset { x: None, y: Some(700.0) },
+            RelativeOffset { x: Some(0.0), y: Some(0.0) },
+        );
+        rig.operate(lived_in(0.0, false), scroll_to(Id::new("detail"), down));
+        rig.operate(lived_in(0.1, true), snap_to(Id::new("detail"), top));
         assert_eq!(found(&mut rig, lived_in(0.0, false)).scrolled[0], (Id::new("detail"), 0.0));
     }
 
@@ -1323,13 +1407,20 @@ mod tests {
     }
 
     fn white<'a>(height: impl Into<Length>) -> Element<'a, u8> {
-        let style = |_: &Theme| container::Style { background: Some(iced::Color::WHITE.into()), ..Default::default() };
+        let background = Some(iced::Color::WHITE.into());
+        let style = move |_: &Theme| container::Style { background, ..Default::default() };
         container(gap()).width(Length::Fill).height(height).style(style).into()
     }
 
     /// Panels full of white, or bare, on the way to Explore.
     fn painted<'a>(stage: f32, full: bool) -> Element<'a, u8> {
-        let block = |height: Length| if full { white(height) } else { gap().width(Length::Fill).height(height).into() };
+        let block = |height: Length| {
+            if full {
+                white(height)
+            } else {
+                gap().width(Length::Fill).height(height).into()
+            }
+        };
         let center = column![block(HERO_H.into()), block(Length::Fill)].spacing(space::COLUMN_GAP);
         shell(ShellProps {
             sidebar: block(Length::Fill),
@@ -1358,17 +1449,22 @@ mod tests {
                 assert_eq!(drawn, [Pass::Surface, Pass::Veils]);
                 // Content keeps its size, so it may leave a part of its panel bare.
                 let on_part = |slot: usize| {
-                    let bounds = placed.slots(Layout::new(&node)).find(|(live, _)| *live == slot).map(|(_, layout)| layout.bounds());
+                    let mut slots = placed.slots(Layout::new(&node));
+                    let place = slots.find(|(live, _)| *live == slot);
+                    let bounds = place.map(|(_, layout)| layout.bounds());
                     let whole = Rectangle::with_size(size);
                     let bounds = if slot == CENTER { whole } else { bounds.unwrap_or_default() };
-                    placed.parts(slot).into_iter().flatten().filter_map(move |part| part.intersection(&bounds)).collect::<Vec<_>>()
+                    let parts = placed.parts(slot).into_iter().flatten();
+                    parts.filter_map(|part| part.intersection(&bounds)).collect::<Vec<_>>()
                 };
                 for x in (3..size.width as u32).step_by(23) {
                     for y in (3..size.height as u32).step_by(23) {
                         let at = Point::new(x as f32 / scale, y as f32 / scale);
                         let shown = |slot: usize| {
                             let inside = |part: &Rectangle| part.contains(at);
-                            let edge = |part: &Rectangle| part.expand(2.0).contains(at) && !part.shrink(2.0).contains(at);
+                            let edge = |part: &Rectangle| {
+                                part.expand(2.0).contains(at) && !part.shrink(2.0).contains(at)
+                            };
                             let parts = on_part(slot);
                             (parts.iter().any(inside), parts.iter().any(edge))
                         };
@@ -1377,13 +1473,14 @@ mod tests {
                         if near.iter().any(|(_, (_, edge))| *edge) {
                             continue;
                         }
-                        let opacity = near.iter().find(|(_, (inside, _))| *inside).map_or(0.0, |(opacity, _)| *opacity);
+                        let on = near.iter().find(|(_, (inside, _))| *inside);
+                        let opacity = on.map_or(0.0, |(opacity, _)| *opacity);
                         let (got, glass) = (full.pixel(x, y), bare.pixel(x, y));
                         for i in 0..3 {
                             let want = f32::from(glass[i]) + (255.0 - f32::from(glass[i])) * opacity;
                             assert!(
                                 (f32::from(got[i]) - want).abs() <= 1.5,
-                                "{size:?} x{scale} {stage} at {at:?}: {got:?} over {glass:?}, wanted {opacity}"
+                                "{size:?} x{scale} {stage} {at:?}: {got:?} on {glass:?}, not {opacity}"
                             );
                         }
                     }

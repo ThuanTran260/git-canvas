@@ -184,10 +184,13 @@ impl StagePoses {
 
 #[cfg(test)]
 mod tests {
-    use iced::{Point, Rectangle, Size};
+    use iced::{Color, Point, Rectangle, Size};
 
     use super::*;
+    use crate::glass::{contrast_ratio, relative_luminance};
     use crate::motion::{Progress, GROW_STIFFNESS};
+    use crate::theme::role;
+    use crate::views::glass_scene::MAX_BODY_LUMINANCE;
 
     const HERO_H: f32 = 330.0;
     const WINDOWS: [Size; 5] = [
@@ -211,14 +214,21 @@ mod tests {
     #[test]
     fn poses_at_0_and_1_equal_the_old_columns() {
         // Side, center and inspector as they were at each width.
-        let old = [(64.0, 612.0, 300.0), (64.0, 847.0, 320.0), (232.0, 700.0, 300.0), (232.0, 760.0, 320.0), (232.0, 1300.0, 320.0)];
+        let old = [
+            (64.0, 612.0, 300.0),
+            (64.0, 847.0, 320.0),
+            (232.0, 700.0, 300.0),
+            (232.0, 760.0, 320.0),
+            (232.0, 1300.0, 320.0),
+        ];
         for (size, (side, center, inspector)) in WINDOWS.into_iter().zip(old) {
             let h = size.height - 24.0;
             let steps = poses(size, HERO_H, 0.0);
             let left = 12.0 + side + 12.0;
             assert_eq!(steps.side.rect, rect(12.0, 12.0, side, h), "{size:?}");
             assert_eq!(steps.hero_or_map.rect, rect(left, 12.0, center, HERO_H), "{size:?}");
-            assert_eq!(steps.detail.rect, rect(left, 12.0 + HERO_H + 12.0, center, h - HERO_H - 12.0), "{size:?}");
+            let detail = rect(left, 12.0 + HERO_H + 12.0, center, h - HERO_H - 12.0);
+            assert_eq!(steps.detail.rect, detail, "{size:?}");
             assert_eq!(steps.inspector.rect, rect(left + center + 12.0, 12.0, inspector, h), "{size:?}");
             assert_eq!(steps.inspector.rect.x + inspector, size.width - 12.0, "{size:?}");
             for pose in [steps.side, steps.hero_or_map, steps.detail, steps.inspector] {
@@ -264,7 +274,8 @@ mod tests {
         for size in WINDOWS {
             for (from, to) in [(0.0, 1.0), (1.0, 0.0)] {
                 let grows = to > from;
-                let rects: Vec<_> = way(from, to).iter().map(|&s| edges(poses(size, HERO_H, s).hero_or_map.rect)).collect();
+                let grown = |&stage: &f32| edges(poses(size, HERO_H, stage).hero_or_map.rect);
+                let rects: Vec<_> = way(from, to).iter().map(grown).collect();
                 for pair in rects.windows(2) {
                     for (edge, (a, b)) in pair[0].into_iter().zip(pair[1]).enumerate() {
                         // The left edge makes room for the sidebar, the others grow outwards.
@@ -317,14 +328,16 @@ mod tests {
             for i in 0..=100 {
                 let s = i as f32 / 100.0;
                 let now = poses(size, HERO_H, s);
-                let (down, right) = (now.detail.rect.y - rest.detail.rect.y, now.inspector.rect.x - rest.inspector.rect.x);
+                let down = now.detail.rect.y - rest.detail.rect.y;
+                let right = now.inspector.rect.x - rest.inspector.rect.x;
                 assert!((0.0..=60.0).contains(&down) && (0.0..=60.0).contains(&right), "{s}: {down} {right}");
                 // Only their place moves: a list shapes its rows again at another width.
                 assert_eq!(now.detail.rect.size(), rest.detail.rect.size(), "{s}");
                 assert_eq!(now.inspector.rect.size(), rest.inspector.rect.size(), "{s}");
                 assert_eq!(now.hero.size(), rest.hero.size(), "{s}");
                 assert_eq!(now.hero.position(), now.hero_or_map.rect.position(), "{s}");
-                let leaving = [now.detail.glass, now.detail.content, now.inspector.glass, now.inspector.content];
+                let (detail, inspector) = (now.detail, now.inspector);
+                let leaving = [detail.glass, detail.content, inspector.glass, inspector.content];
                 assert_eq!(leaving, [now.detail.glass; 4], "{s}: together");
                 assert_eq!(now.shows_map, s >= STEPS_GONE, "{s}");
                 assert_eq!(now.hero_or_map.glass, 1.0);
@@ -339,8 +352,50 @@ mod tests {
                 }
                 last = now;
             }
-            assert_eq!(poses(size, HERO_H, STEPS_GONE).hero_or_map.content, 0.0, "one is gone before the other comes");
+            let between = poses(size, HERO_H, STEPS_GONE);
+            assert_eq!(between.hero_or_map.content, 0.0, "one is gone before the other comes");
         }
+    }
+
+    /// Text that fades is under its contrast floor for a while: at most 250 ms in one fade that
+    /// is not turned round.
+    #[test]
+    fn no_text_is_under_its_contrast_floor_for_longer_than_250_ms() {
+        const FRAME: f32 = 0.001;
+        // The brightest glass there is.
+        let grey = |v: f32| Color::from_rgb(v, v, v);
+        let mut brightest = 0.0;
+        while relative_luminance(grey(brightest)) < MAX_BODY_LUMINANCE {
+            brightest += 0.0005;
+        }
+        let glass = grey(brightest);
+        // The dimmest text is that of an empty field, which has the floor of large text.
+        let texts = [(role::LABEL, 4.5), (role::SECONDARY_LABEL, 4.5), (role::TERTIARY_LABEL, 3.0)];
+        let mut longest: f32 = 0.0;
+        for (text, floor) in texts {
+            let under = |opacity: f32| {
+                contrast_ratio(Color { a: text.a * opacity, ..text }, glass) < floor
+            };
+            assert!(!under(1.0), "{text:?} is readable at rest");
+            for (from, to) in [(0.0, 1.0), (1.0, 0.0)] {
+                let mut progress = Progress::new(from, GROW_STIFFNESS);
+                progress.aim(to);
+                // Of the steps and of the map.
+                let mut times = [0.0; 2];
+                for _ in 0..3000 {
+                    progress.step(FRAME);
+                    let now = poses(WINDOWS[3], HERO_H, progress.value());
+                    let seen = now.hero_or_map.content;
+                    if seen > 0.0 && under(seen) {
+                        times[usize::from(now.shows_map)] += FRAME;
+                    }
+                }
+                assert!(progress.is_settled());
+                longest = times.into_iter().fold(longest, f32::max);
+            }
+        }
+        assert!(longest <= 0.25, "{longest} s");
+        assert!(longest > 0.1, "{longest} s: the fades were not measured");
     }
 
     #[test]

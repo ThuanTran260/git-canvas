@@ -23,7 +23,7 @@ use crate::views::glass_scene::{
 };
 use crate::widgets::veil::{Veil, MAX_VEILS};
 
-/// Panels the shader draws; the shell has at most six.
+/// Panels the shader draws; the shell has at most four.
 pub const MAX_PANELS: usize = 8;
 /// Float index of each block of `Uniforms`; must follow the struct in `glass.wgsl` (tested
 /// against it). The blocks are `vec4`s; the two of opacities hold four of them in each.

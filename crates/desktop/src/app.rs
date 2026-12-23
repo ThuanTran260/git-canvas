@@ -369,6 +369,8 @@ pub struct App {
     pub software_gpu: bool,
     /// No activity strip stood above the content a step change takes away.
     strip_waits: bool,
+    /// The step changed under Explore, out of reach of a scroll: it still has to open at its top.
+    opens_at_top: bool,
     pub window_focused: bool,
     pub window_minimized: bool,
     pub window_size: Size,
@@ -670,6 +672,7 @@ impl App {
             motion_background: false,
             software_gpu: false,
             strip_waits: false,
+            opens_at_top: false,
             window_focused: true,
             window_minimized: false,
             window_size: DEFAULT_WINDOW_SIZE,
@@ -1086,6 +1089,10 @@ impl App {
         // The new blocks come partly from the height of the click that asked for them.
         let from_y = self.links.acted_at.map(|at| at.y);
         self.anim.start_stage_transition(from, direction, from_y);
+        // Under Explore nothing of the old step is on screen.
+        if self.anim.explore_stage() >= STEPS_GONE {
+            self.anim.skip_stage_leave();
+        }
         if self.window_minimized {
             self.anim.finish_stage_transition();
         }
@@ -1858,7 +1865,6 @@ impl App {
         let shown = self.shown_step();
         let drawer = self.active_drawer.is_some();
         let modal = self.autofill_modal.open;
-        let exploring = self.explore.is_open();
         let person = from_the_person(&message);
         let link = person && !makes_its_own_wave(&message);
         self.links.acted_at = person.then(motion::take_action).flatten();
@@ -1877,11 +1883,12 @@ impl App {
             task = Task::batch([task, Explore::focus().map(Message::Explore)]);
         }
         self.anim.set_modal_open(self.autofill_modal.open);
-        if self.explore.is_open() && !exploring {
-            // The steps leave as they are: nothing of them moves where nobody sees it.
-            self.anim.finish_stage_transition();
+        let exploring = self.explore.is_open();
+        self.anim.set_exploring(exploring);
+        if exploring && self.anim.explore_stage() >= STEPS_GONE {
+            // The steps are not drawn any more: nothing of them moves where nobody sees it.
+            self.anim.settle_steps();
         }
-        self.anim.set_exploring(self.explore.is_open());
         if self.window_minimized {
             self.anim.land();
         }
@@ -1896,7 +1903,10 @@ impl App {
         if !self.needs_animation_frames() {
             self.anim.rest_clock();
         }
-        if self.shown_step() == shown {
+        let changed = self.shown_step() != shown;
+        let returns = self.opens_at_top && !exploring;
+        self.opens_at_top = exploring && (changed || self.opens_at_top);
+        if !changed && !returns {
             return task;
         }
         // Every step shares one detail scrollable: each opens at its top, once it is on screen.
@@ -1930,10 +1940,6 @@ impl App {
                 self.heatmap_focus_active = false;
                 self.explore.leave();
                 self.show_step(step);
-                // Under Explore nothing of the old step is on screen.
-                if self.anim.explore_stage() >= STEPS_GONE {
-                    self.anim.skip_stage_leave();
-                }
             }
             Message::FocusRepoStep(target) => {
                 self.heatmap_focus_active = false;
@@ -4705,15 +4711,97 @@ pub mod tests {
     }
 
     #[test]
-    fn a_step_change_does_not_run_on_under_explore() {
-        let mut app = settled_boot_app();
-        let _ = app.update(Message::SelectStep(StepId::Repo));
-        tick_frames(&mut app, 2);
-        assert!(app.anim.is_stage_leaving());
+    fn a_step_change_goes_on_until_explore_covers_the_steps() {
+        for frames_before in [2, 9] {
+            let mut app = settled_boot_app();
+            let _ = app.update(Message::SelectStep(StepId::Repo));
+            let mut now = tick_frames(&mut app, frames_before);
+            let blocks = |app: &App| [0, 1, 2].map(|index| app.anim.stage_block(index));
+            let before = blocks(&app);
+            enter_explore(&mut app);
+            assert_eq!(blocks(&app), before, "nothing jumps after {frames_before} frames");
+
+            let (mut drawn, mut last) = (0, before);
+            for _ in 0..60 {
+                now += Duration::from_millis(16);
+                let _ = app.update(Message::AnimationTick(now));
+                if app.anim.explore_stage() >= STEPS_GONE {
+                    break;
+                }
+                assert!(app.anim.is_stage_staggering());
+                assert_ne!(blocks(&app), last, "it moves on while it is seen");
+                last = blocks(&app);
+                drawn += 1;
+            }
+            assert!(drawn > 2, "{drawn}");
+            assert!(!app.anim.is_stage_staggering(), "it lands once nobody sees it");
+            assert_eq!(app.shown_step(), StepId::Repo);
+            assert!(app.anim.explore_stage() < 1.0, "Explore still has its way to go");
+        }
+    }
+
+    /// Step 4 with a long dry run, whose commits are being made.
+    fn app_making_many_commits() -> App {
+        let mut app = app_on_step4_with_commits_ahead();
+        // The end of the boot screen, which goes to the step to do next.
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(None)));
+        app.session.selected_step_id = StepId::Commits;
+        app.preview_request_key = Some(app.current_preview_input_key());
+        app.preview = Some(long_preview());
+        app.session.activity_start(ActivityKind::Execute);
+        app
+    }
+
+    #[test]
+    fn commits_done_under_explore_leave_nothing_moving_and_push_at_its_top() {
+        crate::theme::register_bundled_fonts_for_test();
+        // So low that step 5 has something to scroll too.
+        let window = Size::new(1360.0, 420.0);
+        let mut app = app_making_many_commits();
+        tick_frames(&mut app, 80);
+        let mut tree = iced::advanced::widget::Tree::empty();
+        let mut run = |app: &App, operations| {
+            run_on_view_in(window, app, &mut tree, operations, DETAIL_SCROLL_ID)
+        };
+        let scroll = iced::widget::operation::scroll_to(
+            DETAIL_SCROLL_ID,
+            iced::widget::scrollable::AbsoluteOffset { x: None, y: Some(60.0) },
+        );
+        let read = run(&app, widget_operations(scroll)).expect("step 4 is on screen");
+        assert_eq!(read.2, 60.0);
+
         enter_explore(&mut app);
-        assert!(!app.anim.is_stage_leaving() && !app.anim.is_stage_staggering());
+        tick_frames(&mut app, 80);
+        assert!(run(&app, Vec::new()).is_none(), "Explore covers the steps");
+        let done = Message::ExecuteCommitsCompleted(Ok(sample_execute_response()));
+        let task = app.update(done);
+        run(&app, widget_operations(task));
+        assert_eq!(app.shown_step(), StepId::Push);
+        assert!(!app.anim.is_active() && !app.needs_animation_frames(), "nobody sees the change");
+
+        let task = app.update(Message::SelectStep(StepId::Push));
+        let (viewport, content, offset) =
+            run(&app, widget_operations(task)).expect("step 5 is on screen");
+        assert!(content > viewport + 60.0, "nothing to scroll: {content} in {viewport}");
+        assert_eq!(offset, 0.0, "step 5 opens part-way down");
+
+        // The wish was for that one time.
+        tick_frames(&mut app, 80);
+        let task = app.update(Message::SelectStep(StepId::Push));
+        assert!(widget_operations(task).is_empty());
+    }
+
+    #[test]
+    fn a_step_change_as_explore_leaves_shows_nothing_of_the_old_step() {
+        let mut app = settled_boot_app();
+        enter_explore(&mut app);
+        tick_frames(&mut app, 80);
+        let _ = app.update(Message::SelectStep(StepId::Sync));
+        tick_frames(&mut app, 2);
+        assert!(app.anim.explore_stage() >= STEPS_GONE);
+        // Not a click on a step: a stroke, a reply and the like.
+        app.show_step(StepId::Repo);
         assert_eq!(app.shown_step(), StepId::Repo);
-        assert_eq!(app.anim.explore_stage(), 0.0, "Explore itself still has its way to go");
     }
 
     #[test]
@@ -7459,6 +7547,20 @@ pub mod tests {
             .collect()
     }
 
+    /// A dry run of 120 commits.
+    fn long_preview() -> PreviewResponse {
+        PreviewResponse {
+            total_commits: 120,
+            commits: (0..120)
+                .map(|n| PlannedCommit {
+                    message: format!("chore: log {n}"),
+                    ..sample_preview_with_commit().commits.remove(0)
+                })
+                .collect(),
+            ..sample_preview_with_commit()
+        }
+    }
+
     /// Lays out `app`'s view on `tree`, runs `operations` on it, then probes the scrollable.
     fn run_on_view(
         app: &App,
@@ -7466,6 +7568,18 @@ pub mod tests {
         operations: Vec<Box<dyn iced::advanced::widget::Operation>>,
         target: &'static str,
     ) -> (f32, f32, f32) {
+        run_on_view_in(Size::new(1360.0, 860.0), app, tree, operations, target)
+            .expect("the scrollable is on screen")
+    }
+
+    /// [`run_on_view`] in a window of `size`; `None` when the scrollable is not on screen.
+    fn run_on_view_in(
+        size: Size,
+        app: &App,
+        tree: &mut iced::advanced::widget::Tree,
+        operations: Vec<Box<dyn iced::advanced::widget::Operation>>,
+        target: &'static str,
+    ) -> Option<(f32, f32, f32)> {
         use iced::advanced::layout::{Layout, Limits};
         let renderer = crate::theme::test_renderer(13.0);
         let mut element = app.view();
@@ -7473,7 +7587,7 @@ pub mod tests {
         let node = element.as_widget_mut().layout(
             tree,
             &renderer,
-            &Limits::new(Size::ZERO, Size::new(1360.0, 860.0)),
+            &Limits::new(Size::ZERO, size),
         );
         for mut operation in operations {
             element
@@ -7487,7 +7601,7 @@ pub mod tests {
         element
             .as_widget_mut()
             .operate(tree, Layout::new(&node), &renderer, &mut probe);
-        probe.found.expect("the scrollable is on screen")
+        probe.found
     }
 
     #[test]
@@ -7501,16 +7615,7 @@ pub mod tests {
         }
         app.rebuild_heatmap_grid();
         app.preview_request_key = Some(app.current_preview_input_key());
-        app.preview = Some(PreviewResponse {
-            total_commits: 120,
-            commits: (0..120)
-                .map(|n| PlannedCommit {
-                    message: format!("chore: log {n}"),
-                    ..sample_preview_with_commit().commits.remove(0)
-                })
-                .collect(),
-            ..sample_preview_with_commit()
-        });
+        app.preview = Some(long_preview());
         let _ = app.update(Message::SelectStep(StepId::Commits));
         tick_frames(&mut app, 80);
 
