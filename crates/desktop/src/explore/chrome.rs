@@ -2,13 +2,14 @@
 
 use iced::widget::{button, container, row, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::key::Key;
 use super::tree::{Kind, Tree};
 use crate::theme::{explore as palette, radii, role, type_scale, TextStyle};
 use crate::widgets::pressable::{pressable, ButtonKind};
 
-/// Most characters a breadcrumb step shows.
+/// Most characters a breadcrumb step shows, as a reader counts them.
 const CRUMB_CHARS: usize = 28;
 
 /// What the buttons of the zoom bar send.
@@ -66,14 +67,21 @@ fn chip_button<'a, M: Clone + 'a>(word: String, color: Color, on_press: Option<M
 /// `name` cut to [`CRUMB_CHARS`] with "…": at the end, or for a path at the start, because the
 /// file name is what tells paths apart.
 fn short(name: &str, path: bool) -> String {
-    let count = name.chars().count();
-    if count <= CRUMB_CHARS {
+    let mut parts = name.graphemes(true);
+    if parts.clone().nth(CRUMB_CHARS).is_none() {
         name.to_string()
     } else if path {
-        std::iter::once('…').chain(name.chars().skip(count + 1 - CRUMB_CHARS)).collect()
+        let start = parts.rev().take(CRUMB_CHARS - 1).map(str::len).sum::<usize>();
+        format!("…{}", &name[name.len() - start..])
     } else {
-        name.chars().take(CRUMB_CHARS - 1).chain(std::iter::once('…')).collect()
+        parts.by_ref().take(CRUMB_CHARS - 1).chain(std::iter::once("…")).collect()
     }
+}
+
+/// "Làm mới", on a chip of its own.
+pub fn refresh_button<'a, M: Clone + 'a>(on_press: M) -> Element<'a, M> {
+    let button = chip_button("Làm mới".to_string(), role::LABEL, Some(on_press));
+    container(button).padding(2).style(chip_style).into()
 }
 
 /// The way from the root to `selected`, each step a button to it. Only the root when nothing, or

@@ -309,7 +309,7 @@ fn hostile_names_stay_inside_the_sidebar_and_the_breadcrumb_at_every_size() {
         tree.add_history(&long, history(0, 1, name, false), true, utc7());
         tree.set_detail(&long, &sha(0), &detail(&[format!("src/{name}.rs")]));
         let selected = tree.files(&Key::Commit(long.clone(), sha(0)))[0].clone();
-        // What Task 11 will pass: titles cleaned by the tree.
+        // As the panel does: titles cleaned by the tree.
         let shown = tree.get(&selected).expect("file").title.clone();
         let commit = tree.get(&Key::Commit(long, sha(0))).expect("commit").title.clone();
         let rows = vec![ChosenRow { key: selected.clone(), name: shown, added: u32::MAX, removed: u32::MAX, pulled: true }];

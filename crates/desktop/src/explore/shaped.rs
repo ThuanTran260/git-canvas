@@ -69,10 +69,6 @@ impl<K: Clone + Eq + Hash, V: Clone> Recent<K, V> {
         }
     }
 
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
-    }
 
     fn get(&mut self, key: &K, make: impl FnOnce() -> V) -> V {
         self.clock += 1;
@@ -168,11 +164,6 @@ impl ShapedText {
         self.cuts.borrow_mut().get(&key, fitted)
     }
 
-    /// Forgets every text. Not between drawing a frame and showing it.
-    pub fn clear(&self) {
-        self.texts.borrow_mut().clear();
-        self.cuts.borrow_mut().clear();
-    }
 
     fn shaped(&self, id: u64, content: &str, font: Font) -> Arc<Paragraph> {
         self.texts.borrow_mut().get(&(id, font), || Arc::new(shape(content, font)))
@@ -336,10 +327,7 @@ mod tests {
             texts.draw(&mut renderer, text_id(&cut), &cut, UI_FONT, 13.0, Point::ORIGIN, Color::WHITE, clip);
             assert_eq!(texts.len(), i + 1);
         }
-        texts.clear();
-        assert_eq!(texts.len(), 0);
-        assert!(texts.cuts.borrow().entries.is_empty() && texts.cuts.borrow().order.is_empty());
-        assert!(texts.width(1, "again", UI_FONT, 13.0) > 10.0);
+
     }
 
     #[test]

@@ -217,11 +217,6 @@ impl MapState {
         self.camera.scale()
     }
 
-    /// Forgets the text of every title shown so far, for when the account changes. Not between
-    /// drawing a frame and showing it. [`Self::new`] forgets the rest of the session as well.
-    pub fn forget_texts(&self) {
-        self.texts.clear();
-    }
 
     pub fn command(&mut self, tree: &Tree, command: Command) {
         self.sync(tree);
@@ -305,7 +300,8 @@ impl MapState {
         true
     }
 
-    /// Makes a card cover the map, at 100%.
+    /// Makes a card cover the map, at 100%, as its button does through `card_event`.
+    #[cfg(test)]
     pub fn fill(&mut self, id: CardId) {
         if self.cards.get(id).is_none() || self.view.width <= 0.0 {
             return;

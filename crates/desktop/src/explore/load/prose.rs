@@ -174,7 +174,7 @@ impl Loader {
         self.bodies.hold(chosen);
     }
 
-    fn on_its_way(&self, branch: &Key) -> Option<Prose> {
+    pub(super) fn on_its_way(&self, branch: &Key) -> Option<Prose> {
         if self.in_flight(branch) {
             return Some(Prose::Loading);
         }

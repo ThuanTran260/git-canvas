@@ -381,15 +381,6 @@ fn step_marked<M>(p: &SidebarProps<'_, M>, id: StepId) -> bool {
     !p.explore.selected && id == p.selected_step_id
 }
 
-/// The mark of a step row. While Explore is open the selected step drops its "you are here" dot.
-fn shown_glyph<M>(p: &SidebarProps<'_, M>, step: &StepRow) -> StepGlyph {
-    match step.glyph {
-        StepGlyph::Active if p.explore.selected && step.id == p.selected_step_id => {
-            StepGlyph::Number(step.id.as_u8())
-        }
-        other => other,
-    }
-}
 
 /// Index of the step row the bar rests on.
 fn step_selection<M>(p: &SidebarProps<'_, M>) -> Option<usize> {
@@ -400,14 +391,13 @@ fn step_list<'a, M: Clone + 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
     let mut rows = Vec::new();
     for step in &p.steps {
         let selected = step_marked(p, step.id);
-        let mark = shown_glyph(p, step);
-        let (label_color, trailing_color) = match mark {
+        let (label_color, trailing_color) = match step.glyph {
             StepGlyph::Warning => (role::WARNING, role::WARNING),
             StepGlyph::Number(_) if !selected => (glass::ROW_DETAIL_LABEL, glass::ROW_DETAIL_LABEL),
             _ => (role::LABEL, glass::ROW_DETAIL_LABEL),
         };
         rows.push(source_row(
-            glyph(mark),
+            glyph(step.glyph),
             step.label,
             label_color,
             step.trailing.clone().map(|t| (t, trailing_color)),
@@ -613,7 +603,7 @@ pub fn icon_rail<'a, M: Clone + 'a>(p: SidebarProps<'a, M>) -> Element<'a, M> {
         .iter()
         .map(|step| {
             rail_button(
-                glyph(shown_glyph(&p, step)),
+                glyph(step.glyph),
                 rail_step_tip(&p, step),
                 step_marked(&p, step.id),
                 p.select(step.id),
@@ -973,10 +963,7 @@ mod tests {
         for step in &p.steps {
             assert!(!step_marked(&p, step.id), "{step:?}");
         }
-        // The selected step loses its blue dot and shows its number again.
-        assert_eq!(shown_glyph(&p, &p.steps[2]), StepGlyph::Number(3));
-        assert_eq!(shown_glyph(&p, &p.steps[0]), StepGlyph::Done);
-        assert_eq!(shown_glyph(&props("o/r", 0), &p.steps[2]), StepGlyph::Active);
+
     }
 
     #[test]

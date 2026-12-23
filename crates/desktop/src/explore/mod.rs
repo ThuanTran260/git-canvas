@@ -1,34 +1,259 @@
 //! "Khám phá": a zoomable map of the owner's repositories.
 
-// Nothing is wired into the app yet; Task 11 removes this.
-#![allow(dead_code)]
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::sync::Arc;
 
-pub mod backdrop;
-pub mod camera;
-pub mod card_body;
-pub mod card_above;
-pub mod card_input;
-pub mod card_layer;
-pub mod card_source;
+use git_canvas_core::services::AppServices;
+use iced::widget::operation;
+use iced::Task;
 
-pub mod card_view;
-pub mod card_zone;
-pub mod cards;
-pub mod chrome;
-pub mod diff_text;
-pub mod frame;
-pub mod key;
-pub mod layout;
-pub mod load;
-pub mod map;
-pub mod minimap;
+mod backdrop;
+mod camera;
+mod card_above;
+mod card_body;
+mod card_input;
+mod card_layer;
+mod card_source;
+mod card_view;
+mod card_zone;
+mod cards;
+mod chrome;
+mod diff_text;
+mod frame;
+mod key;
+mod layout;
+mod load;
+mod map;
+mod minimap;
+mod panel;
+mod queue;
 #[cfg(any(test, feature = "explore-bench"))]
 pub mod sample;
-pub mod scene;
-pub mod shaped;
-pub mod side;
-pub mod state;
-pub mod tree;
+mod scene;
+mod shaped;
+mod side;
+mod state;
+mod tree;
 
 #[cfg(test)]
+mod app_tests;
+#[cfg(test)]
 mod seam_tests;
+
+use card_source::SectionText;
+use key::Key;
+use load::{Loader, Received, Reply, Ticket};
+use map::{Details, MapEvent, MAP_ID};
+pub use panel::ViewProps;
+use queue::Queue;
+use state::{Command, MapState};
+use tree::{Kind, Tree};
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    /// "Khám phá" in the sidebar.
+    Enter,
+    Map(MapEvent),
+    Command(Command),
+    /// The answer to the ticket with this number.
+    Reply(u64, Reply),
+    /// "Làm mới".
+    Refresh,
+    /// Go to a node, or to an item on a card.
+    Show(Key),
+}
+
+/// What only the app can do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    OpenUrl(String),
+    Notice(&'static str),
+}
+
+/// Everything Explore keeps for the session, on screen or not.
+pub struct Explore {
+    open: bool,
+    /// The account to read with; `None` when signed out, or with another source than `gh`.
+    login: Option<String>,
+    tree: Tree,
+    state: RefCell<MapState>,
+    loader: Loader,
+    queue: Queue,
+    /// The chosen items as the loader was last told.
+    held: Vec<Key>,
+    /// Changes whenever a card may have something else to show.
+    stamp: u64,
+}
+
+impl Details for Explore {
+    fn stamp(&self) -> u64 {
+        self.stamp
+    }
+
+    fn section(&self, key: &Key) -> SectionText {
+        self.loader.section(key)
+    }
+}
+
+impl Explore {
+    pub fn new() -> Self {
+        Self {
+            open: false,
+            login: None,
+            tree: Tree::new(),
+            state: RefCell::new(MapState::new()),
+            loader: Loader::new(),
+            queue: Queue::default(),
+            held: Vec::new(),
+            stamp: 0,
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Another screen takes its place; the map stays as it is.
+    pub fn leave(&mut self) {
+        self.open = false;
+    }
+
+    pub fn login(&self) -> Option<&str> {
+        self.login.as_deref()
+    }
+
+    /// Another account, or none: nothing of the one before may stay.
+    pub fn set_login(&mut self, login: Option<String>, services: &Arc<AppServices>) -> Task<Message> {
+        self.loader.set_account(None, &mut self.tree);
+        self.state = RefCell::new(MapState::new());
+        self.held.clear();
+        self.stamp += 1;
+        self.login = login;
+        let tickets = self.connect();
+        self.run(tickets, services)
+    }
+
+    pub fn update(
+        &mut self,
+        message: Message,
+        services: &Arc<AppServices>,
+    ) -> (Task<Message>, Option<Effect>) {
+        // The map takes the keys again after a press beside it.
+        let focus = matches!(message, Message::Enter | Message::Command(_) | Message::Show(_));
+        let mut effect = None;
+        let mut copy = Task::none();
+        let tickets = match message {
+            Message::Enter => {
+                self.open = true;
+                self.connect()
+            }
+            Message::Map(MapEvent::Changed) => Vec::new(),
+            Message::Map(MapEvent::Toggle(key)) => {
+                let open = self.tree.get(&key).is_some_and(|node| node.open);
+                self.tree.set_open(&key, !open);
+                Vec::new()
+            }
+            Message::Map(MapEvent::Load(key)) => {
+                // "Tải thêm" and "Thử lại" leave the branch as it is, open or closed.
+                if self.tree.get(&key).is_some_and(|node| node.kind != Kind::Helper) {
+                    self.tree.set_open(&key, true);
+                }
+                self.loader.open(&key, &mut self.tree)
+            }
+            Message::Map(MapEvent::Retry(key)) => self.loader.need(&key, &mut self.tree),
+            Message::Map(MapEvent::OpenUrl(url)) => {
+                effect = Some(Effect::OpenUrl(url));
+                Vec::new()
+            }
+            Message::Map(MapEvent::Notice(words)) => {
+                effect = Some(Effect::Notice(words));
+                Vec::new()
+            }
+            Message::Map(MapEvent::Copy(key)) => {
+                if let Some(text) = self.state.borrow().copy_text(&key) {
+                    copy = iced::clipboard::write(text);
+                    effect = Some(Effect::Notice("Đã sao chép nội dung."));
+                }
+                Vec::new()
+            }
+            Message::Command(command) => {
+                self.state.borrow_mut().command(&self.tree, command);
+                Vec::new()
+            }
+            Message::Show(key) => {
+                let tickets = if key.is_item() {
+                    self.loader.need(&key, &mut self.tree)
+                } else {
+                    Vec::new()
+                };
+                self.state.borrow_mut().command(&self.tree, Command::Show(key));
+                tickets
+            }
+            Message::Refresh => self.loader.refresh(&mut self.tree),
+            Message::Reply(id, reply) => self.receive(id, reply),
+        };
+        let load = self.run(tickets, services);
+        let focus = if focus { operation::focus(MAP_ID) } else { Task::none() };
+        (Task::batch([load, copy, focus]), effect)
+    }
+
+    /// Nothing is asked of GitHub before Explore is on screen with an account.
+    fn connect(&mut self) -> Vec<Ticket> {
+        match &self.login {
+            Some(login) if self.open => self.loader.set_account(Some(login), &mut self.tree),
+            _ => Vec::new(),
+        }
+    }
+
+    fn receive(&mut self, id: u64, reply: Reply) -> Vec<Ticket> {
+        self.queue.done(id);
+        let offset = *chrono::Local::now().offset();
+        match self.loader.receive(id, reply, offset, &mut self.tree) {
+            Received::Stale => Vec::new(),
+            Received::Applied { more, reloaded } => {
+                self.stamp += 1;
+                if reloaded {
+                    self.state.borrow_mut().prune(&self.tree);
+                }
+                more
+            }
+        }
+    }
+
+    /// Tells the loader what is on the cards now, and asks for what is new there.
+    fn follow_choice(&mut self) -> Vec<Ticket> {
+        let chosen: Vec<Key> = {
+            let mut state = self.state.borrow_mut();
+            // Files waited for are chosen when the map sees them.
+            state.sync(&self.tree);
+            state.cards.chosen().cloned().collect()
+        };
+        if chosen == self.held {
+            return Vec::new();
+        }
+        self.loader.hold(&chosen);
+        self.stamp += 1;
+        let before: HashSet<Key> = std::mem::replace(&mut self.held, chosen).into_iter().collect();
+        let new = self.held.iter().filter(|key| !before.contains(key));
+        new.flat_map(|key| self.loader.need(key, &mut self.tree)).collect()
+    }
+
+    /// Puts the tickets in line and starts those there is room for.
+    fn run(&mut self, tickets: Vec<Ticket>, services: &Arc<AppServices>) -> Task<Message> {
+        let chosen = self.follow_choice();
+        if !(tickets.is_empty() && chosen.is_empty()) {
+            self.stamp += 1;
+        }
+        self.queue.add(tickets);
+        self.queue.add(chosen);
+        let start = self.queue.start(|id| self.loader.is_pending(id));
+        Task::batch(start.into_iter().map(|Ticket { id, request }| {
+            let services = Arc::clone(services);
+            Task::perform(
+                async move { load::run(&services.gh, request).await },
+                move |reply| Message::Reply(id, reply),
+            )
+        }))
+    }
+}

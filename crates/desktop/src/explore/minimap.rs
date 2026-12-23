@@ -48,13 +48,15 @@ impl Projection {
     }
 }
 
-struct Minimap<'a, M> {
-    rects: &'a [Option<Rectangle>],
-    seen: Rectangle,
+struct Minimap<W, M> {
+    world: W,
     on_centre: fn(Point) -> M,
 }
 
-impl<M> canvas::Program<M> for Minimap<'_, M> {
+impl<W, M> canvas::Program<M> for Minimap<W, M>
+where
+    W: Fn() -> (Vec<Option<Rectangle>>, Rectangle),
+{
     /// Whether a drag that started here is going on.
     type State = bool;
 
@@ -72,7 +74,7 @@ impl<M> canvas::Program<M> for Minimap<'_, M> {
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let at = cursor.position_in(bounds)?;
-                if Projection::new(self.rects).is_none() {
+                if Projection::new(&(self.world)().0).is_none() {
                     return Some(canvas::Action::capture());
                 }
                 *dragging = true;
@@ -88,7 +90,7 @@ impl<M> canvas::Program<M> for Minimap<'_, M> {
             }
             _ => return None,
         };
-        let world = Projection::new(self.rects)?.to_world(at);
+        let world = Projection::new(&(self.world)().0)?.to_world(at);
         Some(canvas::Action::publish((self.on_centre)(world)).and_capture())
     }
 
@@ -104,16 +106,16 @@ impl<M> canvas::Program<M> for Minimap<'_, M> {
         let chip = canvas::Path::rounded_rectangle(Point::ORIGIN, bounds.size(), radii::CONTROL.into());
         frame.fill(&chip, palette::CHIP);
         frame.stroke(&chip, canvas::Stroke::default().with_color(role::GLASS_EDGE).with_width(1.0));
-        if let Some(projection) = Projection::new(self.rects) {
-            for node in self.rects.iter().flatten().filter_map(|&rect| projection.place(rect)) {
+        let (rects, seen) = (self.world)();
+        if let Some(projection) = Projection::new(&rects) {
+            for node in rects.iter().flatten().filter_map(|&rect| projection.place(rect)) {
                 // A node is never too small to be seen.
                 let size = Size::new(node.width.max(1.0), node.height.max(1.0));
                 frame.fill_rectangle(node.position(), size, palette::EDGE);
             }
-            let finite = [self.seen.x, self.seen.y, self.seen.width, self.seen.height]
-                .iter()
-                .all(|v| v.is_finite());
-            if let Some(seen) = projection.place(self.seen).filter(|_| finite) {
+            let finite =
+                [seen.x, seen.y, seen.width, seen.height].iter().all(|side| side.is_finite());
+            if let Some(seen) = projection.place(seen).filter(|_| finite) {
                 let outline = canvas::Path::rectangle(seen.position(), seen.size());
                 frame.stroke(&outline, canvas::Stroke::default().with_color(palette::PATH).with_width(1.0));
             }
@@ -135,14 +137,14 @@ impl<M> canvas::Program<M> for Minimap<'_, M> {
     }
 }
 
-/// The whole map at 150x92 with the part on screen, `seen`, outlined; both in world px. A click
-/// or a drag sends the world point to centre on.
+/// The whole map at 150x92 with the part on screen outlined. `world` gives the places of the
+/// nodes and that part, in world px; it is asked at every frame, so the outline goes along with
+/// a map that moves without a new view. A click or a drag sends the world point to centre on.
 pub fn minimap<'a, M: 'a>(
-    rects: &'a [Option<Rectangle>],
-    seen: Rectangle,
+    world: impl Fn() -> (Vec<Option<Rectangle>>, Rectangle) + 'a,
     on_centre: fn(Point) -> M,
 ) -> Element<'a, M> {
-    Canvas::new(Minimap { rects, seen, on_centre })
+    Canvas::new(Minimap { world, on_centre })
         .width(Length::Fixed(SIZE.width))
         .height(Length::Fixed(SIZE.height))
         .into()
@@ -184,7 +186,7 @@ mod tests {
 
     /// The world points published while `events` happen over one minimap.
     fn run(rects: &[Option<Rectangle>], seen: Rectangle, events: &[(Point, Event)]) -> Vec<Point> {
-        let view: Element<'_, Point> = minimap(rects, seen, |point| point);
+        let view: Element<'_, Point> = minimap(move || (rects.to_vec(), seen), |point| point);
         let mut renderer = crate::theme::test_renderer(13.0);
         let mut ui = UserInterface::build(view, Size::new(400.0, 300.0), Cache::new(), &mut renderer);
         let mut messages = Vec::new();
@@ -213,7 +215,7 @@ mod tests {
     #[test]
     fn it_is_150_by_92() {
         let rects = world();
-        let view: Element<'_, Point> = minimap(&rects, SEEN, |point| point);
+        let view: Element<'_, Point> = minimap(|| (rects.clone(), SEEN), |point| point);
         let node = crate::views::guide_zone::overlay_harness::layout(view, Size::new(400.0, 300.0));
         assert_eq!(node.bounds().size(), Size::new(150.0, 92.0));
     }
@@ -252,7 +254,7 @@ mod tests {
 
     /// Whether the minimap kept `event`, with the pointer at `at`, to itself.
     fn captures(rects: &[Option<Rectangle>], at: (f32, f32), event: mouse::Event) -> bool {
-        let view: Element<'_, Point> = minimap(rects, SEEN, |point| point);
+        let view: Element<'_, Point> = minimap(move || (rects.to_vec(), SEEN), |point| point);
         let mut renderer = crate::theme::test_renderer(13.0);
         let mut ui = UserInterface::build(view, Size::new(400.0, 300.0), Cache::new(), &mut renderer);
         let (_, statuses) = ui.update(
@@ -281,7 +283,7 @@ mod tests {
     fn a_press_with_no_world_starts_no_drag() {
         use iced::widget::canvas::Program as _;
 
-        let program = Minimap { rects: &[], seen: SEEN, on_centre: |point: Point| point };
+        let program = Minimap { world: || (Vec::new(), SEEN), on_centre: |point: Point| point };
         let mut dragging = false;
         let at = Point::new(75.0, 46.0);
         let _ = program.update(

@@ -141,8 +141,6 @@ pub mod role {
 }
 
 /// Colours of the "Khám phá" map and its cards.
-// Task 11 removes this allowance once the map draws with them.
-#[allow(dead_code)]
 pub mod explore {
     use iced::{color, Color};
 

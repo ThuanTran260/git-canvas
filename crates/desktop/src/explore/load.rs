@@ -19,9 +19,8 @@ use super::tree::{Branch, Kind, Tree};
 
 mod prose;
 mod refresh;
+mod section;
 use prose::Bodies;
-// Unused until Task 11 wires the app, like the rest of Explore.
-#[allow(unused_imports)]
 pub use prose::Prose;
 
 /// Empty comment pages followed without being asked, in a row.
@@ -291,6 +290,11 @@ impl Loader {
             return Some(detail.clone());
         }
         self.cache.borrow_mut().get(repo, sha)
+    }
+
+    /// Whether the answer to this ticket is still waited for.
+    pub fn is_pending(&self, ticket: u64) -> bool {
+        self.pending.contains_key(&ticket)
     }
 
     fn in_flight(&self, branch: &Key) -> bool {

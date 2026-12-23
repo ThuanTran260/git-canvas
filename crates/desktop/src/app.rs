@@ -40,6 +40,7 @@ use iced::{Element, Length, Point, Size, Subscription, Task};
 
 use crate::anim::AnimState;
 use crate::cell_fx::{CellFx, CellKey, FxKind, PaintOrigin};
+use crate::explore::{self, Explore};
 use crate::glass::{self, glass_panel, glass_panel_fit};
 use crate::widgets::wave_link::wave_scope;
 use crate::motion::{self, WaveField};
@@ -62,7 +63,7 @@ use crate::views::paint_toolbar::{
     NextAction, NextActionInput, MAX_BRUSH_COUNT, MIN_BRUSH_COUNT,
 };
 use crate::views::glass_gpu::SurfaceInput;
-use crate::views::shell::three_column;
+use crate::views::shell::{three_column, two_column};
 use crate::views::sidebar::{
     authenticated_login, icon_rail, sidebar, RepoChipTone,
     ExploreEntry, SidebarProps, StepGlyph, StepRow,
@@ -239,6 +240,8 @@ fn decode_and_downscale_avatar(bytes: &[u8]) -> Result<DecodedAvatar, String> {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    /// "Khám phá" and everything in it.
+    Explore(explore::Message),
     SelectStep(StepId),
     FocusRepoStep(RepoFocusTarget),
     ToggleReducedMotion,
@@ -459,6 +462,7 @@ pub struct App {
     /// The tab the drawer shows while it slides closed, and the one it last opened on.
     pub last_drawer_tab: DrawerTab,
     pub toasts: ToastStack,
+    pub explore: Explore,
     /// Where the interactions that reach the moving glass happened.
     links: WaveLinks,
 }
@@ -494,6 +498,7 @@ fn from_the_person(message: &Message) -> bool {
     !matches!(
         message,
         Message::AnimationTick(_)
+            | Message::Explore(explore::Message::Reply(..) | explore::Message::Map(_))
             | Message::AdaptersProbed { .. }
             | Message::WindowFocused
             | Message::WindowUnfocused
@@ -736,6 +741,7 @@ impl App {
             active_drawer: None,
             last_drawer_tab: DrawerTab::Repo,
             toasts: ToastStack::default(),
+            explore: Explore::new(),
             links: WaveLinks::default(),
         };
         (app, startup_task)
@@ -1806,7 +1812,12 @@ impl App {
         let person = from_the_person(&message);
         let link = person && !makes_its_own_wave(&message);
         self.links.acted_at = person.then(motion::take_action).flatten();
-        let task = self.handle_message(message);
+        let mut task = self.handle_message(message);
+        if self.explore.login() != self.gh_login() {
+            let login = self.gh_login().map(str::to_string);
+            let load = self.explore.set_login(login, &self.services);
+            task = Task::batch([task, load.map(Message::Explore)]);
+        }
         self.anim.set_modal_open(self.autofill_modal.open);
         if link {
             self.link_wave(step, drawer, modal);
@@ -1827,12 +1838,29 @@ impl App {
 
     fn handle_message(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Explore(message) => {
+                self.heatmap_focus_active = false;
+                let (task, effect) = self.explore.update(message, &self.services);
+                let task = task.map(Message::Explore);
+                match effect {
+                    Some(explore::Effect::OpenUrl(url)) => {
+                        return Task::batch([task, Task::done(Message::OpenExternalUrl(url))]);
+                    }
+                    Some(explore::Effect::Notice(words)) => {
+                        self.toasts.push(ToastKind::Info, words, Instant::now());
+                    }
+                    None => {}
+                }
+                return task;
+            }
             Message::SelectStep(step) => {
                 self.heatmap_focus_active = false;
+                self.explore.leave();
                 self.show_step(step);
             }
             Message::FocusRepoStep(target) => {
                 self.heatmap_focus_active = false;
+                self.explore.leave();
                 self.close_drawer();
                 let prev_step = self.session.selected_step_id;
                 self.session.focus_repo_step(target);
@@ -3651,7 +3679,7 @@ impl App {
     }
 
     /// The five rows of the sidebar, from the same state the workflow is computed from.
-    fn step_rows(&self) -> [StepRow; 5] {
+    pub(crate) fn step_rows(&self) -> [StepRow; 5] {
         let workflow = self.compute_workflow();
         let running = self.session.running_activity();
         let warning_step = self.warning_step();
@@ -3662,7 +3690,9 @@ impl App {
             let warning = warning_step == Some(id) && visual != NodeVisual::Running;
             let glyph = if failed || warning {
                 StepGlyph::Warning
-            } else if self.session.selected_step_id == id || visual == NodeVisual::Running {
+            } else if (self.session.selected_step_id == id && !self.explore.is_open())
+                || visual == NodeVisual::Running
+            {
                 StepGlyph::Active
             } else if visual == NodeVisual::Done {
                 StepGlyph::Done
@@ -3709,6 +3739,7 @@ impl App {
         let repo_chip_tone = self.repo_chip_tone();
 
         let steps = self.step_rows();
+        let exploring = self.explore.is_open();
         let sidebar_props = || SidebarProps {
             auth_mode: self.auth_mode,
             account: self.account_status.as_ref(),
@@ -3732,21 +3763,38 @@ impl App {
             on_toggle_drawer: Message::ToggleDrawer,
             on_select_step: Message::SelectStep,
             steps: steps.clone(),
-            // Explore is not wired in yet, so its entry sends a message that changes nothing here.
             explore: ExploreEntry {
-                selected: false,
-                on_select: Message::CloseDrawer,
-                below: None,
+                selected: exploring,
+                on_select: Message::Explore(explore::Message::Enter),
+                below: exploring.then(|| self.explore.chosen(Message::Explore)).flatten(),
             },
         };
-        let shell = three_column(
-            glass_panel(sidebar(sidebar_props())),
-            glass_panel(icon_rail(sidebar_props())),
-            self.view_center_column(),
-            glass_panel(self.view_inspector()),
-            self.window_scale,
-            self.surface_input(),
-        );
+        let shell = if exploring {
+            let map = self.explore.view(explore::ViewProps {
+                still: self.anim.reduced_motion,
+                awake: self.active_drawer.is_none()
+                    && !self.autofill_modal.open
+                    && !self.boot_screen_up(),
+                has_account: authenticated_login(self.account_status.as_ref()).is_some(),
+                on_sign_in: Message::SelectStep(StepId::Sync),
+                wrap: Message::Explore,
+            });
+            two_column(
+                glass_panel(sidebar(sidebar_props())),
+                glass_panel(map),
+                self.window_scale,
+                self.surface_input(),
+            )
+        } else {
+            three_column(
+                glass_panel(sidebar(sidebar_props())),
+                glass_panel(icon_rail(sidebar_props())),
+                self.view_center_column(),
+                glass_panel(self.view_inspector()),
+                self.window_scale,
+                self.surface_input(),
+            )
+        };
 
         let mut content_stack = Stack::new()
             .width(Length::Fill)

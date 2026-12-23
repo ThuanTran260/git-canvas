@@ -442,7 +442,7 @@ mod tests {
         }
     }
 
-    /// The whole Explore screen as Task 11 will compose it.
+    /// The Explore screen with any names in the sidebar.
     fn screen<'a>(groups: &[ChosenGroup], tree: &Tree, rects: &'a [Option<Rectangle>]) -> Element<'a, Msg> {
         let commit = tree.nodes().iter().rfind(|node| node.children.is_empty()).map(|node| &node.key);
         let zoom = ZoomBarMessages { back: Msg::Other, zoom_out: Msg::Other, zoom_in: Msg::Other, fit: Msg::Other };
@@ -451,7 +451,7 @@ mod tests {
             breadcrumb(tree, commit, Msg::Show),
             container(iced::widget::space()).height(Length::Fill),
             zoom_bar(8, false, zoom),
-            minimap(rects, seen, |_| Msg::Other),
+            minimap(move || (rects.to_vec(), seen), |_| Msg::Other),
         ];
         two_column(glass_panel(sidebar(props(groups))), glass_panel(main), 1.0, SurfaceInput::STILL)
     }
