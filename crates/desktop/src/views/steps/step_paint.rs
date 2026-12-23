@@ -4,7 +4,8 @@ use iced::{Element, Length};
 
 use crate::theme::{self, role};
 use crate::views::paint_toolbar::{brush_controls, BrushProps};
-use crate::views::steps::{banner, grouped_list, sub_card, Stagger};
+use crate::views::steps::{grouped_list, staggered_notice, sub_card, Stagger};
+use crate::widgets::notice::Notice;
 
 pub struct StepPaintProps<Message> {
     pub brush: BrushProps<Message>,
@@ -18,32 +19,28 @@ pub struct StepPaintProps<Message> {
 
 /// Step 3's inspector body: the brush, then what the draft holds so far.
 pub fn step_paint<'a, Message: Clone + 'a>(props: StepPaintProps<Message>) -> Element<'a, Message> {
-    let mut blocks: Vec<Element<'a, Message>> = vec![brush_controls(props.brush)];
+    let stagger = props.stagger;
+    let mut blocks = column![stagger.block(0, brush_controls(props.brush))].spacing(12);
 
     if props.planned_commit_total > 0 {
-        blocks.push(grouped_list([
-            stat_row(props.planned_commit_total.to_string(), "commit nháp"),
-            stat_row(props.planned_day_count.to_string(), "số ngày được tô"),
-            stat_row(props.max_cell_count.to_string(), "ô đậm nhất"),
-        ]));
-    }
-
-    if props.lock_unverified {
-        blocks.push(banner(
-            "Đang bật 'Chỉ tô ô trống' nhưng chưa có dữ liệu khớp cho tài khoản/năm đang chọn — hãy Fetch ở Bước 1 trước khi xem trước hoặc Auto-fill.",
-            role::WARNING,
+        blocks = blocks.push(stagger.block(
+            1,
+            grouped_list([
+                stat_row(props.planned_commit_total.to_string(), "commit nháp"),
+                stat_row(props.planned_day_count.to_string(), "số ngày được tô"),
+                stat_row(props.max_cell_count.to_string(), "ô đậm nhất"),
+            ]),
         ));
     }
 
-    let stagger = props.stagger;
-    column(
-        blocks
-            .into_iter()
-            .enumerate()
-            .map(|(block, content)| stagger.block(block, content)),
-    )
-    .spacing(12)
-    .into()
+    let unverified = props.lock_unverified.then(|| {
+        Notice::new(
+            "Đang bật 'Chỉ tô ô trống' nhưng chưa có dữ liệu khớp cho tài khoản/năm đang chọn — hãy Fetch ở Bước 1 trước khi xem trước hoặc Auto-fill.",
+            role::WARNING,
+        )
+    });
+    let slot = 1 + usize::from(props.planned_commit_total > 0);
+    staggered_notice(stagger, slot, blocks.into(), unverified, 12.0)
 }
 
 /// Step 3's detail area: every day the draft would commit on, oldest first.

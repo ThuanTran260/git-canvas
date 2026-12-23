@@ -222,6 +222,7 @@ impl Mix for f32 {
 
 thread_local! {
     static REDUCED_MOTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SOFTWARE_GPU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Tells the widgets of this thread (the one that builds and drives the view) whether motion is
@@ -233,6 +234,17 @@ pub fn set_reduced_motion(reduced: bool) {
 /// True when widgets must jump to their end state.
 pub fn reduced_motion() -> bool {
     REDUCED_MOTION.with(std::cell::Cell::get)
+}
+
+/// Tells the widgets of this thread that the GPU is a software one. Set with the view, like
+/// reduced motion.
+pub fn set_software_gpu(software: bool) {
+    SOFTWARE_GPU.with(|flag| flag.set(software));
+}
+
+/// True when widgets that redraw large areas as they move must show their end state.
+pub fn software_gpu() -> bool {
+    SOFTWARE_GPU.with(std::cell::Cell::get)
 }
 
 /// What a widget shows while it blends towards a new look. A new target starts from what is

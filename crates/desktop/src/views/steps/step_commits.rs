@@ -2,18 +2,19 @@ use git_canvas_core::draft::{is_batch_pushed, validate_schedule};
 use git_canvas_core::git::unsafe_repo_config_message;
 use git_canvas_core::models::{PlannedCommit, PreviewResponse, RepoStatus};
 use git_canvas_core::workflow::StepId;
-use iced::widget::{checkbox, column, container, row, space, text, text_editor, text_input};
+use iced::widget::{column, container, row, space, text, text_editor, text_input};
 use iced::{Alignment, Border, Element, Length};
 
 use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::theme::{self, role, radii, tokens};
+use crate::widgets::notice::{with_notice, Notice};
 use crate::views::steps::{
-    banner, input_style, status_pill, sub_card, text_editor_style, Stagger,
+    input_style, status_pill, sub_card, text_editor_style, Stagger,
 };
 use crate::widgets::hold_button::{hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone};
-use crate::widgets::wave_link::acted;
+use crate::widgets::check::check;
 
 pub const PREVIEW_DISPLAY_LIMIT: usize = 250;
 
@@ -256,13 +257,16 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
             .spacing(8)
             .align_y(Alignment::Center),
             hours_row,
-            templates_editor,
+            with_notice(
+                Some(templates_editor.into()),
+                schedule_validation
+                    .as_ref()
+                    .err()
+                    .map(|err| Notice::new(err.clone(), role::DANGER)),
+                8.0,
+            ),
         ]
         .spacing(8);
-
-        if let Err(ref err) = schedule_validation {
-            schedule_block = schedule_block.push(banner(err.clone(), role::DANGER));
-        }
 
         let mut save_schedule_btn = pressable(text("Lưu khung giờ & message").size(12), ButtonKind::Primary, None)
             .padding([7, 13]);
@@ -540,16 +544,17 @@ pub fn step_commits<'a, Message: Clone + 'a>(
 
     if let Some(preview) = props.preview {
         if preview.exceeds_safe_threshold {
-            let confirm_box = container(acted(
-                checkbox(props.confirmed_large_batch)
-                    .label("Xác nhận tạo đợt lớn hơn 500 commit cục bộ")
-                    .size(15)
-                    .text_size(11)
-                    .font(theme::UI_FONT_MEDIUM)
-                    .style(theme::warning_confirm_checkbox_style)
-                    .on_toggle(props.on_toggle_large_batch_confirm),
-                Border::default(),
-            ))
+            let confirm_box = container(
+                check(
+                    props.confirmed_large_batch,
+                    "Xác nhận tạo đợt lớn hơn 500 commit cục bộ",
+                    Some((props.on_toggle_large_batch_confirm)(!props.confirmed_large_batch)),
+                )
+                .size(15.0)
+                .text_size(11.0)
+                .font(theme::UI_FONT_MEDIUM)
+                .style(theme::warning_confirm_checkbox_style),
+            )
             .padding([6, 12])
             .style(|theme| {
                 let s = glass::sub_card_style(theme);

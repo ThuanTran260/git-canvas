@@ -6,20 +6,21 @@ use git_canvas_core::autofill::AutoFillConfig;
 use git_canvas_core::calendar::{get_range_for_year, YearOption};
 use git_canvas_core::models::DayContribution;
 use iced::widget::{
-    canvas, center, checkbox, column, container, mouse_area, opaque, row, slider, space, text,
+    canvas, center, column, container, mouse_area, opaque, row, slider, space, text,
     text_input, Stack,
 };
 use iced::{
-    mouse, Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer,
+    mouse, Alignment, Background, Color, Element, Length, Point, Rectangle, Renderer,
     Size, Theme,
 };
 
 use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::theme::{self, role, radii};
-use crate::views::steps::{banner, input_style};
+use crate::views::steps::input_style;
+use crate::widgets::check::check;
+use crate::widgets::notice::{with_notice, Notice};
 use crate::widgets::overlay::{inert, reveal, SWALLOWS_FROM};
-use crate::widgets::wave_link::acted;
 use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::widgets::selection_bar::{selection_list, Axis};
 
@@ -868,25 +869,21 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
 
     let cards_row = row![left_card, right_card].spacing(10).width(Length::Fill);
 
-    let only_empty_toggle = acted(
-        checkbox(props.state.only_empty_cells)
-            .label("Chỉ tô ô trống (giữ nguyên commit cũ)")
-            .size(15)
-            .text_size(12)
-            .style(theme::github_checkbox_style)
-            .on_toggle(props.on_toggle_only_empty_cells),
-        Border::default(),
-    );
+    let only_empty_toggle = check(
+        props.state.only_empty_cells,
+        "Chỉ tô ô trống (giữ nguyên commit cũ)",
+        Some((props.on_toggle_only_empty_cells)(!props.state.only_empty_cells)),
+    )
+    .size(15.0)
+    .text_size(12.0);
 
-    let weekend_toggle = acted(
-        checkbox(props.state.reduce_weekends)
-            .label("Giảm mật độ cuối tuần")
-            .size(15)
-            .text_size(12)
-            .style(theme::github_checkbox_style)
-            .on_toggle(props.on_toggle_reduce_weekends),
-        Border::default(),
-    );
+    let weekend_toggle = check(
+        props.state.reduce_weekends,
+        "Giảm mật độ cuối tuần",
+        Some((props.on_toggle_reduce_weekends)(!props.state.reduce_weekends)),
+    )
+    .size(15.0)
+    .text_size(12.0);
 
     let checkboxes_row = row![only_empty_toggle, space::horizontal(), weekend_toggle]
         .spacing(12)
@@ -947,10 +944,12 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
             .style(input_style),
         );
     }
-    body = body.push(preview_card).push(cards_row).push(checkboxes_row);
-    if let Some(err) = props.state.validation_error.as_deref() {
-        body = body.push(banner(err, role::DANGER));
-    }
+    let invalid = props.state.validation_error.as_deref();
+    body = body.push(preview_card).push(cards_row).push(with_notice(
+        Some(checkboxes_row.into()),
+        invalid.map(|err| Notice::new(err, role::DANGER)),
+        12.0,
+    ));
     body = body.push(footer);
 
     let modal_card = mouse_area(reveal(

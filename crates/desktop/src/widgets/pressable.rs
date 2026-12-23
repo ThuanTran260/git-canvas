@@ -1,10 +1,11 @@
-//! A button that fades between its style's colours and dips its surface while pressed.
+//! A button that fades between its style's colours, lifts its surface under the pointer and
+//! dips it while pressed.
 //!
 //! It behaves like `iced::widget::button`: a press and a release over it publish the message,
 //! and without a message it is disabled. The difference is only in what is seen. The fade and
-//! the dip live in the widget tree; the widget asks for its own frames while one of them moves
-//! and for none once they have settled. Only the surface dips: the label keeps its place and
-//! its size, and so do the neighbours.
+//! the springs live in the widget tree; the widget asks for its own frames while one of them
+//! moves and for none once they have settled. Only the surface moves: the label keeps its place
+//! and its size, and so do the neighbours and the click area.
 
 use std::time::Instant;
 
@@ -18,7 +19,7 @@ use iced::{
 };
 
 use crate::glass;
-use crate::motion::{self, Fade, FrameClock, Mix, Spring, FADE_SECS};
+use crate::motion::{self, Fade, FrameClock, Mix, Progress, Spring, FADE_SECS, MARK_STIFFNESS};
 use crate::widgets::wave_link;
 
 /// Scale of the surface of a button held down.
@@ -64,6 +65,40 @@ impl Dip {
     /// How far the surface has dipped, `0.0..=1.0`.
     pub fn amount(&self) -> f32 {
         (self.0.value / DIP_FULL).clamp(0.0, 1.0)
+    }
+}
+
+/// How far the surface of a button or a hold button rises under the pointer, in px.
+const LIFT: f32 = 1.0;
+
+/// The spring that lifts the surface of a button or a hold button.
+#[derive(Debug, Clone, Copy)]
+pub struct Lift(Progress);
+
+impl Default for Lift {
+    fn default() -> Self {
+        Self(Progress::new(0.0, MARK_STIFFNESS))
+    }
+}
+
+impl Lift {
+    /// Heads up or back down and steps by `dt`; jumps under reduced motion.
+    pub fn advance(&mut self, up: bool, dt: f32) {
+        self.0.aim(if up { 1.0 } else { 0.0 });
+        if motion::reduced_motion() {
+            self.0.snap();
+        } else {
+            self.0.step(dt);
+        }
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.0.is_settled()
+    }
+
+    /// How far up the surface is drawn, in px.
+    pub fn height(&self) -> f32 {
+        self.0.value() * LIFT
     }
 }
 
@@ -277,13 +312,14 @@ struct State {
     status: Option<Status>,
     look: Option<Fade<Style>>,
     dip: Dip,
+    lift: Lift,
     clock: FrameClock,
 }
 
 impl State {
-    /// One redraw: aims the fade and the dip at what `status` looks like and steps them.
-    /// True while either still moves.
-    fn animate(&mut self, now: Instant, status: Status, target: Style) -> bool {
+    /// One redraw: aims the springs and the fade at what `status` looks like and steps them.
+    /// True while any still moves. `lifts` is false for what lies on a sliding bar.
+    fn animate(&mut self, now: Instant, status: Status, target: Style, lifts: bool) -> bool {
         self.status = Some(status);
         // A button seen for the first time is already what it is.
         let look = self.look.get_or_insert_with(|| Fade::new(target));
@@ -295,7 +331,8 @@ impl State {
             look.step(dt, FADE_SECS);
         }
         self.dip.advance(status == Status::Pressed, dt);
-        let moving = !look.is_settled() || !self.dip.is_settled();
+        self.lift.advance(lifts && status == Status::Hovered, dt);
+        let moving = !look.is_settled() || !self.dip.is_settled() || !self.lift.is_settled();
         self.clock.mark(now, moving);
         moving
     }
@@ -423,7 +460,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Pressable<'_, Message>
         let status = self.status(state, bounds, cursor);
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
             let target = self.look(status);
-            if state.animate(*now, status, target) {
+            let lifts = !matches!(self.kind, ButtonKind::Row | ButtonKind::Segment);
+            if state.animate(*now, status, target, lifts) {
                 shell.request_redraw();
             }
         } else if state.status.is_some_and(|shown| shown != status) {
@@ -450,6 +488,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Pressable<'_, Message>
             |look| look.value(),
         );
         let dipped = state.dip.amount();
+        let lift = state.lift.height();
+        let surface = dipped_bounds(bounds, dipped) - Vector::new(0.0, lift);
         let opacity = self.opacity;
         let style = Style {
             background: style
@@ -470,11 +510,11 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Pressable<'_, Message>
         if style.background.is_some() || style.border.width > 0.0 || style.shadow.color.a > 0.0 {
             renderer.fill_quad(
                 renderer::Quad {
-                    bounds: dipped_bounds(bounds, dipped),
+                    bounds: surface,
                     border: style.border,
                     shadow: style.shadow,
                     // Crisp at rest; on its way the surface glides between pixels.
-                    snap: style.snap && dipped == 0.0,
+                    snap: style.snap && dipped == 0.0 && (lift == 0.0 || lift == LIFT),
                 },
                 style
                     .background
@@ -495,7 +535,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Pressable<'_, Message>
                 viewport,
             );
         }
-        wave_link::rim(renderer, dipped_bounds(bounds, dipped), style.border);
+        wave_link::rim(renderer, surface, style.border);
     }
 
     fn mouse_interaction(
@@ -627,10 +667,13 @@ mod tests {
             "halfway the fill is between the two: {:?}",
             fill(&half)
         );
+        let faded = rig.frame(1120, primary());
+        assert!(distance(fill(&faded), hover) <= 1, "the 83 ms fade is over: {:?}", fill(&faded));
 
-        let (end, ms) = settle(&mut rig, 1048, primary);
+        let (end, ms) = settle(&mut rig, 1136, primary);
         assert!(distance(fill(&end), hover) <= 1, "{:?}", fill(&end));
-        assert!(ms - 1000 <= 120, "83 ms fade took {} ms", ms - 1000);
+        // The frames go on until the lift has landed too.
+        assert!(ms - 1000 <= 600, "took {} ms", ms - 1000);
         assert!(!rig.frame(5000, primary()).asks);
     }
 
@@ -776,6 +819,86 @@ mod tests {
         let back = rig.frame(61_000, primary());
         assert!(!back.asks, "landed, no further frame");
         assert!(distance(fill(&back), rgb(role::PRIMARY_FILL_HOVER)) <= 1);
+    }
+
+    /// One look for every status, so that only the lift and the dip change a pixel.
+    fn flat(kind: ButtonKind, on_press: Option<Msg>) -> Element<'static, Msg> {
+        container(
+            pressable(text("Xem trước").size(12), kind, on_press)
+                .style(|_, _| Style {
+                    background: Some(Background::Color(role::PRIMARY)),
+                    text_color: Color::WHITE,
+                    ..Style::default()
+                })
+                .width(100)
+                .height(32),
+        )
+        .padding(20)
+        .into()
+    }
+
+    /// White pixels of the label.
+    fn label_pixels(shot: &Shot) -> Vec<(u32, u32)> {
+        (22..50)
+            .flat_map(|y| (30..110).map(move |x| (x, y)))
+            .filter(|(x, y)| shot.pixel(*x, *y).iter().all(|c| *c > 200))
+            .collect()
+    }
+
+    #[test]
+    fn hover_lifts_the_surface_by_one_pixel_and_not_the_label() {
+        let view = || flat(ButtonKind::Primary, Some(Msg::Go));
+        let mut rig = rig();
+        let rest = rig.frame(0, view());
+        rig.point(INSIDE.0, INSIDE.1);
+        rig.frame(1000, view());
+        let (up, _) = settle(&mut rig, 1016, view);
+        // The surface was y 20..52 and is y 19..51.
+        assert_eq!(up.pixel(30, 19), rgb(role::PRIMARY));
+        assert_eq!(up.pixel(30, 50), rgb(role::PRIMARY));
+        assert_eq!(up.pixel(30, 51), rest.pixel(30, 52), "backdrop under it");
+        assert_eq!(up.pixel(30, 18), rest.pixel(30, 18), "one pixel, no more");
+        assert!(!label_pixels(&rest).is_empty());
+        assert_eq!(label_pixels(&up), label_pixels(&rest));
+        // Held, it is down again.
+        rig.send(view(), &[left(mouse::Event::ButtonPressed)]);
+        rig.frame(2000, view());
+        let (held, _) = settle(&mut rig, 2016, view);
+        assert_eq!(held.pixel(30, 19), rest.pixel(30, 19));
+    }
+
+    #[test]
+    fn a_disabled_button_does_not_lift() {
+        let view = || flat(ButtonKind::Primary, None);
+        let mut rig = rig();
+        let rest = rig.frame(0, view());
+        rig.point(INSIDE.0, INSIDE.1);
+        let over = rig.frame(1000, view());
+        assert!(!over.asks);
+        assert_eq!(over.pixels(), rest.pixels());
+    }
+
+    #[test]
+    fn what_lies_on_a_sliding_bar_does_not_lift() {
+        for kind in [ButtonKind::Row, ButtonKind::Segment] {
+            let view = move || flat(kind, Some(Msg::Go));
+            let mut rig = rig();
+            let rest = rig.frame(0, view());
+            rig.point(INSIDE.0, INSIDE.1);
+            let over = rig.frame(1000, view());
+            assert!(!over.asks, "{kind:?}");
+            assert_eq!(over.pixels(), rest.pixels(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn rest_asks_for_no_frame() {
+        let mut rig = rig();
+        assert!(!rig.frame(0, primary()).asks);
+        rig.point(INSIDE.0, INSIDE.1);
+        rig.frame(1000, primary());
+        settle(&mut rig, 1016, primary);
+        assert!(!rig.frame(3000, primary()).asks, "lifted and at rest");
     }
 
     #[test]

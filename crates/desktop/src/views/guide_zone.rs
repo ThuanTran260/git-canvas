@@ -4,7 +4,7 @@ use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree, Widget};
 use iced::advanced::{mouse, overlay, renderer, Clipboard, Renderer as _, Shell};
 use iced::widget::{
-    button, column, container, mouse_area, opaque, row, scrollable, space, text, toggler,
+    button, column, container, mouse_area, opaque, row, scrollable, space, text,
 };
 use iced::{
     Alignment, Background, Border, Element, Event, Length, Padding, Rectangle, Renderer,
@@ -16,7 +16,8 @@ use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::theme::{self, radii, role};
 use crate::widgets::overlay::{inert, SWALLOWS_FROM};
-use crate::widgets::wave_link::{acted, scroll_tracked};
+use crate::widgets::switch::switch;
+use crate::widgets::wave_link::scroll_tracked;
 use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::widgets::selection_bar::{selection_list, Axis};
 use crate::views::target_repo_card::{target_repo_card, TargetRepoCardProps};
@@ -515,12 +516,7 @@ fn switch_row<'a, Message: Clone + 'a>(
         row![
             icons::icon(icon, 16.0, role::SECONDARY_LABEL),
             labels,
-            acted(
-                toggler(enabled)
-                    .size(18)
-                    .on_toggle_maybe(on_toggle.map(|message| move |_| message.clone())),
-                Border::default(),
-            ),
+            switch(enabled, on_toggle).size(18.0),
         ]
         .spacing(10)
         .align_y(Alignment::Center),

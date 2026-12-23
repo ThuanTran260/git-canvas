@@ -17,7 +17,7 @@ use crate::anim::OVERLAY_OUT_SECS;
 use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::motion::{self, Fade, FrameClock, Mix, FADE_SECS};
-use crate::widgets::pressable::{dipped_bounds, mix_color, Dip};
+use crate::widgets::pressable::{dipped_bounds, mix_color, Dip, Lift};
 use crate::widgets::wave_link;
 use crate::theme::{role, radii, tokens, UI_FONT, UI_FONT_MEDIUM, UI_FONT_SEMIBOLD};
 
@@ -426,16 +426,27 @@ impl<Message> Widget<Message, Theme, Renderer> for HoldConfirmWidget<'_, Message
         viewport: &Rectangle,
     ) {
         let mut children = layout.children();
+        // Under the pointer the face is drawn higher; the label and the click area stay.
+        let lift = Vector::new(
+            0.0,
+            -tree.children[0]
+                .state
+                .downcast_ref::<HoldCanvasState>()
+                .lift
+                .height(),
+        );
         if let Some(bg_layout) = children.next() {
-            self.bg_canvas.as_widget().draw(
-                &tree.children[0],
-                renderer,
-                theme,
-                style,
-                bg_layout,
-                cursor,
-                viewport,
-            );
+            renderer.with_translation(lift, |renderer| {
+                self.bg_canvas.as_widget().draw(
+                    &tree.children[0],
+                    renderer,
+                    theme,
+                    style,
+                    bg_layout,
+                    cursor,
+                    viewport,
+                );
+            });
         }
         if let Some(overlay_layout) = children.next() {
             // The label fades with the face the canvas draws.
@@ -466,10 +477,11 @@ impl<Message> Widget<Message, Theme, Renderer> for HoldConfirmWidget<'_, Message
             radius: radii::CONTROL.into(),
         };
         // Canvas geometry is drawn over the quads of its own layer, so the rim takes a new one.
-        if let Some(clip) = layout.bounds().intersection(viewport) {
+        let surface = layout.bounds() + lift;
+        if let Some(clip) = surface.intersection(viewport) {
             if motion::frame_waves_alive() {
                 renderer.with_layer(clip, |renderer| {
-                    wave_link::rim(renderer, layout.bounds(), frame);
+                    wave_link::rim(renderer, surface, frame);
                 });
             }
         }
@@ -767,6 +779,7 @@ pub struct HoldCanvasState {
     /// Whether the last redraw was under the pointer.
     hovered: bool,
     dip: Dip,
+    lift: Lift,
     /// The fill a release or a finished hold leaves behind: how far it was, and how much of it
     /// is still seen. Only the look: the hold itself is over.
     trail: Option<(f32, Fade<f32>)>,
@@ -808,7 +821,8 @@ impl<Message> HoldConfirmButton<Message> {
         }
     }
 
-    /// One redraw: moves the colours, the dip and a left-over fill; true while any still moves.
+    /// One redraw: moves the colours, the dip, the lift and a left-over fill; true while any
+    /// still moves.
     fn animate(&self, state: &mut HoldCanvasState, now: Instant, over: bool) -> bool {
         state.hovered = over && !self.disabled;
         let target = self.look(state.hovered);
@@ -834,6 +848,10 @@ impl<Message> HoldConfirmButton<Message> {
 
         state.dip.advance(self.pressing && !self.disabled, dt);
         moving |= !state.dip.is_settled();
+        state
+            .lift
+            .advance(state.hovered && !self.pressing, dt);
+        moving |= !state.lift.is_settled();
 
         if reduced {
             state.trail = None;
@@ -1406,7 +1424,10 @@ mod tests {
         assert!(half.asks);
         assert!(distance(half.pixel(20, 28), rgb(role::PRIMARY)) > 4);
         assert!(distance(half.pixel(20, 28), rgb(role::PRIMARY_FILL_HOVER)) > 2);
-        let end = rig.frame(1200, view());
+        let faded = rig.frame(1120, view());
+        assert!(distance(faded.pixel(20, 28), rgb(role::PRIMARY_FILL_HOVER)) <= 2);
+        // The frames go on until the lift has landed too.
+        let end = rig.frame(1700, view());
         assert!(!end.asks);
         assert!(distance(end.pixel(20, 28), rgb(role::PRIMARY_FILL_HOVER)) <= 2);
 
@@ -1551,6 +1572,123 @@ mod tests {
                     "progress={progress}: expected border pixel at ({bx}, {by}), got {border_px:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn hover_lifts_the_surface_by_one_pixel_and_a_disabled_one_stays() {
+        use crate::widgets::test_rig::{distance, Rig};
+
+        for disabled in [false, true] {
+            let view = move || -> Element<'static, TestMsg> {
+                let button = idle_button().disabled(disabled);
+                container(hold_confirm_button(button, Length::Fixed(100.0)))
+                    .padding(20)
+                    .into()
+            };
+            motion::set_reduced_motion(false);
+            let mut rig = Rig::new(140.0, 80.0);
+            let rest = rig.frame(0, view());
+            rig.point(30.0, 30.0);
+            let mut shot = rig.frame(1000, view());
+            let mut ms = 1000;
+            while shot.asks {
+                ms += 16;
+                assert!(ms < 2000, "never settles");
+                shot = rig.frame(ms, view());
+            }
+            // The surface was y 20..56: lifted, its top edge is on row 19.
+            let backdrop = rest.pixel(70, 19);
+            if disabled {
+                assert_eq!(shot.pixels(), rest.pixels());
+            } else {
+                assert!(distance(shot.pixel(70, 19), backdrop) > 8, "{:?}", shot.pixel(70, 19));
+                assert!(distance(shot.pixel(70, 55), backdrop) <= 4, "{:?}", shot.pixel(70, 55));
+                // Held, it is down again, pointer and all.
+                let mut held = HoldConfirmState::new(Duration::from_millis(1000));
+                held.start(Instant::now());
+                let held = move || -> Element<'static, TestMsg> {
+                    let button = HoldConfirmButton::new(
+                        &held,
+                        "Push",
+                        "Holding",
+                        TestMsg::Start,
+                        TestMsg::Cancel,
+                    );
+                    container(hold_confirm_button(button, Length::Fixed(100.0)))
+                        .padding(20)
+                        .into()
+                };
+                rig.frame(3000, held());
+                let mut shot = rig.frame(3016, held());
+                let mut ms = 3016;
+                while shot.asks {
+                    ms += 16;
+                    assert!(ms < 4000, "never settles");
+                    shot = rig.frame(ms, held());
+                }
+                assert_eq!(shot.pixel(70, 19), backdrop);
+            }
+        }
+    }
+
+    /// A 100x36 hold button at (20, 20), at rest and then hovered until it has landed.
+    fn rest_and_lifted(rig: &mut crate::widgets::test_rig::Rig) -> [crate::widgets::test_rig::Shot; 2] {
+        motion::set_reduced_motion(false);
+        let rest = rig.frame(0, lift_view());
+        rig.point(30.0, 30.0);
+        let mut shot = rig.frame(1000, lift_view());
+        let mut ms = 1000;
+        while shot.asks {
+            ms += 16;
+            assert!(ms < 2000, "never settles");
+            shot = rig.frame(ms, lift_view());
+        }
+        [rest, shot]
+    }
+
+    fn lift_view() -> Element<'static, TestMsg> {
+        container(hold_confirm_button(idle_button(), Length::Fixed(100.0)))
+            .padding(20)
+            .into()
+    }
+
+    #[test]
+    fn the_label_keeps_its_place_while_lifted() {
+        let mut rig = crate::widgets::test_rig::Rig::new(140.0, 80.0);
+        let [rest, lifted] = rest_and_lifted(&mut rig);
+        // The box around the label's white pixels: single soft edge pixels change with the fill.
+        let label = |shot: &crate::widgets::test_rig::Shot| {
+            let white: Vec<(u32, u32)> = (23..53)
+                .flat_map(|y| (30..110).map(move |x| (x, y)))
+                .filter(|(x, y)| shot.pixel(*x, *y).iter().all(|c| *c > 180))
+                .collect();
+            let xs = white.iter().map(|p| p.0);
+            let ys = white.iter().map(|p| p.1);
+            (xs.clone().min(), xs.max(), ys.clone().min(), ys.max())
+        };
+        assert!(label(&rest).0.is_some());
+        assert_eq!(label(&lifted), label(&rest));
+    }
+
+    #[test]
+    fn a_wave_lights_the_whole_rim_of_a_lifted_hold_button() {
+        let t0 = Instant::now();
+        let at = Point::new(70.0, 37.0);
+        let mut field = motion::WaveField::new();
+        assert!(field.spawn(t0, Point::new(700.0, 37.0), 1.0, Size::new(800.0, 220.0)));
+        let peak = (0..950)
+            .map(|ms| t0 + Duration::from_millis(ms))
+            .max_by(|a, b| field.hit(*a, at).total_cmp(&field.hit(*b, at)))
+            .expect("a moment");
+        let mut rig = crate::widgets::test_rig::Rig::new(140.0, 80.0);
+        let [_, dark] = rest_and_lifted(&mut rig);
+        motion::set_frame_waves(Some((&field, peak)));
+        let lit = rig.frame(3000, lift_view());
+        motion::set_frame_waves(None);
+        // The lifted surface is y 19..55: both of its rim rows are lit.
+        for row in [19, 54] {
+            assert_ne!(lit.pixel(70, row), dark.pixel(70, row), "row {row}");
         }
     }
 }
