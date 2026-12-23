@@ -718,7 +718,7 @@ mod tests {
                 if still {
                     assert!(!state.tick(&tree, dt, true, false).moving);
                 } else {
-                    while state.tick(&tree, dt, false, false).moving {}
+                    assert!((0..2_000).any(|_| !state.tick(&tree, dt, false, false).moving), "never at rest");
                 }
                 let age = state.selection_age();
                 assert!(age >= PULSE_SECS.max(RING_SECS), "still {still}, {i}: {age}");
@@ -768,6 +768,7 @@ mod tests {
         let mut last = state.camera.to_screen(Point::ORIGIN);
         while state.tick(&tree, 0.016, false, false).moving {
             frame += 1;
+            assert!(frame < 2_000, "never at rest");
             let now = state.camera.to_screen(Point::ORIGIN);
             if now != last {
                 stood = frame;

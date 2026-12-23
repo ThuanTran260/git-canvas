@@ -857,12 +857,15 @@ mod tests {
         ] {
             let mut cards = chosen(2);
             let out = cards.pull_out(&key(1), None).expect("pull out");
-            while cards.text_px() > px {
-                cards.smaller();
+            // Five sizes, so four steps reach any of them.
+            for _ in 0..4 {
+                if cards.text_px() > px {
+                    cards.smaller();
+                } else if cards.text_px() < px {
+                    cards.larger();
+                }
             }
-            while cards.text_px() < px {
-                cards.larger();
-            }
+            assert_eq!(cards.text_px(), px);
             let id = shared_id(&cards);
             assert!((size(&cards, id).0 - one).abs() < 0.01, "shared at {px}: {}", size(&cards, id).0);
             assert!((size(&cards, out).0 - pulled_one).abs() < 0.01, "pulled at {px}");
