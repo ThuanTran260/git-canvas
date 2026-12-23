@@ -263,6 +263,9 @@ pub(super) struct Walk {
     pub gh: Arc<Rich>,
     /// Answers on their way to the app.
     late: Vec<Message>,
+    /// So many of the first in `late` answer calls that ended with their account. They still
+    /// arrive, but hold no place in the queue.
+    ended: usize,
     rng: Rng,
     log: Vec<String>,
 }
@@ -284,6 +287,7 @@ impl Walk {
             desk,
             gh,
             late: Vec::new(),
+            ended: 0,
             rng: Rng(seed.wrapping_mul(0x9E37_79B9) | 1),
             log: Vec::new(),
         };
@@ -429,13 +433,14 @@ impl Walk {
 
     fn deliver(&mut self, at: usize) {
         let message = self.late.remove(at);
+        self.ended -= usize::from(at < self.ended);
         self.log.push(format!("deliver {message:?}"));
         self.desk.tell(message);
         self.collect();
     }
 
     fn running(&self) -> usize {
-        self.late
+        self.late[self.ended..]
             .iter()
             .map(|message| match format!("{message:?}") {
                 text if text.contains("Reply::Commit") => 2,
@@ -604,7 +609,12 @@ impl Walk {
 
     fn account(&mut self) {
         let what = self.rng.below(5);
+        self.change_account(what);
+    }
+
+    fn change_account(&mut self, what: usize) {
         self.log.push(format!("account {what}"));
+        let before = self.desk.app.explore.login().map(str::to_string);
         match what {
             0 => {
                 let next = self.gh.user.fetch_add(1, Ordering::SeqCst) + 1;
@@ -625,6 +635,9 @@ impl Walk {
                 self.desk
                     .tell(Message::AccountStatusLoaded(gh_account(Some(&user))));
             }
+        }
+        if self.desk.app.explore.login() != before.as_deref() {
+            self.ended = self.late.len();
         }
     }
 
@@ -1061,4 +1074,34 @@ fn a_long_mixed_session_keeps_the_map_sound() {
         let (cards, chosen, filled) = Walk::new(seed, 3, 24).run(steps);
         eprintln!("seed {seed}: cards {cards}, chosen {chosen}, filled steps {filled}");
     }
+}
+
+/// Calls end with their account, so their late answers hold none of the four places.
+#[test]
+fn answers_of_an_earlier_account_are_not_counted_as_running() {
+    let mut walk = Walk::new(1, 6, 24);
+    walk.drain();
+    let closed: Vec<Key> = walk
+        .desk
+        .app
+        .explore
+        .tree
+        .nodes()
+        .iter()
+        .filter(|n| matches!(n.key, Key::Repo(_)) && n.branch == Branch::NotLoaded)
+        .map(|n| n.key.clone())
+        .collect();
+    for key in closed {
+        walk.desk.tell(explored(MapEvent::Load(key)));
+        walk.collect();
+    }
+    assert_eq!(walk.running(), 4, "every place is taken");
+
+    walk.change_account(0);
+    walk.collect();
+    assert_eq!(walk.running(), 1, "only the list of the new account");
+    assert!(walk.late.len() > 4, "the old answers are still on their way");
+    walk.check();
+    walk.drain();
+    assert_eq!((walk.running(), walk.ended), (0, 0));
 }

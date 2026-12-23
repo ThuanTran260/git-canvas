@@ -659,7 +659,6 @@ fn append(files: &mut Vec<Arc<FileDiff>>, more: &[Arc<FileDiff>]) {
     files.extend(new);
 }
 
-
 #[cfg(test)]
 #[path = "load_tests.rs"]
 mod tests;

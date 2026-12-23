@@ -377,7 +377,6 @@ fn a_rate_limit_shows_the_local_time_and_keeps_what_is_loaded() {
     assert_eq!(node(&rig), ("Thử lại".into(), "GitHub tạm giới hạn".into()));
 }
 
-
 #[test]
 fn more_asks_with_the_saved_cursor() {
     let mut rig = Rig::new();
