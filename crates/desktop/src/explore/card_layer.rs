@@ -7,6 +7,27 @@ use super::card_view;
 use super::card_zone::stacked;
 use super::state::MapState;
 
+/// The words on the cards that are seen in the map at `bounds`: only those of the filled card,
+/// when there is one.
+pub fn labels(state: &MapState, bounds: Rectangle) -> Vec<card_view::Label> {
+    let filled = state.cards.filled();
+    let shown = stacked(&state.cards, None).filter(|card| filled.is_none_or(|id| id == card.id));
+    let mut all = Vec::new();
+    for card in shown {
+        let Some(body) = state.bodies.get(card.id) else { continue };
+        let look = card_view::Look {
+            camera: &state.camera,
+            texts: &state.texts,
+            origin: Vector::new(bounds.x, bounds.y),
+            clip: bounds,
+            hover: None,
+            drag: &state.drag,
+        };
+        all.extend(card_view::labels(card, body, &look));
+    }
+    all
+}
+
 /// Draws the cards in the map at `bounds`: the filled one over the others, and what the pointer
 /// drags over all. `pointer` is in px from the map's corner.
 pub fn draw(renderer: &mut Renderer, state: &MapState, bounds: Rectangle, pointer: Option<Point>) {

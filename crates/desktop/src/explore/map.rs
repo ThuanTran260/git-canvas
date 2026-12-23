@@ -60,16 +60,17 @@ pub trait Details {
     fn section(&self, key: &Key) -> SectionText;
 }
 
-/// The map of `tree`. `still` ends every motion at once, for reduced motion; without `awake` the
-/// map leaves the keys to what lies over it.
+/// The map of `tree`. `still` ends every motion at once, for reduced motion, and
+/// `still_in_software` does so for the software renderer; without `awake` the map leaves the
+/// keys to what lies over it.
 pub fn map<'a>(
     tree: &'a Tree,
     state: &'a RefCell<MapState>,
     details: &'a dyn Details,
     still: bool,
+    still_in_software: bool,
     awake: bool,
 ) -> Element<'a, MapEvent> {
-    let still_in_software = true;
     Element::new(MapView { tree, state, details, still, awake, still_in_software, now: None })
 }
 
@@ -409,9 +410,15 @@ impl Widget<MapEvent, Theme, Renderer> for MapView<'_> {
         operation.focusable(Some(&MAP_ID.into()), bounds, local);
         if has_room(bounds) {
             let state = self.state.borrow();
-            let origin = Vector::new(bounds.x, bounds.y);
-            for (place, text) in Scene::new(self.tree, &state, bounds.size(), None).labels() {
-                operation.text(None, place + origin, text);
+            // A filled card covers the nodes.
+            if state.cards.filled().is_none() {
+                let origin = Vector::new(bounds.x, bounds.y);
+                for (place, text) in Scene::new(self.tree, &state, bounds.size(), None).labels() {
+                    operation.text(None, place + origin, text);
+                }
+            }
+            for (place, text) in card_layer::labels(&state, bounds) {
+                operation.text(None, place, &text);
             }
         }
     }
@@ -1293,30 +1300,33 @@ mod tests {
         assert!(moved > 50, "{moved} nodes made room");
     }
 
+    /// What an operation is told of the map.
+    #[derive(Default)]
+    struct Audit {
+        texts: Vec<(Rectangle, String)>,
+        focusable: usize,
+    }
+
+    impl Operation for Audit {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn text(&mut self, _: Option<&iced::widget::Id>, bounds: Rectangle, text: &str) {
+            self.texts.push((bounds, text.to_string()));
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&iced::widget::Id>,
+            _: Rectangle,
+            _: &mut dyn Focusable,
+        ) {
+            assert_eq!(id, Some(&MAP_ID.into()));
+            self.focusable += 1;
+        }
+    }
+
     #[test]
     fn labels_and_focus_are_told_to_operations() {
-        #[derive(Default)]
-        struct Audit {
-            texts: Vec<(Rectangle, String)>,
-            focusable: usize,
-        }
-        impl Operation for Audit {
-            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-                operate(self);
-            }
-            fn text(&mut self, _: Option<&iced::widget::Id>, bounds: Rectangle, text: &str) {
-                self.texts.push((bounds, text.to_string()));
-            }
-            fn focusable(
-                &mut self,
-                id: Option<&iced::widget::Id>,
-                _: Rectangle,
-                _: &mut dyn Focusable,
-            ) {
-                assert_eq!(id, Some(&MAP_ID.into()));
-                self.focusable += 1;
-            }
-        }
         let mut map = Drive::new(sample(60).0);
         let (_, files) = three_files(&map.tree);
         map.look_at(&files[0]);
@@ -1608,9 +1618,9 @@ mod tests {
         let state = RefCell::new(MapState::new());
         let mut rig = crate::widgets::test_rig::Rig::new(400.0, 300.0);
         for ms in [0, 16] {
-            rig.frame(ms, map(&tree, &state, &Known::default(), false, true));
+            rig.frame(ms, map(&tree, &state, &Known::default(), false, true, true));
         }
-        assert!(!rig.frame(32, map(&tree, &state, &Known::default(), false, true)).asks);
+        assert!(!rig.frame(32, map(&tree, &state, &Known::default(), false, true, true)).asks);
         assert_eq!(state.borrow().drawn().iter().flatten().count(), tree.nodes().len());
     }
 

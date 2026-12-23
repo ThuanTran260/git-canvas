@@ -45,10 +45,12 @@ impl Explore {
         } else {
             self.controls()
         };
+        let slow = self.still_in_software;
+        let map = map(&self.tree, &self.state, self, props.still, slow, props.awake);
         let screen = Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
-            .push(map(&self.tree, &self.state, self, props.still, props.awake).map(Message::Map))
+            .push(map.map(Message::Map))
             .push(controls);
         Element::from(screen).map(props.wrap)
     }
@@ -104,14 +106,16 @@ impl Explore {
         let mut groups: Vec<ChosenGroup> = Vec::new();
         let mut places: HashMap<Key, usize> = HashMap::new();
         for card in state.cards.all() {
-            let body = state.bodies.get(card.id);
+            // By key, as a commit can have thousands of files.
+            let slots = state.bodies.get(card.id).into_iter().flat_map(|body| &body.slots);
+            let sources: HashMap<&Key, _> = slots.map(|slot| (&slot.key, &slot.source)).collect();
             for section in &card.sections {
                 let Some(commit) = section.key.commit() else { continue };
                 let at = *places.entry(commit).or_insert_with_key(|commit| {
                     groups.push(self.group(commit));
                     groups.len() - 1
                 });
-                let source = body.and_then(|body| body.slot(&section.key)).map(|slot| &slot.source);
+                let source = sources.get(&section.key);
                 let node = self.tree.get(&section.key);
                 // A reload can take away a node whose text is still on its card.
                 let name = node

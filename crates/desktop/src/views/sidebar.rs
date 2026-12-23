@@ -381,7 +381,6 @@ fn step_marked<M>(p: &SidebarProps<'_, M>, id: StepId) -> bool {
     !p.explore.selected && id == p.selected_step_id
 }
 
-
 /// Index of the step row the bar rests on.
 fn step_selection<M>(p: &SidebarProps<'_, M>) -> Option<usize> {
     p.steps.iter().position(|step| step_marked(p, step.id))

@@ -48,7 +48,11 @@ impl MapState {
     /// have. For when a reload is complete: during one, files are missing that will be back.
     pub fn prune(&mut self, tree: &Tree) {
         self.sync(tree);
+        let filled = self.cards.filled();
         self.cards.retain(|key| keeps(tree, key));
+        if filled.is_some() && self.cards.filled().is_none() {
+            self.end_fill();
+        }
         self.selected = self.selected.take().filter(|key| tree.find(key).is_some());
         self.place_cards(tree);
         self.synced = None;

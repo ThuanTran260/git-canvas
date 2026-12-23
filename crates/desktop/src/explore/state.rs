@@ -217,7 +217,6 @@ impl MapState {
         self.camera.scale()
     }
 
-
     pub fn command(&mut self, tree: &Tree, command: Command) {
         self.sync(tree);
         self.busy = true;
@@ -307,11 +306,9 @@ impl MapState {
             return;
         }
         if self.cards.filled().is_none() {
-            let (camera, view) = (self.camera.state(), self.view);
-            self.before_fill = Some(BeforeFill { camera, view, card: id });
+            self.begin_fill(self.camera.state(), id);
         }
         self.busy = true;
-        self.let_go();
         self.cards.fill(id, self.view);
         self.look_at_filled(id);
     }
