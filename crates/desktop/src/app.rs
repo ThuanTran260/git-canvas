@@ -1861,10 +1861,11 @@ impl App {
     }
 
     /// The squares and the draft badge after a message. Nothing travels where it cannot be
-    /// seen, or without motion.
+    /// seen, without motion, or to a badge that is leaving.
     fn settle_flights(&mut self) {
         let unseen = self.explore.is_open() || self.window_minimized;
-        if unseen || self.software_gpu || self.anim.reduced_motion {
+        let emptied = self.heatmap_grid.total_planned == 0;
+        if unseen || emptied || self.software_gpu || self.anim.reduced_motion {
             self.flights.clear();
         }
         self.anim
@@ -3298,7 +3299,7 @@ impl App {
 
     /// Draft and local-commit counters shown beside the legend. The draft's number is the
     /// badge's own, on its way to the total; everything else goes by the total.
-    fn heatmap_badges<'a>(&self) -> (DraftBadge<'a, Message>, Option<Element<'a, Message>>) {
+    fn heatmap_badges<'a>(&self) -> (DraftBadge, Option<Element<'a, Message>>) {
         let draft_exceeds_safe = self.heatmap_grid.total_planned
             > SAFE_BATCH_WARNING_THRESHOLD as u32
             || self
@@ -3311,14 +3312,10 @@ impl App {
         } else {
             role::PRIMARY
         };
-        let shown = self.anim.draft_badge.value();
         let draft = DraftBadge {
-            badge: pill(
-                format!("Nháp: {} commit", self.anim.draft_display()),
-                accent,
-                shown,
-            ),
-            shown,
+            label: format!("Nháp: {} commit", self.anim.draft_display()),
+            accent,
+            shown: self.anim.draft_badge.value(),
             there: self.anim.draft_badge.target() > 0.0,
         };
         let pending_total = self
@@ -3841,7 +3838,10 @@ impl App {
         let mut content_stack = Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
-            .push(shell);
+            .push(shell)
+            // Over the panels and under all that covers them. Always there, so that the
+            // drawer keeps its place in the stack, and with it its state.
+            .push(flight_layer(&self.flights));
         let drawer = drawer_overlay(DrawerOverlayProps {
             // While sliding closed the drawer keeps showing the tab it was closed on.
             active_tab: self.active_drawer.unwrap_or(self.last_drawer_tab),
@@ -3875,8 +3875,7 @@ impl App {
         let mut root = Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
-            .push(workspace)
-            .push(flight_layer(&self.flights));
+            .push(workspace);
         // Each layer keeps its place in the stack whether or not it shows anything: the
         // widgets in the layers after it keep their state.
         let absent = || space::Space::new().width(Length::Fill).height(Length::Fill);

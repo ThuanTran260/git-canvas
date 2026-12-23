@@ -171,18 +171,20 @@ pub fn pill<'a, M: 'a>(label: String, accent: Color, shown: f32) -> Element<'a, 
 /// The draft badge's place in its row. It is there while the badge is not, so that the first
 /// square has somewhere to go: with no badge it takes no width. `gap` is the room to what
 /// follows, taken with the badge. `shown` is how far the badge is there, `there` whether it
-/// is meant to be.
+/// is meant to be. `badge` draws it with a given share of its opacity.
 pub fn badge_slot<'a, M: 'a>(
-    badge: Element<'a, M>,
+    badge: impl Fn(f32) -> Element<'a, M>,
     shown: f32,
     there: bool,
     gap: f32,
 ) -> Element<'a, M> {
-    Element::new(Slot { badge, shown, there, gap })
+    // Which of the two is used is known only with the renderer, at layout.
+    Element::new(Slot { faces: [badge(shown), badge(1.0)], shown, there, gap })
 }
 
 struct Slot<'a, M> {
-    badge: Element<'a, M>,
+    /// The badge as far as it is there, and the badge all there for a renderer that is still.
+    faces: [Element<'a, M>; 2],
     shown: f32,
     there: bool,
     gap: f32,
@@ -205,6 +207,11 @@ fn moving_in_software() -> bool {
 #[cfg(test)]
 fn moving_in_software() -> bool {
     MOVING_IN_SOFTWARE.with(std::cell::Cell::get)
+}
+
+/// Which of a slot's two badges `renderer` uses.
+fn face(renderer: &Renderer) -> usize {
+    usize::from(still(renderer))
 }
 
 impl<M> Slot<'_, M> {
@@ -234,11 +241,11 @@ impl<M> Widget<M, Theme, Renderer> for Slot<'_, M> {
     }
 
     fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(&self.badge)]
+        self.faces.iter().map(Tree::new).collect()
     }
 
     fn diff(&self, tree: &mut Tree) {
-        tree.diff_children(std::slice::from_ref(&self.badge));
+        tree.diff_children(&self.faces);
     }
 
     fn size(&self) -> Size<Length> {
@@ -251,10 +258,10 @@ impl<M> Widget<M, Theme, Renderer> for Slot<'_, M> {
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        let badge = self
-            .badge
+        let face = face(renderer);
+        let badge = self.faces[face]
             .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, &limits.loose());
+            .layout(&mut tree.children[face], renderer, &limits.loose());
         let size = badge.size();
         tree.state.downcast_mut::<Measured>().0 = size;
         // Its height stays either way, so that the row centres it where the badge will be.
@@ -273,9 +280,10 @@ impl<M> Widget<M, Theme, Renderer> for Slot<'_, M> {
         operation: &mut dyn Operation,
     ) {
         if let Some(badge) = layout.children().next() {
-            self.badge
+            let face = face(renderer);
+            self.faces[face]
                 .as_widget_mut()
-                .operate(&mut tree.children[0], badge, renderer, operation);
+                .operate(&mut tree.children[face], badge, renderer, operation);
         }
     }
 
@@ -322,9 +330,10 @@ impl<M> Widget<M, Theme, Renderer> for Slot<'_, M> {
         if shown <= 0.0 {
             return;
         }
+        let face = face(renderer);
         let draw = |renderer: &mut Renderer| {
-            self.badge.as_widget().draw(
-                &tree.children[0],
+            self.faces[face].as_widget().draw(
+                &tree.children[face],
                 renderer,
                 theme,
                 style,
@@ -365,13 +374,15 @@ mod tests {
     use iced::{Length, Point, Size};
 
     use super::*;
-    use crate::app::tests::{settled_boot_app, synced_ready_app, tick_frames};
+    use crate::app::tests::{
+        sample_repo_status_for_app, settled_boot_app, synced_ready_app, tick_frames,
+    };
     use crate::app::{App, Message};
     use crate::cell_fx::PaintOrigin;
     use crate::explore;
     use crate::motion::{self, Place};
     use crate::theme::role;
-    use crate::views::guide_zone::overlay_harness;
+    use crate::views::guide_zone::{overlay_harness, DrawerTab};
     use crate::widgets::test_rig::{distance, Rig};
 
     const CELL: Rectangle = Rectangle { x: 400.0, y: 200.0, width: 12.0, height: 12.0 };
@@ -580,6 +591,123 @@ mod tests {
         act(&mut app, Message::HeatmapErase(dates[1].clone()));
         assert_eq!(app.anim.draft.target, 0.0);
         assert_eq!(app.anim.draft_badge.target(), 0.0, "an empty draft: the badge leaves");
+        assert_eq!(in_air(&app), 0, "no square flies to a badge that is leaving");
+        tick_frames(&mut app, 100);
+        assert_eq!(badge(&app), (0, 0.0));
+    }
+
+    #[test]
+    fn a_landing_counts_while_others_are_still_in_the_air() {
+        let mut app = painting(3);
+        let date = editable(&app, 1).remove(0);
+        paint(&mut app, &date, PaintOrigin::Press);
+        // A second square, well on its way already: it lands long before the painted one.
+        let earlier = Instant::now().checked_sub(Duration::from_millis(800)).expect("uptime");
+        assert!(app.flights.launch(earlier, CELL, BADGE, GREEN, false));
+        tick_frames(&mut app, 15);
+        assert_eq!(in_air(&app), 1, "one has landed, one has not");
+        assert_eq!(app.anim.draft.target, 3.0, "the whole draft, the flying square's too");
+    }
+
+    #[test]
+    fn the_number_ends_on_the_total_after_auto_fill_in_mid_flight() {
+        let mut app = synced_ready_app();
+        tick_frames(&mut app, 100);
+        let date = editable(&app, 1).remove(0);
+        paint(&mut app, &date, PaintOrigin::Press);
+        act(&mut app, Message::OpenAutoFillModal);
+        act(&mut app, Message::ApplyAutoFill);
+        assert_eq!(in_air(&app), 1);
+        let total = app.heatmap_grid.total_planned;
+        assert!(total > app.anim.draft.target as u32, "counted when the square lands");
+        tick_frames(&mut app, 200);
+        assert_eq!(badge(&app), (total, 1.0));
+    }
+
+    #[test]
+    fn a_commit_in_mid_flight_takes_the_squares_and_the_badge_away() {
+        let mut app = painting(4);
+        let date = editable(&app, 1).remove(0);
+        paint(&mut app, &date, PaintOrigin::Press);
+        assert_eq!(in_air(&app), 1);
+
+        app.executing_counts = app.draft_counts.clone();
+        app.session.activity_start(git_canvas_core::workflow::ActivityKind::Execute);
+        let _ = app.update(Message::ExecuteCommitsCompleted(Ok(
+            git_canvas_core::models::ExecuteResponse {
+                batch: git_canvas_core::models::BatchRecord {
+                    id: "b1".to_string(),
+                    repo_path: r"C:\ContribFillerTests\default-repo".to_string(),
+                    branch_name: "main".to_string(),
+                    before_head_sha: None,
+                    after_head_sha: "bbb".to_string(),
+                    commit_count: 4,
+                    created_at: "2026-01-10T10:00:00Z".to_string(),
+                    first_date: date.clone(),
+                    last_date: date,
+                },
+                status: sample_repo_status_for_app(4),
+            },
+        )));
+        assert_eq!(app.heatmap_grid.total_planned, 0);
+        assert_eq!(in_air(&app), 0);
+        tick_frames(&mut app, 200);
+        assert_eq!(badge(&app), (0, 0.0));
+    }
+
+    #[test]
+    fn the_drawer_covers_a_square_on_its_way() {
+        let mut app = painting(5);
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
+        tick_frames(&mut app, 100);
+        // A square that starts where the drawer now is.
+        let cell = Rectangle { x: 1200.0, y: 400.0, width: 12.0, height: 12.0 };
+        let date = editable(&app, 1).remove(0);
+        motion::note_place(Place::DraftBadge, BADGE);
+        motion::note_place(Place::PaintedCell, cell);
+        motion::note_action(cell.center());
+        let _ = app.update(Message::HeatmapPaint(date, PaintOrigin::Press));
+        let (_, color) = app.flights.squares().next().expect("in the air");
+        let painted = color.into_rgba8();
+        let painted = [painted[0], painted[1], painted[2]];
+
+        let mut rig = Rig::new(1360.0, 860.0);
+        let (x, y) = (cell.center().x as u32, cell.center().y as u32);
+        let covered = rig.frame(0, app.view()).pixel(x, y);
+        assert!(distance(covered, painted) > 60, "{covered:?} over {painted:?}");
+
+        // Without the drawer the square is what is seen there.
+        app.active_drawer = None;
+        app.anim.set_drawer_open(false);
+        app.anim.drawer.snap();
+        assert_eq!(in_air(&app), 1);
+        let open = rig.frame(16, app.view()).pixel(x, y);
+        assert!(distance(open, painted) < 8, "{open:?} against {painted:?}");
+    }
+
+    #[test]
+    fn on_tiny_skia_the_badge_is_not_faded_on_its_way_in() {
+        let mut app = painting(5);
+        let mut rig = Rig::new(1360.0, 860.0);
+        set_moving_in_software(true);
+        let _ = rig.frame(0, app.view());
+        let place = motion::place(Place::DraftBadge).expect("noted");
+        set_moving_in_software(false);
+        // Inside the pill, left of its text.
+        let (x, y) = (place.x as u32 + 5, place.center().y as u32);
+        let empty = rig.frame(16, app.view()).pixel(x, y);
+
+        // A wheel step sends no square: the badge starts to grow at once.
+        let date = editable(&app, 1).remove(0);
+        act(&mut app, Message::HeatmapAdjustCell(date, 1));
+        tick_frames(&mut app, 4);
+        let there = app.anim.draft_badge.value();
+        assert!(there > 0.0 && there < 0.9, "on its way in: {there}");
+        let early = rig.frame(32, app.view()).pixel(x, y);
+        tick_frames(&mut app, 100);
+        let rest = rig.frame(48, app.view()).pixel(x, y);
+        assert_ne!(rest, empty, "the pill is under that pixel");
+        assert_eq!(early, rest);
     }
 
     #[test]
@@ -689,7 +817,7 @@ mod tests {
     #[test]
     fn the_empty_badge_takes_no_room_and_a_badge_carries_the_gap_to_the_next() {
         let row_of = |shown: f32, there: bool, gap: f32| {
-            let badge: Element<'_, ()> = container(text("x")).width(60).height(18).into();
+            let badge = |_| -> Element<'_, ()> { container(text("x")).width(60).height(18).into() };
             let next = container(text("y")).width(40).height(18);
             row![badge_slot(badge, shown, there, gap), next]
         };
@@ -708,22 +836,29 @@ mod tests {
     #[test]
     fn the_badge_fades_in_smaller_and_on_tiny_skia_it_is_there_at_once() {
         let view = |shown: f32, there: bool| -> Element<'static, ()> {
-            let badge = container(text(""))
-                .width(100)
-                .height(20)
-                .style(|_| container::Style {
-                    background: Some(GREEN.into()),
-                    ..container::Style::default()
-                });
-            badge_slot(badge.into(), shown, there, 0.0)
+            let badge = |share: f32| -> Element<'static, ()> {
+                container(text(""))
+                    .width(100)
+                    .height(20)
+                    .style(move |_| container::Style {
+                        background: Some(GREEN.scale_alpha(share).into()),
+                        ..container::Style::default()
+                    })
+                    .into()
+            };
+            badge_slot(badge, shown, there, 0.0)
         };
         let green = |shot: &crate::widgets::test_rig::Shot, x| {
             distance(shot.pixel(x, 10), [0, 255, 0]) < 8
         };
         let mut rig = Rig::new(200.0, 40.0);
+        let nothing: Element<'_, ()> = iced::widget::space::Space::new().into();
+        let blank = rig.frame(0, nothing);
+        let blank = blank.pixel(50, 10);
         set_moving_in_software(true);
         let half = rig.frame(0, view(0.5, true));
-        assert!(green(&half, 50) && !green(&half, 1), "drawn at 0.97 about its middle");
+        assert!(!green(&half, 50) && half.pixel(50, 10) != blank, "half faded");
+        assert_eq!(half.pixel(0, 10), blank, "drawn at 0.97 about its middle");
         assert!(green(&rig.frame(16, view(1.0, true)), 1), "at rest it fills its place");
         assert_eq!(motion::place(Place::DraftBadge), Some(Rectangle::new(Point::ORIGIN, Size::new(100.0, 20.0))));
 
