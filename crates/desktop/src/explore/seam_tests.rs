@@ -22,7 +22,7 @@ use super::tree::{Branch, Tree};
 use crate::glass::{self, glass_panel};
 use crate::ui_audit_tests::measure_and_audit;
 use crate::views::glass_gpu::SurfaceInput;
-use crate::views::shell::two_column;
+use crate::views::shell::{shell, ShellProps};
 
 fn file(path: &str, patch: &str) -> FileDiff {
     FileDiff {
@@ -285,7 +285,16 @@ fn screen<'a>(groups: &[ChosenGroup], tree: &Tree, selected: &Key) -> Element<'a
         .height(Length::Fill)
         .style(glass::scrollable_style);
     let main = column![breadcrumb(tree, Some(selected), |key| key)].width(Length::Fill);
-    two_column(glass_panel(list), glass_panel(main), 1.0, SurfaceInput::STILL)
+    shell(ShellProps {
+        sidebar: glass_panel(list),
+        rail: iced::widget::space().into(),
+        steps: None,
+        map: Some(glass_panel(main)),
+        stage: 1.0,
+        exploring: true,
+        scale: 1.0,
+        surface: SurfaceInput::STILL,
+    })
 }
 
 #[test]

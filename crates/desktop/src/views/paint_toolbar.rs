@@ -632,7 +632,7 @@ mod tests {
     use super::*;
     use crate::views::guide_zone::overlay_harness;
     use crate::views::inspector::{inspector, ACTION_SPACING, PRIMARY_W};
-    use crate::views::shell::INSPECTOR_MIN_W;
+    use crate::views::shell_stage::INSPECTOR_MIN_W;
     use iced::Size;
 
     #[derive(Debug, Clone, PartialEq)]

@@ -64,7 +64,8 @@ use crate::views::paint_toolbar::{
     NextAction, NextActionInput, MAX_BRUSH_COUNT, MIN_BRUSH_COUNT,
 };
 use crate::views::glass_gpu::SurfaceInput;
-use crate::views::shell::{three_column, two_column};
+use crate::views::shell::{shell, ShellProps};
+use crate::views::shell_stage::STEPS_GONE;
 use crate::views::sidebar::{
     authenticated_login, icon_rail, sidebar, RepoChipTone,
     ExploreEntry, SidebarProps, StepGlyph, StepRow,
@@ -787,7 +788,7 @@ impl App {
     fn use_software_renderer(&mut self) {
         self.software_gpu = true;
         self.anim.software_gpu = true;
-        self.anim.finish_stage_transition();
+        self.anim.land();
         self.waves.clear();
     }
 
@@ -1857,6 +1858,7 @@ impl App {
         let shown = self.shown_step();
         let drawer = self.active_drawer.is_some();
         let modal = self.autofill_modal.open;
+        let exploring = self.explore.is_open();
         let person = from_the_person(&message);
         let link = person && !makes_its_own_wave(&message);
         self.links.acted_at = person.then(motion::take_action).flatten();
@@ -1875,6 +1877,14 @@ impl App {
             task = Task::batch([task, Explore::focus().map(Message::Explore)]);
         }
         self.anim.set_modal_open(self.autofill_modal.open);
+        if self.explore.is_open() && !exploring {
+            // The steps leave as they are: nothing of them moves where nobody sees it.
+            self.anim.finish_stage_transition();
+        }
+        self.anim.set_exploring(self.explore.is_open());
+        if self.window_minimized {
+            self.anim.land();
+        }
         if link {
             self.link_wave(step, drawer, modal);
         }
@@ -1918,11 +1928,10 @@ impl App {
             }
             Message::SelectStep(step) => {
                 self.heatmap_focus_active = false;
-                let covered = self.explore.is_open();
                 self.explore.leave();
                 self.show_step(step);
-                // Explore covered the steps: nothing of the old one was on screen.
-                if covered {
+                // Under Explore nothing of the old step is on screen.
+                if self.anim.explore_stage() >= STEPS_GONE {
                     self.anim.skip_stage_leave();
                 }
             }
@@ -1999,7 +2008,7 @@ impl App {
                 }
                 // Nothing travels through a resize, and nothing moves off screen.
                 if minimized || size != self.window_size {
-                    self.anim.finish_stage_transition();
+                    self.anim.land();
                 }
                 if !minimized {
                     self.window_size = size;
@@ -3777,6 +3786,26 @@ impl App {
         })
     }
 
+    /// Which sides of the shell are on screen or on their way there: the steps, and Explore.
+    /// Only a change from one to the other needs both.
+    fn sides(&self) -> (bool, bool) {
+        let (exploring, stage) = (self.explore.is_open(), self.anim.explore_stage());
+        (!exploring || stage < 1.0, exploring || stage > 0.0)
+    }
+
+    /// The main panel of Explore.
+    fn view_explore(&self) -> Element<'_, Message> {
+        glass_panel(self.explore.view(explore::ViewProps {
+            still: self.anim.reduced_motion,
+            awake: self.active_drawer.is_none()
+                && !self.autofill_modal.open
+                && !self.boot_screen_up(),
+            has_account: authenticated_login(self.account_status.as_ref()).is_some(),
+            on_sign_in: Message::SelectStep(StepId::Sync),
+            wrap: Message::Explore,
+        }))
+    }
+
     /// The hero panel over the detail panel.
     fn view_center_column(&self) -> Element<'_, Message> {
         column![
@@ -3799,7 +3828,7 @@ impl App {
 
         let steps = self.step_rows();
         let exploring = self.explore.is_open();
-        let sidebar_props = || SidebarProps {
+        let sidebar_props = |below| SidebarProps {
             auth_mode: self.auth_mode,
             account: self.account_status.as_ref(),
             synced_user: self.matched_sync().map(|sync| sync.username.as_str()),
@@ -3825,35 +3854,23 @@ impl App {
             explore: ExploreEntry {
                 selected: exploring,
                 on_select: Message::Explore(explore::Message::Enter),
-                below: exploring.then(|| self.explore.chosen(Message::Explore)).flatten(),
+                below,
             },
         };
-        let shell = if exploring {
-            let map = self.explore.view(explore::ViewProps {
-                still: self.anim.reduced_motion,
-                awake: self.active_drawer.is_none()
-                    && !self.autofill_modal.open
-                    && !self.boot_screen_up(),
-                has_account: authenticated_login(self.account_status.as_ref()).is_some(),
-                on_sign_in: Message::SelectStep(StepId::Sync),
-                wrap: Message::Explore,
-            });
-            two_column(
-                glass_panel(sidebar(sidebar_props())),
-                glass_panel(map),
-                self.window_scale,
-                self.surface_input(),
-            )
-        } else {
-            three_column(
-                glass_panel(sidebar(sidebar_props())),
-                glass_panel(icon_rail(sidebar_props())),
-                self.view_center_column(),
-                glass_panel(self.view_inspector(self.shown_step())),
-                self.window_scale,
-                self.surface_input(),
-            )
-        };
+        let chosen = exploring.then(|| self.explore.chosen(Message::Explore)).flatten();
+        let (steps_side, explore_side) = self.sides();
+        let shell = shell(ShellProps {
+            sidebar: glass_panel(sidebar(sidebar_props(chosen))),
+            rail: glass_panel(icon_rail(sidebar_props(None))),
+            steps: steps_side.then(|| {
+                (self.view_center_column(), glass_panel(self.view_inspector(self.shown_step())))
+            }),
+            map: explore_side.then(|| self.view_explore()),
+            stage: self.anim.explore_stage(),
+            exploring,
+            scale: self.window_scale,
+            surface: self.surface_input(),
+        });
 
         let mut content_stack = Stack::new()
             .width(Length::Fill)
@@ -4608,6 +4625,7 @@ pub mod tests {
         let mut app = settled_boot_app();
         let _ = app.update(Message::Explore(explore::Message::Enter));
         assert!(app.explore.is_open());
+        tick_frames(&mut app, 80);
         let _ = app.update(Message::SelectStep(StepId::Repo));
         assert_eq!(app.shown_step(), StepId::Repo);
         assert!(app.anim.is_stage_staggering(), "the blocks still arrive");
@@ -4618,6 +4636,125 @@ pub mod tests {
         tick_frames(&mut app, 80);
         let _ = app.update(Message::FocusRepoStep(RepoFocusTarget::Origin));
         assert_eq!(app.shown_step(), StepId::Repo);
+    }
+
+    fn enter_explore(app: &mut App) {
+        let _ = app.update(Message::Explore(explore::Message::Enter));
+        assert!(app.explore.is_open());
+    }
+
+    /// Explore on its way in, with some of the steps still on screen.
+    fn opening_explore() -> App {
+        let mut app = settled_boot_app();
+        enter_explore(&mut app);
+        tick_frames(&mut app, 5);
+        let stage = app.anim.explore_stage();
+        assert!(stage > 0.0 && stage < STEPS_GONE, "{stage}");
+        app
+    }
+
+    const STEPS_ONLY: (bool, bool) = (true, false);
+    const EXPLORE_ONLY: (bool, bool) = (false, true);
+
+    #[test]
+    fn at_rest_only_one_side_is_built() {
+        let mut app = settled_boot_app();
+        assert_eq!(app.sides(), STEPS_ONLY);
+        enter_explore(&mut app);
+        assert_eq!(app.sides(), (true, true), "both, for the first frame of the change");
+        tick_frames(&mut app, 5);
+        assert_eq!(app.sides(), (true, true));
+        tick_frames(&mut app, 80);
+        assert_eq!(app.sides(), EXPLORE_ONLY);
+        let _ = app.update(Message::SelectStep(StepId::Repo));
+        assert_eq!(app.sides(), (true, true));
+        tick_frames(&mut app, 80);
+        assert_eq!(app.sides(), STEPS_ONLY);
+    }
+
+    #[test]
+    fn after_the_change_to_explore_or_back_no_frames() {
+        let mut app = settled_boot_app();
+        assert!(!app.needs_animation_frames());
+        enter_explore(&mut app);
+        assert!(app.needs_animation_frames());
+        tick_frames(&mut app, 80);
+        assert!(!app.needs_animation_frames(), "Explore rests");
+        let _ = app.update(Message::SelectStep(StepId::Repo));
+        assert!(app.needs_animation_frames());
+        tick_frames(&mut app, 120);
+        assert!(!app.needs_animation_frames(), "the steps rest");
+    }
+
+    #[test]
+    fn a_step_and_explore_again_turn_round_from_where_things_are() {
+        let mut app = opening_explore();
+        let there = app.anim.explore_stage();
+        let _ = app.update(Message::SelectStep(StepId::Repo));
+        assert!(!app.explore.is_open());
+        assert_eq!(app.anim.explore_stage(), there);
+        tick_frames(&mut app, 3);
+        let there = app.anim.explore_stage();
+        assert!(there > 0.0);
+        enter_explore(&mut app);
+        assert_eq!(app.anim.explore_stage(), there);
+        tick_frames(&mut app, 80);
+        assert_eq!(app.anim.explore_stage(), 1.0);
+        assert_eq!(app.sides(), EXPLORE_ONLY);
+        assert!(!app.needs_animation_frames());
+    }
+
+    #[test]
+    fn a_step_change_does_not_run_on_under_explore() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::SelectStep(StepId::Repo));
+        tick_frames(&mut app, 2);
+        assert!(app.anim.is_stage_leaving());
+        enter_explore(&mut app);
+        assert!(!app.anim.is_stage_leaving() && !app.anim.is_stage_staggering());
+        assert_eq!(app.shown_step(), StepId::Repo);
+        assert_eq!(app.anim.explore_stage(), 0.0, "Explore itself still has its way to go");
+    }
+
+    #[test]
+    fn resize_mid_way_lands() {
+        // Across the width at which the rail becomes the sidebar, and back out again.
+        for (open, width) in [(true, 1100.0), (true, 1900.0), (false, 1100.0), (false, 1900.0)] {
+            let mut app = opening_explore();
+            if !open {
+                let _ = app.update(Message::SelectStep(StepId::Repo));
+            }
+            let _ = app.update(Message::WindowResized(Size::new(width, 800.0)));
+            assert_eq!(app.sides(), if open { EXPLORE_ONLY } else { STEPS_ONLY });
+            assert!(!app.anim.is_active());
+        }
+    }
+
+    #[test]
+    fn reduced_motion_mid_way_lands() {
+        let mut app = opening_explore();
+        let _ = app.update(Message::ToggleReducedMotion);
+        assert_eq!(app.sides(), EXPLORE_ONLY);
+        assert!(!app.anim.is_active());
+        let _ = app.update(Message::SelectStep(StepId::Repo));
+        assert_eq!(app.sides(), STEPS_ONLY);
+    }
+
+    #[test]
+    fn minimising_or_losing_the_gpu_mid_way_lands() {
+        for event in [
+            Message::WindowResized(Size::ZERO),
+            Message::AdaptersProbed { software_only: true },
+        ] {
+            let mut app = opening_explore();
+            let _ = app.update(event);
+            assert_eq!(app.sides(), EXPLORE_ONLY);
+            assert!(!app.needs_animation_frames());
+        }
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::WindowResized(Size::ZERO));
+        enter_explore(&mut app);
+        assert_eq!(app.sides(), EXPLORE_ONLY, "nobody sees the way of a minimised window");
     }
 
     #[test]

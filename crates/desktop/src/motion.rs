@@ -11,7 +11,6 @@ pub const SELECTION_STIFFNESS: f32 = 380.0;
 /// Panels, blocks, rows, banners and counters.
 pub const GLIDE_STIFFNESS: f32 = 130.0;
 /// Zoom-like growth.
-#[allow(dead_code)] // for the transitions built on this
 pub const GROW_STIFFNESS: f32 = 170.0;
 /// Switches and marks.
 #[allow(dead_code)] // for the transitions built on this

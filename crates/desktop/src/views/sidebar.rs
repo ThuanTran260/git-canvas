@@ -659,7 +659,7 @@ mod tests {
 
     use super::*;
     use crate::views::guide_zone::overlay_harness;
-    use crate::views::shell::{RAIL_W, SIDEBAR_W};
+    use crate::views::shell_stage::{RAIL_W, SIDEBAR_W};
 
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Msg {

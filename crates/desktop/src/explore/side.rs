@@ -7,7 +7,7 @@ use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 use super::chrome::{label, row_style};
 use super::key::Key;
 use crate::theme::{explore as palette, radii, role, type_scale, MONO_FONT};
-use crate::views::shell::SIDEBAR_W;
+use crate::views::shell_stage::SIDEBAR_W;
 use crate::widgets::pressable::{pressable, ButtonKind};
 
 /// The chosen files of one commit.
@@ -259,7 +259,8 @@ mod tests {
     use crate::ui_audit_tests::measure_and_audit;
     use crate::views::glass_gpu::SurfaceInput;
     use crate::views::guide_zone::overlay_harness;
-    use crate::views::shell::{two_column, SIDEBAR_W};
+    use crate::views::shell::{shell, ShellProps};
+    use crate::views::shell_stage::SIDEBAR_W;
     use crate::views::sidebar::{sidebar, ExploreEntry, RepoChipTone, SidebarProps, StepGlyph, StepRow};
 
     #[derive(Debug, Clone, PartialEq)]
@@ -453,7 +454,16 @@ mod tests {
             zoom_bar(8, false, zoom),
             minimap(move || (rects.to_vec(), seen), |_| Msg::Other),
         ];
-        two_column(glass_panel(sidebar(props(groups))), glass_panel(main), 1.0, SurfaceInput::STILL)
+        shell(ShellProps {
+            sidebar: glass_panel(sidebar(props(groups))),
+            rail: iced::widget::space().into(),
+            steps: None,
+            map: Some(glass_panel(main)),
+            stage: 1.0,
+            exploring: true,
+            scale: 1.0,
+            surface: SurfaceInput::STILL,
+        })
     }
 
     #[test]
