@@ -2774,9 +2774,14 @@ fn busy_fetch_button_keeps_the_primary_fill() {
 
 #[test]
 fn fast_refresh_never_shows_loading_label() {
+    let mut waiting = synced_ready_app();
+    let _ = waiting.update(Message::SubmitFetch);
+    assert!(!view_has_text(&waiting, "Đang tải…"), "before the reply");
+
+    // Both updates read the real clock and laying out a view can take longer than the delay
+    // before loading shows, so nothing is laid out between the request and its reply.
     let mut app = synced_ready_app();
     let _ = app.update(Message::SubmitFetch);
-    assert!(!view_has_text(&app, "Đang tải…"), "before the reply");
     let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
 
     let start = app.fx_now;
