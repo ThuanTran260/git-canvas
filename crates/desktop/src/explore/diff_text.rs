@@ -866,10 +866,17 @@ mod tests {
             lines: Some(lines),
             url: String::new(),
         };
-        let start = std::time::Instant::now();
-        let text = DiffText::new(&file);
-        let taken = start.elapsed();
-        assert!(text.mark(100).is_some(), "the lines are paired and marked");
+        // The best of five, so that a busy PC does not fail it.
+        let taken = (0..5)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let text = DiffText::new(&file);
+                let taken = start.elapsed();
+                assert!(text.mark(100).is_some(), "the lines are paired and marked");
+                taken
+            })
+            .min()
+            .expect("five runs");
         assert!(taken < std::time::Duration::from_millis(25), "{taken:?}");
     }
 

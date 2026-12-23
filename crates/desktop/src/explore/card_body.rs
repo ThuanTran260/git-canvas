@@ -85,8 +85,16 @@ struct Live {
 }
 
 /// The line at the top of a view: its section, the line, and how far into the line's row the top
-/// is, as a share of the row. Without a line, the px into the section.
+/// is. Up to 1 that is a share of the row; past the last row of a section, where only the header
+/// is left to scroll, what is over 1 counts text rows, which do not stretch with the row.
+/// Without a line, the px into the section.
 type Anchor = (Key, Option<usize>, f32);
+
+/// The text rows from the top of a row of `height` text rows that `offset` of an anchor means.
+fn rows_down(height: usize, offset: f32) -> f32 {
+    let height = height as f32;
+    offset.min(1.0) * height + (offset - 1.0).max(0.0)
+}
 
 /// The layout of one card.
 #[derive(Debug, Default)]
@@ -233,10 +241,14 @@ impl CardBody {
         // A hair more, so that rounding cannot leave the row above at the top.
         let at = into / self.row_height() + 1e-3;
         let row = slot.wrapped.as_ref().and_then(|wrapped| {
-            let row = wrapped.rows().get(wrapped.visible(at, at + 1.0).start)?;
+            // Under the last row, while the section is pushed out, it is still the last.
+            let found = wrapped.rows().get(wrapped.visible(at, at + 1.0).start);
+            let row = found.or_else(|| wrapped.rows().last())?;
             let line = row.left.or(row.right)?;
-            let share = ((at - 1e-3 - row.top as f32) / row.height as f32).max(0.0);
-            (into >= 0.0).then_some((line, share))
+            let down = (at - 1e-3 - row.top as f32).max(0.0);
+            let height = row.height as f32;
+            let offset = (down / height).min(1.0) + (down - height).max(0.0);
+            (into >= 0.0).then_some((line, offset))
         });
         Some(match row {
             Some((line, share)) => (slot.key.clone(), Some(line), share),
@@ -250,7 +262,7 @@ impl CardBody {
         let into = match (line, &slot.wrapped) {
             (Some(line), Some(wrapped)) => {
                 let row = wrapped.rows().get(wrapped.row_of_line(*line))?;
-                (row.top as f32 + offset * row.height as f32) * self.row_height()
+                (row.top as f32 + rows_down(row.height, *offset)) * self.row_height()
             }
             // Folded, or no lines any more: the top of the section.
             (Some(_), None) => 0.0,
@@ -292,7 +304,7 @@ impl CardBody {
                 let mut window = Wrapped::window(text, columns, from, need);
                 // The part of the first line above the top is wrapped on top of what shows.
                 let above = window.rows().first().map_or(0.0, |first| {
-                    line.map_or(0.0, |_| offset * first.height as f32)
+                    line.map_or(0.0, |_| rows_down(first.height, offset))
                 });
                 if above > 0.0 && (window.height() as f32) < above + need {
                     window = Wrapped::window(text, columns, from, above + need);
@@ -304,7 +316,7 @@ impl CardBody {
                 scroll = match (line, &wrapped) {
                     (Some(_), Some(wrapped)) => {
                         let first = wrapped.rows().first().map_or(0, |first| first.height);
-                        offset * first as f32 * row
+                        rows_down(first, offset) * row
                     }
                     (Some(_), None) => 0.0,
                     (None, _) => offset,

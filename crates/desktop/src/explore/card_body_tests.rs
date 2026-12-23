@@ -1,7 +1,8 @@
 use git_canvas_core::browse::patch::parse_patch;
 use git_canvas_core::browse::{FileDiff, FileStatus, LineKind, RepoId, Sha};
-use iced::{Point, Size};
+use iced::{Point, Rectangle, Size};
 
+use super::super::cards::Edge;
 use super::*;
 
 pub const VIEW: Size = Size { width: 1600.0, height: 900.0 };
@@ -254,4 +255,183 @@ fn bodies_of_closed_cards_and_dropped_files_go() {
     bodies.sync(&mut cards, &|_| SectionText::Loading);
     assert!(bodies.get(id).is_none());
     assert_eq!(bodies.url(&key(0)), None);
+}
+
+/// What shows of `slots` at `scroll`: each header and each row that starts a line, with its y
+/// from the top of the body. What the sticky header covers is left out.
+fn picture(slots: &[Slot], scroll: f32, view: f32, row: f32) -> Vec<(Key, Option<usize>, f32)> {
+    let mut shown = Vec::new();
+    for slot in slots {
+        let header = slot.header_y(scroll);
+        if header + slot.head > 1.0 && header < view - 1.0 {
+            shown.push((slot.key.clone(), None, header));
+        }
+        let Some(wrapped) = &slot.wrapped else { continue };
+        for line in wrapped.rows() {
+            let y = slot.top + slot.head + line.top as f32 * row - scroll;
+            let under = header + slot.head;
+            if y + line.height as f32 * row > under + 1.0 && y < view - 1.0 {
+                shown.push((slot.key.clone(), line.left.or(line.right), y));
+            }
+        }
+    }
+    shown
+}
+
+/// What the whole text, wrapped anew for the card as it is now, shows with `anchor` kept in
+/// its place, as far as the end of the content lets it.
+fn reference(card: &Card, body: &CardBody, anchor: Option<&Anchor>) -> Vec<(Key, Option<usize>, f32)> {
+    let mut full = CardBody { text_px: body.text_px, width: body.width, ..CardBody::default() };
+    for old in &body.slots {
+        let columns = full.columns_for(card, &old.source);
+        let wrapped = old.wrapped.is_some().then(|| Arc::new(Wrapped::new(&old.source.text, columns)));
+        let tall = wrapped.as_ref().map_or(old.body, |w| w.height() as f32 * body.row_height());
+        full.slots.push(Slot {
+            key: old.key.clone(),
+            folded: old.folded,
+            source: Arc::clone(&old.source),
+            wrapped,
+            columns,
+            info: old.info.clone(),
+            top: full.height,
+            head: old.head,
+            body: tall,
+        });
+        full.height += old.head + tall;
+    }
+    let view = CardBody::view_height(card.target().height);
+    let wanted = anchor.and_then(|anchor| full.scroll_to(anchor)).unwrap_or(0.0);
+    let scroll = wanted.min(full.height - view).max(0.0);
+    picture(&full.slots, scroll, view, full.row_height())
+}
+
+/// Compares what the card shows with the reference; `what` names the step.
+fn shows_the_reference(cards: &Cards, bodies: &CardBodies, anchor: Option<&Anchor>, what: &str) {
+    let card = shared(cards);
+    let body = bodies.get(card.id).expect("body");
+    let view = CardBody::view_height(card.target().height);
+    let (slots, scroll) = body.shown(card.scroll);
+    let shown = picture(slots, scroll, view, body.row_height());
+    let wanted = reference(card, body, anchor);
+    let brief = |picture: &[(Key, Option<usize>, f32)]| {
+        let name = |key: &Key| match key {
+            Key::File(_, _, path) => path.to_string(),
+            _ => String::new(),
+        };
+        let item = |(key, line, y): &(Key, Option<usize>, f32)| (name(key), *line, y.round());
+        picture.iter().take(4).map(item).collect::<Vec<_>>()
+    };
+    let same = shown.len() == wanted.len()
+        && shown.iter().zip(&wanted).all(|(a, b)| {
+            a.0 == b.0 && a.1 == b.1 && (a.2 - b.2).abs() < 0.5
+        });
+    assert!(same, "{what}: shows {:?}, not {:?}", brief(&shown), brief(&wanted));
+}
+
+/// The map as large as any frame a test drags.
+fn whole_world() -> Rectangle {
+    Rectangle::new(Point::new(-9_000.0, -9_000.0), Size::new(20_000.0, 20_000.0))
+}
+
+fn drag_to_size(cards: &mut Cards, id: CardId, edge: Edge, width: f32, height: f32) {
+    let corner = cards.get(id).expect("card").target().position();
+    let to = Point::new(corner.x + width, corner.y + height);
+    cards.drag_edge(id, edge, to, whole_world());
+}
+
+#[test]
+fn an_edge_dragged_while_a_header_is_pushed_out_keeps_the_place() {
+    let files = (0..3).map(|n| file(n, &numbered(&format!("f{n}"), 30))).collect();
+    let (mut cards, mut bodies) = open(files);
+    let id = shared(&cards).id;
+    drag_to_size(&mut cards, id, Edge::Corner, 500.0, 300.0);
+    bodies.reflow(&mut cards);
+    for before in [2.0, 15.0, SEC - 1.0] {
+        let next = bodies.get(id).expect("body").slots[1].top;
+        let now = cards.get(id).expect("card").scroll;
+        bodies.scroll_by(&mut cards, id, next - before - now);
+        let anchor = bodies.get(id).expect("body").anchor(cards.get(id).expect("card").scroll);
+        bodies.hold(&cards, id);
+        for width in [520.0, 900.0, 360.0, 500.0] {
+            drag_to_size(&mut cards, id, Edge::Right, width, 0.0);
+            bodies.reflow(&mut cards);
+            let what = format!("{before} px of the file left, {width} wide");
+            shows_the_reference(&cards, &bodies, anchor.as_ref(), &what);
+        }
+        bodies.release(&mut cards);
+        shows_the_reference(&cards, &bodies, anchor.as_ref(), "released");
+        cards.snap();
+    }
+}
+
+/// A fixed sequence, so that a failure comes again.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (self.0 >> 33) as usize % sides
+    }
+}
+
+/// A file of up to 30 lines, short and long, added, removed and kept.
+fn any_file(n: usize, dice: &mut Dice) -> Arc<FileDiff> {
+    let mut patch = String::from("@@ -1,30 +1,30 @@\n");
+    for line in 0..3 + dice.roll(28) {
+        let sign = [" ", "+", "-"][dice.roll(3)];
+        let words = "word ".repeat(dice.roll(30));
+        patch.push_str(&format!("{sign}line {line} {words}\n"));
+    }
+    let mut made = (*file(n, &patch)).clone();
+    match dice.roll(8) {
+        0 => made.lines = None,
+        1 => made.old_path = Some("src/old.rs".into()),
+        _ => {}
+    }
+    Arc::new(made)
+}
+
+#[test]
+fn every_step_of_any_drag_shows_what_a_full_layout_would() {
+    for case in 0..250 {
+        let dice = &mut Dice(case);
+        let files = (0..1 + dice.roll(3)).map(|n| any_file(n, dice)).collect();
+        let (mut cards, mut bodies) = open(files);
+        let id = shared(&cards).id;
+        let card = cards.get_mut(id).expect("card");
+        card.two = dice.roll(3) == 0;
+        if card.sections.len() > 1 && dice.roll(4) == 0 {
+            card.sections[0].folded = true;
+        }
+        let (width, height) = (320 + dice.roll(600), 150 + dice.roll(450));
+        drag_to_size(&mut cards, id, Edge::Corner, width as f32, height as f32);
+        bodies.reflow(&mut cards);
+        // Half the time near the end of a section, where its header is pushed out.
+        let body = bodies.get(id).expect("body");
+        let slot = &body.slots[dice.roll(body.slots.len())];
+        let scroll = if dice.roll(2) == 0 {
+            slot.top + slot.head + slot.body - dice.roll(60) as f32
+        } else {
+            dice.roll(body.height as usize + 1) as f32
+        };
+        let now = cards.get(id).expect("card").scroll;
+        bodies.scroll_by(&mut cards, id, scroll - now);
+        let at = cards.get(id).expect("card").scroll;
+        let anchor = bodies.get(id).expect("body").anchor(at).filter(|_| at > 0.0);
+        bodies.hold(&cards, id);
+        for step in 0..3 {
+            let edge = [Edge::Right, Edge::Bottom, Edge::Corner];
+            if cards.get(id).expect("card").two && dice.roll(4) == 0 {
+                cards.get_mut(id).expect("card").split = (20 + dice.roll(61)) as f32;
+            } else {
+                let (width, height) = (320 + dice.roll(600), 150 + dice.roll(450));
+                drag_to_size(&mut cards, id, edge[dice.roll(3)], width as f32, height as f32);
+            }
+            bodies.reflow(&mut cards);
+            let what = format!("case {case}, step {step}");
+            shows_the_reference(&cards, &bodies, anchor.as_ref(), &what);
+        }
+        bodies.release(&mut cards);
+        shows_the_reference(&cards, &bodies, anchor.as_ref(), &format!("case {case}, released"));
+    }
 }
