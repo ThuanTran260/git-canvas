@@ -22,15 +22,11 @@ pub const LIGHT_STIFFNESS: f32 = 60.0;
 pub const OPEN_STIFFNESS: f32 = 300.0;
 pub const CLOSE_STIFFNESS: f32 = 500.0;
 /// The furthest a block travels as it arrives or leaves, sideways and up or down, px.
-#[allow(dead_code)] // for the transitions built on this
 pub const ARRIVE_X: f32 = 24.0;
-#[allow(dead_code)] // for the transitions built on this
 pub const ARRIVE_Y: f32 = 18.0;
 /// How long after the one before it each thing that arrives together with others starts.
-#[allow(dead_code)] // for the transitions built on this
 pub const ARRIVE_STEP_SECS: f32 = 0.028;
 /// Things past this many start with the last of them.
-#[allow(dead_code)] // for the transitions built on this
 pub const ARRIVE_MAX: usize = 8;
 /// Seconds a wave lives; it reaches the farthest corner before this.
 pub const WAVE_SECS: f32 = 0.95;
@@ -59,7 +55,6 @@ const SHARE_SETTLE_DISTANCE: f32 = 0.0005;
 const SHARE_SETTLE_SPEED: f32 = 0.01;
 /// `sqrt(stiffness) * seconds` after which a spring from rest is within
 /// `SHARE_SETTLE_DISTANCE` of the end of its way.
-#[allow(dead_code)] // for the transitions built on this
 const ARRIVAL_PHASE: f32 = 10.0;
 /// Selection-bar stretch: at most this many px at any speed, and the speed scale for it (px/s).
 const BAR_MAX_STRETCH: f32 = 10.0;
@@ -191,7 +186,6 @@ impl Progress {
 }
 
 /// Share of the way of the `index`-th thing that arrives, `secs` after the first one started.
-#[allow(dead_code)] // for the transitions built on this
 pub fn arrived(secs: f32, index: usize, stiffness: f32) -> f32 {
     let secs = secs - ARRIVE_STEP_SECS * index.min(ARRIVE_MAX - 1) as f32;
     if secs > 0.0 {
@@ -203,7 +197,6 @@ pub fn arrived(secs: f32, index: usize, stiffness: f32) -> f32 {
 }
 
 /// Seconds after which all of `ARRIVE_MAX` things are within 0.0005 of their place.
-#[allow(dead_code)] // for the transitions built on this
 pub fn arrival_secs(stiffness: f32) -> f32 {
     ARRIVE_STEP_SECS * (ARRIVE_MAX - 1) as f32 + ARRIVAL_PHASE / usable(stiffness).sqrt()
 }

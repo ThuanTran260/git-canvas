@@ -15,8 +15,8 @@ use git_canvas_core::calendar::YearOption;
 use git_canvas_core::gh_cli::{GhFailure, GhRunError, GhRunner, GhService};
 use git_canvas_core::github::build_http_client;
 use git_canvas_core::models::{
-    ConfigAndStatusResponse, ContributionsResponse, ContributionsSource, DayContribution,
-    RepoStatus, ToolConfig,
+    BatchRecord, ConfigAndStatusResponse, ContributionsResponse, ContributionsSource,
+    DayContribution, ExecuteResponse, PlannedCommit, PreviewResponse, RepoStatus, ToolConfig,
 };
 use git_canvas_core::services::AppServices;
 use git_canvas_core::storage::{StoragePaths, StorageService};
@@ -42,6 +42,8 @@ use crate::views::steps::step_sync::YearChoice;
 /// rows.
 const SEEDED: u32 = 325;
 const STROKE: u32 = 40;
+/// Days in each batch that is created: more than the list shows at once.
+const BATCH: u32 = 40;
 /// What the runner in place of `gh` answers.
 const NO_GH: &str = "bench: gh không được chạy";
 
@@ -55,6 +57,8 @@ enum Phase {
     Fill,
     Paint,
     Clear,
+    /// Batches made from step 4, whose replies are ticked before step 5 arrives.
+    Commits,
     Drawer,
     Modal,
     Rest,
@@ -69,6 +73,7 @@ impl Phases for Phase {
         (Phase::Fill, 1.5),
         (Phase::Paint, 6.0),
         (Phase::Clear, 3.0),
+        (Phase::Commits, 6.0),
         (Phase::Drawer, 5.0),
         (Phase::Modal, 5.0),
         (Phase::Rest, 4.0),
@@ -78,6 +83,7 @@ impl Phases for Phase {
         (Phase::Steps, "steps"),
         (Phase::Paint, "paint"),
         (Phase::Clear, "clear"),
+        (Phase::Commits, "commits"),
         (Phase::Drawer, "drawer"),
         (Phase::Modal, "modal"),
         (Phase::Rest, "rest"),
@@ -94,6 +100,10 @@ enum Act {
     Paint(String, PaintOrigin),
     /// Days drafted in one go, each as from the keyboard.
     Draft(Vec<String>),
+    /// The answer to the dry run asked for: the draft, listed.
+    DryRun,
+    /// The answer to the batch sent off: all of it created.
+    Created,
 }
 
 /// The acts of `phase`, each at its seconds into it, in order.
@@ -143,6 +153,20 @@ fn acts(phase: Phase, today: NaiveDate) -> Vec<(f32, Act)> {
             })
             .collect(),
         Phase::Clear => vec![(0.0, say(Say::ClearDraftHoldStart))],
+        Phase::Commits => (0..3)
+            .flat_map(|batch| {
+                let at = batch as f32 * 2.0;
+                let days = (0..BATCH).map(|n| day(batch * BATCH + n)).collect();
+                [
+                    (at, Act::Draft(days)),
+                    (at + 0.1, select(StepId::Commits)),
+                    (at + 0.5, say(Say::GeneratePreview)),
+                    (at + 0.6, Act::DryRun),
+                    (at + 1.0, say(Say::ExecuteCommits)),
+                    (at + 1.1, Act::Created),
+                ]
+            })
+            .collect(),
         Phase::Drawer => five_times(Say::ToggleDrawer(DrawerTab::Guide), Say::CloseDrawer, 1.0),
         Phase::Modal => five_times(Say::OpenAutoFillModal, Say::CloseAutoFillModal, 1.0),
         Phase::Rest | Phase::Done => Vec::new(),
@@ -202,6 +226,51 @@ fn repository(dir: &Path) -> ConfigAndStatusResponse {
             unsafe_config_key: None,
             latest_batch: None,
         },
+    }
+}
+
+/// The draft as the dry run lists it.
+fn dry_run(app: &App) -> PreviewResponse {
+    let commits: Vec<PlannedCommit> = app
+        .draft_counts
+        .iter()
+        .flat_map(|(date, &count)| std::iter::repeat_n(date, count as usize))
+        .map(|date| PlannedCommit {
+            date: date.clone(),
+            iso_timestamp: format!("{date}T10:00:00+07:00"),
+            unix_seconds: 0,
+            tz_offset_no_colon: "+0700".into(),
+            message: format!("chore: log ({date})"),
+        })
+        .collect();
+    PreviewResponse {
+        total_commits: commits.len(),
+        exceeds_safe_threshold: false,
+        threshold: 500,
+        commits,
+    }
+}
+
+/// The reply to the batch `app` has sent off, with every commit of it made.
+fn created(app: &App) -> ExecuteResponse {
+    let commit_count = app.executing_counts.values().sum();
+    let mut status = repository(&storage_dir()).status;
+    let before = app.repo_status.as_ref().map_or(0, |status| status.total_commit_count);
+    status.ahead_count = before + commit_count;
+    status.total_commit_count = before + commit_count;
+    ExecuteResponse {
+        batch: BatchRecord {
+            id: format!("batch-{}", status.total_commit_count),
+            repo_path: status.repo_path.clone(),
+            branch_name: "main".into(),
+            before_head_sha: Some("aaa".into()),
+            after_head_sha: "bbb".into(),
+            commit_count,
+            created_at: "2026-01-10T10:00:00Z".into(),
+            first_date: "2026-01-10".into(),
+            last_date: "2026-01-10".into(),
+        },
+        status,
     }
 }
 
@@ -322,6 +391,14 @@ impl MotionBench {
                     self.tell(app::Message::HeatmapPaint(date, PaintOrigin::Keyboard));
                 }
             }
+            Message::Act(Act::DryRun) => {
+                let preview = dry_run(&self.app);
+                self.tell(app::Message::PreviewCompleted(Ok(preview)));
+            }
+            Message::Act(Act::Created) => {
+                let created = created(&self.app);
+                self.tell(app::Message::ExecuteCommitsCompleted(Ok(created)));
+            }
             Message::Benched(csv) => {
                 // No console and nobody waiting at it: the exit code is the report.
                 if std::fs::write(&self.file, csv).is_err() {
@@ -364,9 +441,11 @@ impl MotionBench {
 /// What `phase` drives, as it is now.
 fn probe(app: &App, phase: Phase) -> Option<f32> {
     match phase {
-        Phase::Explore => Some(f32::from(u8::from(app.explore.is_open()))),
+        Phase::Explore => Some(app.anim.explore_stage()),
         Phase::Steps => Some(app.session.selected_step_id.index() as f32),
         Phase::Paint | Phase::Clear => Some(app.draft_counts.len() as f32),
+        // How much of the first row's tick is drawn.
+        Phase::Commits => Some(app.commit_ticks.as_ref().map_or(0.0, |ticks| ticks.row(0))),
         Phase::Drawer => Some(app.anim.drawer.value()),
         Phase::Modal => Some(app.anim.modal.value()),
         Phase::Settle | Phase::Fill | Phase::Rest | Phase::Done => None,
@@ -375,9 +454,12 @@ fn probe(app: &App, phase: Phase) -> Option<f32> {
 
 /// What a frame of the app can show otherwise than the one before.
 fn scene(app: &App) -> String {
+    // The tick of a row, and of one further down that starts later.
+    let ticks = app.commit_ticks.as_ref().map(|ticks| (ticks.row(0), ticks.row(12)));
     format!(
-        "{} {:?} {} {} {} {} {:?} {}",
+        "{} {} {:?} {} {} {} {} {:?} {} {ticks:?} {:?}",
         app.explore.is_open(),
+        app.anim.explore_stage(),
         app.session.selected_step_id,
         app.draft_counts.len(),
         app.anim.drawer.value(),
@@ -385,6 +467,7 @@ fn scene(app: &App) -> String {
         app.anim.draft.value,
         app.anim.stage,
         app.flights.is_empty(),
+        app.handover.light(),
     )
 }
 
@@ -633,7 +716,7 @@ mod tests {
         }
         assert_eq!(
             seen,
-            [Settle, Explore, Steps, Fill, Paint, Clear, Drawer, Modal, Rest, Done]
+            [Settle, Explore, Steps, Fill, Paint, Clear, Commits, Drawer, Modal, Rest, Done]
         );
         // The window is closed by force at 60 s, and needs some of them to open.
         let total = Phase::DONE.start();
@@ -695,6 +778,7 @@ mod tests {
         drawer: f32,
         modal: f32,
         nodes: usize,
+        ticking: bool,
     }
 
     struct Played {
@@ -739,6 +823,7 @@ mod tests {
                     drawer: app.anim.drawer.value(),
                     modal: app.anim.modal.value(),
                     nodes: app.explore.node_count(),
+                    ticking: app.commit_ticks.as_ref().is_some_and(|ticks| !ticks.is_over()),
                 });
             }
             panic!("the script never ended");
@@ -792,23 +877,34 @@ mod tests {
     }
 
     #[test]
+    fn three_commit_replies_are_ticked_before_step_5() {
+        let seen = of(Phase::Commits);
+        assert_eq!(times(&seen, |seen| seen.ticking), 3);
+        // Each batch goes on to the push, and takes its days out of the draft.
+        assert_eq!(times(&seen, |seen| seen.step == StepId::Push), 3);
+        assert!(seen.iter().all(|seen| !seen.exploring));
+        assert_eq!(seen[seen.len() - 1].drafted, 0);
+    }
+
+    #[test]
     fn at_rest_nothing_asks_for_a_frame_and_the_file_has_every_row() {
-        let played = played();        assert_eq!(played.rest_requests, 0);
+        let played = played();
+        assert_eq!(played.rest_requests, 0);
         let lines: Vec<&str> = played.csv.lines().collect();
         assert_eq!(lines[0], HEADER);
         let names: Vec<&str> =
             lines[1..].iter().map(|line| line.split(',').next().expect("a name")).collect();
         assert_eq!(
             names,
-            ["explore", "steps", "paint", "clear", "drawer", "modal", "rest"],
+            ["explore", "steps", "paint", "clear", "commits", "drawer", "modal", "rest"],
             "{}",
             played.csv
         );
-        for line in &lines[1..7] {
+        for line in &lines[1..8] {
             let cells: Vec<&str> = line.split(',').collect();
             assert_eq!(cells[1..4], ["tiny-skia", "1360", "860"], "{line}");
             assert!(cells[4].parse::<usize>().expect("frames") > 50, "{line}");
         }
-        assert!(lines[7].starts_with("rest,tiny-skia,1360,860,0,"), "{}", lines[7]);
+        assert!(lines[8].starts_with("rest,tiny-skia,1360,860,0,"), "{}", lines[8]);
     }
 }

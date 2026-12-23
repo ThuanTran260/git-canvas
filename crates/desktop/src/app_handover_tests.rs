@@ -505,6 +505,27 @@ fn a_failed_reply_disarms_its_step() {
     }
 }
 
+/// A reply that is `Ok` can still say the repository is refused: nothing finished, so a later
+/// `Done` that comes by itself only shows.
+#[test]
+fn a_refused_repository_disarms_step_2() {
+    let mut refused = sample_repo_status_for_app(0);
+    refused.unsafe_config_key = Some("include.path".to_string());
+    let mut config = sample_config_and_status(r"C:\ContribFillerTests\poisoned-repo", 0);
+    config.status = refused.clone();
+    let replies = [
+        Message::RepoConfigUpdated(Ok(config)),
+        Message::RepoStatusUpdated(Ok(refused)),
+    ];
+    for reply in replies {
+        let mut app = settled_boot_app();
+        app.handover.arm(StepId::Repo);
+        let name = format!("{reply:?}");
+        let _ = app.update(reply);
+        assert!(!app.handover.is_armed(StepId::Repo), "{name}");
+    }
+}
+
 /// The year picked during a fetch gets its own once that one is back, failed or not.
 #[test]
 fn the_fetch_that_follows_a_failed_one_is_armed_again() {

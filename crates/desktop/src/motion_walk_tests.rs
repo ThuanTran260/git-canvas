@@ -7,6 +7,7 @@
 //!
 //! `MOTION_WALK_SEEDS` and `MOTION_WALK_STEPS` make a longer run.
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -30,7 +31,7 @@ use crate::app::tests::{
     gh_account, pin_mid_year, sample_config_and_status, sample_repo_status_for_app, sample_sync,
     test_services,
 };
-use crate::app::{App, Message};
+use crate::app::{commit_ticks_event, App, Message};
 use crate::cell_fx::PaintOrigin;
 use crate::explore;
 use crate::motion::{self, Place};
@@ -49,6 +50,8 @@ const GAP_MS: u64 = 400;
 /// How long every session is left alone before it is checked.
 const REST_MS: u64 = 3000;
 const TOAST_FADE_MS: u64 = 500;
+/// How far apart the app's ticks are when only a toast waits for them.
+const TOAST_TICK_MS: u64 = 250;
 /// The most commits a made-up preview lists.
 const MOST_COMMITS: usize = 300;
 /// The most messages and answers any one thing leads to.
@@ -148,6 +151,12 @@ struct Walk {
     ahead: u32,
     batch: Option<BatchRecord>,
     log: Vec<String>,
+    /// What the session got to, so that a walk that no longer reaches it is noticed.
+    reached: BTreeSet<&'static str>,
+    /// Batches whose ticks ran: what happens to them is taken in turn.
+    ticked: u64,
+    /// The walk's time of the last `AnimationTick`.
+    ticked_at: u64,
 }
 
 impl Drop for Walk {
@@ -188,6 +197,9 @@ impl Walk {
             ahead: 0,
             batch: None,
             log: Vec::new(),
+            reached: BTreeSet::new(),
+            ticked: 0,
+            ticked_at: 0,
         };
         walk.answer_all();
         walk.run_for(REST_MS);
@@ -205,17 +217,36 @@ impl Walk {
             return;
         }
         let explore = matches!(message, Message::Explore(_));
+        let was_shown = self.app.shown_step();
         let task = self.app.update(message);
         if explore {
             self.late.extend(answers_of(task));
         }
+        self.check(was_shown);
     }
 
-    /// Hands an event to the view as the window would.
+    /// Whether new commits are being ticked on step 4.
+    fn ticking(&self) -> bool {
+        self.app.commit_ticks.as_ref().is_some_and(|ticks| !ticks.is_over())
+    }
+
+    /// Hands events to the view as the window would, and to what the app listens for beside it
+    /// while commits are ticked.
     fn send(&mut self, event: &[Event]) -> (usize, bool) {
+        let heard: Vec<Message> = if self.ticking() {
+            let window = window::Id::unique();
+            event
+                .iter()
+                .filter_map(|event| {
+                    commit_ticks_event(event.clone(), iced::event::Status::Ignored, window)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let (messages, asks) = self.rig.send(self.app.view(), event);
         let said = messages.len();
-        for message in messages {
+        for message in messages.into_iter().chain(heard) {
             self.tell(message);
         }
         (said, asks)
@@ -233,7 +264,11 @@ impl Walk {
             Clock::Virtual => (self.ms + dt).max(real),
             Clock::Real => real,
         };
-        if self.app.needs_animation_frames() || self.app.needs_toast_expiry_ticks() {
+        // As the app subscribes: every frame while something moves, else every
+        // [`TOAST_TICK_MS`] while a toast is to go.
+        let toasts = self.app.needs_toast_expiry_ticks() && self.ms >= self.ticked_at + TOAST_TICK_MS;
+        if self.app.needs_animation_frames() || toasts {
+            self.ticked_at = self.ms;
             self.tell(Message::AnimationTick(self.now()));
         }
         // A minimised window is not redrawn.
@@ -489,9 +524,8 @@ impl Walk {
         self.run_for(wait);
     }
 
-    /// From a painted day to the push, each answer mostly a good one.
-    fn journey(&mut self) {
-        self.log.push("journey".into());
+    /// Asks for the dry run of a few painted days.
+    fn ask_for_dry_run(&mut self) {
         // With nothing outstanding and a healthy repository, so that the way is open.
         self.answer_all();
         self.say(Message::RepoStatusUpdated(Ok(self.status())));
@@ -505,6 +539,12 @@ impl Walk {
             self.paint(PaintOrigin::Press);
         }
         self.say(Message::ProceedToCommitsFromDraft);
+    }
+
+    /// From a painted day to the push, each answer mostly a good one.
+    fn journey(&mut self) {
+        self.log.push("journey".into());
+        self.ask_for_dry_run();
         self.pause();
         self.reply();
         self.pause();
@@ -532,6 +572,146 @@ impl Walk {
         self.say(Message::ExecuteCommits);
     }
 
+    /// Where the view says "Tạo N commit (Local)".
+    fn create_button(&mut self) -> Option<Point> {
+        Places::of(&mut self.rig, &self.app)
+            .into_iter()
+            .find(|(_, text)| text.starts_with("Tạo ") && text.ends_with("commit (Local)"))
+            .map(|(at, _)| at.center())
+    }
+
+    /// A batch sent by a click on step 4's button. When its reply finds step 4 on screen the
+    /// ticks run, and then in turn: they are let be, Explore opens over them, the button's place
+    /// is pressed again, or the world says something.
+    fn ticked_batch(&mut self) {
+        self.log.push("ticked batch".into());
+        if self.app.window_minimized {
+            let size = self.app.window_size;
+            self.resize((size.width, size.height));
+        }
+        if self.app.anim.reduced_motion {
+            self.say(Message::ToggleReducedMotion);
+        }
+        // Nothing over step 4, so that the batch is one that is seen.
+        if self.app.explore.is_open() {
+            let back = self.app.session.selected_step_id;
+            self.say(Message::SelectStep(back));
+        }
+        if self.app.autofill_modal.open {
+            self.say(Message::CloseAutoFillModal);
+        }
+        if self.app.active_drawer.is_some() {
+            self.say(Message::CloseDrawer);
+        }
+        self.ask_for_dry_run();
+        self.answer_all();
+        self.pause();
+        self.run_for(REST_MS / 6);
+        if self.app.preview.as_ref().is_some_and(|p| p.exceeds_safe_threshold) {
+            self.say(Message::ToggleLargeBatchConfirm(true));
+        }
+        let Some(button) = self.create_button() else { return };
+        self.click_at(button);
+        if self.app.session.running_activity() != Some(ActivityKind::Execute) {
+            return;
+        }
+        self.pause();
+        let seen = self.app.session.selected_step_id == StepId::Commits
+            && !self.app.explore.is_open()
+            && !self.app.anim.is_stage_leaving()
+            && !self.app.software_gpu;
+        assert!(self.answer(true), "the batch waits for its reply");
+        assert_eq!(self.ticking(), seen, "ticks for a batch that was seen, and only then");
+        if !seen {
+            return;
+        }
+        self.reached.insert("ticks");
+        self.ticked += 1;
+        let wait = self.rng.u64(0..=200);
+        self.run_for(wait);
+        match self.ticked % 4 {
+            0 => {}
+            1 => {
+                self.say(Message::Explore(explore::Message::Enter));
+                assert!(!self.ticking(), "ticks under Explore");
+                self.reached.insert("Explore over ticks");
+            }
+            2 => {
+                let mid = self.ticking();
+                self.click_at(button);
+                self.say(Message::ExecuteCommits);
+                if mid {
+                    self.reached.insert("second press in ticks");
+                }
+            }
+            _ => {
+                let size = self.pick(&SIZES);
+                let message = self.pick(&[
+                    Message::RepoStatusUpdated(Ok(self.status())),
+                    Message::WindowUnfocused,
+                    Message::WindowResized(Size::new(size.0, size.1)),
+                ]);
+                if let Message::WindowResized(_) = message {
+                    self.resize(size);
+                } else {
+                    self.say(message);
+                }
+            }
+        }
+        assert_ne!(
+            self.app.session.running_activity(),
+            Some(ActivityKind::Execute),
+            "a second batch"
+        );
+        assert!(self.app.executing_counts.is_empty(), "a second batch");
+    }
+
+    /// The drawer over Explore while the repository's counters change under it.
+    fn drawer_over_explore(&mut self) {
+        self.log.push("drawer over Explore".into());
+        if !self.app.explore.is_open() {
+            self.say(Message::Explore(explore::Message::Enter));
+            self.pause();
+        }
+        let tab = self.pick(&[DrawerTab::Repo, DrawerTab::Guide]);
+        if self.app.active_drawer.is_none() {
+            self.say(Message::ToggleDrawer(tab));
+        }
+        for _ in 0..self.rng.usize(1..4) {
+            self.ahead = self.rng.u32(0..40);
+            self.batch = None;
+            self.say(Message::RepoStatusUpdated(Ok(self.status())));
+            self.reached.insert("counters under the drawer over Explore");
+            let wait = self.rng.u64(0..=200);
+            self.run_for(wait);
+        }
+        if self.rng.bool() {
+            self.say(Message::CloseDrawer);
+        }
+        if self.rng.bool() {
+            let back = self.app.session.selected_step_id;
+            let wait = self.rng.u64(0..=200);
+            self.run_for(wait);
+            self.say(Message::SelectStep(back));
+        }
+    }
+
+    /// Into Explore and out of it, each time before or after the last change has arrived.
+    fn in_and_out(&mut self) {
+        self.log.push("in and out".into());
+        for _ in 0..self.rng.usize(3..8) {
+            let back = self.app.session.selected_step_id;
+            let open = self.app.explore.is_open();
+            self.say(if open {
+                Message::SelectStep(back)
+            } else {
+                Message::Explore(explore::Message::Enter)
+            });
+            let wait = self.rng.u64(0..=200);
+            self.run_for(wait);
+        }
+    }
+
     /// Gets the walk out of what would else hold for the rest of a session.
     fn come_back(&mut self) {
         if self.app.window_minimized && self.rng.bool() {
@@ -552,7 +732,6 @@ impl Walk {
 
     /// One thing a person or the world does.
     fn act(&mut self) {
-        let explored = || Message::Explore(explore::Message::Enter);
         self.come_back();
         if !self.late.is_empty() && self.rng.u8(0..100) < 40 {
             let message = self.late.remove(self.rng.usize(0..self.late.len()));
@@ -560,24 +739,19 @@ impl Walk {
             self.tell(message);
         }
         match self.rng.u8(0..100) {
-            0..=9 => {
+            0..=5 => {
                 let step = step_of(self.rng.usize(0..5));
                 self.say(Message::SelectStep(step));
             }
-            10..=14 => {
+            6..=7 => self.drawer_over_explore(),
+            8..=12 => self.ticked_batch(),
+            13..=14 => {
                 let back = self.app.session.selected_step_id;
                 let open = self.app.explore.is_open();
-                self.say(if open { Message::SelectStep(back) } else { explored() });
+                let explored = Message::Explore(explore::Message::Enter);
+                self.say(if open { Message::SelectStep(back) } else { explored });
             }
-            // In, out and in again before anything has arrived.
-            15..=17 => {
-                let back = self.app.session.selected_step_id;
-                for message in [explored(), Message::SelectStep(back), explored()] {
-                    self.say(message);
-                    let wait = self.rng.u64(0..100);
-                    self.run_for(wait);
-                }
-            }
+            15..=17 => self.in_and_out(),
             18..=23 => {
                 let tab = self.pick(&[DrawerTab::Repo, DrawerTab::Guide]);
                 let message = self.pick(&[
@@ -712,22 +886,36 @@ impl Walk {
         }
     }
 
-    /// The step on screen is the selected one, or the one that was there and is still leaving;
-    /// with reduced motion nothing of the app's own is under way.
+    /// The step on screen is the selected one, the one that was there and is still leaving, or
+    /// step 4 while its commits are ticked in a window that shows it; with reduced motion nothing
+    /// of the app's own is under way.
     fn check(&self, was_shown: StepId) {
         let selected = self.app.session.selected_step_id;
-        let shown = self.app.anim.shown_step(selected);
-        if shown != selected {
+        let shown = self.app.shown_step();
+        if self.ticking() {
+            assert_eq!(shown, StepId::Commits, "ticks run over another step");
+            assert!(
+                !(self.app.explore.is_open()
+                    || self.app.window_minimized
+                    || self.app.anim.reduced_motion
+                    || self.app.software_gpu),
+                "ticks run where nobody sees them"
+            );
+        } else if shown != selected {
             assert!(self.app.anim.is_stage_leaving(), "{shown:?} is shown for {selected:?}");
             assert_eq!(shown, was_shown, "what leaves was not on screen");
         }
         if self.app.anim.reduced_motion {
             assert!(!self.app.anim.is_active(), "something moves in reduced motion");
         }
-    }
-
-    fn shown(&self) -> StepId {
-        self.app.anim.shown_step(self.app.session.selected_step_id)
+        // Whatever asks for no frames is where it was going.
+        if let Some(status) = self.app.repo_status.as_ref().filter(|_| !self.app.needs_animation_frames()) {
+            assert_eq!(
+                (self.app.anim.commits_display(), self.app.anim.ahead_display()),
+                (status.total_commit_count, status.ahead_count),
+                "the counters stopped short"
+            );
+        }
     }
 
     /// Lets everything go, answers all work, waits [`REST_MS`] and checks that the app is still
@@ -778,7 +966,8 @@ impl Walk {
         assert!(!self.app.needs_animation_frames(), "the app still asks for frames");
         assert!(!self.app.surface_needs_frames_at(self.now()), "the glass still asks for frames");
         assert_eq!(self.frame(FRAME_MS), (0, false), "a redraw asks for more");
-        self.check(self.shown());
+        self.check(self.app.shown_step());
+        assert!(self.app.commit_ticks.is_none(), "the ticks' preview is still kept");
         self.looks_fresh();
     }
 
@@ -787,13 +976,17 @@ impl Walk {
         let size = self.rig.size;
         let seen = self.rig.frame(self.ms, self.app.view());
         let mut fresh = Rig::new(size.width, size.height);
-        let mut twin: Shot = fresh.frame(0, self.app.view());
-        for frame in 1..200 {
-            if !twin.asks {
+        // Until it asks for no more, without painting what nobody compares: that is most of
+        // the walk's time.
+        let mut drawn_at = 0;
+        for frame in 0..200 {
+            drawn_at = (frame + 1) * FRAME_MS;
+            let redraw = Event::Window(window::Event::RedrawRequested(fresh.at(frame * FRAME_MS)));
+            if !fresh.send(self.app.view(), &[redraw]).1 {
                 break;
             }
-            twin = fresh.frame(frame * FRAME_MS, self.app.view());
         }
+        let twin: Shot = fresh.frame(drawn_at, self.app.view());
         let (old, new) = (Places::of(&mut self.rig, &self.app), Places::of(&mut fresh, &self.app));
         let moved = old.iter().zip(&new).find(|(a, b)| a != b);
         assert!(
@@ -823,13 +1016,13 @@ impl Walk {
 
     fn run(&mut self, steps: usize) {
         for step in 0..steps {
-            let was_shown = self.shown();
             self.log.push(format!("-- {step} at {} ms", self.ms));
+            // Every message the action leads to is checked as it lands, in `tell`.
             self.act();
-            self.check(was_shown);
+            self.check(self.app.shown_step());
             // The view builds and lays out, whatever the wait.
             self.send(&[]);
-            let shown = self.shown();
+            let shown = self.app.shown_step();
             self.pause();
             self.check(shown);
         }
@@ -848,12 +1041,25 @@ const PARTS: u64 = 4;
 fn walk(part: u64) {
     let steps = number("MOTION_WALK_STEPS", 120) as usize;
     let seeds = number("MOTION_WALK_SEEDS", 12);
+    let mut reached = BTreeSet::new();
     for seed in (part..seeds).step_by(PARTS as usize) {
         let mut walk = Walk::new(seed, Clock::Virtual);
         if seed % 4 == 3 {
             walk.tell(Message::AdaptersProbed { software_only: true });
         }
         walk.run(steps);
+        reached.extend(walk.reached.iter().copied());
+    }
+    // The last part has no real GPU, and so no ticks. A shorter run may miss some.
+    if part != 3 && steps >= 120 && seeds >= 12 {
+        for what in [
+            "ticks",
+            "Explore over ticks",
+            "second press in ticks",
+            "counters under the drawer over Explore",
+        ] {
+            assert!(reached.contains(what), "no session of part {part} got to: {what}");
+        }
     }
 }
 

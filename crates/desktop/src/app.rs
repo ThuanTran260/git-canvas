@@ -631,7 +631,7 @@ fn window_event(
 }
 
 /// While new commits are ticked, any press, touch, wheel turn or key ends the ticks.
-fn commit_ticks_event(
+pub(crate) fn commit_ticks_event(
     event: iced::Event,
     _status: iced::event::Status,
     _window: iced::window::Id,
@@ -1138,7 +1138,7 @@ impl App {
 
     /// The step whose controls and lists are on screen: the old one while it leaves, and step 4
     /// while its new commits are ticked.
-    fn shown_step(&self) -> StepId {
+    pub(crate) fn shown_step(&self) -> StepId {
         match &self.commit_ticks {
             Some(ticks) if !ticks.is_over() => StepId::Commits,
             _ => self.anim.shown_step(self.session.selected_step_id),
@@ -1183,6 +1183,13 @@ impl App {
                 StepGlyph::Number(row.id.as_u8())
             }
         })
+    }
+
+    /// A reply that says the repository is refused finished nothing of step 2, as a failed one.
+    fn disarm_if_refused(&mut self) {
+        if self.repo_status.as_ref().is_some_and(|s| s.unsafe_config_key.is_some()) {
+            self.handover.disarm(StepId::Repo);
+        }
     }
 
     /// Lets the finished steps hand over, as far as this window shows motion.
@@ -2784,6 +2791,7 @@ impl App {
                     // A refused repo is still bound, but it is not usable, so do not report success.
                     let refusal = resp.status.unsafe_config_key.clone();
                     self.apply_config_and_status(resp, true);
+                    self.disarm_if_refused();
                     match refusal {
                         Some(key) => self.toasts.push(
                             ToastKind::Warning,
@@ -2915,6 +2923,7 @@ impl App {
                     self.anim
                         .set_repo_counters(status.total_commit_count, status.ahead_count);
                     self.repo_status = Some(status);
+                    self.disarm_if_refused();
                     self.author_name_draft = None;
                     self.author_email_draft = None;
                     self.remote_url_draft = None;
