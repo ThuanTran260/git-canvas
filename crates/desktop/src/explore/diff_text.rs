@@ -126,33 +126,46 @@ fn pair(lines: &[Line]) -> Vec<(Option<usize>, Option<usize>)> {
     rows
 }
 
-/// The changed bytes of a removed line and of the added line beside it, when most of the two is
-/// the same. A side with nothing of its own has no mark.
+/// The changed bytes of a removed line and of the added line beside it, when most of the
+/// shorter one, without its indent, is still in the other. Sharing only brackets or punctuation
+/// does not count. A side with nothing of its own has no mark.
 fn changed(old: &str, new: &str) -> [Option<Range<usize>>; 2] {
-    let split = |text| clusters(text).map(|(_, cluster)| cluster).collect::<Vec<&str>>();
-    let (a, b) = (split(old), split(new));
+    let split = |text: &'_ str| {
+        let code = text.trim_start();
+        let parts: Vec<String> = clusters(code).map(|(_, cluster)| cluster.to_string()).collect();
+        (text.len() - code.len(), parts)
+    };
+    let ((old_indent, a), (new_indent, b)) = (split(old), split(new));
     let shortest = a.len().min(b.len());
     let start = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
     let end = a.iter().rev().zip(b.iter().rev()).take_while(|(a, b)| a == b).count();
     let end = end.min(shortest - start);
-    if (start + end) * 2 < a.len().max(b.len()) {
+    let mut shared = a[..start].iter().chain(&a[a.len() - end..]);
+    let words = shared.any(|cluster| cluster.chars().any(char::is_alphanumeric));
+    if !words || (start + end) * 2 < shortest {
         return [None, None];
     }
-    let bytes = |clusters: &[&str]| clusters.iter().map(|cluster| cluster.len()).sum::<usize>();
-    [(old, &a), (new, &b)].map(|(text, parts)| {
-        let from = bytes(&parts[..start]);
+    let bytes = |parts: &[String]| parts.iter().map(String::len).sum::<usize>();
+    [(old, old_indent, &a), (new, new_indent, &b)].map(|(text, indent, parts)| {
+        let from = indent + bytes(&parts[..start]);
         let to = text.len() - bytes(&parts[parts.len() - end..]);
         (from < to).then_some(from..to)
     })
 }
 
 /// A file's patch with what drawing it needs, worked out once.
-#[derive(Debug)]
 pub struct DiffText {
     lines: Vec<Line>,
     pairs: Vec<(Option<usize>, Option<usize>)>,
     marks: Vec<Option<Range<usize>>>,
     digits: usize,
+}
+
+/// Without the lines: they are private code.
+impl std::fmt::Debug for DiffText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DiffText({} lines)", self.lines.len())
+    }
 }
 
 impl DiffText {
@@ -292,14 +305,47 @@ pub struct Wrapped {
 impl Wrapped {
     /// A room of 0 or less counts as 8 characters.
     pub fn new(text: &DiffText, columns: Columns) -> Self {
+        if columns.two {
+            Self::cut(text, columns, text.pairs.iter().copied(), usize::MAX)
+        } else {
+            let one_each = (0..text.lines.len()).map(|line| (Some(line), None));
+            Self::cut(text, columns, one_each, usize::MAX)
+        }
+    }
+
+    /// Only the rows from the one that holds `line` on, until they are `rows` text rows high:
+    /// what a frame needs while it is dragged. Their tops start at 0, and `row_of_line` knows
+    /// only their lines.
+    pub fn window(text: &DiffText, columns: Columns, line: usize, rows: f32) -> Self {
+        let rows = rows.max(0.0).ceil() as usize;
+        if columns.two {
+            let holds = |&(left, right): &(Option<usize>, Option<usize>)| {
+                left == Some(line) || right == Some(line)
+            };
+            let from = text.pairs.iter().position(holds).unwrap_or(text.pairs.len());
+            Self::cut(text, columns, text.pairs[from..].iter().copied(), rows)
+        } else {
+            let rest = (line.min(text.lines.len())..text.lines.len()).map(|line| (Some(line), None));
+            Self::cut(text, columns, rest, rows)
+        }
+    }
+
+    /// Cuts the rows of `sides` until they are `enough` text rows high.
+    fn cut(
+        text: &DiffText,
+        columns: Columns,
+        sides: impl Iterator<Item = (Option<usize>, Option<usize>)>,
+        enough: usize,
+    ) -> Self {
         let room = |room: f32| if room > 0.0 { room } else { MIN_ROOM };
         let columns = Columns { left: room(columns.left), right: room(columns.right), ..columns };
-        let one_each = || (0..text.lines.len()).map(|line| (Some(line), None)).collect();
-        let sides: Vec<_> = if columns.two { text.pairs.clone() } else { one_each() };
-        let rows = Vec::with_capacity(sides.len());
-        let mut wrapped = Self { columns, rows, line_rows: vec![0; text.lines.len()] };
+        let mut wrapped =
+            Self { columns, rows: Vec::new(), line_rows: vec![0; text.lines.len()] };
         let mut top = 0;
         for (left, right) in sides {
+            if top >= enough {
+                break;
+            }
             let tall = |line: Option<usize>, on_right| {
                 line.map_or(0, |line| {
                     rows_of(&text.lines[line].text, wrapped.room(&text.lines[line], on_right))
@@ -674,6 +720,49 @@ mod tests {
         }
         assert!(wrapped.visible(f32::NAN, f32::NAN).is_empty());
         assert!(wrapped.visible(50.0, 10.0).is_empty());
+    }
+
+    fn marked(old: &str, new: &str) -> [Option<String>; 2] {
+        let text = diff(vec![line(Remove, old), line(Add, new)]);
+        [(0, old), (1, new)].map(|(at, line)| text.mark(at).map(|bytes| line[bytes].to_string()))
+    }
+
+    #[test]
+    fn a_short_line_that_grew_is_marked() {
+        let old = "    self.status = Status::Idle;";
+        let new = "    self.status = Status::from_result(&result, self.last_good_sync);";
+        let grown = "from_result(&result, self.last_good_sync)";
+        assert_eq!(marked(old, new), [Some("Idle".into()), Some(grown.into())]);
+    }
+
+    #[test]
+    fn lines_that_share_only_an_indent_or_a_bracket_are_not_marked() {
+        for (old, new) in [
+            ("        alpha", "        beta_gamma_delta"),
+            ("    }", "    let value = compute();}"),
+            ("    first(one)", "    second[two])"),
+            ("})", "    wait_for(queue)})"),
+            ("", "    let a = 1;"),
+        ] {
+            assert_eq!(marked(old, new), [None, None], "{old:?} {new:?}");
+        }
+    }
+
+    #[test]
+    fn a_window_wraps_only_the_rows_asked_for_from_its_line() {
+        let lines = (0..100).map(|at| line(Context, &format!("line {at} of them"))).collect();
+        let text = diff(lines);
+        let whole = Wrapped::new(&text, one(8.0));
+        let window = Wrapped::window(&text, one(8.0), 40, 6.0);
+        let first = window.rows()[0];
+        assert_eq!((first.left, first.top), (Some(40), 0));
+        assert!(window.height() >= 6 && window.rows().len() <= 4, "{}", window.rows().len());
+        assert_eq!(first.height, whole.rows()[whole.row_of_line(40)].height);
+        assert_eq!(window.row_of_line(41), 1);
+        let pairs = diff(vec![line(Context, "a"), line(Remove, "b"), line(Add, "c")]);
+        let window = Wrapped::window(&pairs, two(8.0, 8.0), 2, 1.0);
+        assert_eq!((window.rows()[0].left, window.rows()[0].right), (Some(1), Some(2)));
+        assert_eq!(Wrapped::window(&text, one(8.0), 100_000, 4.0).height(), 0);
     }
 
     #[test]
