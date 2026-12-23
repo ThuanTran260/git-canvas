@@ -79,9 +79,8 @@ impl MapState {
             return Taken::default();
         }
         if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))) && filled.is_none() {
-            // A press stops the map, or the card would slip away under the pointer.
-            self.let_go();
-            self.camera.stop();
+            // Or the card would slip away under the pointer.
+            self.stop();
         }
         let mut taken = Taken { captured: true, redraw: true, events: Vec::new() };
         if let (None, Some(card)) = (filled, self.cards.filled()) {

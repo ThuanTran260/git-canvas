@@ -562,6 +562,31 @@ fn with_several_files_up_and_down_go_from_section_to_section() {
 }
 
 #[test]
+fn a_press_of_any_button_stops_a_map_that_glides_also_on_a_card() {
+    use mouse::Button::{Back, Middle, Other, Right};
+    for on_card in [false, true] {
+        for button in [LEFT, Right, Middle, Back, Other(9)] {
+            let (mut map, _) = Drive::chose(1);
+            let root = |map: &Drive| map.at(&Key::Root);
+            let from = Point::new(60.0, 640.0);
+            map.drag(from, from + Vector::new(80.0, 0.0));
+            map.frame();
+            map.move_to(from + Vector::new(120.0, 0.0));
+            map.drop_at(from + Vector::new(120.0, 0.0));
+            let before = root(&map);
+            map.frames(2);
+            assert!(root(&map).distance(before) > 1.0, "it glides");
+            let at = if on_card { map.zone(&map.shared(), &Zone::Body) } else { from };
+            map.mouse(mouse::Event::ButtonPressed(button), at);
+            let before = root(&map);
+            map.frames(10);
+            let moved = root(&map).distance(before);
+            assert!(moved < 0.01, "{button:?}, on a card: {on_card}: {moved}");
+        }
+    }
+}
+
+#[test]
 fn automatic_size_brings_the_card_back_into_view() {
     let (mut map, _) = Drive::chose(3);
     let from = map.zone(&map.shared(), &Zone::Edge(Edge::Corner));

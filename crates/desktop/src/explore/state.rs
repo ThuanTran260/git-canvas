@@ -326,6 +326,13 @@ impl MapState {
         self.aim = None;
     }
 
+    /// A press stops the map, whatever moves it.
+    pub fn stop(&mut self) {
+        self.busy = true;
+        self.let_go();
+        self.camera.stop();
+    }
+
     /// Zooms around a screen point, as the wheel does.
     pub fn zoom_at(&mut self, factor: f32, at: Point) {
         self.busy = true;

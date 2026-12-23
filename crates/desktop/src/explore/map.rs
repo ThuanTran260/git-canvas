@@ -215,12 +215,19 @@ impl MapView<'_> {
                 if !covered {
                     let hit = Scene::new(self.tree, state, state.view(), Some(at)).hover();
                     let on = hit.map(|hit| (self.tree.nodes()[hit.node].key.clone(), hit.on_box));
-                    state.pan(Vector::ZERO);
-                    state.camera.stop();
+                    state.stop();
                     let camera = state.camera;
                     local.press = Some(Press { from: at, on, drag: None, camera });
                 }
                 true
+            }
+            // The other buttons do nothing but stop the map.
+            mouse::Event::ButtonPressed(_) => {
+                if at.is_some() && !covered {
+                    state.stop();
+                    shell.request_redraw();
+                }
+                false
             }
             mouse::Event::ButtonReleased(mouse::Button::Left) => {
                 let Some(press) = local.press.take() else { return false };
