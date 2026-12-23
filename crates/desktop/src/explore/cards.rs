@@ -95,6 +95,15 @@ impl Card {
     }
 }
 
+/// How a card stands, to give it back when a drag is called off.
+#[derive(Debug, Clone)]
+pub struct Stand {
+    frame: Frame,
+    moved: bool,
+    split: f32,
+    shared_size: HandSize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Edge {
     Right,
@@ -369,6 +378,24 @@ impl Cards {
 
     pub fn filled(&self) -> Option<CardId> {
         self.all().find(|card| card.frame.is_filled()).map(|card| card.id)
+    }
+
+    pub fn standing(&self, id: CardId) -> Option<Stand> {
+        self.get(id).map(|card| Stand {
+            frame: card.frame.clone(),
+            moved: card.moved,
+            split: card.split,
+            shared_size: self.shared_size,
+        })
+    }
+
+    /// Puts a card back as it stood.
+    pub fn stand(&mut self, id: CardId, before: Stand) {
+        let Some(card) = self.get_mut(id) else { return };
+        card.frame = before.frame;
+        card.moved = before.moved;
+        card.split = before.split;
+        self.shared_size = before.shared_size;
     }
 
     /// Fits the filled card to a map that changed size.

@@ -15,8 +15,8 @@ use super::{faded, Scene};
 use crate::theme::explore;
 
 /// A Bézier curve on screen.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Curve([Point; 4]);
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Curve(pub(super) [Point; 4]);
 
 impl Curve {
     pub(super) fn at(&self, t: f32) -> Point {
@@ -38,7 +38,7 @@ impl Curve {
         Rectangle::new(low, Size::new(high.x - low.x, high.y - low.y))
     }
 
-    fn path(&self) -> Path {
+    pub(super) fn path(&self) -> Path {
         let [a, b, c, d] = self.0;
         Path::new(|builder| {
             builder.move_to(a);

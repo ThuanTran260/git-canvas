@@ -1,6 +1,7 @@
 //! Clicks on nodes, and the files they put on cards.
 
-use super::super::key::Key;
+use super::super::key::{Key, Note};
+use super::super::load::keeps;
 use super::super::map::MapEvent;
 use super::super::tree::{Branch, Kind, Node, Tree};
 use super::{Follow, MapState};
@@ -12,6 +13,7 @@ impl MapState {
         self.sync(tree);
         let node = tree.get(key)?;
         self.busy = true;
+        self.synced = None;
         if add && (key.is_item() || node.kind == Kind::Commit) {
             return self.toggle_choice(tree, node);
         }
@@ -20,18 +22,18 @@ impl MapState {
             Kind::File | Kind::Comment | Kind::Pr => {
                 let again = self.selected.as_ref() == Some(key);
                 self.remember();
-                self.follow = None;
+                self.let_go();
                 self.awaited.clear();
                 self.cards.choose_only(key.clone());
                 self.select(key.clone());
                 self.place_cards(tree);
-                self.fly_to_card(tree, key);
+                self.aim_at(tree, key);
                 (node.kind == Kind::Pr && (again || !node.open)).then(|| self.toggle(node, false))
             }
             Kind::Root | Kind::Repo | Kind::Day | Kind::Commit => {
                 let again = self.selected.as_ref() == Some(key);
                 self.remember();
-                self.follow = None;
+                self.let_go();
                 self.select(key.clone());
                 if again || !node.open {
                     return Some(self.toggle(node, true));
@@ -42,13 +44,14 @@ impl MapState {
         }
     }
 
-    /// Forgets the chosen files and the selection that the tree no longer has. For when a
-    /// reload is complete: during one, files are missing that will be back.
+    /// Closes the cards of what GitHub no longer has, and drops a selection the tree does not
+    /// have. For when a reload is complete: during one, files are missing that will be back.
     pub fn prune(&mut self, tree: &Tree) {
         self.sync(tree);
-        self.cards.retain(|key| tree.find(key).is_some());
+        self.cards.retain(|key| keeps(tree, key));
         self.selected = self.selected.take().filter(|key| tree.find(key).is_some());
         self.place_cards(tree);
+        self.synced = None;
         self.busy = true;
     }
 
@@ -79,9 +82,16 @@ impl MapState {
         }
     }
 
-    /// "Tải thêm" or "Thử lại".
+    /// "Tải thêm" or "Thử lại"; what GitHub shows only on its own pages opens there.
     fn ask_again(&mut self, tree: &Tree, node: &Node) -> Option<MapEvent> {
-        let (Key::More(branch) | Key::Failed(branch)) = &node.key else { return None };
+        let branch = match &node.key {
+            Key::More(branch) | Key::Failed(branch) | Key::Note(branch, Note::Extras) => branch,
+            Key::Note(branch, Note::MorePrs | Note::MoreComments | Note::FileLimit) => {
+                let url = tree.get(branch).map(|node| node.url.clone())?;
+                return (!url.is_empty()).then_some(MapEvent::OpenUrl(url));
+            }
+            _ => return None,
+        };
         // The helper itself goes away, so what stays put is the node before it.
         let beside = tree.get(branch).and_then(|parent| {
             let at = parent.children.iter().position(|&child| tree.nodes()[child].key == node.key)?;
@@ -108,8 +118,8 @@ impl MapState {
         self.select(node.key.clone());
         self.place_cards(tree);
         if first {
-            self.follow = None;
-            self.fly_to_card(tree, &node.key);
+            self.let_go();
+            self.aim_at(tree, &node.key);
         }
         None
     }

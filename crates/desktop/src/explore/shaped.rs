@@ -22,8 +22,8 @@ pub const LINE_HEIGHT: f32 = 1.3;
 /// The size every text is shaped at.
 const SHAPED_PX: f32 = 16.0;
 /// Texts kept, about 11.5 KB each, so 23 MB at most. A renderer holds on to a text only weakly
-/// until the frame is over, so this must stay above the number of texts one frame can show: a
-/// 4K map at the lowest zoom with titles shows well under a thousand.
+/// until the frame is over, so a frame that shows more than this keeps them all until the next
+/// one begins: several tall cards on a 4K map can.
 const KEPT: usize = 2000;
 /// No node or label has room for more characters than this, so a longer text is not shaped whole.
 const CUT_LIMIT: usize = 300;
@@ -49,12 +49,24 @@ struct Recent<K, V> {
     /// The keys by when they were last used.
     order: BTreeMap<u64, K>,
     clock: u64,
+    /// What was used after this belongs to the frame being drawn, and stays.
+    frame: u64,
     limit: usize,
 }
 
 impl<K: Clone + Eq + Hash, V: Clone> Recent<K, V> {
     fn new(limit: usize) -> Self {
-        Self { entries: HashMap::new(), order: BTreeMap::new(), clock: 0, limit }
+        // Until the first frame begins, anything may leave.
+        let frame = u64::MAX;
+        Self { entries: HashMap::new(), order: BTreeMap::new(), clock: 0, frame, limit }
+    }
+
+    fn begin_frame(&mut self) {
+        self.frame = self.clock;
+        while self.entries.len() > self.limit {
+            let Some((_, oldest)) = self.order.pop_first() else { break };
+            self.entries.remove(&oldest);
+        }
     }
 
     fn clear(&mut self) {
@@ -72,8 +84,8 @@ impl<K: Clone + Eq + Hash, V: Clone> Recent<K, V> {
             return value.clone();
         }
         if self.entries.len() >= self.limit {
-            if let Some((_, oldest)) = self.order.pop_first() {
-                self.entries.remove(&oldest);
+            if let Some(oldest) = self.order.first_entry().filter(|old| *old.key() <= self.frame) {
+                self.entries.remove(&oldest.remove());
             }
         }
         let value = make();
@@ -108,6 +120,13 @@ impl ShapedText {
             texts: RefCell::new(Recent::new(limit)),
             cuts: RefCell::new(Recent::new(limit)),
         }
+    }
+
+    /// To be called before the first text of a frame: from here on nothing is forgotten until
+    /// the next frame.
+    pub fn begin_frame(&self) {
+        self.texts.borrow_mut().begin_frame();
+        self.cuts.borrow_mut().begin_frame();
     }
 
     /// Draws one line of `content` at `px` with its top-left at `at`, and returns its width.
@@ -285,6 +304,23 @@ mod tests {
         assert_eq!(kept, [1, 3, 4]);
         assert_eq!(recent.order.len(), 3);
         assert_eq!(recent.get(&1, || panic!("still kept")), 10);
+    }
+
+    #[test]
+    fn a_frame_keeps_every_text_it_shows_however_many() {
+        let mut recent = Recent::new(3);
+        recent.get(&0, || 0);
+        recent.begin_frame();
+        for key in 1..=6 {
+            recent.get(&key, || key);
+        }
+        for key in 1..=6 {
+            assert_eq!(recent.get(&key, || panic!("{key} was lost")), key);
+        }
+        assert_eq!(recent.entries.len(), 6);
+        recent.begin_frame();
+        assert_eq!((recent.entries.len(), recent.order.len()), (3, 3));
+        assert_eq!(recent.get(&6, || panic!("the latest stays")), 6);
     }
 
     #[test]

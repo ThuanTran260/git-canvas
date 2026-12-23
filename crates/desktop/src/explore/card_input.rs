@@ -8,7 +8,7 @@ use iced::{window, Event, Point, Rectangle, Size, Vector};
 
 use super::camera::Camera;
 use super::card_body::{CardBodies, CardBody, RIM};
-use super::cards::{CardId, Cards, Edge, PullError};
+use super::cards::{CardId, Cards, Edge, PullError, Stand};
 use super::key::Key;
 
 use super::card_zone::{hover, scrollbar, summarised, Scrollbar, Zone};
@@ -42,6 +42,8 @@ pub enum Outcome {
     Step(i32),
     Copy(Key),
     Open(Key),
+    /// Ask again for what did not load.
+    Retry(Key),
     Notice(&'static str),
     /// Changed, and this card should be brought into view (at 100% while it is filled).
     Look(CardId),
@@ -74,6 +76,8 @@ pub struct CardDrag {
     pointer: Point,
     /// The shared card, while a pulled-out card is held over it.
     over: Option<CardId>,
+    /// How the held card stood before it was taken.
+    before: Option<(CardId, Stand)>,
 }
 
 impl CardDrag {
@@ -85,6 +89,17 @@ impl CardDrag {
     /// What to say at the bottom of `id`.
     pub fn label(&self, id: CardId) -> Option<&str> {
         self.label.as_ref().filter(|(on, _)| *on == id).map(|(_, text)| text.as_str())
+    }
+
+    /// The pointer that goes with what is held.
+    pub fn interaction(&self) -> Option<mouse::Interaction> {
+        Some(match self.held.as_ref()? {
+            Held::Size { edge, .. } => edge_interaction(*edge),
+            Held::Split { .. } => mouse::Interaction::ResizingHorizontally,
+            Held::Move { .. } | Held::Section { moved: true, .. } => mouse::Interaction::Grabbing,
+            Held::Section { .. } | Held::Button { .. } => mouse::Interaction::Pointer,
+            Held::Scroll { .. } | Held::Body => mouse::Interaction::Idle,
+        })
     }
 
     /// The card held by its header: drawn over the others, with a deeper shadow.
@@ -110,21 +125,46 @@ impl CardDrag {
     }
 }
 
+/// The pointer over an edge.
+pub fn edge_interaction(edge: Edge) -> mouse::Interaction {
+    match edge {
+        Edge::Right => mouse::Interaction::ResizingHorizontally,
+        Edge::Bottom => mouse::Interaction::ResizingVertically,
+        Edge::Corner => mouse::Interaction::ResizingDiagonallyDown,
+    }
+}
+
 /// Takes an event of the map. `at` is the pointer in screen px from the map's top-left, also
-/// outside it, and `view` the size of the map. Keyboard events have to be passed on too, as the
-/// wheel needs to know about Ctrl, and `window::Event::Unfocused`, which ends a drag. While a
-/// card is filled, the pointer and wheel never reach the map; restoring the camera afterwards is
-/// the map's part, by watching `Cards::filled`.
+/// outside it, `now` when it happens and `view` the size of the map. Keyboard events have to be
+/// passed on too, as the wheel needs to know about Ctrl, and `window::Event::Unfocused`, which
+/// ends a drag. While a card is filled, the pointer and wheel never reach the map; restoring the
+/// camera afterwards is the map's part, by watching `Cards::filled`.
+#[allow(clippy::too_many_arguments)]
 pub fn handle(
     event: &Event,
     at: Option<Point>,
+    now: Instant,
     cards: &mut Cards,
     bodies: &mut CardBodies,
     camera: &Camera,
     view: Size,
     drag: &mut CardDrag,
 ) -> Outcome {
-    Input { cards, bodies, camera, view, drag }.take(Instant::now(), event, at)
+    Input { cards, bodies, camera, view, drag }.take(now, event, at)
+}
+
+/// Ends what is held as if the press had never been, for Esc; `false` when nothing is held.
+pub fn cancel(cards: &mut Cards, bodies: &mut CardBodies, drag: &mut CardDrag) -> bool {
+    let Some(held) = drag.held.take() else { return false };
+    let before = drag.before.take();
+    *drag = CardDrag { modifiers: drag.modifiers, focused: drag.focused, ..CardDrag::default() };
+    if let Some((id, before)) = before {
+        cards.stand(id, before);
+    }
+    if matches!(held, Held::Size { .. } | Held::Split { .. }) {
+        bodies.release(cards);
+    }
+    true
 }
 
 /// What an event is handled with.
@@ -312,6 +352,7 @@ impl Input<'_> {
         };
         let sized = matches!(held, Held::Size { .. } | Held::Split { .. });
         let split = matches!(held, Held::Split { .. });
+        self.drag.before = self.cards.standing(id).map(|stand| (id, stand));
         self.drag.held = Some(held);
         if sized {
             self.say(id, split);
@@ -565,6 +606,7 @@ impl Input<'_> {
             Zone::PullOut(key) => self.pull_out(&key, None),
             Zone::Copy(key) if self.bodies.can_copy(&key) => Outcome::Copy(key),
             Zone::Open(key) => Outcome::Open(key),
+            Zone::Retry(key) => Outcome::Retry(key),
             Zone::Drop(key) => {
                 self.cards.drop_key(&key);
                 self.reflowed(true)

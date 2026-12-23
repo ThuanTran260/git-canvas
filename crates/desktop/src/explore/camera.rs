@@ -32,6 +32,16 @@ pub struct CameraState {
     floor: f32,
 }
 
+impl CameraState {
+    /// Everything in the world has moved by `by` world px: goes along.
+    pub fn shift(&mut self, by: Vector) {
+        let world = self.world + by;
+        if finite(world) {
+            self.world = world;
+        }
+    }
+}
+
 /// A fixed `world` point is held at a screen point; springs move that screen point and the
 /// scale. Screen points are relative to the map's top-left.
 #[derive(Debug, Clone, Copy)]

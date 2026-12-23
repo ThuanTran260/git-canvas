@@ -8,8 +8,9 @@ pub mod camera;
 pub mod card_body;
 pub mod card_above;
 pub mod card_input;
+pub mod card_layer;
 pub mod card_source;
-pub mod card_text;
+
 pub mod card_view;
 pub mod card_zone;
 pub mod cards;

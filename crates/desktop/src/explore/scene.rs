@@ -3,6 +3,7 @@
 //! Drawing and hit-testing read the same [`Scene`], so a node is pressed where it is seen.
 
 mod edges;
+mod links;
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -15,6 +16,7 @@ use super::shaped::{text_id, Cut, LINE_HEIGHT};
 use super::state::{Drawn, MapState, RING_SECS};
 use super::tree::{Kind, Node, Tree};
 pub use edges::EdgeCache;
+pub use links::LinkCache;
 
 use crate::theme::{explore, role, MONO_FONT, UI_FONT, UI_FONT_MEDIUM, UI_FONT_SEMIBOLD};
 

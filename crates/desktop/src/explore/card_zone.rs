@@ -3,7 +3,7 @@
 use iced::{Point, Rectangle, Size};
 
 use super::camera::Camera;
-use super::card_body::{CardBodies, CardBody, BOTTOM, HEAD, NOTE_ROW, RIM, SEC};
+use super::card_body::{CardBodies, CardBody, Slot, BOTTOM, HEAD, NOTE_ROW, RIM, SEC};
 use super::cards::{Card, CardId, Cards, Edge};
 use super::key::Key;
 
@@ -46,6 +46,8 @@ pub enum Zone {
     PullOut(Key),
     Copy(Key),
     Open(Key),
+    /// Under the message of a section that did not load.
+    Retry(Key),
     Drop(Key),
     Body,
 }
@@ -213,10 +215,19 @@ pub fn zone(card: &Card, body: &CardBody, scale: f32, at: Point) -> Option<Zone>
     let content = y + scroll;
     let link = slots.iter().find(|slot| {
         let from = slot.top + slot.head + NOTE_ROW;
-        let note = !slot.folded && slot.source.note().is_some() && slot.source.url().is_some();
-        note && content >= from && content < from + NOTE_ROW
+        let link = !slot.folded && slot.source.link().is_some();
+        link && content >= from && content < from + NOTE_ROW
     });
-    Some(link.map_or(Zone::Body, |slot| Zone::Open(slot.key.clone())))
+    Some(link.map_or(Zone::Body, link_zone))
+}
+
+/// What the line under the note of a section does.
+pub fn link_zone(slot: &Slot) -> Zone {
+    if slot.source.has_failed() {
+        Zone::Retry(slot.key.clone())
+    } else {
+        Zone::Open(slot.key.clone())
+    }
 }
 
 /// Where the divider of two columns is, from the card's left.

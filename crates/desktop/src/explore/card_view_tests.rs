@@ -17,6 +17,7 @@ use crate::explore::key::Key;
 use crate::explore::card_input::{handle, CardDrag, Outcome};
 use crate::explore::card_zone::{hover, stacked};
 use crate::explore::cards::Cards;
+use crate::explore::shaped::ShapedText;
 use crate::glass::{composite_over, contrast_ratio};
 use crate::widgets::test_rig::{Rig, Shot};
 
@@ -25,6 +26,7 @@ struct State {
     bodies: CardBodies,
     camera: Camera,
     drag: CardDrag,
+    texts: ShapedText,
 }
 
 /// The part of the map widget the cards need.
@@ -55,6 +57,7 @@ impl Widget<Outcome, Theme, Renderer> for Host<'_> {
         let outcome = handle(
             event,
             at,
+            std::time::Instant::now(),
             &mut state.cards,
             &mut state.bodies,
             &state.camera,
@@ -79,7 +82,7 @@ impl Widget<Outcome, Theme, Renderer> for Host<'_> {
         _: &Rectangle,
     ) {
         let state = self.0.borrow();
-        let State { cards, bodies, camera, drag } = &*state;
+        let State { cards, bodies, camera, drag, texts } = &*state;
         let bounds = layout.bounds();
         let under = cursor
             .position_from(bounds.position())
@@ -88,9 +91,10 @@ impl Widget<Outcome, Theme, Renderer> for Host<'_> {
             let Some(body) = bodies.get(card.id) else { continue };
             let zone = under.as_ref().filter(|(id, _)| *id == card.id).map(|(_, zone)| zone);
             let origin = Vector::new(bounds.x, bounds.y);
-            draw(renderer, card, body, camera, origin, bounds, zone, drag);
+            let look = Look { camera, texts, origin, clip: bounds, hover: zone, drag };
+            draw(renderer, card, body, look);
         }
-        draw_above(renderer, drag, Vector::new(bounds.x, bounds.y), bounds);
+        draw_above(renderer, drag, texts, Vector::new(bounds.x, bounds.y), bounds);
     }
 }
 
@@ -99,7 +103,8 @@ fn state(files: Vec<Arc<FileDiff>>) -> RefCell<State> {
     let mut camera = Camera::new();
     // The card stands at (650, 0); bring it into a smaller window.
     camera.pan(Vector::new(-630.0, 20.0));
-    RefCell::new(State { cards, bodies, camera, drag: CardDrag::default() })
+    let (drag, texts) = (CardDrag::default(), ShapedText::new());
+    RefCell::new(State { cards, bodies, camera, drag, texts })
 }
 
 fn view(state: &RefCell<State>) -> Element<'_, Outcome> {
@@ -111,9 +116,7 @@ fn shot(rig: &mut Rig, state: &RefCell<State>) -> Shot {
 }
 
 fn shaped(state: &RefCell<State>) -> usize {
-    let state = state.borrow();
-    let id = shared(&state.cards).id;
-    state.bodies.get(id).expect("body").shaped()
+    state.borrow().texts.len()
 }
 
 const PATCH: &str = "@@ -10,6 +10,7 @@ impl App {

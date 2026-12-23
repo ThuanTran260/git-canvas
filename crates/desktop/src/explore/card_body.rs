@@ -7,15 +7,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use iced::Font;
-
 use super::cards::{Card, CardId, Cards};
 use super::diff_text::{Columns, DiffText, Wrapped};
 use super::key::Key;
 
 pub use super::card_source::{SectionText, Source};
-use super::card_text::TextCache;
-pub use super::card_text::Paragraph;
 
 /// Height of the card header.
 pub const HEAD: f32 = 38.0;
@@ -101,7 +97,6 @@ pub struct CardBody {
     current: Option<Key>,
     /// A new section that is still loading, to be brought to the top again when it has its text.
     pending: Option<Key>,
-    texts: TextCache,
     live: Option<Live>,
 }
 
@@ -188,23 +183,6 @@ impl CardBody {
         let [(_, left), (_, right)] = self.column_areas(two, card.split);
         let left = room(left, if two { 0.0 } else { BAR_ROOM });
         Columns { two, left, right: room(right, BAR_ROOM) }
-    }
-
-    /// The paragraph that says `content`, shaped once.
-    pub fn with_paragraph<R>(
-        &self,
-        content: &str,
-        font: Font,
-        px: f32,
-        draw: impl FnOnce(&Paragraph) -> R,
-    ) -> R {
-        self.texts.with(content, font, px, draw)
-    }
-
-    /// How many texts have been shaped and are still held.
-    #[cfg(test)]
-    pub fn shaped(&self) -> usize {
-        self.texts.len()
     }
 
     #[cfg(test)]
@@ -485,7 +463,6 @@ impl CardBodies {
             body.height += head + tall;
         }
         body.current = old.current;
-        body.texts = old.texts;
         body
     }
 

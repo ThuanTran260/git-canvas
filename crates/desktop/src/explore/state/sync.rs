@@ -94,7 +94,7 @@ impl MapState {
                         self.cards.toggle_all(&files);
                         self.place_cards(tree);
                         if first {
-                            self.fly_to_card(tree, &key);
+                            self.aim_at(tree, &key);
                         }
                     }
                 }
@@ -175,6 +175,10 @@ impl MapState {
             card.frame.move_to(to);
             if filled {
                 self.camera.shift(by - shift);
+                // The camera from before the fill finds the card where it was on screen.
+                if let Some(before) = &mut self.before_fill {
+                    before.camera.shift(by);
+                }
             }
         }
     }

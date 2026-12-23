@@ -3,10 +3,8 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use git_canvas_core::browse::FileDiff;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{operation, tree, Operation, Tree as WidgetTree, Widget};
 use iced::advanced::{mouse, renderer, Clipboard, Renderer as _, Shell};
@@ -15,6 +13,11 @@ use iced::{
     keyboard, window, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, Vector,
 };
 
+use super::camera::Camera;
+use super::card_layer;
+use super::card_source::SectionText;
+use super::card_zone::Zone;
+use super::cards::CardId;
 use super::key::Key;
 use super::scene::{Hit, Scene};
 use super::state::{Command, MapState};
@@ -45,23 +48,29 @@ pub enum MapEvent {
     Changed,
     OpenUrl(String),
     Copy(Key),
+    /// Ask again for the text of a chosen item.
+    Retry(Key),
     Notice(&'static str),
 }
 
 /// What the cards show.
 pub trait Details {
-    fn file(&self, key: &Key) -> Option<Arc<FileDiff>>;
-    fn text(&self, key: &Key) -> Option<Arc<str>>;
+    /// Changes whenever an answer of `section` may have changed.
+    fn stamp(&self) -> u64;
+    fn section(&self, key: &Key) -> SectionText;
 }
 
-/// The map of `tree`. `still` ends every motion at once, for reduced motion.
+/// The map of `tree`. `still` ends every motion at once, for reduced motion; without `awake` the
+/// map leaves the keys to what lies over it.
 pub fn map<'a>(
     tree: &'a Tree,
     state: &'a RefCell<MapState>,
     details: &'a dyn Details,
     still: bool,
+    awake: bool,
 ) -> Element<'a, MapEvent> {
-    Element::new(MapView { tree, state, details, still, still_in_software: true, now: None })
+    let still_in_software = true;
+    Element::new(MapView { tree, state, details, still, awake, still_in_software, now: None })
 }
 
 struct MapView<'a> {
@@ -69,6 +78,7 @@ struct MapView<'a> {
     state: &'a RefCell<MapState>,
     details: &'a dyn Details,
     still: bool,
+    awake: bool,
     /// The software renderer follows the reduced-motion rules; a test, which can only draw with
     /// it, turns this off to see the map in motion.
     still_in_software: bool,
@@ -83,6 +93,8 @@ struct Press {
     /// What it was on; the scene may move before the release.
     on: Option<(Key, bool)>,
     drag: Option<Drag>,
+    /// Where the map was, for Esc.
+    camera: Camera,
 }
 
 /// Where the pointer was during the last moments of a drag.
@@ -120,8 +132,9 @@ struct Local {
     focused: bool,
     modifiers: keyboard::Modifiers,
     press: Option<Press>,
-    /// What was under the pointer when it last moved.
+    /// What was under the pointer when it last moved: a node, or a part of a card.
     hover: Option<Hit>,
+    over: Option<(CardId, Zone)>,
     /// The part of a wheel step not used yet, without motion.
     wheel: f32,
     clock: FrameClock,
@@ -197,14 +210,14 @@ impl MapView<'_> {
                 true
             }
             mouse::Event::ButtonPressed(mouse::Button::Left) => {
-                local.focused = at.is_some();
                 let Some(at) = at else { return false };
                 if !covered {
                     let hit = Scene::new(self.tree, state, state.view(), Some(at)).hover();
                     let on = hit.map(|hit| (self.tree.nodes()[hit.node].key.clone(), hit.on_box));
                     state.pan(Vector::ZERO);
                     state.camera.stop();
-                    local.press = Some(Press { from: at, on, drag: None });
+                    let camera = state.camera;
+                    local.press = Some(Press { from: at, on, drag: None, camera });
                 }
                 true
             }
@@ -246,19 +259,75 @@ impl MapView<'_> {
             }
             return;
         }
-        let hover = Scene::new(self.tree, state, state.view(), inside.then_some(at)).hover();
-        if hover != local.hover {
-            local.hover = hover;
+        let over = state.card_at(at).filter(|_| inside);
+        let node = inside && over.is_none() && state.cards.filled().is_none();
+        let hover = Scene::new(self.tree, state, state.view(), node.then_some(at)).hover();
+        if (hover, &over) != (local.hover, &local.over) {
+            (local.hover, local.over) = (hover, over);
             shell.request_redraw();
         }
     }
 
+    /// Lets the cards have an event first; `true` when the map must leave it alone.
+    fn cards(
+        &self,
+        state: &mut MapState,
+        local: &Local,
+        event: &Event,
+        cursor: mouse::Cursor,
+        bounds: Rectangle,
+        shell: &mut Shell<'_, MapEvent>,
+    ) -> bool {
+        let dragging = state.drag.is_dragging();
+        let concerns = match event {
+            // A press or the wheel beside the map, or on what lies over it, is not for a card.
+            Event::Mouse(mouse::Event::ButtonPressed(_) | mouse::Event::WheelScrolled { .. }) => {
+                cursor.is_over(bounds)
+            }
+            Event::Mouse(_) => dragging,
+            Event::Keyboard(keyboard::Event::KeyPressed { .. }) => self.awake && local.focused,
+            _ => true,
+        };
+        if !concerns {
+            return false;
+        }
+        // What is held goes along, and is let go, over the chrome too.
+        let cursor = if dragging { cursor.land() } else { cursor };
+        let at = cursor.position_from(bounds.position());
+        let taken = state.card_event(self.tree, self.details, event, at, self.now());
+        for event in taken.events {
+            shell.publish(event);
+        }
+        if taken.redraw {
+            shell.request_redraw();
+        }
+        if taken.captured {
+            shell.capture_event();
+        }
+        taken.captured
+    }
+
+    /// Ends a drag of the map or of a card as if it had not begun.
+    fn cancel_drag(state: &mut MapState, local: &mut Local) -> bool {
+        if let Some(press) = local.press.take_if(|press| press.drag.is_some()) {
+            state.camera = press.camera;
+            return true;
+        }
+        state.cancel_drag()
+    }
+
     /// Keys while the map has the focus; `true` when the map took the key.
-    fn key(&self, state: &mut MapState, key: &keyboard::Key, shell: &mut Shell<'_, MapEvent>) -> bool {
+    fn key(
+        &self,
+        state: &mut MapState,
+        local: &mut Local,
+        key: &keyboard::Key,
+        shell: &mut Shell<'_, MapEvent>,
+    ) -> bool {
         let filled = state.cards.filled().is_some();
         let command = match key.as_ref() {
             keyboard::Key::Named(Named::Escape) => {
-                let undone = state.escape();
+                let undone = Self::cancel_drag(state, local) || state.escape();
                 if undone {
                     shell.publish(MapEvent::Changed);
                 }
@@ -324,6 +393,7 @@ impl Widget<MapEvent, Theme, Renderer> for MapView<'_> {
         let mut state = self.state.borrow_mut();
         state.sync(self.tree);
         state.set_view(limits.max());
+        state.follow_details(self.tree, self.details);
         layout::Node::new(limits.max())
     }
 
@@ -366,10 +436,17 @@ impl Widget<MapEvent, Theme, Renderer> for MapView<'_> {
         let still = self.is_still(renderer);
         let mut state = self.state.borrow_mut();
         let state = &mut *state;
-        // Task 11: the cards see every event first, frames included, and what they take ends here.
+        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event {
+            local.focused = cursor.is_over(bounds);
+        }
+        // The cards lie over the map.
+        if self.cards(state, local, event, cursor, bounds, shell) {
+            return;
+        }
         let taken = match event {
             Event::Window(window::Event::RedrawRequested(now)) => {
-                let held = local.press.as_ref().is_some_and(|press| press.drag.is_some());
+                let held = local.press.as_ref().is_some_and(|press| press.drag.is_some())
+                    || state.drag.is_dragging();
                 let tick = state.tick(self.tree, local.clock.dt(*now), still, held);
                 local.clock.mark(*now, tick.moving);
                 if tick.moving {
@@ -400,10 +477,11 @@ impl Widget<MapEvent, Theme, Renderer> for MapView<'_> {
                     key,
                     keyboard::Key::Named(Named::Enter | Named::Space | Named::Escape)
                 );
-                local.focused && !other && ((*repeat && once) || self.key(state, key, shell))
+                let ours = self.awake && local.focused && !other;
+                ours && ((*repeat && once) || self.key(state, local, key, shell))
             }
             Event::Mouse(mouse::Event::CursorLeft) => {
-                if local.hover.take().is_some() {
+                if local.hover.take().is_some() | local.over.take().is_some() {
                     shell.request_redraw();
                 }
                 return;
@@ -419,6 +497,8 @@ impl Widget<MapEvent, Theme, Renderer> for MapView<'_> {
             _ => false,
         };
         if taken {
+            // A choice just made shows its text at once.
+            state.follow_details(self.tree, self.details);
             shell.capture_event();
             shell.request_redraw();
         }
@@ -438,7 +518,11 @@ impl Widget<MapEvent, Theme, Renderer> for MapView<'_> {
         }
         let bounds = layout.bounds();
         let state = self.state.borrow();
-        let Some(at) = cursor.position_in(bounds) else { return mouse::Interaction::None };
+        let at = cursor.position_in(bounds);
+        if let Some(interaction) = state.card_interaction(at) {
+            return interaction;
+        }
+        let Some(at) = at else { return mouse::Interaction::None };
         if state.cards.filled().is_some() {
             return mouse::Interaction::Idle;
         }
@@ -463,7 +547,12 @@ impl Widget<MapEvent, Theme, Renderer> for MapView<'_> {
             return;
         }
         let state = self.state.borrow();
-        let scene = Scene::new(self.tree, &state, bounds.size(), cursor.position_in(bounds));
+        state.texts.begin_frame();
+        let pointer = cursor.position_in(bounds);
+        // A node under a card is not under the pointer.
+        let on_card = |at: &Point| state.cards.filled().is_some() || state.card_at(*at).is_some();
+        let on_map = pointer.filter(|at| !state.drag.is_dragging() && !on_card(at));
+        let scene = Scene::new(self.tree, &state, bounds.size(), on_map);
         let origin = Vector::new(bounds.x, bounds.y);
         // Within one layer shapes are drawn over quads and pictures over shapes, so what lies
         // over something else is in a later layer.
@@ -473,15 +562,19 @@ impl Widget<MapEvent, Theme, Renderer> for MapView<'_> {
         renderer.with_layer(bounds, |renderer| {
             state.backdrop.draw_dots(renderer, state.camera, bounds);
             scene.draw_edges(renderer, origin);
+            scene.draw_links(renderer, origin);
         });
         renderer.with_layer(bounds, |renderer| scene.draw_nodes(renderer, origin));
         renderer.with_layer(bounds, |renderer| scene.draw_chips(renderer, origin));
-        // Task 11: the cards go here, over everything else, the filled one last.
+        card_layer::draw(renderer, &state, bounds, pointer);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use git_canvas_core::browse::{CommitDetail, FileDiff, RepoId, Sha};
     use iced::advanced::clipboard;
     use iced::advanced::widget::operation::Focusable;
     use iced::widget::{container, Space};
@@ -494,15 +587,34 @@ mod tests {
     use crate::explore::tree::{Branch, Kind};
     use crate::theme;
 
-    struct Nothing;
+    mod cards;
 
-    impl Details for Nothing {
-        fn file(&self, _key: &Key) -> Option<Arc<FileDiff>> {
-            None
+    /// What the loader would know: the details of commits.
+    #[derive(Default)]
+    struct Known {
+        commits: Vec<(RepoId, Sha, Arc<CommitDetail>)>,
+        stamp: u64,
+    }
+
+    impl Details for Known {
+        fn stamp(&self) -> u64 {
+            self.stamp
         }
 
-        fn text(&self, _key: &Key) -> Option<Arc<str>> {
-            None
+        fn section(&self, key: &Key) -> SectionText {
+            let commit = key.commit();
+            let detail = self.commits.iter().find(|(repo, sha, _)| {
+                Some(Key::Commit(repo.clone(), sha.clone())) == commit
+            });
+            let Some((_, _, detail)) = detail else { return SectionText::Loading };
+            match key {
+                Key::File(_, _, path) => detail
+                    .files
+                    .iter()
+                    .find(|file| *file.path == **path)
+                    .map_or(SectionText::Gone, |file| SectionText::Diff(file.clone())),
+                _ => SectionText::Failed { message: "GitHub tạm giới hạn đến 14:05".into() },
+            }
         }
     }
 
@@ -516,6 +628,7 @@ mod tests {
     struct Drive {
         tree: Tree,
         state: RefCell<MapState>,
+        known: Known,
         cache: Cache,
         renderer: Renderer,
         now: Instant,
@@ -523,6 +636,7 @@ mod tests {
         pointer: Point,
         modifiers: keyboard::Modifiers,
         still: bool,
+        awake: bool,
         /// Whether the last event left a frame asked for.
         asks: bool,
     }
@@ -532,6 +646,7 @@ mod tests {
             let mut drive = Self {
                 tree,
                 state: RefCell::new(MapState::new()),
+                known: Known::default(),
                 cache: Cache::new(),
                 renderer: theme::test_renderer(13.0),
                 now: Instant::now(),
@@ -539,6 +654,7 @@ mod tests {
                 pointer: Point::new(-1.0, -1.0),
                 modifiers: keyboard::Modifiers::empty(),
                 still: false,
+                awake: true,
                 asks: false,
             };
             drive.rest();
@@ -549,8 +665,9 @@ mod tests {
             let view = MapView {
                 tree: &self.tree,
                 state: &self.state,
-                details: &Nothing,
+                details: &self.known,
                 still: self.still,
+                awake: self.awake,
                 still_in_software: false,
                 now: Some(self.now),
             };
@@ -1491,9 +1608,9 @@ mod tests {
         let state = RefCell::new(MapState::new());
         let mut rig = crate::widgets::test_rig::Rig::new(400.0, 300.0);
         for ms in [0, 16] {
-            rig.frame(ms, map(&tree, &state, &Nothing, false));
+            rig.frame(ms, map(&tree, &state, &Known::default(), false, true));
         }
-        assert!(!rig.frame(32, map(&tree, &state, &Nothing, false)).asks);
+        assert!(!rig.frame(32, map(&tree, &state, &Known::default(), false, true)).asks);
         assert_eq!(state.borrow().drawn().iter().flatten().count(), tree.nodes().len());
     }
 

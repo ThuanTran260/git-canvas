@@ -1,6 +1,5 @@
 //! Drawing the cards. Only what shows costs anything: rows outside the view are not shaped.
 
-use iced::advanced::text::{Paragraph as _, Renderer as _};
 use iced::advanced::{renderer, Renderer as _};
 use iced::{border, Border, Color, Font, Point, Rectangle, Renderer, Shadow, Size, Vector};
 
@@ -12,11 +11,12 @@ use super::card_body::{
 };
 use super::card_input::CardDrag;
 use super::card_zone::{
-    buttons_show, divider_x, header_buttons, scrollbar, section_buttons, summarised, Zone, CORNER,
-    LABEL_PX,
+    buttons_show, divider_x, header_buttons, link_zone, scrollbar, section_buttons, summarised,
+    Zone, CORNER, LABEL_PX,
 };
 use super::cards::{Card, Edge};
 use super::diff_text;
+use super::shaped::{text_id, ShapedText};
 use crate::theme::{explore, role, MONO_FONT, UI_FONT, UI_FONT_MEDIUM, UI_FONT_SEMIBOLD};
 
 const RADIUS: f32 = 14.0;
@@ -42,23 +42,27 @@ struct View<'a> {
     rect: Rectangle,
     scale: f32,
     hover: Option<&'a Zone>,
+    texts: &'a ShapedText,
 }
 
-/// Draws a card. `origin` is the map's top-left in the window and nothing is drawn outside
-/// `clip`; `hover` is the zone of this card under the pointer, and `drag` says whether the card
-/// is held or aimed at and what its size label reads. Cards are drawn in the order of
-/// `stacked(cards, drag.lifted())`, and `card_above::draw_above` after the last one.
-#[allow(clippy::too_many_arguments)]
-pub fn draw(
-    renderer: &mut Renderer,
-    card: &Card,
-    body: &CardBody,
-    camera: &Camera,
-    origin: Vector,
-    clip: Rectangle,
-    hover: Option<&Zone>,
-    drag: &CardDrag,
-) {
+/// How a card is looked at.
+pub struct Look<'a> {
+    pub camera: &'a Camera,
+    pub texts: &'a ShapedText,
+    /// The map's top-left in the window.
+    pub origin: Vector,
+    /// Nothing is drawn outside.
+    pub clip: Rectangle,
+    /// The zone of this card under the pointer.
+    pub hover: Option<&'a Zone>,
+    /// Whether the card is held or aimed at, and what its size label reads.
+    pub drag: &'a CardDrag,
+}
+
+/// Draws a card. Cards are drawn in the order of `stacked(cards, drag.lifted())`, and
+/// `card_above::draw_above` after the last one.
+pub fn draw(renderer: &mut Renderer, card: &Card, body: &CardBody, look: Look<'_>) {
+    let Look { camera, texts, origin, clip, hover, drag } = look;
     let scale = camera.scale();
     let world = card.rect();
     let size = Size::new(world.width * scale, world.height * scale);
@@ -68,7 +72,7 @@ pub fn draw(
     if !(drawable && rect.expand(100.0 * scale).intersects(&clip)) {
         return;
     }
-    let view = View { card, body, rect, scale, hover };
+    let view = View { card, body, rect, scale, hover, texts };
     renderer.with_layer(clip, |renderer| {
         view.frame(renderer, drag.lifted() == Some(card.id));
         view.header(renderer, clip);
@@ -123,17 +127,14 @@ impl View<'_> {
         if size < 1.0 || content.is_empty() {
             return 0.0;
         }
-        self.body.with_paragraph(content, font, size, |paragraph| {
-            let wide = paragraph.min_width();
-            let shift = match align {
-                Align::Left => 0.0,
-                Align::Middle => wide / 2.0,
-                Align::Right => wide,
-            };
-            let at = self.rect.position() + Vector::new(x, y) * self.scale;
-            renderer.fill_paragraph(paragraph, at - Vector::new(shift, 0.0), color, clip);
-            wide / self.scale
-        })
+        let id = text_id(content);
+        let shift = match align {
+            Align::Left => 0.0,
+            Align::Middle => self.texts.width(id, content, font, size) / 2.0,
+            Align::Right => self.texts.width(id, content, font, size),
+        };
+        let at = self.rect.position() + Vector::new(x, y) * self.scale - Vector::new(shift, 0.0);
+        self.texts.draw(renderer, id, content, font, size, at, color, clip) / self.scale
     }
 
     /// The width of `content` in world px.
@@ -142,7 +143,7 @@ impl View<'_> {
         if size < 1.0 {
             return 0.0;
         }
-        self.body.with_paragraph(content, font, size, |paragraph| paragraph.min_width()) / self.scale
+        self.texts.width(text_id(content), content, font, size) / self.scale
     }
 
     /// Writes into `from..to`. What does not fit is clipped, never cut as a string, so that no
@@ -330,12 +331,12 @@ impl View<'_> {
                 let x = RIM + PAD;
                 let y = top + (NOTE_ROW - 12.0 * 1.3) / 2.0;
                 self.write(renderer, note, UI_FONT, 12.0, (x, y), Align::Left, role::SECONDARY_LABEL, area);
-                if slot.source.url().is_some() {
-                    let zone = Zone::Open(slot.key.clone());
+                if let Some(link) = slot.source.link() {
+                    let zone = link_zone(slot);
                     let color =
                         if self.hover == Some(&zone) { role::LABEL } else { explore::LINK };
                     let at = (x, y + NOTE_ROW);
-                    self.write(renderer, "Mở trên GitHub", UI_FONT, 12.0, at, Align::Left, color, area);
+                    self.write(renderer, link, UI_FONT, 12.0, at, Align::Left, color, area);
                 }
                 continue;
             }
@@ -587,9 +588,8 @@ impl View<'_> {
                 (counts.as_str(), UI_FONT, role::SECONDARY_LABEL, SUMMARY_PX * 1.5),
             ] {
                 let at = Point::new(inside.x, y + down);
-                self.body.with_paragraph(content, font, SUMMARY_PX, |paragraph| {
-                    renderer.fill_paragraph(paragraph, at, color, area);
-                });
+                let id = text_id(content);
+                self.texts.draw(renderer, id, content, font, SUMMARY_PX, at, color, area);
             }
             let lines = slot.source.text.lines();
             for bar in 0..SUMMARY_BARS.min(lines.len()) {

@@ -16,6 +16,10 @@ const TITLE_LIMIT: usize = 300;
 #[derive(Clone)]
 pub enum SectionText {
     Loading,
+    /// With what to say; the card offers to try again.
+    Failed { message: String },
+    /// GitHub no longer has it.
+    Gone,
     NoPatch { url: String },
     Diff(Arc<FileDiff>),
     Prose { title: String, text: Arc<str>, url: String },
@@ -26,6 +30,8 @@ impl std::fmt::Debug for SectionText {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Loading => "Loading",
+            Self::Failed { .. } => "Failed",
+            Self::Gone => "Gone",
             Self::NoPatch { .. } => "NoPatch",
             Self::Diff(_) => "Diff",
             Self::Prose { .. } => "Prose",
@@ -37,7 +43,8 @@ impl SectionText {
     /// Whether both show the same thing.
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Loading, Self::Loading) => true,
+            (Self::Loading, Self::Loading) | (Self::Gone, Self::Gone) => true,
+            (Self::Failed { message: a }, Self::Failed { message: b }) => a == b,
             (Self::NoPatch { url: a }, Self::NoPatch { url: b }) => a == b,
             (Self::Diff(a), Self::Diff(b)) => Arc::ptr_eq(a, b),
             (
@@ -74,7 +81,10 @@ impl Source {
         };
         let (mut added, mut removed, mut old_path) = (0, 0, None);
         let (title, text) = match &raw {
-            SectionText::Loading | SectionText::NoPatch { .. } => (name, diff_of(Vec::new())),
+            SectionText::Loading
+            | SectionText::Failed { .. }
+            | SectionText::Gone
+            | SectionText::NoPatch { .. } => (name, diff_of(Vec::new())),
             SectionText::Diff(file) => {
                 (added, removed) = (file.added, file.removed);
                 old_path = file.old_path.as_deref().map(clean);
@@ -92,7 +102,7 @@ impl Source {
 
     pub fn url(&self) -> Option<&str> {
         match &self.raw {
-            SectionText::Loading => None,
+            SectionText::Loading | SectionText::Failed { .. } | SectionText::Gone => None,
             SectionText::NoPatch { url } | SectionText::Prose { url, .. } => Some(url),
             SectionText::Diff(file) => Some(&file.url),
         }
@@ -107,15 +117,31 @@ impl Source {
     }
 
     /// What stands in place of the lines; `None` when there are lines, or nothing to say.
-    pub fn note(&self) -> Option<&'static str> {
+    pub fn note(&self) -> Option<&str> {
         if !self.text.lines().is_empty() {
             return None;
         }
-        match self.raw {
+        match &self.raw {
             SectionText::Loading => Some("Đang tải…"),
-            SectionText::Prose { .. } => None,
+            SectionText::Failed { message } => Some(message),
+            SectionText::Gone => Some("GitHub không còn nội dung này"),
+            SectionText::Prose { .. } => Some("Không có nội dung"),
             _ => Some("GitHub không gửi nội dung thay đổi cho file này"),
         }
+    }
+
+    /// Whether asking again may help.
+    pub fn has_failed(&self) -> bool {
+        matches!(self.raw, SectionText::Failed { .. })
+    }
+
+    /// What can be pressed under the note.
+    pub fn link(&self) -> Option<&'static str> {
+        self.note()?;
+        if self.has_failed() {
+            return Some("Thử lại");
+        }
+        self.url().map(|_| "Mở trên GitHub")
     }
 
     pub fn can_copy(&self) -> bool {

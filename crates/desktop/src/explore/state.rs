@@ -3,6 +3,7 @@
 //! The app owns it, so it outlives the widget. Time is passed in and nothing is drawn here.
 
 mod choice;
+mod desk;
 mod history;
 mod sync;
 
@@ -12,10 +13,12 @@ use iced::{Point, Rectangle, Size, Vector};
 
 use super::backdrop::Backdrop;
 use super::camera::{Camera, CameraState};
+use super::card_body::CardBodies;
+use super::card_input::CardDrag;
 use super::cards::{CardId, Cards};
 use super::key::Key;
 use super::layout;
-use super::scene::EdgeCache;
+use super::scene::{EdgeCache, LinkCache};
 use super::shaped::ShapedText;
 use super::tree::{Direction, Kind, Tree};
 use crate::motion::Spring;
@@ -99,6 +102,14 @@ struct Follow {
     fly: bool,
 }
 
+/// What the end of a fill goes back to.
+#[derive(Debug, Clone, Copy)]
+struct BeforeFill {
+    camera: CameraState,
+    view: Size,
+    card: CardId,
+}
+
 /// What one frame came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tick {
@@ -111,6 +122,10 @@ pub struct Tick {
 pub struct MapState {
     pub camera: Camera,
     pub cards: Cards,
+    /// The text on the cards.
+    pub bodies: CardBodies,
+    /// What the pointer does with the cards.
+    pub drag: CardDrag,
     pub selected: Option<Key>,
     view: Size,
     /// The camera has had its first place.
@@ -130,13 +145,19 @@ pub struct MapState {
     /// Commits whose files are to be chosen as soon as they are loaded.
     awaited: Vec<Key>,
     history: Vec<history::Stop>,
-    /// The camera to return to when the filled card gets its frame back.
-    before_fill: Option<CameraState>,
+    before_fill: Option<BeforeFill>,
+    /// What the texts on the cards are of: the stamp of the details and the revision of the
+    /// tree; `None` once the choice has changed.
+    synced: Option<(u64, u64)>,
+    /// An item just shown: the map flies there again when the text on its card has come, unless
+    /// the person has moved the map since.
+    aim: Option<Key>,
     /// Something changed since the map last rested.
     busy: bool,
     pub(super) texts: ShapedText,
     pub(super) backdrop: Backdrop,
     pub(super) edges: EdgeCache,
+    pub(super) links: LinkCache,
 }
 
 impl Default for MapState {
@@ -152,6 +173,8 @@ impl MapState {
         Self {
             camera: Camera::new(),
             cards: Cards::new(),
+            bodies: CardBodies::default(),
+            drag: CardDrag::default(),
             selected: None,
             view: Size::ZERO,
             placed: false,
@@ -170,10 +193,13 @@ impl MapState {
             awaited: Vec::new(),
             history: Vec::new(),
             before_fill: None,
+            synced: None,
+            aim: None,
             busy: true,
             texts: ShapedText::new(),
             backdrop: Backdrop::new(),
             edges: EdgeCache::new(),
+            links: LinkCache::new(),
         }
     }
 
@@ -209,18 +235,18 @@ impl MapState {
             Command::ZoomIn => self.zoom_at(KEY_STEP, middle),
             Command::ZoomOut => self.zoom_at(1.0 / KEY_STEP, middle),
             Command::ZoomTo(scale) => {
-                self.follow = None;
+                self.let_go();
                 self.camera.zoom_to(scale, middle);
             }
             Command::Fit => {
                 self.remember();
-                self.follow = None;
+                self.let_go();
                 self.camera.fit_all(layout::bounds(&self.layout).expand(FIT_MARGIN), self.view);
             }
             Command::Back => self.back(tree),
             Command::Show(key) => self.show(tree, &key),
             Command::Centre(at) => {
-                self.follow = None;
+                self.let_go();
                 self.camera.stop();
                 self.camera.pan(middle - self.camera.to_screen(at));
             }
@@ -272,6 +298,7 @@ impl MapState {
         } else if self.cards.all().next().is_some() {
             self.awaited.clear();
             self.cards.retain(|_| false);
+            self.synced = None;
         } else {
             return self.selected.take().is_some();
         }
@@ -284,10 +311,11 @@ impl MapState {
             return;
         }
         if self.cards.filled().is_none() {
-            self.before_fill = Some(self.camera.state());
+            let (camera, view) = (self.camera.state(), self.view);
+            self.before_fill = Some(BeforeFill { camera, view, card: id });
         }
         self.busy = true;
-        self.follow = None;
+        self.let_go();
         self.cards.fill(id, self.view);
         self.look_at_filled(id);
     }
@@ -296,22 +324,26 @@ impl MapState {
     pub fn unfill(&mut self) {
         self.busy = true;
         self.cards.unfill();
-        if let Some(camera) = self.before_fill.take() {
-            self.camera.restore(camera);
-        }
+        self.end_fill();
+    }
+
+    /// The person moves the map: nothing brings a branch or a card into view any more.
+    fn let_go(&mut self) {
+        self.follow = None;
+        self.aim = None;
     }
 
     /// Zooms around a screen point, as the wheel does.
     pub fn zoom_at(&mut self, factor: f32, at: Point) {
         self.busy = true;
-        self.follow = None;
+        self.let_go();
         self.camera.zoom_at(factor, at);
     }
 
     /// Moves the map by `by` screen px, as a drag does.
     pub fn pan(&mut self, by: Vector) {
         self.busy = true;
-        self.follow = None;
+        self.let_go();
         self.camera.pan(by);
     }
 
@@ -428,27 +460,42 @@ impl MapState {
         }
     }
 
-    /// Selects `key` and brings it into view, or the closed node that hides it.
+    /// Selects `key` and brings it into view, or the closed node that hides it. What is on a
+    /// card scrolls into view there, also when a reload has taken its node away.
     fn show(&mut self, tree: &Tree, key: &Key) {
-        if tree.find(key).is_none() {
+        let card = self.cards.holds(key);
+        let listed = tree.find(key).is_some();
+        if !listed && card.is_none() {
             return;
         }
         self.busy = true;
-        let card = self.cards.holds(key);
-        if let Some(filled) = self.cards.filled() {
-            if card == Some(filled) {
+        self.bodies.show(&mut self.cards, key);
+        let filled = self.cards.filled();
+        if filled.is_some() && filled == card {
+            if listed {
                 self.select(key.clone());
-                return;
             }
+            return;
+        }
+        if filled.is_some() {
             self.unfill();
         }
         self.remember();
-        self.follow = None;
-        self.select(key.clone());
+        self.let_go();
+        if listed {
+            self.select(key.clone());
+        }
         match card {
-            Some(_) => self.fly_to_card(tree, key),
+            Some(_) => self.aim_at(tree, key),
             None => self.fly_to_family(tree, key),
         }
+    }
+
+    /// Flies to a node and its card, and again when the card has its text.
+    fn aim_at(&mut self, tree: &Tree, key: &Key) {
+        self.fly_to_card(tree, key);
+        self.aim = Some(key.clone());
+        self.synced = None;
     }
 
     /// Flies to a node with its children, as far as they stay readable.
@@ -473,8 +520,7 @@ impl MapState {
     /// Flies so that a node and the card it is on are in view. A commit goes with the card of
     /// its files.
     fn fly_to_card(&mut self, tree: &Tree, key: &Key) {
-        let file = tree.files(key).into_iter().next();
-        let held = self.cards.holds(file.as_ref().unwrap_or(key));
+        let held = self.card_of(tree, key);
         let Some(card) = held.and_then(|id| self.cards.get(id)) else { return };
         let node = tree.shown_or_ancestor(key).and_then(|at| self.layout[at]);
         let both = node.map_or(card.target(), |rect| rect.union(&card.target()));
@@ -483,6 +529,12 @@ impl MapState {
         if fits > 0.0 {
             self.camera.fly_to(both.center(), self.middle(), fits.clamp(FLY_MIN_SCALE, 1.0));
         }
+    }
+
+    /// The card an item is on, or one with a file of a commit.
+    fn card_of(&self, tree: &Tree, key: &Key) -> Option<CardId> {
+        let of_file = || tree.files(key).iter().find_map(|file| self.cards.holds(file));
+        self.cards.holds(key).or_else(of_file)
     }
 
     fn look_at_filled(&mut self, id: CardId) {
@@ -813,8 +865,20 @@ mod tests {
         tree.set_branch(&gone.commit().unwrap(), Branch::NotLoaded);
         state.sync(&tree);
         rest(&mut state, &tree);
+        // Its commit is still listed.
+        state.prune(&tree);
         assert_eq!(state.cards.chosen().count(), 2);
-        assert_eq!(state.selected, Some(gone));
+        let repo = Key::Repo(gone.repo().unwrap().clone());
+        let repos = tree.nodes().iter().filter(|node| node.kind == Kind::Repo && node.key != repo);
+        let repos = repos.map(|node| git_canvas_core::browse::RepoEntry {
+            id: node.key.repo().unwrap().clone(),
+            private: node.private,
+            url: node.url.clone(),
+        });
+        let repos = repos.collect();
+        tree.set_repos(repos);
+        state.sync(&tree);
+        assert_eq!(state.cards.chosen().count(), 2);
         state.prune(&tree);
         assert_eq!(state.cards.chosen().collect::<Vec<_>>(), [&kept]);
         assert_eq!(state.selected, None);

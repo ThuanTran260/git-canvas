@@ -74,7 +74,7 @@ impl MapState {
             if self.is_here(&stop) {
                 continue;
             }
-            self.follow = None;
+            self.let_go();
             let moved = stop.near.as_ref().and_then(|near| {
                 let now = self.layout[tree.shown_or_ancestor(&near.key)?]?.position();
                 (now != near.at).then_some((now + near.middle, near.scale))
