@@ -17,7 +17,7 @@ use crate::anim::OVERLAY_OUT_SECS;
 use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::motion::{self, Fade, FrameClock, Mix, FADE_SECS};
-use crate::widgets::pressable::{dipped_bounds, mix_color, Dip};
+use crate::widgets::pressable::{dipped_bounds, mix_color, Dip, Lift};
 use crate::widgets::wave_link;
 use crate::theme::{role, radii, tokens, UI_FONT, UI_FONT_MEDIUM, UI_FONT_SEMIBOLD};
 
@@ -426,16 +426,27 @@ impl<Message> Widget<Message, Theme, Renderer> for HoldConfirmWidget<'_, Message
         viewport: &Rectangle,
     ) {
         let mut children = layout.children();
+        // Under the pointer the face is drawn higher; the label and the click area stay.
+        let lift = Vector::new(
+            0.0,
+            -tree.children[0]
+                .state
+                .downcast_ref::<HoldCanvasState>()
+                .lift
+                .height(),
+        );
         if let Some(bg_layout) = children.next() {
-            self.bg_canvas.as_widget().draw(
-                &tree.children[0],
-                renderer,
-                theme,
-                style,
-                bg_layout,
-                cursor,
-                viewport,
-            );
+            renderer.with_translation(lift, |renderer| {
+                self.bg_canvas.as_widget().draw(
+                    &tree.children[0],
+                    renderer,
+                    theme,
+                    style,
+                    bg_layout,
+                    cursor,
+                    viewport,
+                );
+            });
         }
         if let Some(overlay_layout) = children.next() {
             // The label fades with the face the canvas draws.
@@ -469,7 +480,7 @@ impl<Message> Widget<Message, Theme, Renderer> for HoldConfirmWidget<'_, Message
         if let Some(clip) = layout.bounds().intersection(viewport) {
             if motion::frame_waves_alive() {
                 renderer.with_layer(clip, |renderer| {
-                    wave_link::rim(renderer, layout.bounds(), frame);
+                    wave_link::rim(renderer, layout.bounds() + lift, frame);
                 });
             }
         }
@@ -767,6 +778,7 @@ pub struct HoldCanvasState {
     /// Whether the last redraw was under the pointer.
     hovered: bool,
     dip: Dip,
+    lift: Lift,
     /// The fill a release or a finished hold leaves behind: how far it was, and how much of it
     /// is still seen. Only the look: the hold itself is over.
     trail: Option<(f32, Fade<f32>)>,
@@ -808,7 +820,8 @@ impl<Message> HoldConfirmButton<Message> {
         }
     }
 
-    /// One redraw: moves the colours, the dip and a left-over fill; true while any still moves.
+    /// One redraw: moves the colours, the dip, the lift and a left-over fill; true while any
+    /// still moves.
     fn animate(&self, state: &mut HoldCanvasState, now: Instant, over: bool) -> bool {
         state.hovered = over && !self.disabled;
         let target = self.look(state.hovered);
@@ -834,6 +847,10 @@ impl<Message> HoldConfirmButton<Message> {
 
         state.dip.advance(self.pressing && !self.disabled, dt);
         moving |= !state.dip.is_settled();
+        state
+            .lift
+            .advance(state.hovered && !self.pressing, dt);
+        moving |= !state.lift.is_settled();
 
         if reduced {
             state.trail = None;
@@ -1406,7 +1423,10 @@ mod tests {
         assert!(half.asks);
         assert!(distance(half.pixel(20, 28), rgb(role::PRIMARY)) > 4);
         assert!(distance(half.pixel(20, 28), rgb(role::PRIMARY_FILL_HOVER)) > 2);
-        let end = rig.frame(1200, view());
+        let faded = rig.frame(1120, view());
+        assert!(distance(faded.pixel(20, 28), rgb(role::PRIMARY_FILL_HOVER)) <= 2);
+        // The frames go on until the lift has landed too.
+        let end = rig.frame(1700, view());
         assert!(!end.asks);
         assert!(distance(end.pixel(20, 28), rgb(role::PRIMARY_FILL_HOVER)) <= 2);
 
@@ -1550,6 +1570,63 @@ mod tests {
                     near_rgb(border_px, border_rgb),
                     "progress={progress}: expected border pixel at ({bx}, {by}), got {border_px:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn hover_lifts_the_surface_by_one_pixel_and_a_disabled_one_stays() {
+        use crate::widgets::test_rig::{distance, Rig};
+
+        for disabled in [false, true] {
+            let view = move || -> Element<'static, TestMsg> {
+                let button = idle_button().disabled(disabled);
+                container(hold_confirm_button(button, Length::Fixed(100.0)))
+                    .padding(20)
+                    .into()
+            };
+            motion::set_reduced_motion(false);
+            let mut rig = Rig::new(140.0, 80.0);
+            let rest = rig.frame(0, view());
+            rig.point(30.0, 30.0);
+            let mut shot = rig.frame(1000, view());
+            let mut ms = 1000;
+            while shot.asks {
+                ms += 16;
+                assert!(ms < 2000, "never settles");
+                shot = rig.frame(ms, view());
+            }
+            // The surface was y 20..56: lifted, its top edge is on row 19.
+            let backdrop = rest.pixel(70, 19);
+            if disabled {
+                assert_eq!(shot.pixels(), rest.pixels());
+            } else {
+                assert!(distance(shot.pixel(70, 19), backdrop) > 8, "{:?}", shot.pixel(70, 19));
+                assert!(distance(shot.pixel(70, 55), backdrop) <= 4, "{:?}", shot.pixel(70, 55));
+                // Held, it is down again, pointer and all.
+                let mut held = HoldConfirmState::new(Duration::from_millis(1000));
+                held.start(Instant::now());
+                let held = move || -> Element<'static, TestMsg> {
+                    let button = HoldConfirmButton::new(
+                        &held,
+                        "Push",
+                        "Holding",
+                        TestMsg::Start,
+                        TestMsg::Cancel,
+                    );
+                    container(hold_confirm_button(button, Length::Fixed(100.0)))
+                        .padding(20)
+                        .into()
+                };
+                rig.frame(3000, held());
+                let mut shot = rig.frame(3016, held());
+                let mut ms = 3016;
+                while shot.asks {
+                    ms += 16;
+                    assert!(ms < 4000, "never settles");
+                    shot = rig.frame(ms, held());
+                }
+                assert_eq!(shot.pixel(70, 19), backdrop);
             }
         }
     }
