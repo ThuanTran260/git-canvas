@@ -161,19 +161,26 @@ impl<Message> Widget<Message, Theme, Renderer> for Posed<'_, Message> {
             return;
         }
         let cursor = cursor - shift;
-        let viewport = *viewport - shift;
-        renderer.with_translation(shift, |renderer| {
-            // Drawn to the right is scrolled to the left.
-            motion::with_scroll(shift * -1.0, || {
-                self.content.as_widget().draw(
-                    &tree.children[0],
-                    renderer,
-                    theme,
-                    style,
-                    content_layout,
-                    cursor,
-                    &viewport,
-                );
+        // A scrollable clips only what overflows it, and a veil ends at the viewport: without
+        // the layer a card would stick out beside its list, at full strength. A list that fits
+        // ends where its last card does: the pixel around it keeps that card's edge whole at a
+        // fractional scale.
+        let clip = viewport.expand(1.0);
+        let seen = clip - shift;
+        renderer.with_layer(clip, |renderer| {
+            renderer.with_translation(shift, |renderer| {
+                // Drawn to the right is scrolled to the left.
+                motion::with_scroll(shift * -1.0, || {
+                    self.content.as_widget().draw(
+                        &tree.children[0],
+                        renderer,
+                        theme,
+                        style,
+                        content_layout,
+                        cursor,
+                        &seen,
+                    );
+                });
             });
         });
     }
@@ -451,6 +458,31 @@ mod tests {
             let (messages, _) = rig.send(view(), &[Event::Mouse(mouse::Event::ButtonReleased(left))]);
             assert_eq!(messages, [TestMsg::Hit]);
             assert_eq!(motion::take_action(), Some(Point::new(100.0 + offset, 20.0)));
+        }
+    }
+
+    /// A list that fits is not clipped by its scrollable, and texts are cut at its edge anyway:
+    /// the rest of a sliding block must not stick out into the panel's padding.
+    #[test]
+    fn a_shifted_block_stays_inside_its_list() {
+        use crate::widgets::test_rig::Rig;
+        use iced::widget::{container, scrollable};
+
+        let view = |pose: Option<BlockPose>| -> Element<'static, TestMsg> {
+            let card = container(space().width(Length::Fill).height(40))
+                .style(|_| container::background(iced::Color::WHITE));
+            let block = pose.map(|pose| posed(pose, false).block(0, card));
+            let list = scrollable(column![block]).width(200).height(100);
+            row![space().width(50), list].into()
+        };
+        let mut rig = Rig::new(SIZE.width, SIZE.height);
+        let empty = rig.frame(0, view(None));
+        for (ms, x) in [(16, -24.0), (32, 24.0)] {
+            let moved = rig.frame(ms, view(Some(BlockPose { x, ..BlockPose::REST })));
+            for beside in [30, 45, 255, 270] {
+                assert_eq!(moved.pixel(beside, 20), empty.pixel(beside, 20), "{x} px, at {beside}");
+            }
+            assert_ne!(moved.pixel(150, 20), empty.pixel(150, 20), "the card is drawn");
         }
     }
 
