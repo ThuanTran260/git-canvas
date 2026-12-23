@@ -1,9 +1,10 @@
-//! Real widgets with their real styles, drawn frame after frame by tiny-skia, so a test can
-//! read the pixels a transition produced.
+//! Real widgets with their real styles, drawn frame after frame by tiny-skia (or offscreen by
+//! the GPU), so a test can read the pixels a transition produced.
 
 use std::time::{Duration, Instant};
 
 use iced::advanced::renderer::{Headless as _, Style};
+use iced::advanced::widget::operation::{Operation, Outcome};
 use iced::{mouse, window, Color, Element, Event, Point, Rectangle, Size};
 use iced_runtime::user_interface::{Cache, State, UserInterface};
 
@@ -40,6 +41,8 @@ pub struct Rig {
     t0: Instant,
     pub size: Size,
     pub cursor: mouse::Cursor,
+    /// Display scale the frames are drawn at; a shot has its physical pixels.
+    pub scale: f32,
 }
 
 impl Rig {
@@ -50,7 +53,19 @@ impl Rig {
             t0: Instant::now(),
             size: Size::new(width, height),
             cursor: mouse::Cursor::Unavailable,
+            scale: 1.0,
         }
+    }
+
+    /// The same with the GPU renderer, drawing offscreen; `None` on a machine without an
+    /// adapter.
+    pub fn on_gpu(width: f32, height: f32) -> Option<Self> {
+        theme::register_bundled_fonts_for_test();
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .ok()?
+            .block_on(iced::Renderer::new(theme::UI_FONT, iced::Pixels(13.0), Some("wgpu")))?;
+        Some(Self { renderer, ..Self::new(width, height) })
     }
 
     /// The time of the frame drawn at `ms`.
@@ -64,6 +79,22 @@ impl Rig {
 
     pub fn leave(&mut self) {
         self.cursor = mouse::Cursor::Unavailable;
+    }
+
+    /// Runs a widget operation on the view, following a chained one, as the runtime would.
+    pub fn operate<M>(&mut self, view: Element<'_, M>, operation: impl Operation<()> + 'static) {
+        let cache = std::mem::take(&mut self.cache);
+        let mut ui = UserInterface::build(view, self.size, cache, &mut self.renderer);
+        let mut next: Option<Box<dyn Operation<()>>> = Some(Box::new(operation));
+        // No operation of iced chains more than once.
+        for _ in 0..4 {
+            let Some(mut current) = next.take() else { break };
+            ui.operate(&self.renderer, current.as_mut());
+            if let Outcome::Chain(chained) = current.finish() {
+                next = Some(chained);
+            }
+        }
+        self.cache = ui.into_cache();
     }
 
     /// Sends `events` to the view, as the runtime would; returns what was published and
@@ -113,10 +144,10 @@ impl Rig {
             self.cursor,
         );
         self.cache = ui.into_cache();
-        let width = self.size.width as u32;
-        let rgba = theme::skia(&mut self.renderer).screenshot(
-            Size::new(width, self.size.height as u32),
-            1.0,
+        let width = (self.size.width * self.scale).round() as u32;
+        let rgba = self.renderer.screenshot(
+            Size::new(width, (self.size.height * self.scale).round() as u32),
+            self.scale,
             Color { a: 1.0, ..role::BACKDROP_BASE },
         );
         Shot { rgba, width, asks, wake }

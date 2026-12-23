@@ -1,8 +1,9 @@
 use std::time::Instant;
 
-use git_canvas_core::workflow::Direction;
+use git_canvas_core::workflow::{Direction, StepId};
 
 use crate::motion::{Progress, Spring, CLOSE_STIFFNESS, GLIDE_STIFFNESS, OPEN_STIFFNESS};
+use crate::stage::{BlockPose, StageChange};
 
 const SETTLE_EPSILON: f32 = 0.002;
 const PUSH_GLOW_DURATION_SECS: f32 = 1.0;
@@ -16,21 +17,10 @@ pub const OVERLAY_OUT_SECS: f32 = 0.167;
 const DRAWER_TAB_SLIDE_SECS: f32 = 0.18;
 const DRAWER_TAB_SLIDE_MAX_PX: f32 = 16.0;
 
-/// Horizontal distance each step block travels while entering.
-pub const STAGE_BLOCK_SLIDE_PX: f32 = 16.0;
-/// Duration of one block's entrance.
-pub const STAGE_BLOCK_SECS: f32 = 0.24;
-/// Delay added per block index.
-pub const STAGE_BLOCK_STAGGER_SECS: f32 = 0.036;
-/// Number of distinct stagger slots; blocks past the last slot share its delay.
-pub const STAGE_MAX_BLOCKS: usize = 8;
-
 #[derive(Debug, Clone)]
 pub struct AnimState {
-    /// Seconds since the current step transition started; `None` once every block has settled.
-    pub stage_elapsed: Option<f32>,
-    /// `+1.0` when blocks enter from the right (forward), `-1.0` from the left (backward).
-    pub stage_sign: f32,
+    /// The step change under way.
+    pub stage: Option<StageChange>,
     /// The counters of the repository card, on their way to the numbers of the repository.
     pub commits: Spring,
     pub ahead: Spring,
@@ -44,6 +34,8 @@ pub struct AnimState {
     pub drawer_content_slide: f32,
     pub modal: Progress,
     pub reduced_motion: bool,
+    /// No real GPU: a step change only slides.
+    pub software_gpu: bool,
     pub last_tick: Option<Instant>,
 }
 
@@ -51,8 +43,7 @@ pub struct AnimState {
 impl Default for AnimState {
     fn default() -> Self {
         Self {
-            stage_elapsed: None,
-            stage_sign: 0.0,
+            stage: None,
             commits: Spring::new(0.0, GLIDE_STIFFNESS),
             ahead: Spring::new(0.0, GLIDE_STIFFNESS),
             push_glow: 0.0,
@@ -64,6 +55,7 @@ impl Default for AnimState {
             drawer_content_slide: 0.0,
             modal: Progress::new(0.0, OPEN_STIFFNESS),
             reduced_motion: false,
+            software_gpu: false,
             last_tick: None,
         }
     }
@@ -202,15 +194,53 @@ impl AnimState {
         }
     }
 
-    pub fn start_stage_transition(&mut self, direction: Direction) {
+    /// Hands the content on screen over from step `from` to the next selected one, after a
+    /// click at window height `from_y`.
+    pub fn start_stage_transition(
+        &mut self,
+        from: StepId,
+        direction: Direction,
+        from_y: Option<f32>,
+    ) {
         if self.reduced_motion {
-            self.stage_elapsed = None;
+            self.stage = None;
+            return;
+        }
+        let sign = match direction {
+            Direction::Forward => 1.0,
+            Direction::Backward => -1.0,
+        };
+        self.stage = Some(if self.software_gpu {
+            StageChange::slide(from, sign)
         } else {
-            self.stage_elapsed = Some(0.0);
-            self.stage_sign = match direction {
-                Direction::Forward => 1.0,
-                Direction::Backward => -1.0,
-            };
+            match &self.stage {
+                // Mid-way, what is on screen is what leaves, from where it is.
+                Some(under_way) => {
+                    StageChange::new(under_way.shown(from), sign, from_y).after(under_way)
+                }
+                None => StageChange::new(from, sign, from_y),
+            }
+        });
+    }
+
+    /// Nothing of the old content is on screen: the new one arrives at once.
+    pub fn skip_stage_leave(&mut self) {
+        if let Some(change) = &mut self.stage {
+            change.skip_leave();
+        }
+    }
+
+    /// Puts the selected step in place.
+    pub fn finish_stage_transition(&mut self) {
+        self.stage = None;
+        self.rest_clock();
+    }
+
+    /// With nothing left moving, forgets when the last frame was: the time until something moves
+    /// again is no part of its first step.
+    pub fn rest_clock(&mut self) {
+        if !self.is_active() {
+            self.last_tick = None;
         }
     }
 
@@ -237,30 +267,20 @@ impl AnimState {
     }
 
     pub fn is_stage_staggering(&self) -> bool {
-        self.stage_elapsed.is_some()
+        self.stage.is_some()
     }
 
-    /// Eased entrance progress (`0.0..=1.0`) of step block `block`; `1.0` when settled.
-    fn stage_block_eased(&self, block: usize) -> f32 {
-        let Some(elapsed) = self.stage_elapsed else {
-            return 1.0;
-        };
-        let slot = block.min(STAGE_MAX_BLOCKS - 1) as f32;
-        let p = ((elapsed - STAGE_BLOCK_STAGGER_SECS * slot) / STAGE_BLOCK_SECS).clamp(0.0, 1.0);
-        ease_out_quint(p)
+    pub fn is_stage_leaving(&self) -> bool {
+        self.stage.as_ref().is_some_and(StageChange::leaving)
     }
 
-    /// Returns the horizontal offset of step block `block` in logical pixels (`±16px -> 0`).
-    pub fn stage_block_offset_px(&self, block: usize) -> f32 {
-        if self.stage_elapsed.is_none() {
-            return 0.0;
-        }
-        self.stage_sign * STAGE_BLOCK_SLIDE_PX * (1.0 - self.stage_block_eased(block))
+    /// The step whose content is on screen while `target` is the selected one.
+    pub fn shown_step(&self, target: StepId) -> StepId {
+        self.stage.as_ref().map_or(target, |change| change.shown(target))
     }
 
-    /// Returns the opacity of step block `block` (`0.0..=1.0`); `1.0` when settled.
-    pub fn stage_block_alpha(&self, block: usize) -> f32 {
-        self.stage_block_eased(block)
+    pub fn stage_block(&self, index: usize) -> BlockPose {
+        self.stage.as_ref().map_or(BlockPose::REST, |change| change.block(index))
     }
 
     pub fn commits_display(&self) -> u32 {
@@ -356,7 +376,7 @@ impl AnimState {
     }
 
     fn snap_all(&mut self) {
-        self.stage_elapsed = None;
+        self.stage = None;
         self.commits.snap();
         self.ahead.snap();
         self.push_glow = 0.0;
@@ -369,12 +389,9 @@ impl AnimState {
     }
 
     fn step_stage(&mut self, dt: f32) {
-        let Some(elapsed) = self.stage_elapsed else {
-            return;
-        };
-        let elapsed = elapsed + dt;
-        let total = STAGE_BLOCK_SECS + STAGE_BLOCK_STAGGER_SECS * (STAGE_MAX_BLOCKS - 1) as f32;
-        self.stage_elapsed = (elapsed < total).then_some(elapsed);
+        if self.stage.as_mut().is_some_and(|change| !change.step(dt)) {
+            self.stage = None;
+        }
     }
 
     fn step_glow(&mut self, dt: f32) {
@@ -408,6 +425,7 @@ impl AnimState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::motion::ARRIVE_MAX;
     use std::time::Duration;
 
     #[test]
@@ -417,62 +435,117 @@ mod tests {
         assert!(anim.last_tick.is_none());
     }
 
+    /// Ticks every 4 ms from `from_ms` to `to_ms` after `t0`.
+    fn run(anim: &mut AnimState, t0: Instant, from_ms: u64, to_ms: u64) {
+        for ms in (from_ms..=to_ms).step_by(4) {
+            anim.tick(t0 + Duration::from_millis(ms), false);
+        }
+    }
+
     #[test]
-    fn stage_blocks_stagger_then_settle() {
+    fn three_quick_changes_end_on_the_last_step() {
         let mut anim = AnimState::default();
         let t0 = Instant::now();
-        anim.start_stage_transition(Direction::Forward);
-        assert!(anim.is_active());
-        assert!(anim.is_stage_staggering());
+        anim.start_stage_transition(StepId::Sync, Direction::Forward, None);
+        run(&mut anim, t0, 0, 40);
+        let half = anim.stage_block(0).opacity;
+        assert!(half > 0.3 && half < 0.7, "{half}");
 
-        anim.tick(t0, false);
-        anim.tick(t0 + Duration::from_millis(16), false);
-        let first = anim.stage_block_offset_px(0);
-        let second = anim.stage_block_offset_px(1);
-        assert!(first > 0.0, "offset(0)={first}");
-        assert!(first < second, "offset(0)={first} offset(1)={second}");
-        assert!(second <= STAGE_BLOCK_SLIDE_PX, "offset(1)={second}");
-        assert!(anim.stage_block_alpha(0) > 0.0 && anim.stage_block_alpha(0) < 1.0);
+        anim.start_stage_transition(StepId::Repo, Direction::Forward, None);
+        assert_eq!(anim.shown_step(StepId::Paint), StepId::Sync, "still the first on screen");
+        assert_eq!(anim.stage_block(0).opacity, half, "from what is seen");
+        run(&mut anim, t0, 44, 80);
+        anim.start_stage_transition(StepId::Paint, Direction::Backward, None);
+        assert_eq!(anim.shown_step(StepId::Repo), StepId::Sync);
+        assert!(anim.stage_block(0).opacity < half);
 
-        for i in 2..=38 {
-            anim.tick(t0 + Duration::from_millis(i * 16), false);
-        }
+        run(&mut anim, t0, 84, 172);
+        assert_eq!(anim.shown_step(StepId::Repo), StepId::Repo);
+        assert!(anim.stage_block(0).x < 0.0, "from the side of the last one");
+        assert!(!anim.is_stage_leaving());
 
-        for block in 0..STAGE_MAX_BLOCKS + 2 {
-            assert_eq!(anim.stage_block_offset_px(block), 0.0, "block {block}");
-            assert_eq!(anim.stage_block_alpha(block), 1.0, "block {block}");
-        }
-        assert!(!anim.is_stage_staggering());
-        assert!(!anim.is_active());
+        run(&mut anim, t0, 176, 1400);
+        assert!(!anim.is_stage_staggering() && !anim.is_active());
+        assert_eq!(anim.shown_step(StepId::Repo), StepId::Repo);
+        assert_eq!(anim.stage_block(0), BlockPose::REST);
         assert!(anim.last_tick.is_none());
     }
 
     #[test]
-    fn stage_blocks_backward_are_negative_then_settle() {
+    fn a_change_under_way_can_be_skipped_to_arrival_or_put_in_place() {
         let mut anim = AnimState::default();
-        anim.start_stage_transition(Direction::Backward);
-        assert!(anim.is_stage_staggering());
-        assert!(anim.stage_block_offset_px(0) < 0.0);
+        anim.start_stage_transition(StepId::Sync, Direction::Forward, None);
+        assert!(anim.is_stage_leaving());
+        anim.skip_stage_leave();
+        assert!(!anim.is_stage_leaving() && anim.is_stage_staggering());
+        assert_eq!(anim.shown_step(StepId::Repo), StepId::Repo);
+        assert_eq!(anim.stage_block(0).opacity, 0.0);
 
+        anim.finish_stage_transition();
+        assert!(!anim.is_stage_staggering() && !anim.is_active());
+        assert_eq!(anim.stage_block(0), BlockPose::REST);
+    }
+
+    #[test]
+    fn a_change_put_in_place_leaves_no_clock_unless_something_else_moves() {
         let t0 = Instant::now();
-        anim.tick(t0, false);
-        anim.tick(t0 + Duration::from_millis(16), false);
-        let first = anim.stage_block_offset_px(0);
-        let second = anim.stage_block_offset_px(1);
-        assert!(second < first && first < 0.0, "offset(0)={first} offset(1)={second}");
-        assert!(second >= -STAGE_BLOCK_SLIDE_PX, "offset(1)={second}");
-
-        for i in 2..=38 {
-            anim.tick(t0 + Duration::from_millis(i * 16), false);
-        }
-
-        for block in 0..STAGE_MAX_BLOCKS + 2 {
-            assert_eq!(anim.stage_block_offset_px(block), 0.0, "block {block}");
-            assert_eq!(anim.stage_block_alpha(block), 1.0, "block {block}");
-        }
-        assert!(!anim.is_stage_staggering());
-        assert!(!anim.is_active());
+        let mut anim = AnimState::default();
+        anim.start_stage_transition(StepId::Sync, Direction::Forward, None);
+        run(&mut anim, t0, 0, 32);
+        anim.finish_stage_transition();
         assert!(anim.last_tick.is_none());
+
+        anim.start_stage_transition(StepId::Sync, Direction::Forward, None);
+        anim.set_drawer_open(true);
+        run(&mut anim, t0, 40, 72);
+        anim.finish_stage_transition();
+        assert!(anim.last_tick.is_some(), "the drawer is still on its way");
+    }
+
+    #[test]
+    fn reduced_motion_has_no_change() {
+        let mut anim = AnimState::default();
+        anim.set_reduced_motion(true);
+        anim.start_stage_transition(StepId::Sync, Direction::Forward, Some(200.0));
+        assert!(!anim.is_stage_staggering() && !anim.is_stage_leaving() && !anim.is_active());
+        assert_eq!(anim.shown_step(StepId::Repo), StepId::Repo);
+        assert_eq!(anim.stage_block(3), BlockPose::REST);
+
+        // Switched on in the middle of the way.
+        anim.set_reduced_motion(false);
+        anim.start_stage_transition(StepId::Repo, Direction::Forward, None);
+        assert!(anim.is_stage_leaving());
+        anim.set_reduced_motion(true);
+        assert_eq!(anim.shown_step(StepId::Paint), StepId::Paint);
+        assert_eq!(anim.stage_block(0), BlockPose::REST);
+        assert!(!anim.is_active());
+    }
+
+    #[test]
+    fn software_renderer_only_slides() {
+        for (direction, sign) in [(Direction::Forward, 1.0), (Direction::Backward, -1.0)] {
+            let mut anim = AnimState { software_gpu: true, ..AnimState::default() };
+            let t0 = Instant::now();
+            anim.start_stage_transition(StepId::Sync, direction, Some(200.0));
+            assert!(anim.is_stage_staggering() && !anim.is_stage_leaving());
+            assert_eq!(anim.shown_step(StepId::Repo), StepId::Repo, "nothing leaves");
+            let (first, second) = (anim.stage_block(0), anim.stage_block(1));
+            assert_eq!((first.x, first.opacity, second.opacity), (sign * 16.0, 1.0, 1.0));
+            assert_eq!(first.y.at(100.0), 0.0);
+
+            anim.tick(t0, false);
+            run(&mut anim, t0, 4, 120);
+            let (first, second) = (anim.stage_block(0), anim.stage_block(1));
+            assert!(first.x * sign > 0.0 && first.x * sign < second.x * sign, "{first:?} {second:?}");
+            for index in 0..ARRIVE_MAX {
+                assert_eq!(anim.stage_block(index).opacity, 1.0, "no veil: {index}");
+            }
+
+            run(&mut anim, t0, 124, 480);
+            assert!(anim.is_stage_staggering(), "the eighth block is still coming");
+            run(&mut anim, t0, 484, 500);
+            assert!(!anim.is_stage_staggering() && !anim.is_active());
+        }
     }
 
     #[test]
@@ -498,11 +571,6 @@ mod tests {
     fn reduced_motion_snaps_transitions_suppresses_glow_and_slows_spinner() {
         let mut anim = AnimState::default();
         anim.set_reduced_motion(true);
-
-        anim.start_stage_transition(Direction::Backward);
-        assert!(!anim.is_stage_staggering());
-        assert_eq!(anim.stage_block_offset_px(0), 0.0);
-        assert!(!anim.is_active());
 
         anim.set_repo_counters(42, 7);
         assert_eq!(anim.commits.value, 42.0);

@@ -14,6 +14,8 @@ use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::glass;
 use crate::theme::{self, role};
 use crate::widgets::wave_link::acted;
+use crate::widgets::dropdown::dropdown;
+use crate::widgets::field::field;
 use crate::views::inspector::ACTION_H;
 use crate::views::split_wrap_row;
 use crate::widgets::notice::{with_notice, Notice};
@@ -363,13 +365,16 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
             8.0,
             6.0,
         ),
-        text_input("Đường dẫn thư mục git repo riêng…", form.repo_path)
-            .id(REPO_PATH_INPUT_ID)
-            .on_input(props.on_repo_path_input)
-            .padding([8, 10])
-            .size(12)
-            .font(theme::MONO_FONT)
-            .style(input_style),
+        field(
+            text_input("Đường dẫn thư mục git repo riêng…", form.repo_path)
+                .id(REPO_PATH_INPUT_ID)
+                .on_input(props.on_repo_path_input)
+                .padding([8, 10])
+                .size(12)
+                .font(theme::MONO_FONT)
+                .style(input_style),
+            true,
+        ),
         wide_button(
             "Chọn thư mục…",
             (props.config_loaded && !props.busy).then_some(props.on_pick_folder),
@@ -415,23 +420,26 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
             8.0,
             6.0,
         ),
-        text_input("git user.name", form.author_name)
-            .on_input(props.on_author_name_input)
-            .padding([8, 10])
-            .size(12)
-            .width(Length::Fill)
-            .style(input_style),
+        field(
+            text_input("git user.name", form.author_name)
+                .on_input(props.on_author_name_input)
+                .padding([8, 10])
+                .size(12)
+                .width(Length::Fill)
+                .style(input_style),
+            true,
+        ),
         with_notice(
-            Some(
+            Some(field(
                 text_input("git user.email", form.author_email)
                     .on_input(props.on_author_email_input)
                     .padding([8, 10])
                     .size(12)
                     .font(theme::UI_FONT)
                     .width(Length::Fill)
-                    .style(input_style)
-                    .into(),
-            ),
+                    .style(input_style),
+                true,
+            )),
             Some(Notice::new(eval.hint, badge_color)),
             8.0,
         ),
@@ -494,13 +502,16 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
 
         origin_block = origin_block
             .push(
-                text_input("https://github.com/<user>/<repo>.git", form.remote_url)
-                    .id(ORIGIN_URL_INPUT_ID)
-                    .on_input(props.on_remote_url_input)
-                    .padding([8, 10])
-                    .size(12)
-                    .font(theme::MONO_FONT)
-                    .style(input_style),
+                field(
+                    text_input("https://github.com/<user>/<repo>.git", form.remote_url)
+                        .id(ORIGIN_URL_INPUT_ID)
+                        .on_input(props.on_remote_url_input)
+                        .padding([8, 10])
+                        .size(12)
+                        .font(theme::MONO_FONT)
+                        .style(input_style),
+                    true,
+                ),
             )
             .push(text("Chọn nhanh từ gh:").size(12).color(role::SECONDARY_LABEL));
 
@@ -516,7 +527,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
             );
         } else {
             origin_block = origin_block.push(acted(
-                pick_list(repo_options, selected_option, props.on_select_gh_repo)
+                dropdown(repo_options, selected_option, props.on_select_gh_repo)
                     .placeholder("Chọn repository GitHub…")
                     .padding([6, 10])
                     .text_size(12)

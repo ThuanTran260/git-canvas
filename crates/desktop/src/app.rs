@@ -366,6 +366,8 @@ pub struct App {
     /// Only a software adapter (see `probe_adapters_task`): no drift, waves or pointer light
     /// for this session.
     pub software_gpu: bool,
+    /// No activity strip stood above the content a step change takes away.
+    strip_waits: bool,
     pub window_focused: bool,
     pub window_minimized: bool,
     pub window_size: Size,
@@ -647,15 +649,17 @@ impl App {
             .find(|c| c.in_range && !c.locked)
             .map(|c| c.date.clone());
 
+        let explicit_backend = std::env::var_os("ICED_BACKEND");
+        let forced_software = Self::forces_software(explicit_backend.as_deref());
         let startup_task = Task::batch([
             Self::load_config_task(&services),
             Self::load_account_task(&services, false),
             Self::load_repos_task(&services, 0, false),
             Self::measure_monitor_task(),
-            Self::probe_adapters_task(std::env::var_os("ICED_BACKEND")),
+            Self::probe_adapters_task(explicit_backend),
         ]);
 
-        let app = Self {
+        let mut app = Self {
             services,
             session: WorkflowSession::default(),
             anim: AnimState::for_boot(),
@@ -664,6 +668,7 @@ impl App {
             waves: WaveField::new(),
             motion_background: false,
             software_gpu: false,
+            strip_waits: false,
             window_focused: true,
             window_minimized: false,
             window_size: DEFAULT_WINDOW_SIZE,
@@ -745,6 +750,10 @@ impl App {
             explore: Explore::new(),
             links: WaveLinks::default(),
         };
+        // The probe is for the adapters wgpu would use: a forced software backend says itself.
+        if forced_software {
+            app.use_software_renderer();
+        }
         (app, startup_task)
     }
 
@@ -764,6 +773,22 @@ impl App {
             },
             |software_only| Message::AdaptersProbed { software_only },
         )
+    }
+
+    /// Whether `ICED_BACKEND` names the software renderer first: iced then takes it.
+    fn forces_software(explicit_backend: Option<&std::ffi::OsStr>) -> bool {
+        explicit_backend
+            .and_then(std::ffi::OsStr::to_str)
+            .and_then(|list| list.split(',').find(|name| !name.is_empty()))
+            .is_some_and(|name| matches!(name, "tiny-skia" | "tiny_skia"))
+    }
+
+    /// The CPU draws: the glass stands still and nothing leaves at a step change.
+    fn use_software_renderer(&mut self) {
+        self.software_gpu = true;
+        self.anim.software_gpu = true;
+        self.anim.finish_stage_transition();
+        self.waves.clear();
     }
 
     fn measure_monitor_task() -> Task<Message> {
@@ -1040,13 +1065,34 @@ impl App {
             .unwrap_or_else(|| self.schedule_templates_editor.text())
     }
 
-    /// Selects `step`, sliding the stage when it changes.
+    /// Selects `step`, handing the stage over when it changes.
     fn show_step(&mut self, step: StepId) {
         let prev_step = self.session.selected_step_id;
         self.session.select_step(step);
-        if step != prev_step {
-            self.anim.start_stage_transition(self.session.direction);
+        self.hand_over_stage(prev_step, self.session.direction);
+    }
+
+    /// Hands the columns over from step `from` to the selected one.
+    fn hand_over_stage(&mut self, from: StepId, direction: Direction) {
+        if from == self.session.selected_step_id {
+            return;
         }
+        // Over content with no strip above it, one that comes up now is the new step's. A change
+        // still leaving has the same content on screen, so it keeps its answer.
+        if !self.anim.is_stage_leaving() {
+            self.strip_waits = self.stage_activity().is_none();
+        }
+        // The new blocks come partly from the height of the click that asked for them.
+        let from_y = self.links.acted_at.map(|at| at.y);
+        self.anim.start_stage_transition(from, direction, from_y);
+        if self.window_minimized {
+            self.anim.finish_stage_transition();
+        }
+    }
+
+    /// The step whose controls and lists are on screen: the old one while it leaves.
+    fn shown_step(&self) -> StepId {
+        self.anim.shown_step(self.session.selected_step_id)
     }
 
     /// A heatmap stroke brings up the Paint step, so the brush is on screen.
@@ -1808,6 +1854,7 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let step = self.session.selected_step_id;
+        let shown = self.shown_step();
         let drawer = self.active_drawer.is_some();
         let modal = self.autofill_modal.open;
         let person = from_the_person(&message);
@@ -1835,10 +1882,14 @@ impl App {
             let status = self.boot_status();
             self.boot_screen.say(status);
         }
-        if self.session.selected_step_id == step {
+        // Whatever the message stopped, with no frames to come the clock stops with it.
+        if !self.needs_animation_frames() {
+            self.anim.rest_clock();
+        }
+        if self.shown_step() == shown {
             return task;
         }
-        // Every step shares one detail scrollable: each opens at its top.
+        // Every step shares one detail scrollable: each opens at its top, once it is on screen.
         Task::batch([
             task,
             operation::snap_to(DETAIL_SCROLL_ID, scrollable::RelativeOffset::START),
@@ -1867,8 +1918,13 @@ impl App {
             }
             Message::SelectStep(step) => {
                 self.heatmap_focus_active = false;
+                let covered = self.explore.is_open();
                 self.explore.leave();
                 self.show_step(step);
+                // Explore covered the steps: nothing of the old one was on screen.
+                if covered {
+                    self.anim.skip_stage_leave();
+                }
             }
             Message::FocusRepoStep(target) => {
                 self.heatmap_focus_active = false;
@@ -1879,10 +1935,9 @@ impl App {
                 if target == RepoFocusTarget::Origin {
                     self.editing_origin = true;
                 }
-                if prev_step != StepId::Repo {
-                    self.anim
-                        .start_stage_transition(self.session.direction);
-                }
+                self.hand_over_stage(prev_step, self.session.direction);
+                // The field has to be there to take the keys.
+                self.anim.skip_stage_leave();
                 return operation::focus(focus_target_id(target));
             }
             Message::ToggleReducedMotion => {
@@ -1901,8 +1956,7 @@ impl App {
             }
             Message::AdaptersProbed { software_only } => {
                 if software_only {
-                    self.software_gpu = true;
-                    self.waves.clear();
+                    self.use_software_renderer();
                 }
             }
             Message::ToggleDrawer(tab) => {
@@ -1942,7 +1996,12 @@ impl App {
                 if minimized {
                     // Old waves must not wait for the window to come back.
                     self.waves.clear();
-                } else {
+                }
+                // Nothing travels through a resize, and nothing moves off screen.
+                if minimized || size != self.window_size {
+                    self.anim.finish_stage_transition();
+                }
+                if !minimized {
                     self.window_size = size;
                 }
                 self.window_minimized = minimized;
@@ -2816,10 +2875,7 @@ impl App {
                 self.close_drawer();
                 let prev_step = self.session.selected_step_id;
                 self.session.select_step(StepId::Commits);
-                if prev_step != StepId::Commits {
-                    self.anim
-                        .start_stage_transition(self.session.direction);
-                }
+                self.hand_over_stage(prev_step, self.session.direction);
                 if !self.session.is_repo_busy()
                     && (self.preview.is_none() || !self.preview_matches_inputs())
                 {
@@ -2831,10 +2887,9 @@ impl App {
                 self.invalidate_preview();
                 let prev_step = self.session.selected_step_id;
                 self.session.select_step(StepId::Paint);
-                if prev_step != StepId::Paint {
-                    self.anim
-                        .start_stage_transition(Direction::Backward);
-                }
+                self.hand_over_stage(prev_step, Direction::Backward);
+                // Step 4 lost its preview above: what would leave was never on screen.
+                self.anim.skip_stage_leave();
             }
             Message::PreviewCompleted(result) => match result {
                 Ok(preview) => {
@@ -2919,9 +2974,9 @@ impl App {
                     self.rebuild_heatmap_grid();
                     let prev_step = self.session.selected_step_id;
                     self.session.advance_after_execute();
-                    if self.session.selected_step_id != prev_step {
-                        self.anim.start_stage_transition(Direction::Forward);
-                    }
+                    self.hand_over_stage(prev_step, Direction::Forward);
+                    // As on the way back: step 4 has no preview left to leave with.
+                    self.anim.skip_stage_leave();
                     self.toasts.push(
                         ToastKind::Success,
                         format!("Đã tạo {count} commit cục bộ (chỉ local, chưa push)."),
@@ -3056,10 +3111,7 @@ impl App {
                 self.heatmap_focus_active = false;
                 let prev_step = self.session.selected_step_id;
                 self.session.select_step(StepId::Sync);
-                if prev_step != StepId::Sync {
-                    self.anim
-                        .start_stage_transition(self.session.direction);
-                }
+                self.hand_over_stage(prev_step, self.session.direction);
                 let username = self.effective_username().trim().to_string();
                 let pat_ready =
                     self.auth_mode != AuthMode::Pat || !self.pat_input.trim().is_empty();
@@ -3464,11 +3516,11 @@ impl App {
         })
     }
 
-    /// The panel under the hero: the selected step's lists and tables. Controls stay in
+    /// The panel under the hero: the lists and tables of `step`. Controls stay in
     /// the inspector.
-    fn view_detail_area(&self) -> Element<'_, Message> {
+    fn view_detail_area(&self, step: StepId) -> Element<'_, Message> {
         let stagger = Stagger::from_anim(&self.anim);
-        let (title, content) = match self.session.selected_step_id {
+        let (title, content) = match step {
             StepId::Sync => (
                 Some("Chi tiết đồng bộ".to_string()),
                 sync_detail(self.step_sync_props()),
@@ -3502,7 +3554,7 @@ impl App {
             text(title)
                 .font(theme::type_scale::HEADLINE.font)
                 .size(theme::type_scale::HEADLINE.size)
-                .color(role::LABEL.scale_alpha(stagger.alpha(0)))
+                .color(role::LABEL)
                 .into()
         });
         let blocks = column(
@@ -3597,9 +3649,8 @@ impl App {
         action_row(secondary, primary)
     }
 
-    /// The right column: the selected step's controls over its action row.
-    fn view_inspector(&self) -> Element<'_, Message> {
-        let step = self.session.selected_step_id;
+    /// The right column: the controls of `step` over the selected step's action row.
+    fn view_inspector(&self, step: StepId) -> Element<'_, Message> {
         let stagger = Stagger::from_anim(&self.anim);
 
         let (title, help, inner): (_, _, Element<'_, Message>) = match step {
@@ -3643,8 +3694,10 @@ impl App {
 
         let active_stage = self.stage_activity();
         let (phase, reduced_motion) = (self.anim.spinner_phase, self.anim.reduced_motion);
+        // Opening over the leaving content, the strip would push that content down.
+        let strip = active_stage.filter(|_| !(self.strip_waits && self.anim.is_stage_leaving()));
         let inner: Element<'_, Message> =
-            with_strip(inner, active_stage, 10.0, move |&kind, alpha| {
+            with_strip(inner, strip, 10.0, move |&kind, alpha| {
                 activity_status_strip(activity_label(kind), phase, reduced_motion, alpha)
             })
             .above()
@@ -3653,7 +3706,7 @@ impl App {
         let mut card_stack = Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
-            .push(inspector(title, help, inner, self.view_action_row()));
+            .push(inspector(title, help, stagger.alpha(0), inner, self.view_action_row()));
         if let Some(kind) = active_stage {
             let accent = if kind == ActivityKind::Push {
                 role::SUCCESS
@@ -3728,7 +3781,7 @@ impl App {
     fn view_center_column(&self) -> Element<'_, Message> {
         column![
             glass_panel_fit(self.view_hero()),
-            glass_panel(self.view_detail_area()),
+            glass_panel(self.view_detail_area(self.shown_step())),
         ]
         .spacing(theme::space::COLUMN_GAP)
         .width(Length::Fill)
@@ -3796,7 +3849,7 @@ impl App {
                 glass_panel(sidebar(sidebar_props())),
                 glass_panel(icon_rail(sidebar_props())),
                 self.view_center_column(),
-                glass_panel(self.view_inspector()),
+                glass_panel(self.view_inspector(self.shown_step())),
                 self.window_scale,
                 self.surface_input(),
             )
@@ -4433,7 +4486,7 @@ pub mod tests {
     fn proceed_to_commits_switches_step_and_starts_preview() {
         let mut app = synced_ready_app();
         let _ = app.update(Message::SelectStep(StepId::Push));
-        tick_frames(&mut app, 50);
+        tick_frames(&mut app, 80);
         assert!(!app.anim.is_stage_staggering());
         let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
 
@@ -4475,6 +4528,236 @@ pub mod tests {
         assert_eq!(app.session.selected_step_id, StepId::Paint);
         assert_eq!(app.session.direction, Direction::Backward);
         assert!(app.heatmap_focus_active);
+    }
+
+    // ---- the step change -----------------------------------------------------------
+
+    /// A settled app on Sync, whose body has controls to click.
+    fn app_on_sync() -> App {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::SetAuthMode(AuthMode::Public));
+        app
+    }
+
+    #[test]
+    fn the_action_row_is_the_new_steps_at_once() {
+        let mut app = app_on_step4_with_commits_ahead();
+        let _ = app.update(Message::SelectStep(StepId::Push));
+        assert_eq!(app.shown_step(), StepId::Commits, "step 4 is still leaving");
+        assert!(action_row_messages(&app).contains("ActionHoldStart"));
+    }
+
+    #[test]
+    fn old_content_takes_no_click() {
+        let mut app = app_on_sync();
+        assert!(!inspector_body_clicks(&app).is_empty(), "the Sync body has controls");
+
+        let _ = app.update(Message::SelectStep(StepId::Repo));
+        assert_eq!(app.shown_step(), StepId::Sync);
+        let clicks = inspector_body_clicks(&app);
+        assert!(clicks.is_empty(), "{clicks:?}");
+
+        tick_frames(&mut app, 6);
+        assert_eq!(app.shown_step(), StepId::Repo);
+        assert!(!inspector_body_clicks(&app).is_empty(), "what arrives takes input at once");
+    }
+
+    #[test]
+    fn after_the_change_no_frames() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::SelectStep(StepId::Paint));
+        assert!(app.needs_animation_frames());
+        tick_frames(&mut app, 80);
+        assert!(!app.anim.is_stage_staggering() && !app.needs_animation_frames());
+        assert_eq!(app.shown_step(), StepId::Paint);
+    }
+
+    #[test]
+    fn the_height_of_the_click_reaches_the_change() {
+        let mut app = settled_boot_app();
+        motion::note_action(Point::new(60.0, 400.0));
+        let _ = app.update(Message::SelectStep(StepId::Repo));
+        tick_frames(&mut app, 6);
+        // A block at 300 starts (400 - 300) * 0.1 px lower.
+        let rise = app.anim.stage_block(0).y.at(300.0);
+        assert!((rise - 10.0).abs() < 0.5, "{rise}");
+    }
+
+    #[test]
+    fn a_resize_or_minimise_mid_change_lands_on_the_new_step() {
+        let mut app = settled_boot_app();
+        let same = app.window_size;
+        let _ = app.update(Message::SelectStep(StepId::Repo));
+        let _ = app.update(Message::WindowResized(same));
+        assert!(app.anim.is_stage_staggering(), "nothing changed size");
+        for size in [Size::new(1200.0, 800.0), Size::ZERO] {
+            let _ = app.update(Message::SelectStep(StepId::Paint));
+            let _ = app.update(Message::SelectStep(StepId::Repo));
+            let _ = app.update(Message::WindowResized(size));
+            assert!(!app.anim.is_stage_staggering(), "{size:?}");
+            assert_eq!(app.shown_step(), StepId::Repo);
+        }
+        // Nothing starts while the window is minimised.
+        let _ = app.update(Message::SelectStep(StepId::Sync));
+        assert!(!app.anim.is_stage_staggering());
+    }
+
+    #[test]
+    fn with_nothing_of_the_old_step_wanted_the_new_one_arrives_at_once() {
+        // Coming from Explore, which covers the steps.
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::Explore(explore::Message::Enter));
+        assert!(app.explore.is_open());
+        let _ = app.update(Message::SelectStep(StepId::Repo));
+        assert_eq!(app.shown_step(), StepId::Repo);
+        assert!(app.anim.is_stage_staggering(), "the blocks still arrive");
+
+        // Sent to a field, which has to be there to take the keys.
+        tick_frames(&mut app, 80);
+        let _ = app.update(Message::SelectStep(StepId::Sync));
+        tick_frames(&mut app, 80);
+        let _ = app.update(Message::FocusRepoStep(RepoFocusTarget::Origin));
+        assert_eq!(app.shown_step(), StepId::Repo);
+    }
+
+    #[test]
+    fn a_software_adapter_leaves_only_the_slide() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::AdaptersProbed { software_only: true });
+        let _ = app.update(Message::SelectStep(StepId::Repo));
+        assert_eq!(app.shown_step(), StepId::Repo);
+        assert!(app.anim.is_stage_staggering() && !app.anim.is_stage_leaving());
+    }
+
+    /// The first two frames of a change that is started long after `t0`.
+    fn frames_long_after(app: &mut App, t0: Instant) {
+        for ms in [5000, 5016] {
+            let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(ms)));
+        }
+    }
+
+    #[test]
+    fn a_change_after_one_cut_short_still_plays() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::SelectStep(StepId::Repo));
+        let t0 = tick_frames(&mut app, 6);
+        let _ = app.update(Message::WindowResized(Size::new(1200.0, 800.0)));
+        let _ = app.update(Message::SelectStep(StepId::Paint));
+        // The time between the two clicks is no part of the change.
+        frames_long_after(&mut app, t0);
+        assert!(app.anim.is_stage_leaving());
+    }
+
+    #[test]
+    fn a_change_after_a_reply_stopped_the_frames_still_plays() {
+        let mut app = settled_boot_app();
+        app.session.activity_start(ActivityKind::Repo);
+        let t0 = tick_frames(&mut app, 6);
+        let _ = app.update(Message::RepoConfigUpdated(Err("no".to_string())));
+        // An error stays on screen and asks for no ticks.
+        assert!(!app.needs_animation_frames() && !app.needs_toast_expiry_ticks());
+        let _ = app.update(Message::SelectStep(StepId::Repo));
+        frames_long_after(&mut app, t0);
+        assert!(app.anim.is_stage_leaving());
+    }
+
+    /// The window's first frame after step 4 is gone: the panels of step `title` and `detail`,
+    /// none of step 4's.
+    fn assert_nothing_of_step_4(app: &App, title: &str) {
+        let texts = window_texts(app);
+        let has = |label: &str| texts.iter().any(|(_, text)| text == label);
+        assert!(has(title), "{texts:?}");
+        assert!(!has("Bước 4 — Xem trước & kiểm tra") && !has("Danh sách dry-run"), "{texts:?}");
+    }
+
+    #[test]
+    fn back_to_the_draft_shows_nothing_of_step_4() {
+        let mut app = app_on_step4_with_commits_ahead();
+        app.preview = Some(sample_preview_with_commit());
+        let _ = app.update(Message::BackToEditDraft);
+        assert_nothing_of_step_4(&app, "Bước 3 — Tô & Auto-fill");
+    }
+
+    #[test]
+    fn after_the_commits_nothing_of_step_4_is_shown() {
+        let mut app = app_on_step4_with_commits_ahead();
+        app.preview = Some(sample_preview_with_commit());
+        app.session.activity_start(ActivityKind::Execute);
+        let _ = app.update(Message::ExecuteCommitsCompleted(Ok(sample_execute_response())));
+        assert_nothing_of_step_4(&app, "Bước 5 — Push lên GitHub");
+    }
+
+    /// The inspector's texts after the frame at `at`, on a widget tree that lives on in `cache`.
+    fn inspector_frame(
+        app: &App,
+        cache: &mut iced_runtime::user_interface::Cache,
+        renderer: &mut iced::Renderer,
+        at: Instant,
+    ) -> Vec<(iced::Rectangle, String)> {
+        let mut ui = iced_runtime::UserInterface::build(
+            app.view_inspector(app.shown_step()),
+            Size::new(320.0, 900.0),
+            std::mem::take(cache),
+            renderer,
+        );
+        let _ = ui.update(
+            &[iced::Event::Window(iced::window::Event::RedrawRequested(at))],
+            iced::mouse::Cursor::Unavailable,
+            renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut Vec::new(),
+        );
+        let mut texts = Texts::default();
+        ui.operate(renderer, &mut texts);
+        *cache = ui.into_cache();
+        texts.0
+    }
+
+    fn shows(texts: &[(iced::Rectangle, String)], label: &str) -> bool {
+        texts.iter().any(|(_, text)| text == label)
+    }
+
+    #[test]
+    fn a_strip_that_comes_up_with_the_change_waits_for_the_new_content() {
+        let mut app = synced_ready_app();
+        let day = days_ago(&app, 3);
+        let _ = app.update(Message::HeatmapPaint(day, PaintOrigin::Press));
+        let _ = app.update(Message::SelectStep(StepId::Paint));
+        let t0 = tick_frames(&mut app, 80);
+        let label = activity_label(ActivityKind::Preview);
+        let (mut cache, mut renderer) = (Default::default(), headless_renderer());
+        let _ = inspector_frame(&app, &mut cache, &mut renderer, t0);
+
+        let _ = app.update(Message::ProceedToCommitsFromDraft);
+        assert_eq!(app.stage_activity(), Some(ActivityKind::Preview));
+        assert!(app.anim.is_stage_leaving());
+        // Over the leaving content it would push that content down.
+        let texts = inspector_frame(&app, &mut cache, &mut renderer, t0 + Duration::from_millis(16));
+        assert!(!shows(&texts, label), "{texts:?}");
+
+        tick_frames(&mut app, 6);
+        assert_eq!(app.shown_step(), StepId::Commits);
+        let texts = inspector_frame(&app, &mut cache, &mut renderer, t0 + Duration::from_millis(96));
+        assert!(shows(&texts, label), "{texts:?}");
+    }
+
+    #[test]
+    fn a_strip_already_up_stays_while_the_old_content_leaves() {
+        let mut app = settled_boot_app();
+        app.session.activity_start(ActivityKind::Repo);
+        let _ = app.update(Message::SelectStep(StepId::Repo));
+        assert!(app.anim.is_stage_leaving());
+        let (mut cache, mut renderer) = (Default::default(), headless_renderer());
+        let texts = inspector_frame(&app, &mut cache, &mut renderer, Instant::now());
+        assert!(shows(&texts, activity_label(ActivityKind::Repo)), "{texts:?}");
+    }
+
+    #[test]
+    fn a_forced_software_backend_counts_as_no_gpu() {
+        let forced = |value: &str| App::forces_software(Some(value.as_ref()));
+        assert!(forced("tiny-skia") && forced("tiny_skia,wgpu"));
+        assert!(!forced("wgpu") && !forced("wgpu,tiny-skia"));
+        assert!(!App::forces_software(None));
     }
 
     #[test]
@@ -4576,7 +4859,7 @@ pub mod tests {
         assert!(app.needs_animation_frames());
 
         let t0 = Instant::now().max(app.fx_now);
-        for i in 0..=50 {
+        for i in 0..=80 {
             let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(i * 16)));
         }
         assert!(!app.needs_animation_frames());
@@ -5287,8 +5570,10 @@ pub mod tests {
         assert_eq!(app.last_created_batch, Some(batch));
         assert_eq!(app.repo_status, Some(status));
         assert_eq!(app.session.selected_step_id, StepId::Push);
-        assert!(app.anim.is_stage_staggering());
-        assert!(app.anim.stage_block_offset_px(0) > 0.0);
+        // Step 4 has nothing left to leave: step 5 comes from the right at once.
+        assert_eq!(app.shown_step(), StepId::Push);
+        tick_frames(&mut app, 6);
+        assert!(app.anim.stage_block(0).x > 0.0);
     }
 
     #[test]
@@ -5761,7 +6046,7 @@ pub mod tests {
     fn inspector_body_clicks(app: &App) -> Vec<Message> {
         use crate::views::guide_zone::overlay_harness;
         overlay_harness::click_each(
-            app.view_inspector(),
+            app.view_inspector(app.shown_step()),
             iced::Size::new(320.0, 900.0),
             overlay_harness::grid(0..320, 0..830),
         )
@@ -6829,23 +7114,27 @@ pub mod tests {
         assert_eq!(app.draft_counts.get(&d).copied(), Some(2), "draft survives a failure");
     }
 
+    /// Gathers the texts of a widget tree, with where they are laid out.
+    #[derive(Default)]
+    struct Texts(Vec<(iced::Rectangle, String)>);
+
+    impl iced_runtime::core::widget::Operation<()> for Texts {
+        fn traverse(
+            &mut self,
+            operate: &mut dyn FnMut(&mut dyn iced_runtime::core::widget::Operation<()>),
+        ) {
+            operate(self);
+        }
+
+        fn text(&mut self, _: Option<&iced::widget::Id>, bounds: iced::Rectangle, text: &str) {
+            self.0.push((bounds, text.to_string()));
+        }
+    }
+
     /// Every text of the whole window at the default size, with where it is laid out.
     fn window_texts(app: &App) -> Vec<(iced::Rectangle, String)> {
         use iced_runtime::core::layout::{Layout, Limits};
-        use iced_runtime::core::widget::{Operation, Tree};
-
-        #[derive(Default)]
-        struct Texts(Vec<(iced::Rectangle, String)>);
-
-        impl Operation<()> for Texts {
-            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
-                operate(self);
-            }
-
-            fn text(&mut self, _: Option<&iced::widget::Id>, bounds: iced::Rectangle, text: &str) {
-                self.0.push((bounds, text.to_string()));
-            }
-        }
+        use iced_runtime::core::widget::Tree;
 
         theme::register_bundled_fonts_for_test();
         let renderer = headless_renderer();
@@ -7086,6 +7375,7 @@ pub mod tests {
             ..sample_preview_with_commit()
         });
         let _ = app.update(Message::SelectStep(StepId::Commits));
+        tick_frames(&mut app, 80);
 
         let mut tree = iced::advanced::widget::Tree::empty();
         let (viewport, content, _) = run_on_view(&app, &mut tree, Vec::new(), DETAIL_SCROLL_ID);
@@ -7098,8 +7388,17 @@ pub mod tests {
         assert_eq!(scrolled, 300.0, "the test scrolled the table");
 
         let task = app.update(Message::SelectStep(StepId::Paint));
+        let (_, _, offset) =
+            run_on_view(&app, &mut tree, widget_operations(task), DETAIL_SCROLL_ID);
+        assert_eq!(offset, 300.0, "the old content leaves from where it was read");
+
+        // The frame that brings the new content opens it at its top.
+        let t0 = Instant::now().max(app.fx_now);
+        let _ = app.update(Message::AnimationTick(t0));
+        let task = app.update(Message::AnimationTick(t0 + Duration::from_millis(96)));
         let (viewport, content, offset) =
             run_on_view(&app, &mut tree, widget_operations(task), DETAIL_SCROLL_ID);
+        assert_eq!(app.shown_step(), StepId::Paint);
         assert!(content > viewport + 400.0, "the draft list must overflow: {content} in {viewport}");
         assert_eq!(offset, 0.0, "the draft list opens part-way down");
     }
