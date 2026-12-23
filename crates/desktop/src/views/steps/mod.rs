@@ -544,7 +544,7 @@ mod tests {
 
         let renderer = crate::theme::test_renderer(13.0);
         for (leaving, expected) in [(false, 1), (true, 0)] {
-            let field: iced::widget::TextInput<'_, TestMsg> = text_input("", "").width(100);
+            let field: iced::widget::TextInput<'_, TestMsg> = iced::widget::text_input("", "").width(100);
             let mut view = posed(BlockPose::REST, leaving).block(0, field);
             let mut tree = Tree::new(view.as_widget());
             let limits = layout::Limits::new(Size::ZERO, SIZE);
