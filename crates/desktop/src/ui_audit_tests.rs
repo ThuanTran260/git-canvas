@@ -2219,6 +2219,7 @@ const MONO_DATA_SITES: &[(&str, &str, usize)] = &[
 
 /// Explore files that draw code or paths, which may use the mono face anywhere.
 const MONO_CODE_FILES: &[&str] = &[
+    "explore/card_above.rs",
     "explore/card_body.rs",
     "explore/card_view.rs",
     "explore/diff_text.rs",

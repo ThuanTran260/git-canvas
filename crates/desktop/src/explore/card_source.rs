@@ -1,0 +1,192 @@
+//! What a section shows, made safe to draw and ready to wrap.
+
+use std::sync::Arc;
+
+use git_canvas_core::browse::patch::LINE_LIMIT;
+use git_canvas_core::browse::{FileDiff, FileStatus, Line, LineKind};
+
+use super::diff_text::DiffText;
+use super::key::Key;
+
+/// The most characters of a path or title that are kept.
+const TITLE_LIMIT: usize = 300;
+
+/// What the map knows about a chosen item. A file without a patch can also be a `Diff` without
+/// lines, which keeps the old name of a rename.
+#[derive(Clone)]
+pub enum SectionText {
+    Loading,
+    NoPatch { url: String },
+    Diff(Arc<FileDiff>),
+    Prose { title: String, text: Arc<str>, url: String },
+}
+
+/// Without what is in it: that is private code.
+impl std::fmt::Debug for SectionText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Loading => "Loading",
+            Self::NoPatch { .. } => "NoPatch",
+            Self::Diff(_) => "Diff",
+            Self::Prose { .. } => "Prose",
+        })
+    }
+}
+
+impl SectionText {
+    /// Whether both show the same thing.
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Loading, Self::Loading) => true,
+            (Self::NoPatch { url: a }, Self::NoPatch { url: b }) => a == b,
+            (Self::Diff(a), Self::Diff(b)) => Arc::ptr_eq(a, b),
+            (
+                Self::Prose { title: a, text: b, url: c },
+                Self::Prose { title: d, text: e, url: f },
+            ) => a == d && b == e && c == f,
+            _ => false,
+        }
+    }
+}
+
+/// One item with what drawing it needs, shared by the card it is on.
+#[derive(Debug)]
+pub struct Source {
+    raw: SectionText,
+    /// Path, or title of a pull request or comment; safe to draw.
+    pub title: String,
+    /// The path before a rename, safe to draw.
+    pub old_path: Option<String>,
+    pub added: u32,
+    pub removed: u32,
+    /// Empty when there is nothing to show but a note.
+    pub text: DiffText,
+}
+
+impl Source {
+    pub fn new(key: &Key, raw: SectionText) -> Self {
+        // What to call an item of which nothing but the key is known.
+        let name = match key {
+            Key::File(_, _, path) => clean(path),
+            Key::Pr(_, _, number) => format!("PR #{number}"),
+            Key::Comment(..) => "Bình luận".to_string(),
+            _ => String::new(),
+        };
+        let (mut added, mut removed, mut old_path) = (0, 0, None);
+        let (title, text) = match &raw {
+            SectionText::Loading | SectionText::NoPatch { .. } => (name, diff_of(Vec::new())),
+            SectionText::Diff(file) => {
+                (added, removed) = (file.added, file.removed);
+                old_path = file.old_path.as_deref().map(clean);
+                (clean(&file.path), DiffText::new(file))
+            }
+            SectionText::Prose { title, text, .. } => (clean(title), prose(text)),
+        };
+        Self { raw, title, old_path, added, removed, text }
+    }
+
+    /// Whether `raw` shows what this was made from.
+    pub fn made_from(&self, raw: &SectionText) -> bool {
+        self.raw.same(raw)
+    }
+
+    pub fn url(&self) -> Option<&str> {
+        match &self.raw {
+            SectionText::Loading => None,
+            SectionText::NoPatch { url } | SectionText::Prose { url, .. } => Some(url),
+            SectionText::Diff(file) => Some(&file.url),
+        }
+    }
+
+    pub fn is_prose(&self) -> bool {
+        matches!(self.raw, SectionText::Prose { .. })
+    }
+
+    pub fn is_loading(&self) -> bool {
+        matches!(self.raw, SectionText::Loading)
+    }
+
+    /// What stands in place of the lines; `None` when there are lines, or nothing to say.
+    pub fn note(&self) -> Option<&'static str> {
+        if !self.text.lines().is_empty() {
+            return None;
+        }
+        match self.raw {
+            SectionText::Loading => Some("Đang tải…"),
+            SectionText::Prose { .. } => None,
+            _ => Some("GitHub không gửi nội dung thay đổi cho file này"),
+        }
+    }
+
+    pub fn can_copy(&self) -> bool {
+        match &self.raw {
+            SectionText::Prose { .. } => true,
+            SectionText::Diff(file) => file.lines.is_some(),
+            _ => false,
+        }
+    }
+
+    /// The whole patch, or the whole text, with every line as GitHub sent it.
+    pub fn copy(&self) -> Option<String> {
+        match &self.raw {
+            SectionText::Prose { text, .. } => Some(text.to_string()),
+            SectionText::Diff(file) => {
+                let lines = file.lines.as_ref()?;
+                let mut patch = String::new();
+                for line in lines {
+                    patch.push_str(match line.kind {
+                        LineKind::Context => " ",
+                        LineKind::Add => "+",
+                        LineKind::Remove => "-",
+                        LineKind::Hunk | LineKind::Note => "",
+                    });
+                    patch.push_str(line.full.as_deref().unwrap_or(&line.text));
+                    patch.push('\n');
+                }
+                Some(patch)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Replaces what could break or reorder the screen, and cuts what is very long.
+fn clean(text: &str) -> String {
+    text.chars().take(TITLE_LIMIT).map(safe).collect()
+}
+
+fn safe(c: char) -> char {
+    match c {
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
+            '\u{fffd}'
+        }
+        '\t' | '\n' => ' ',
+        c if c.is_control() => '\u{fffd}',
+        c => c,
+    }
+}
+
+fn diff_of(lines: Vec<Line>) -> DiffText {
+    DiffText::new(&FileDiff {
+        path: String::new(),
+        old_path: None,
+        status: FileStatus::Modified,
+        added: 0,
+        removed: 0,
+        lines: Some(lines),
+        url: String::new(),
+    })
+}
+
+/// A pull request or comment body as lines that wrap like code; a very long paragraph ends in
+/// "…".
+fn prose(text: &str) -> DiffText {
+    let lines = text.lines().map(|line| {
+        let mut shown: String = line.chars().take(LINE_LIMIT).map(safe).collect();
+        if line.chars().nth(LINE_LIMIT).is_some() {
+            shown.push('…');
+        }
+        Line { kind: LineKind::Context, old: None, new: None, text: shown, full: None }
+    });
+    diff_of(lines.collect())
+}
