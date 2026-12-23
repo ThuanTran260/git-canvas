@@ -240,7 +240,7 @@ impl Tree {
             self.attach_comment(at, repo, sha, None, comment);
         }
         if detail.gaps.contains(&Gap::MoreComments) {
-            self.attach_note(at, Note::MoreComments, "Chưa hiện hết bình luận", "Xem đủ trên GitHub");
+            self.attach_note(at, Note::MoreComments, "Còn bình luận khác", "Xem đủ trên GitHub");
         }
         for gap in &detail.gaps {
             if let Gap::Extras(error) = gap {
@@ -312,6 +312,12 @@ impl Tree {
     pub fn set_branch(&mut self, key: &Key, branch: Branch) {
         let Some(at) = self.find(key) else { return };
         if matches!(self.nodes[at].kind, Kind::Comment | Kind::File | Kind::Helper) {
+            return;
+        }
+        // A refresh forgets every closed branch, and each change lays the whole tree out again.
+        let node = &self.nodes[at];
+        let forgotten = node.branch == Branch::NotLoaded && node.children.is_empty();
+        if forgotten && branch == Branch::NotLoaded {
             return;
         }
         // "More" goes only when the retry takes its place.
@@ -1081,6 +1087,19 @@ mod tests {
             assert!(tree.revision() > last);
             last = tree.revision();
         }
+    }
+
+    #[test]
+    fn forgetting_what_was_never_loaded_leaves_the_tree_alone() {
+        let mut tree = Tree::new();
+        tree.set_repos(repos(&["a", "b"]));
+        let before = tree.revision();
+        tree.set_branch(&repo_key("a"), Branch::NotLoaded);
+        assert_eq!(tree.revision(), before, "a refresh does this for every closed branch");
+        tree.set_branch(&repo_key("a"), Branch::Loading);
+        tree.set_branch(&repo_key("a"), Branch::NotLoaded);
+        let at = tree.find(&repo_key("a")).expect("the repository");
+        assert!(tree.nodes()[at].children.is_empty(), "its placeholders go");
     }
 
     #[test]

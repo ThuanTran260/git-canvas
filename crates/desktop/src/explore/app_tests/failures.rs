@@ -2,12 +2,14 @@
 //! text, also when the node has no room for it.
 
 use chrono::{DateTime, Local};
+use git_canvas_core::browse::{CommentPage, CommitDetail, Gap, PrEntry, PrState};
 use git_canvas_core::gh_cli::GhFailure;
 
 use super::walk::{desk_on, rich_desk, Rich, LIMITED, WORKS};
 use super::*;
 use crate::explore::key::Note;
 use crate::explore::scene::Scene;
+use crate::explore::tree::Kind;
 
 /// The first repository of the account, and its newest commit.
 fn first_repo() -> Key {
@@ -135,4 +137,54 @@ fn the_retry_beside_the_files_of_a_commit_can_be_read_whole_too() {
     desk.settle();
     let retry = Key::Note(Box::new(first_commit()), Note::Extras);
     assert_eq!(drawn(&desk, &retry, 1.0), ["Thử lại", "GitHub trả lời quá lâu"]);
+}
+
+#[test]
+fn every_fixed_wording_fits_its_node() {
+    let (mut desk, _gh) = rich_desk(2, 3);
+    desk.tell(Message::Explore(Explored::Enter));
+    desk.tell(explored(MapEvent::Load(first_repo())));
+    desk.settle();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut check = |desk: &Desk| {
+        let nodes = desk.app.explore.tree.nodes().iter();
+        let helpers: Vec<_> = nodes.filter(|node| node.kind == Kind::Helper).cloned().collect();
+        for node in helpers {
+            let words = drawn(desk, &node.key, 1.0);
+            assert_eq!(words, [node.title.clone(), node.detail.clone()], "{:?}", node.key);
+            seen.insert(node.title);
+        }
+    };
+    let Key::Commit(repo, sha) = first_commit() else { unreachable!() };
+    let pr = PrEntry {
+        number: 1,
+        title: "pr".into(),
+        body: String::new(),
+        state: PrState::Open,
+        author: "me".into(),
+        url: "u".into(),
+        comments: 1,
+    };
+    let detail = CommitDetail {
+        files: Vec::new(),
+        next_files: Some(2),
+        prs: vec![pr],
+        comments: Vec::new(),
+        merge: false,
+        gaps: vec![Gap::MorePrs, Gap::MoreComments],
+    };
+    let pr = Key::Pr(repo.clone(), sha.clone(), 1);
+    let tree = &mut desk.app.explore.tree;
+    tree.set_detail(&repo, &sha, &detail);
+    tree.add_file_limit(&repo, &sha);
+    tree.add_comments(&pr, &CommentPage { comments: Vec::new(), next: Some("c".into()) }, true);
+    check(&desk);
+    // From the leaves up, as an empty branch has nothing under it.
+    for key in [pr, first_commit(), first_repo(), Key::Root] {
+        for branch in [Branch::Loading, Branch::Empty] {
+            desk.app.explore.tree.set_branch(&key, branch);
+            check(&desk);
+        }
+    }
+    assert!(seen.len() >= 10, "{seen:?}");
 }
