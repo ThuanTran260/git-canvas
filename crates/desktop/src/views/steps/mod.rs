@@ -162,9 +162,8 @@ impl<Message> Widget<Message, Theme, Renderer> for Posed<'_, Message> {
         }
         let cursor = cursor - shift;
         // A scrollable clips only what overflows it, and a veil ends at the viewport: without
-        // the layer a card would stick out beside its list, at full strength. A list that fits
-        // ends where its last card does: the pixel around it keeps that card's edge whole at a
-        // fractional scale.
+        // the layer a card would stick out beside its list, at full strength. The pixel around
+        // the list keeps the edge of a card flush with it whole at a fractional scale.
         let clip = viewport.expand(1.0);
         let seen = clip - shift;
         renderer.with_layer(clip, |renderer| {
@@ -484,6 +483,25 @@ mod tests {
             }
             assert_ne!(moved.pixel(150, 20), empty.pixel(150, 20), "the card is drawn");
         }
+    }
+
+    /// A block rises from up to 18 px below: in a panel with room under its last card, that card
+    /// is whole all the way.
+    #[test]
+    fn a_rising_block_is_whole_in_a_panel_it_does_not_fill() {
+        use crate::views::inspector::scrolling_body;
+        use crate::widgets::test_rig::Rig;
+        use iced::widget::container;
+
+        let card = container(space().width(Length::Fill).height(40))
+            .style(|_| container::background(iced::Color::WHITE));
+        let pose = BlockPose { x: 0.0, opacity: 1.0, ..rising().poses[0] };
+        assert!(pose.y.at(0.0) > 10.0, "{pose:?}");
+        let block = posed(pose, false).block(0, card);
+        let panel: Element<'_, TestMsg> = scrolling_body(block, 0.0, 0.0, None).into();
+        let shot = Rig::new(SIZE.width, SIZE.height).frame(0, panel);
+        let rows = (0..SIZE.height as u32).filter(|&y| shot.pixel(150, y) == [255; 3]).count();
+        assert_eq!(rows, 40, "a part of the card is cut off");
     }
 
     /// Content that fades in a sliding block is veiled where it is drawn.

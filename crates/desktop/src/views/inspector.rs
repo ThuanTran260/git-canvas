@@ -54,6 +54,7 @@ pub fn scrolling_body<'a, M: 'a>(
     bottom: f32,
     id: Option<&'static str>,
 ) -> iced::widget::Container<'a, M> {
+    // It takes all the room there is, also for a short list, whose blocks move in from below it.
     let mut scroll = scrollable(
         container(content)
             .padding(Padding {
@@ -63,6 +64,7 @@ pub fn scrolling_body<'a, M: 'a>(
             .width(Length::Fill),
     )
     .width(Length::Fill)
+    .height(Length::Fill)
     .style(glass::scrollable_style);
     if let Some(id) = id {
         scroll = scroll.id(id);
