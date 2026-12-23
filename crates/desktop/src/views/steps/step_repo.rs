@@ -18,8 +18,9 @@ use crate::widgets::dropdown::dropdown;
 use crate::widgets::field::field;
 use crate::views::inspector::ACTION_H;
 use crate::views::split_wrap_row;
+use crate::widgets::notice::{with_notice, Notice};
 use crate::views::steps::{
-    banner, grouped_list, input_style, pick_list_menu_style, pick_list_style, status_pill,
+    grouped_list, input_style, pick_list_menu_style, pick_list_style, status_pill,
     sub_card, Stagger,
 };
 
@@ -391,13 +392,13 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
         ));
     }
 
-    if let Some(message) = refusal {
-        repo_block = repo_block.push(banner(message, role::DANGER));
-    }
-    if form.repo_unbound {
-        repo_block = repo_block.push(banner(UNBOUND_REPO_HINT, role::WARNING));
-    }
-    blocks.push(sub_card(repo_block));
+    let repo_block = with_notice(
+        Some(repo_block.into()),
+        refusal.map(|message| Notice::new(message, role::DANGER)),
+        8.0,
+    );
+    let unbound = || form.repo_unbound.then(|| Notice::new(UNBOUND_REPO_HINT, role::WARNING));
+    blocks.push(sub_card(with_notice(Some(repo_block), unbound(), 8.0)));
 
     // Block 2: Author & Email
     let fallback_acc = unauthenticated_account();
@@ -428,17 +429,20 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
                 .style(input_style),
             true,
         ),
-        field(
-            text_input("git user.email", form.author_email)
-                .on_input(props.on_author_email_input)
-                .padding([8, 10])
-                .size(12)
-                .font(theme::UI_FONT)
-                .width(Length::Fill)
-                .style(input_style),
-            true,
+        with_notice(
+            Some(field(
+                text_input("git user.email", form.author_email)
+                    .on_input(props.on_author_email_input)
+                    .padding([8, 10])
+                    .size(12)
+                    .font(theme::UI_FONT)
+                    .width(Length::Fill)
+                    .style(input_style),
+                true,
+            )),
+            Some(Notice::new(eval.hint, badge_color)),
+            8.0,
         ),
-        banner(eval.hint, badge_color),
     ]
     .spacing(8);
     if form.action != RepoAction::SaveAuthor {
@@ -456,10 +460,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
         }
     }
 
-    if form.repo_unbound {
-        author_block = author_block.push(banner(UNBOUND_REPO_HINT, role::WARNING));
-    }
-    blocks.push(sub_card(author_block));
+    blocks.push(sub_card(with_notice(Some(author_block.into()), unbound(), 8.0)));
 
     // Block 3: Integrated GitHub Origin
     let origin_badge = if let Some(remote) = form.existing_remote {
@@ -541,14 +542,14 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
         } else {
             "Tải lại DS repo"
         };
-        origin_block = origin_block.push(wide_button(
-            refresh_repos_label,
-            (!props.repos_loading).then_some(props.on_refresh_repos),
+        origin_block = origin_block.push(with_notice(
+            Some(wide_button(
+                refresh_repos_label,
+                (!props.repos_loading).then_some(props.on_refresh_repos),
+            )),
+            props.repos_error.map(|err| Notice::new(err, role::DANGER)),
+            8.0,
         ));
-
-        if let Some(repos_err) = props.repos_error {
-            origin_block = origin_block.push(banner(repos_err, role::DANGER));
-        }
 
         if form.action != RepoAction::SaveOrigin {
             origin_block = origin_block.push(wide_button(
@@ -572,10 +573,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
             .push(wide_button("Đổi Origin", Some(props.on_start_edit_origin)));
     }
 
-    if form.repo_unbound {
-        origin_block = origin_block.push(banner(UNBOUND_REPO_HINT, role::WARNING));
-    }
-    blocks.push(sub_card(origin_block));
+    blocks.push(sub_card(with_notice(Some(origin_block.into()), unbound(), 8.0)));
 
     if props.step2_done && form.action != RepoAction::NextStep {
         blocks.push(wide_button(
@@ -597,6 +595,159 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every container and text of a view, as laid out.
+    #[derive(Default)]
+    struct Boxes {
+        containers: Vec<iced::Rectangle>,
+        texts: Vec<(iced::Rectangle, String)>,
+    }
+
+    impl iced::advanced::widget::Operation for Boxes {
+        fn traverse(
+            &mut self,
+            operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation),
+        ) {
+            operate(self);
+        }
+
+        fn container(&mut self, _: Option<&iced::widget::Id>, bounds: iced::Rectangle) {
+            self.containers.push(bounds);
+        }
+
+        fn text(&mut self, _: Option<&iced::widget::Id>, bounds: iced::Rectangle, text: &str) {
+            self.texts.push((bounds, text.to_string()));
+        }
+    }
+
+    impl Boxes {
+        fn of(mut view: Element<'_, ()>) -> Self {
+            use iced::advanced::{layout::Limits, widget::Tree};
+
+            let renderer = crate::theme::test_renderer(13.0);
+            let mut tree = Tree::new(view.as_widget());
+            let limits = Limits::new(iced::Size::ZERO, iced::Size::new(360.0, 4000.0));
+            let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            let mut boxes = Self::default();
+            view.as_widget_mut().operate(
+                &mut tree,
+                iced::advanced::Layout::new(&node),
+                &renderer,
+                &mut boxes,
+            );
+            boxes
+        }
+
+        /// The first text that starts with `words`.
+        fn text(&self, words: &str) -> iced::Rectangle {
+            self.texts.iter().find(|(_, text)| text.starts_with(words)).expect(words).0
+        }
+
+        /// The card around the text that starts with `words`: cards span the whole width.
+        fn card(&self, words: &str) -> iced::Rectangle {
+            let inside = self.text(words).center();
+            *self
+                .containers
+                .iter()
+                .filter(|bounds| bounds.x == 0.0 && bounds.contains(inside))
+                .min_by(|a, b| a.height.total_cmp(&b.height))
+                .expect(words)
+        }
+
+        /// The innermost container around the text that starts with `words`.
+        fn around(&self, words: &str) -> iced::Rectangle {
+            let inside = self.text(words).center();
+            *self
+                .containers
+                .iter()
+                .filter(|bounds| bounds.contains(inside))
+                .min_by(|a, b| a.height.total_cmp(&b.height))
+                .expect(words)
+        }
+    }
+
+    fn props<'a>(status: &'a RepoStatus, path_draft: Option<&'a str>) -> StepRepoProps<'a, ()> {
+        StepRepoProps {
+            config_loaded: true,
+            config_loading: false,
+            config_error: None,
+            busy: false,
+            bound_repo_path: r"E:\Repo",
+            repo_path_draft: path_draft,
+            author_name_draft: None,
+            author_email_draft: None,
+            remote_url_draft: None,
+            editing_origin: false,
+            repo_status: Some(status),
+            account: None,
+            repos: &[],
+            repos_loading: false,
+            repos_error: None,
+            step2_done: false,
+            on_retry_config: (),
+            on_repo_path_input: |_| (),
+            on_pick_folder: (),
+            on_bind_repo: (),
+            on_init_repo: (),
+            on_author_name_input: |_| (),
+            on_author_email_input: |_| (),
+            on_use_noreply: |_| (),
+            on_save_author: (),
+            on_remote_url_input: |_| (),
+            on_start_edit_origin: (),
+            on_cancel_edit_origin: (),
+            on_save_origin: (),
+            on_select_gh_repo: |_| (),
+            on_refresh_repos: (),
+            on_select_step: |_| (),
+            stagger: Stagger::settled(),
+        }
+    }
+
+    #[test]
+    fn the_folder_card_is_spaced_as_one_column_with_and_without_banners() {
+        // The old column: 8 px between a button and each banner, 12 px of card below the
+        // last thing in it.
+        let close = |a: f32, b: f32| assert!((a - b).abs() < 0.01, "{a} != {b}");
+        let plain = RepoStatus {
+            repo_path: r"E:\Repo".to_string(),
+            exists: true,
+            is_git_repo: false,
+            branch: None,
+            is_detached_head: false,
+            head_sha: None,
+            author_name: String::new(),
+            author_email: String::new(),
+            remote_url: None,
+            remote_repo_label: None,
+            ahead_count: 0,
+            behind_count: 0,
+            has_upstream: false,
+            is_working_tree_clean: true,
+            tracked_file_count: 0,
+            total_commit_count: 0,
+            unsafe_config_key: None,
+            latest_batch: None,
+        };
+
+        let none = Boxes::of(step_repo(props(&plain, None)));
+        let bottom = |bounds: iced::Rectangle| bounds.y + bounds.height;
+        let button = none.around("Gắn Repo này");
+        close(bottom(none.card("Gắn Repo này")), bottom(button) + 12.0);
+
+        let refused = RepoStatus {
+            unsafe_config_key: Some("filter.x.clean".to_string()),
+            ..plain
+        };
+        let refusal = unsafe_config_refusal(Some(&refused)).expect("refused");
+        let both = Boxes::of(step_repo(props(&refused, Some(r"E:\Other"))));
+        let button = both.around("Gắn Repo này");
+        let first = both.around(&refusal);
+        let second = both.around(UNBOUND_REPO_HINT);
+        close(first.y, bottom(button) + 8.0);
+        close(second.y, bottom(first) + 8.0);
+        close(bottom(both.card("Gắn Repo này")), bottom(second) + 12.0);
+    }
 
     #[test]
     fn focus_target_id_maps_repo_and_origin_inputs() {

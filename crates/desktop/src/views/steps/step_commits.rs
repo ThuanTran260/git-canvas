@@ -9,8 +9,9 @@ use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::theme::{self, role, radii, tokens};
+use crate::widgets::notice::{with_notice, Notice};
 use crate::views::steps::{
-    banner, input_style, status_pill, sub_card, text_editor_style, Stagger,
+    input_style, status_pill, sub_card, text_editor_style, Stagger,
 };
 use crate::widgets::hold_button::{hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone};
 use crate::widgets::check::check;
@@ -266,13 +267,16 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
             .spacing(8)
             .align_y(Alignment::Center),
             hours_row,
-            templates_editor,
+            with_notice(
+                Some(templates_editor.into()),
+                schedule_validation
+                    .as_ref()
+                    .err()
+                    .map(|err| Notice::new(err.clone(), role::DANGER)),
+                8.0,
+            ),
         ]
         .spacing(8);
-
-        if let Err(ref err) = schedule_validation {
-            schedule_block = schedule_block.push(banner(err.clone(), role::DANGER));
-        }
 
         let mut save_schedule_btn = pressable(text("Lưu khung giờ & message").size(12), ButtonKind::Primary, None)
             .padding([7, 13]);
