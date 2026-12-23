@@ -1471,6 +1471,19 @@ fn a_commit_listed_again_keeps_its_old_content_when_the_request_fails() {
 }
 
 #[test]
+fn a_refresh_that_failed_while_the_commit_was_away_is_told_when_it_is_back() {
+    let mut rig = second_page_rig();
+    let [_, h, c, _] = split(rig.refresh());
+    let next = rig.answer(&h, history(&[3], Some("n1")));
+    rig.answer(&c, Reply::Commit(repo("a"), sha(2), Err(no())));
+    rig.answer(&next, history(&[2], None));
+    assert!(rig.has(&file_key(2, "x")) && rig.has(&pr_key(2)), "{:?}", rig.children(&commit_key(2)));
+    let retry = Key::Failed(Box::new(commit_key(2)));
+    assert!(rig.has(&retry), "nothing says that the refresh failed");
+    assert_eq!(requests(&rig.open(&retry)), [Request::Commit(repo("a"), sha(2))]);
+}
+
+#[test]
 fn an_open_commit_in_a_closed_repo_is_asked_again_when_it_is_opened() {
     let mut rig = open_commit();
     rig.tree.set_open(&repo_key(), false);

@@ -334,7 +334,19 @@ impl Loader {
                     Branch::NotLoaded => {
                         // What failed for a node that is new since then, such as a later
                         // page, is not where it starts.
-                        self.failed.remove(key);
+                        let failed = self.failed.remove(key);
+                        if let (Key::Commit(repo, sha), Some((Request::Commit(..), _))) = (key, &failed) {
+                            if let Some(detail) = self.detail(repo, sha) {
+                                // The refresh failed while the commit was away: its old
+                                // content is back, with a word that it is old.
+                                self.show_detail(repo, sha, &detail, tree);
+                                if let Some((request, message)) = failed {
+                                    tree.set_branch(key, Branch::Failed(message.clone()));
+                                    self.failed.insert(key.clone(), (request, message));
+                                }
+                                return;
+                            }
+                        }
                         if self.in_flight(key) {
                             self.show_while_loading(key, tree);
                         }
