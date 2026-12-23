@@ -3,7 +3,7 @@ use iced::advanced::widget::{Operation, Tree, Widget};
 use iced::advanced::{mouse, overlay, renderer, Clipboard, Renderer as _, Shell};
 use iced::overlay::menu;
 use iced::widget::{
-    column, container, pick_list, space, text, text_editor, text_input,
+    column, container, pick_list, space, text,
 };
 use iced::{
     Color, Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector,
@@ -247,16 +247,8 @@ impl<Message> Widget<Message, Theme, Renderer> for SlideX<'_, Message> {
     }
 }
 
-pub(crate) fn input_style(theme: &Theme, status: text_input::Status) -> text_input::Style {
-    glass::input_style(theme, status)
-}
-
-pub(crate) fn text_editor_style(
-    theme: &Theme,
-    status: text_editor::Status,
-) -> text_editor::Style {
-    glass::text_editor_style(theme, status)
-}
+// The looks of a text input and editor inside a `field`, which draws their face and rim.
+pub(crate) use crate::widgets::field::{editor_style as text_editor_style, input_style};
 
 pub(crate) fn pick_list_style(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
     glass::pick_list_style(theme, status)

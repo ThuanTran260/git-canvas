@@ -11,6 +11,8 @@ use crate::glass;
 use crate::refresh::RefreshStatus;
 use crate::theme::{self, role};
 use crate::widgets::wave_link::acted;
+use crate::widgets::dropdown::dropdown;
+use crate::widgets::field::field;
 use crate::views::inspector::ACTION_H;
 use crate::views::loading::spinner_canvas;
 use crate::views::split_wrap_row;
@@ -313,7 +315,7 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
     }
 
     let year_picker = acted(
-        pick_list(
+        dropdown(
             year_choices,
             Some(YearChoice {
                 option: props.year_option,
@@ -330,8 +332,11 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
     );
 
     let stagger = props.stagger;
-    let mut blocks: Vec<Element<'a, Message>> =
-        vec![source_bar, username_field.into(), year_picker];
+    let mut blocks: Vec<Element<'a, Message>> = vec![
+        source_bar,
+        field(username_field, !props.username_locked),
+        year_picker,
+    ];
 
     if props.auth_mode == AuthMode::Pat {
         let mut pat_field = text_input("ghp_...", props.pat_input)
@@ -351,7 +356,7 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
                 text("Personal Access Token (chỉ đọc contribution)")
                     .size(12)
                     .color(role::LABEL),
-                pat_field,
+                field(pat_field, true),
                 banner(
                     "PAT chỉ giữ tạm trong RAM, tự xóa khi đổi chế độ hoặc hoàn tất tải dữ liệu và không bao giờ ghi ra đĩa.",
                     role::WARNING,
