@@ -35,6 +35,8 @@ const LEFT: mouse::Button = mouse::Button::Left;
 /// More messages than any of these tests leads to.
 const MOST: usize = 400;
 
+mod walk;
+
 /// `me/r0`, `me/r1`, …: each with two commits, the first with three files and a pull request,
 /// the second with one file.
 struct Gh {
