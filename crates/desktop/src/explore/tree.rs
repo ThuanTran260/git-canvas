@@ -6,7 +6,7 @@ use std::sync::Arc;
 use chrono::{FixedOffset, NaiveDate};
 use git_canvas_core::browse::patch::unsafe_to_draw;
 use git_canvas_core::browse::{
-    Ci,CommentEntry, CommentPage, CommitDetail, FileDiff, History, PrState, RepoEntry, RepoId, Sha,
+    Ci, CommentEntry, CommentPage, CommitDetail, FileDiff, History, PrState, RepoEntry, RepoId, Sha,
 };
 use iced::Size;
 
@@ -626,6 +626,7 @@ mod tests {
             prs: prs.iter().map(|&n| pr(n)).collect(),
             comments: notes.iter().map(|id| comment(id)).collect(),
             merge: false,
+            gaps: Vec::new(),
         }
     }
 

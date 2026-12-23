@@ -220,6 +220,7 @@ fn detail(repo: &RepoId, c: usize, plan: &Plan) -> CommitDetail {
         prs: prs.into_iter().collect(),
         comments: (0..plan.notes).map(|n| comment(repo, c + n, n)).collect(),
         merge: false,
+        gaps: Vec::new(),
     }
 }
 
