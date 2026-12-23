@@ -1,5 +1,5 @@
-//! Real widgets with their real styles, drawn frame after frame by tiny-skia, so a test can
-//! read the pixels a transition produced.
+//! Real widgets with their real styles, drawn frame after frame by tiny-skia (or offscreen by
+//! the GPU), so a test can read the pixels a transition produced.
 
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,17 @@ impl Rig {
             size: Size::new(width, height),
             cursor: mouse::Cursor::Unavailable,
         }
+    }
+
+    /// The same with the GPU renderer, drawing offscreen; `None` on a machine without an
+    /// adapter.
+    pub fn on_gpu(width: f32, height: f32) -> Option<Self> {
+        theme::register_bundled_fonts_for_test();
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .ok()?
+            .block_on(iced::Renderer::new(theme::UI_FONT, iced::Pixels(13.0), Some("wgpu")))?;
+        Some(Self { renderer, ..Self::new(width, height) })
     }
 
     pub fn point(&mut self, x: f32, y: f32) {
@@ -106,7 +117,7 @@ impl Rig {
         );
         self.cache = ui.into_cache();
         let width = self.size.width as u32;
-        let rgba = theme::skia(&mut self.renderer).screenshot(
+        let rgba = self.renderer.screenshot(
             Size::new(width, self.size.height as u32),
             1.0,
             Color { a: 1.0, ..role::BACKDROP_BASE },

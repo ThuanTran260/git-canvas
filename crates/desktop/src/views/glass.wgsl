@@ -14,20 +14,42 @@ struct Uniforms {
     a: vec4<f32>,
     // panel count, 1.0 when the target is sRGB, pointer light strength, opacity
     b: vec4<f32>,
-    // pointer light: x, y, radius (physical px), unused
+    // pointer light: x, y, radius (physical px); veil count (0: the whole window is drawn)
     pointer: vec4<f32>,
     // panels: x, y, w, h in physical px
     panels: array<vec4<f32>, 8>,
     // waves: origin x, origin y, front radius (physical px), amplitude
     waves: array<vec4<f32>, 6>,
+    // how much each panel shows, four to a vector
+    opacity: array<vec4<f32>, 2>,
+    // veils: x, y, w, h in physical px
+    veils: array<vec4<f32>, 24>,
+    // opacity of each veil, four to a vector
+    veil_alpha: array<vec4<f32>, 6>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
 
+struct Vertex {
+    @builtin(position) at: vec4<f32>,
+    @location(0) @interpolate(flat) alpha: f32,
+}
+
+// One triangle over the whole window or, in the pass of the veils, two for each veil: the
+// glass is then worked out only where something fades.
 @vertex
-fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) veil: u32) -> Vertex {
+    if (u.pointer.w < 0.5) {
+        let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+        return Vertex(vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0), u.b.w);
+    }
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
+        vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0),
+    );
+    let r = u.veils[veil];
+    let p = (r.xy + r.zw * corners[i]) / u.a.xy;
+    return Vertex(vec4<f32>(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0), u.veil_alpha[veil / 4u][veil % 4u]);
 }
 
 fn smooth_step(lo: f32, hi: f32, x: f32) -> f32 {
@@ -128,8 +150,8 @@ fn to_linear(c: vec3<f32>) -> vec3<f32> {
 }
 
 @fragment
-fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
-    let p = frag.xy;
+fn fs(in: Vertex) -> @location(0) vec4<f32> {
+    let p = in.at.xy;
     let scale = u.a.z;
 
     // A wave is water: a crest with a shallow trough just before it and a deep blue one behind,
@@ -167,31 +189,35 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 
     let radius = PANEL_RADIUS * scale;
     var shade = 0.0;
-    var covering = false;
-    var cover = vec3<f32>(0.0);
-    var crect = vec4<f32>(0.0);
+    // The first and the last panel that cover the pixel; at rest there is one at most.
+    var first = 8;
+    var last = -1;
     let n = i32(u.b.x);
     for (var i = 0; i < 8; i++) {
         if (i >= n) { break; }
         let r = u.panels[i];
-        let q = rounded(r, radius, p);
-        if (q.x < 0.5) {
-            covering = true;
-            cover = q;
-            crect = r;
+        var shown = u.opacity[i / 4][i % 4];
+        if (shown <= 0.0) { continue; }
+        let cover = clamp(0.5 - rounded(r, radius, p).x, 0.0, 1.0);
+        if (cover > 0.0) {
+            first = min(first, i);
+            last = i;
+        }
+        if (shown < 1.0) {
+            // A panel that fades does so as one: its own shadow is not seen through its glass.
+            shown *= (1.0 - cover) / (1.0 - cover * shown);
         }
         let shadow_q = rounded(r, radius, p - vec2<f32>(0.0, SHADOW_DROP * scale));
-        shade = max(shade, (1.0 - smooth_step(0.0, SHADOW_BLUR * scale, shadow_q.x)) * SHADOW_ALPHA);
+        let shadow = (1.0 - smooth_step(0.0, SHADOW_BLUR * scale, shadow_q.x)) * SHADOW_ALPHA;
+        // Where shadows meet, the deeper one counts.
+        shade += max(shadow - shade, 0.0) * shown;
     }
 
     var color = wall_px(sp, 1.0) * (1.0 - shade);
     // Gaps carry no text: the wave may light them freely.
     color = color * exp(-dark * WAVE_GAP_DARK) + WAVE_GAP_TINT * lift + WAVE_LINE_TINT * line * WAVE_GAP_LINE;
-    if (covering) {
-        let dist = cover.x;
-        let nrm = cover.yz;
-        let depth = max(-dist / scale, 0.0);
-
+    if (last >= 0) {
+        // All panels are one sheet of glass: the body is the same whichever covers the pixel.
         var body = frost(sp);
         let grey = (body.r + body.g + body.b) / 3.0;
         body = clamp(grey + (body - grey) * SATURATION, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -210,23 +236,33 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
             body = body / sqrt(over);
         }
 
-        var glass = body;
-        if (depth < LENS_W) {
-            let bend = pow(1.0 - depth / LENS_W, 2.0);
-            let seen = lens_view(sp + nrm * LENS_SHIFT * bend * scale);
-            glass = mix(body, seen, 0.85 * bend);
-            let facing = dot(nrm, LIGHT);
-            var lit = 0.20 + 0.30 * facing * facing;
-            if (facing >= 0.0) {
-                lit = 0.26 + 0.62 * facing * facing;
+        // Panels cross only while one grows over others that fade: each then goes over those
+        // before it as far as it shows.
+        for (var i = first; i <= last; i++) {
+            let r = u.panels[i];
+            let cover = rounded(r, radius, p);
+            let shown = clamp(0.5 - cover.x, 0.0, 1.0) * u.opacity[i / 4][i % 4];
+            if (shown <= 0.0) { continue; }
+            let nrm = cover.yz;
+            let depth = max(-cover.x / scale, 0.0);
+            var glass = body;
+            if (depth < LENS_W) {
+                let bend = pow(1.0 - depth / LENS_W, 2.0);
+                let seen = lens_view(sp + nrm * LENS_SHIFT * bend * scale);
+                glass = mix(body, seen, 0.85 * bend);
+                let facing = dot(nrm, LIGHT);
+                var lit = 0.20 + 0.30 * facing * facing;
+                if (facing >= 0.0) {
+                    lit = 0.26 + 0.62 * facing * facing;
+                }
+                let edge = clamp(1.5 - depth, 0.0, 1.0);
+                let glw = pow(max(1.0 - depth / 6.0, 0.0), 2.0) * 0.20;
+                let along = 1.0 - 0.45 * clamp((p.x - r.x) / r.z, 0.0, 1.0);
+                let amount = lit * (edge + glw) * along + (lift * WAVE_RIM_LIGHT + line * WAVE_RIM_LINE + near * POINTER_RIM_LIGHT) * bend;
+                glass = mix(glass, vec3<f32>(1.0), clamp(amount, 0.0, 1.0));
             }
-            let edge = clamp(1.5 - depth, 0.0, 1.0);
-            let glw = pow(max(1.0 - depth / 6.0, 0.0), 2.0) * 0.20;
-            let along = 1.0 - 0.45 * clamp((p.x - crect.x) / crect.z, 0.0, 1.0);
-            let amount = lit * (edge + glw) * along + (lift * WAVE_RIM_LIGHT + line * WAVE_RIM_LINE + near * POINTER_RIM_LIGHT) * bend;
-            glass = mix(glass, vec3<f32>(1.0), clamp(amount, 0.0, 1.0));
+            color = mix(color, glass, shown);
         }
-        color = mix(color, glass, clamp(0.5 - cover.x, 0.0, 1.0));
     }
 
     // Noise below one 8-bit step hides banding.
@@ -235,5 +271,5 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     if (u.b.y > 0.5) {
         color = to_linear(color);
     }
-    return vec4<f32>(color, u.b.w);
+    return vec4<f32>(color, in.alpha);
 }

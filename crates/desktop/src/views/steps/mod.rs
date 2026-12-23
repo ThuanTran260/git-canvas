@@ -11,6 +11,7 @@ use iced::{
 
 use crate::anim::{AnimState, STAGE_MAX_BLOCKS};
 use crate::glass;
+use crate::motion;
 use crate::theme;
 
 pub mod step_commits;
@@ -155,15 +156,18 @@ impl<Message> Widget<Message, Theme, Renderer> for SlideX<'_, Message> {
         let cursor = self.content_cursor(cursor);
         let viewport = self.content_viewport(viewport);
         renderer.with_translation(self.shift(), |renderer| {
-            self.content.as_widget().draw(
-                &tree.children[0],
-                renderer,
-                theme,
-                &faded_style,
-                content_layout,
-                cursor,
-                &viewport,
-            );
+            // Drawn to the right is scrolled to the left.
+            motion::with_scroll(self.shift() * -1.0, || {
+                self.content.as_widget().draw(
+                    &tree.children[0],
+                    renderer,
+                    theme,
+                    &faded_style,
+                    content_layout,
+                    cursor,
+                    &viewport,
+                );
+            });
         });
     }
 
@@ -381,6 +385,25 @@ mod tests {
         assert_eq!(hit, vec![TestMsg::Hit]);
         let miss = overlay_harness::click_each(shifted_button(18.0), SIZE, [Point::new(60.0, 20.0)]);
         assert!(miss.is_empty(), "{miss:?}");
+    }
+
+    /// Content that fades in a sliding block is veiled where it is drawn.
+    #[test]
+    fn a_shifted_block_is_veiled_where_it_is_drawn() {
+        use crate::widgets::{test_rig::Rig, veil};
+
+        let Some(mut rig) = Rig::on_gpu(SIZE.width, SIZE.height) else {
+            eprintln!("SKIPPED: no wgpu adapter on this machine");
+            return;
+        };
+        for (ms, offset) in [(0, 18.0), (16, -18.0), (32, 0.0)] {
+            let content = veil::faded(space().width(100).height(40), 0.5);
+            let view: Element<'_, TestMsg> = row![space().width(50), shifted(offset).block(0, content)].into();
+            veil::take();
+            rig.frame(ms, view);
+            let bounds = Rectangle::new(Point::new(50.0 + offset, 0.0), Size::new(100.0, 40.0));
+            assert_eq!(veil::take(), [veil::Veil { bounds, alpha: 0.5 }], "offset {offset}");
+        }
     }
 
     #[test]
