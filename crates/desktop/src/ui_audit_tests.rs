@@ -2207,7 +2207,7 @@ const MONO_DATA_SITES: &[(&str, &str, usize)] = &[
     ("views/steps/step_commits.rs", "commits_detail", 7),
     ("views/steps/step_commits.rs", "step_commits", 3),
     // Planned dates and counts.
-    ("views/steps/step_paint.rs", "draft_list", 2),
+    ("views/steps/step_paint.rs", "day_rows", 2),
     ("views/steps/step_paint.rs", "stat_row", 1),
     // Path, HEAD, remote URL and commit counts.
     ("views/steps/step_repo.rs", "repo_detail", 7),

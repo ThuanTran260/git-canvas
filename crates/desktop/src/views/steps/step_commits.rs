@@ -108,6 +108,22 @@ pub fn visible_preview_rows(preview: &PreviewResponse) -> (&[PlannedCommit], Opt
     (&preview.commits[..shown], caption)
 }
 
+/// What each row of the dry run is known by: its date, its time, and its running number among
+/// the commits of that same second.
+fn commit_keys(commits: &[PlannedCommit]) -> Vec<u64> {
+    let mut equals: HashMap<(&str, &str), usize> = HashMap::new();
+    commits
+        .iter()
+        .map(|commit| {
+            let time = format_commit_time(&commit.iso_timestamp);
+            let before = equals.entry((&commit.date, time)).or_default();
+            let key = row_key(&[&commit.date, time, &before.to_string()]);
+            *before += 1;
+            key
+        })
+        .collect()
+}
+
 pub fn format_commit_time(iso_timestamp: &str) -> &str {
     iso_timestamp
         .split('T')
@@ -317,15 +333,11 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
                 .style(glass::hairline_style)
         };
 
-        // Commits of one second of one day are told apart by their running number.
-        let mut equals: HashMap<(&str, &str), usize> = HashMap::new();
         let list_rows = rows
             .iter()
-            .map(|item| {
+            .zip(commit_keys(rows))
+            .map(|(item, key)| {
                 let time = format_commit_time(&item.iso_timestamp);
-                let before = equals.entry((&item.date, time)).or_default();
-                let key = row_key(&[&item.date, time, &before.to_string()]);
-                *before += 1;
                 Row {
                     key,
                     cells: vec![
@@ -717,6 +729,27 @@ mod tests {
             threshold: 500,
             commits,
         }
+    }
+
+    #[test]
+    fn a_commit_is_known_by_its_second_and_its_number_among_the_equal_ones() {
+        let commit = |date: &str, time: &str, message: &str| PlannedCommit {
+            date: date.to_string(),
+            iso_timestamp: format!("{date}T{time}+07:00"),
+            unix_seconds: 0,
+            tz_offset_no_colon: "+0700".to_string(),
+            message: message.to_string(),
+        };
+        let first = commit("2026-01-10", "10:00:00", "a");
+        let twin = commit("2026-01-10", "10:00:00", "b");
+        let later = commit("2026-01-10", "10:00:01", "a");
+        let next_day = commit("2026-01-11", "10:00:00", "a");
+        let keys = commit_keys(&[first.clone(), twin.clone(), later.clone(), next_day.clone()]);
+        let distinct: std::collections::HashSet<u64> = keys.iter().copied().collect();
+        assert_eq!(distinct.len(), 4, "{keys:?}");
+        // Neither the words nor what else is in the list change a commit's key.
+        let reworded = commit("2026-01-10", "10:00:00", "other words");
+        assert_eq!(commit_keys(&[reworded, later, next_day]), [keys[0], keys[2], keys[3]]);
     }
 
     #[test]

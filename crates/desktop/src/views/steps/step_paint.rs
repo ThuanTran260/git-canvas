@@ -47,7 +47,20 @@ pub fn step_paint<'a, Message: Clone + 'a>(props: StepPaintProps<Message>) -> El
 /// Step 3's detail area: every day the draft would commit on, oldest first. The same single
 /// block with days and without, so its rows can move.
 pub fn draft_list<'a, Message: 'a>(entries: Vec<CommitEntryInput>) -> Vec<Element<'a, Message>> {
-    let rows = entries
+    let rows = day_rows(entries);
+    vec![moving_list_or(rows, Look::Grouped, |alpha| {
+        sub_card_faded(
+            text("Chưa có ô nháp nào — tô trên biểu đồ hoặc dùng Auto-fill.")
+                .size(12)
+                .color(role::SECONDARY_LABEL.scale_alpha(alpha)),
+            alpha,
+        )
+    })]
+}
+
+/// A row per day, known by its date: a day painted again stays the same row.
+fn day_rows(entries: Vec<CommitEntryInput>) -> Vec<Row> {
+    entries
         .into_iter()
         .map(|entry| Row {
             key: row_key(&[&entry.date]),
@@ -71,15 +84,7 @@ pub fn draft_list<'a, Message: 'a>(entries: Vec<CommitEntryInput>) -> Vec<Elemen
             ],
             ticked: None,
         })
-        .collect();
-    vec![moving_list_or(rows, Look::Grouped, |alpha| {
-        sub_card_faded(
-            text("Chưa có ô nháp nào — tô trên biểu đồ hoặc dùng Auto-fill.")
-                .size(12)
-                .color(role::SECONDARY_LABEL.scale_alpha(alpha)),
-            alpha,
-        )
-    })]
+        .collect()
 }
 
 /// One draft figure: its caption and, at the right edge, the mono value.
@@ -96,4 +101,21 @@ fn stat_row<'a, Message: 'a>(value: String, caption: &'a str) -> Element<'a, Mes
     ]
     .spacing(8)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(date: &str, count: i64) -> CommitEntryInput {
+        CommitEntryInput { date: date.to_string(), count }
+    }
+
+    #[test]
+    fn a_day_is_known_by_its_date_whatever_it_holds() {
+        let rows = day_rows(vec![entry("2026-01-01", 1), entry("2026-01-02", 1)]);
+        let painted_again = day_rows(vec![entry("2026-01-01", 4)]);
+        assert_ne!(rows[0].key, rows[1].key);
+        assert_eq!(painted_again[0].key, rows[0].key);
+    }
 }

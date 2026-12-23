@@ -8,6 +8,11 @@
 //! same frame, as is all of it on the first layout, after a resize, with reduced motion and with
 //! a software renderer or GPU. A list never waits for a release: the heatmap is painted by
 //! dragging with the button held.
+//!
+//! No row is ever seen off its way. Where places cannot open one by one (more than
+//! [`MOST_MOVING`] changes, or a new row would show before the ones above it have made room),
+//! every row stands at its new place at once and the new ones fade in together. When that many
+//! only leave, they fade where they are and give up their places together afterwards.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -156,6 +161,8 @@ struct Item {
     height: f32,
     /// Share of its place that is open. It heads for 0 while the row leaves.
     open: Spring,
+    /// Leaving together with many others: the place stays until all of them have faded.
+    held: bool,
     alpha: f32,
     /// Seconds before an arriving row starts.
     wait: f32,
@@ -171,6 +178,7 @@ impl Item {
             texts: Vec::new(),
             height: 0.0,
             open: Spring::new(1.0, GLIDE_STIFFNESS),
+            held: false,
             alpha: 1.0,
             wait: 0.0,
         }
@@ -185,7 +193,7 @@ impl Item {
     }
 
     fn leaving(&self) -> bool {
-        self.open.target == 0.0
+        self.held || self.open.target == 0.0
     }
 
     /// The share of its place as shown: a turn at speed may carry the spring past an end.
@@ -194,22 +202,42 @@ impl Item {
     }
 
     fn is_moving(&self) -> bool {
+        if self.held {
+            return self.alpha > 0.0;
+        }
         self.wait > 0.0 || !self.open.is_settled() || self.alpha != self.open.target
     }
 
     fn land(&mut self) {
+        if self.held {
+            self.alpha = 0.0;
+            return;
+        }
         self.open.snap();
         self.alpha = self.open.target;
         self.wait = 0.0;
     }
 
     fn step(&mut self, dt: f32) {
+        if self.held {
+            self.alpha = toward(self.alpha, 0.0, dt / FADE_SECS);
+            return;
+        }
         let moving_for = dt - self.wait;
         self.wait = (self.wait - dt).max(0.0);
         if moving_for > 0.0 {
             self.open.step(moving_for);
             self.alpha = toward(self.alpha, self.open.target, moving_for / FADE_SECS);
         }
+    }
+
+    /// Takes over what the view says about this row now.
+    fn take(&mut self, row: &Row, width: f32, look: Look) {
+        if self.cells != row.cells {
+            self.cells.clone_from(&row.cells);
+            self.shape(width, look);
+        }
+        self.ticked = row.ticked;
     }
 
     /// Shapes the texts for a list `width` wide, placing them as an iced row of texts would.
@@ -364,6 +392,10 @@ impl State {
 
     /// Takes over the rows of the view. With `jump` nothing starts to move.
     fn retarget(&mut self, rows: &[Row], width: f32, look: Look, jump: bool) {
+        // A fade of many removed rows ends as soon as the view changes again.
+        if self.items.iter().any(|item| item.held) {
+            self.land();
+        }
         let mut equals: HashMap<u64, u32> = HashMap::new();
         let ids: Vec<(u64, u32)> = rows
             .iter()
@@ -380,10 +412,12 @@ impl State {
             self.items.iter().filter(|item| !item.leaving()).map(|item| item.id).collect();
         let arriving = ids.iter().filter(|id| !staying.contains(id)).count();
         let departing = staying.iter().filter(|id| !wanted.contains(id)).count();
-        // Too many to tell apart: they fade together, in no order.
-        let together = arriving + departing > MOST_MOVING;
 
         let visible = if jump { None } else { self.visible };
+        if arriving == 0 && departing > MOST_MOVING {
+            self.fade_away(rows, &ids, width, look, visible);
+            return;
+        }
         let moving = self.items.iter().filter(|item| item.is_moving()).count();
         let mut room = MOST_MOVING.saturating_sub(moving);
 
@@ -414,36 +448,107 @@ impl State {
         // The top of each row once everything has landed.
         let mut landed = 0.0;
         let mut arrived = 0;
-        for (row, id) in rows.iter().zip(ids) {
+        // The rows that are new here, and where those that open no place of their own belong.
+        let mut new = HashSet::new();
+        let mut unopened = HashMap::new();
+        for (index, (row, id)) in rows.iter().zip(ids).enumerate() {
+            let top = landed;
+            if index > 0 {
+                landed += LINE;
+            }
             let item = match kept.remove(&id) {
                 Some(mut item) => {
-                    if item.cells != row.cells {
-                        item.cells.clone_from(&row.cells);
-                        item.shape(width, look);
-                    }
-                    item.ticked = row.ticked;
+                    item.take(row, width, look);
                     item.open.set_target(1.0);
                     item
                 }
                 None => {
                     let mut item = Item::new(id, row);
                     item.shape(width, look);
-                    if room > 0 && on_screen(visible, landed, item.height) {
+                    new.insert(id);
+                    if room > 0 && on_screen(visible, top, item.height) {
                         room -= 1;
-                        let step = if together { 0 } else { arrived.min(ARRIVE_MAX - 1) };
+                        // Beside rows that leave, they open together as those close: what
+                        // one side gives up the other takes, so no row swings off its way.
+                        let step = if departing > 0 { 0 } else { arrived.min(ARRIVE_MAX - 1) };
                         item.arrive(ARRIVE_STEP_SECS * step as f32);
                         arrived += 1;
+                    } else {
+                        unopened.insert(id, top);
                     }
                     item
                 }
             };
-            landed += item.height + LINE;
+            landed += item.height;
             items.push(item);
             items.extend(gone.remove(&Some(id)).unwrap_or_default());
         }
         // A row taken back before its place had opened has nothing left to close.
         items.retain(|item| !item.leaving() || item.is_moving());
         self.items = items;
+
+        // A row that is simply there would show on the way of the ones still making room.
+        let astray = slots(&self.items).any(|(item, slot)| {
+            unopened.get(&item.id).is_some_and(|&end| {
+                (slot.top - end).abs() > 0.5
+                    && (on_screen(visible, slot.top, item.height)
+                        || on_screen(visible, end, item.height))
+            })
+        });
+        if arriving + departing > MOST_MOVING || astray {
+            self.fade_in(&new, visible);
+        }
+    }
+
+    /// Puts every row at its new place at once; the new ones on screen fade in together.
+    fn fade_in(&mut self, new: &HashSet<(u64, u32)>, visible: Option<(f32, f32)>) {
+        self.items.retain(|item| !item.leaving());
+        for item in &mut self.items {
+            item.open.snap();
+            item.wait = 0.0;
+        }
+        let fading =
+            self.items.iter().filter(|item| !new.contains(&item.id) && item.alpha != 1.0).count();
+        let mut room = MOST_MOVING.saturating_sub(fading);
+        let tops: Vec<f32> = slots(&self.items).map(|(_, slot)| slot.top).collect();
+        for (item, top) in self.items.iter_mut().zip(tops) {
+            if new.contains(&item.id) {
+                let fades = room > 0 && on_screen(visible, top, item.height);
+                room -= usize::from(fades);
+                item.alpha = if fades { 0.0 } else { 1.0 };
+            }
+        }
+    }
+
+    /// Many rows leave and none arrive: those on screen fade where they are, and all of them
+    /// give up their places together once that is done.
+    fn fade_away(
+        &mut self,
+        rows: &[Row],
+        ids: &[(u64, u32)],
+        width: f32,
+        look: Look,
+        visible: Option<(f32, f32)>,
+    ) {
+        self.land();
+        let staying: HashMap<(u64, u32), &Row> = ids.iter().copied().zip(rows).collect();
+        let tops: Vec<f32> = slots(&self.items).map(|(_, slot)| slot.top).collect();
+        let mut room = MOST_MOVING;
+        for (item, top) in self.items.iter_mut().zip(tops) {
+            match staying.get(&item.id) {
+                Some(row) => item.take(row, width, look),
+                None => {
+                    let fades = room > 0 && on_screen(visible, top, item.height);
+                    room -= usize::from(fades);
+                    item.held = true;
+                    item.alpha = if fades { 1.0 } else { 0.0 };
+                }
+            }
+        }
+        // None of them can be seen: there is nothing to wait for.
+        if room == MOST_MOVING {
+            self.items.retain(|item| !item.held);
+        }
     }
 
     fn is_moving(&self) -> bool {
@@ -473,10 +578,17 @@ impl State {
 
     fn step(&mut self, now: Instant) {
         let dt = self.clock.dt(now);
+        let held = self.items.iter().any(|item| item.held);
         for item in &mut self.items {
             item.step(dt);
         }
-        self.items.retain(|item| !item.leaving() || item.is_moving());
+        if held && !self.items.iter().any(|item| item.held && item.is_moving()) {
+            // The faded rows give up their places: the list is at its end state.
+            self.land();
+            return;
+        }
+        // A held row out of sight stays as long as the ones that fade.
+        self.items.retain(|item| item.held || !item.leaving() || item.is_moving());
         self.message.step(dt);
         self.message_alpha = toward(self.message_alpha, self.message.target, dt / FADE_SECS);
         self.clock.mark(now, self.is_moving());
@@ -546,10 +658,16 @@ impl<M> Widget<M, Theme, Renderer> for MovingList<'_, M> {
             None => layout::Node::new(Size::ZERO),
         };
 
-        // Both move on springs of one stiffness, so the height goes straight from one to the
-        // other.
-        let height = rows_height(&state.items)
-            + empty.size().height * state.message.value.clamp(0.0, 1.0);
+        let rows = rows_height(&state.items);
+        let message = empty.size().height;
+        let height = if state.items.iter().any(|item| item.held) {
+            // Rows that fade where they are keep their room; the message shows over them.
+            rows.max(message)
+        } else {
+            // Both move on springs of one stiffness, so the height goes straight from one to
+            // the other.
+            rows + message * state.message.value.clamp(0.0, 1.0)
+        };
         #[cfg(test)]
         PROBE.with(|probe| {
             *probe.borrow_mut() = Probe {
@@ -563,6 +681,7 @@ impl<M> Widget<M, Theme, Renderer> for MovingList<'_, M> {
                         leaving: item.leaving(),
                     })
                     .collect(),
+                places: slots(&state.items).map(|(_, slot)| slot.top + slot.line).collect(),
                 height,
             };
         });
@@ -602,7 +721,10 @@ impl<M> Widget<M, Theme, Renderer> for MovingList<'_, M> {
             }
             if slot.line > 0.0 {
                 let line = Rectangle { y: top, height: slot.line, ..bounds };
-                draw_background(renderer, &glass::hairline_style(theme), line);
+                // The hairline of a row that fades in its place fades with it.
+                let alpha = if item.held { item.alpha } else { 1.0 };
+                let look = glass::faded(glass::hairline_style(theme), alpha);
+                draw_background(renderer, &look, line);
             }
             let row = Rectangle {
                 y: bounds.y + (slot.top + slot.line),
@@ -727,6 +849,8 @@ impl<M> Widget<M, Theme, Renderer> for MovingList<'_, M> {
 #[derive(Debug, Clone, Default)]
 struct Probe {
     rows: Vec<Seen>,
+    /// The top of each of `rows`, from the list's top.
+    places: Vec<f32>,
     height: f32,
 }
 
@@ -749,7 +873,9 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
-    use iced::widget::{button, column, container, row, space, text};
+    use std::collections::HashMap;
+
+    use iced::widget::{button, column, container, row, scrollable, space, text};
     use iced::{mouse, Alignment, Background, Event};
 
     use super::*;
@@ -876,6 +1002,18 @@ mod tests {
             .into_iter()
             .filter(|row| row.leaving || row.open != 1.0 || row.alpha != 1.0)
             .collect()
+    }
+
+    /// Where every row of the state stands, the leaving ones included.
+    fn places() -> HashMap<u64, f32> {
+        let probe = probe();
+        probe.rows.iter().zip(&probe.places).map(|(row, &at)| (row.key, at)).collect()
+    }
+
+    /// Where the rows of a list stand that was never anything else.
+    fn places_of(names: &[&str]) -> HashMap<u64, f32> {
+        fresh(names);
+        places()
     }
 
     #[test]
@@ -1012,6 +1150,245 @@ mod tests {
         }
     }
 
+    /// The first and a middle frame of a change to `names` whose rows all stand at `ends` at
+    /// once: those on screen that were not there before fade in together.
+    fn fades_in_at_its_places(
+        rig: &mut Rig,
+        names: &[&str],
+        ends: &HashMap<u64, f32>,
+        before: &[&str],
+    ) {
+        let old: Vec<u64> = before.iter().map(|name| row_key(&[name])).collect();
+        for (at, middle) in [(16, false), (96, true)] {
+            if middle {
+                rig.frame(32, moving(names));
+            }
+            assert!(rig.frame(at, moving(names)).asks);
+            assert_eq!(&places(), ends, "{at} ms");
+            for row in probe().rows {
+                assert!(!row.leaving && row.open == 1.0, "{at} ms: {row:?}");
+                if old.contains(&row.key) || ends[&row.key] >= rig.size.height {
+                    assert_eq!(row.alpha, 1.0, "{at} ms: {row:?}");
+                } else if middle {
+                    assert!(row.alpha > 0.0 && row.alpha < 1.0, "{at} ms: {row:?}");
+                } else {
+                    assert_eq!(row.alpha, 0.0, "{at} ms: {row:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn more_new_rows_than_fit_stand_at_their_places_at_once() {
+        for count in [20, 300] {
+            let names = numbered(count);
+            let all = refs(&names);
+            let end = fresh(&all);
+            let ends = places();
+            let mut rig = rig();
+            rig.frame(0, moving(&[]));
+            fades_in_at_its_places(&mut rig, &all, &ends, &[]);
+            let shot = run(&mut rig, 112, 1200, &all);
+            assert_eq!(shot.pixels(), end.pixels(), "{count}");
+            assert!(!shot.asks);
+        }
+    }
+
+    #[test]
+    fn many_rows_among_a_few_stand_at_their_places_at_once() {
+        let names = numbered(300);
+        let all = refs(&names);
+        let spread: Vec<&str> = all.iter().copied().step_by(30).collect();
+        // Ten rows among the others, and the first ten in a window they do not fill.
+        for (few, height) in [(spread, HEIGHT), (all[..10].to_vec(), 480.0)] {
+            let end = tall(height).frame(0, moving(&all));
+            let ends = places();
+            let mut rig = tall(height);
+            rig.frame(0, moving(&few));
+            fades_in_at_its_places(&mut rig, &all, &ends, &few);
+            let shot = run(&mut rig, 112, 1200, &all);
+            assert_eq!(shot.pixels(), end.pixels(), "{height}");
+            assert!(!shot.asks);
+        }
+    }
+
+    #[test]
+    fn rows_replaced_above_a_kept_one_do_not_shift_it() {
+        let old = ["a", "b", "c", "d", "e", "z"];
+        let new = ["f", "g", "h", "i", "j", "z"];
+        let stays = places_of(&old)[&row_key(&["z"])];
+        let mut rig = tall(800.0);
+        rig.frame(0, moving(&old));
+        for at in (16..700).step_by(16) {
+            rig.frame(at, moving(&new));
+            let now = places()[&row_key(&["z"])];
+            assert!((now - stays).abs() < 0.5, "{at} ms: {now}, not {stays}");
+        }
+        assert!(on_the_way().is_empty());
+    }
+
+    #[test]
+    fn a_list_replaced_whole_fades_in_at_its_places() {
+        let names = numbered(40);
+        let all = refs(&names);
+        let (old, new) = all.split_at(20);
+        tall(800.0).frame(0, moving(new));
+        let ends = places();
+        let mut rig = tall(800.0);
+        rig.frame(0, moving(old));
+        fades_in_at_its_places(&mut rig, new, &ends, &[]);
+    }
+
+    #[test]
+    fn rows_added_below_opening_ones_do_not_show_above_them() {
+        let names = numbered(9);
+        let all = refs(&names);
+        let ends = places_of(&all);
+        let mut rig = rig();
+        rig.frame(0, moving(&[]));
+        rig.frame(16, moving(&all[..7]));
+        rig.frame(32, moving(&all[..7]));
+        assert!(seen(all[0]).open < 1.0);
+        // The last two belong below the screen.
+        for at in [48, 64, 160] {
+            rig.frame(at, moving(&all));
+            assert_eq!(places(), ends, "{at} ms");
+        }
+    }
+
+    #[test]
+    fn a_mass_removal_fades_where_it_is_and_then_is_at_its_end() {
+        let names = numbered(300);
+        let all = refs(&names);
+        let few: Vec<&str> = all.iter().copied().step_by(30).collect();
+        for left in [Vec::new(), few] {
+            let end = fresh(&left);
+            let kept: Vec<u64> = left.iter().map(|name| row_key(&[name])).collect();
+            let mut rig = rig();
+            rig.frame(0, moving(&all));
+            let (old, height) = (places(), probe().height);
+            for (at, middle) in [(16, false), (96, true)] {
+                if middle {
+                    rig.frame(32, moving(&left));
+                }
+                let shot = rig.frame(at, moving(&left));
+                assert!(shot.asks);
+                assert_ne!(shot.pixels(), end.pixels());
+                assert_eq!(places(), old, "{at} ms");
+                assert_eq!(probe().height, height, "{at} ms");
+                for row in probe().rows {
+                    assert_eq!(row.leaving, !kept.contains(&row.key), "{at} ms: {row:?}");
+                    assert_eq!(row.open, 1.0, "{at} ms: {row:?}");
+                    if !row.leaving {
+                        assert_eq!(row.alpha, 1.0, "{at} ms: {row:?}");
+                    } else if old[&row.key] >= HEIGHT {
+                        assert_eq!(row.alpha, 0.0, "{at} ms: {row:?}");
+                    } else if middle {
+                        assert!(row.alpha > 0.0 && row.alpha < 1.0, "{at} ms: {row:?}");
+                    } else {
+                        assert_eq!(row.alpha, 1.0, "{at} ms: {row:?}");
+                    }
+                }
+            }
+            // As soon as the rows have faded, 0.2 s after they started to.
+            let shot = run(&mut rig, 112, 160, &left);
+            assert_eq!(shot.pixels(), end.pixels(), "{} left", left.len());
+            assert_eq!(probe().rows.len(), left.len());
+            assert!(!shot.asks);
+        }
+    }
+
+    #[test]
+    fn another_change_ends_the_fade_of_a_mass_removal() {
+        let names = numbered(300);
+        let all = refs(&names);
+        let mut rig = rig();
+        rig.frame(0, moving(&all));
+        rig.frame(16, moving(&[]));
+        rig.frame(32, moving(&[]));
+        rig.frame(48, moving(&["a", "b"]));
+        assert_eq!(probe().rows.len(), 2);
+        let shot = run(&mut rig, 64, 1200, &["a", "b"]);
+        assert_eq!(shot.pixels(), fresh(&["a", "b"]).pixels());
+        assert!(!shot.asks);
+    }
+
+    #[test]
+    fn a_mass_removal_off_screen_asks_for_nothing() {
+        let names = numbered(300);
+        let all = refs(&names);
+        let mut left = all.clone();
+        left.drain(100..131);
+        let mut rig = rig();
+        rig.frame(0, moving(&all));
+        assert!(!rig.frame(16, moving(&left)).asks);
+        assert_eq!(probe().rows.len(), 269);
+        assert!(on_the_way().is_empty());
+    }
+
+    #[test]
+    fn removed_rows_on_screen_close_and_the_rest_come_up() {
+        let names = numbered(300);
+        let all = refs(&names);
+        // In the higher window all ten are on screen, in the other only some of them.
+        for (height, first) in [(480.0, 1), (HEIGHT, 0)] {
+            let mut left = all.clone();
+            left.drain(first..first + 10);
+            let end = tall(height).frame(0, moving(&left));
+            let ends = places();
+            let mut rig = tall(height);
+            rig.frame(0, moving(&all));
+            let old = places();
+            for at in [16, 32, 96, 160] {
+                rig.frame(at, moving(&left));
+                for (row, now) in probe().rows.iter().zip(probe().places) {
+                    // Nothing is below where it was, or above where it goes.
+                    assert!(now <= old[&row.key] + 0.5, "{at} ms: {row:?} at {now}");
+                    if !row.leaving {
+                        assert!(now >= ends[&row.key] - 0.5, "{at} ms: {row:?} at {now}");
+                    }
+                }
+                let removed = seen(all[first]);
+                assert!(removed.leaving);
+                assert_eq!(removed.alpha == 1.0, at == 16, "{at} ms: {removed:?}");
+            }
+            let shot = run(&mut rig, 176, 1200, &left);
+            assert_eq!(shot.pixels(), end.pixels(), "{height}");
+            assert_eq!(probe().rows.len(), 290);
+            assert!(!shot.asks);
+        }
+    }
+
+    #[test]
+    fn a_list_scrolled_inside_a_scrollable_moves_what_is_seen() {
+        fn scrolled<'a>(names: &[&str]) -> Element<'a, ()> {
+            scrollable(moving(names)).height(Length::Fill).into()
+        }
+        let names = numbered(60);
+        let all = refs(&names);
+        let mut rig = rig();
+        rig.frame(0, scrolled(&all));
+        rig.point(100.0, 100.0);
+        // Twenty rows down.
+        let delta = mouse::ScrollDelta::Pixels { x: 0.0, y: -732.0 };
+        rig.send(scrolled(&all), &[Event::Mouse(mouse::Event::WheelScrolled { delta })]);
+        rig.frame(16, scrolled(&all));
+        let mut without = all.clone();
+        without.remove(22);
+        rig.frame(32, scrolled(&without));
+        rig.frame(48, scrolled(&without));
+        let gone = seen(all[22]);
+        assert!(gone.leaving && gone.alpha < 1.0, "{gone:?}");
+        for at in (64..1300).step_by(16) {
+            rig.frame(at, scrolled(&without));
+        }
+        // A row above the screen is simply gone.
+        without.remove(2);
+        rig.frame(1300, scrolled(&without));
+        assert_eq!(probe().rows.len(), 58);
+        assert!(on_the_way().is_empty());
+    }
+
     #[test]
     fn clearing_400_rows_lands_right() {
         let names = numbered(400);
@@ -1021,7 +1398,8 @@ mod tests {
         let mut rig = rig();
         rig.frame(0, moving(&all));
         rig.frame(16, moving(&[]));
-        assert!(on_the_way().len() <= 24 && !on_the_way().is_empty());
+        let fading = on_the_way().iter().filter(|row| row.alpha > 0.0).count();
+        assert!((1..=24).contains(&fading), "{fading}");
         let shot = run(&mut rig, 32, 1400, &[]);
         assert_eq!(shot.pixels(), empty.pixels());
         assert_eq!(probe().height, empty_height);
@@ -1198,10 +1576,11 @@ mod tests {
         }))
     }
 
-    const COMMITS: [(&str, &str, &str); 3] = [
+    const COMMITS: [(&str, &str, &str); 4] = [
         ("2026-01-10", "10:00:00", "chore: ngắn"),
         ("2026-01-11", "11:30:00", LONG),
         ("2026-01-12", "09:15:00", "chore: supercalifragilisticexpialidocious"),
+        ("2026-01-13", "12:00:00", "修复：提交日志 🎉 コミット 한글"),
     ];
 
     fn commits<'a>() -> Element<'a, ()> {
@@ -1266,7 +1645,7 @@ mod tests {
     fn at_rest_the_pixels_equal_the_old_list() {
         for width in [WIDTH, 288.0, 517.0] {
             // Tall enough for every row: outside a scrollable a text is cut at the window.
-            let shot = |view: Element<'_, ()>| Rig::new(width, 1200.0).frame(0, view);
+            let shot = |view: Element<'_, ()>| Rig::new(width, 2000.0).frame(0, view);
             for names in [&[][..], &["2026-01-10"], &["2026-01-10", "2026-01-11", "2026-01-12"]] {
                 let old = shot(under(old_days(names)));
                 assert_eq!(shot(moving(names)).pixels(), old.pixels(), "{width} {names:?}");
