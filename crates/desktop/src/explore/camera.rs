@@ -187,6 +187,15 @@ impl Camera {
         self.y = Spring::new(self.y.value + by.y, FLY_STIFFNESS);
     }
 
+    /// Everything in the world has moved by `by` world px: goes along, so that nothing moves on
+    /// screen, now or for the rest of a flight, zoom or glide.
+    pub fn shift(&mut self, by: Vector) {
+        let world = self.world + by;
+        if finite(world) {
+            self.world = world;
+        }
+    }
+
     /// Lets the map glide on at `velocity` px/s after a drag.
     pub fn release(&mut self, velocity: Vector) {
         if !(velocity.x.is_finite() && velocity.y.is_finite()) {
@@ -378,6 +387,44 @@ mod tests {
         assert!(secs < 1.5, "{secs} s");
         assert!(camera.to_screen(world).distance(screen) < 0.5);
         assert!((camera.scale() / 0.4 - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_shift_of_the_world_shows_nowhere_and_the_motion_goes_on() {
+        let by = Vector::new(-310.0, 725.0);
+        let starts: [&dyn Fn(&mut Camera); 3] = [
+            &|c| c.fly_to(Point::new(900.0, 400.0), Point::new(500.0, 350.0), 0.4),
+            &|c| c.zoom_at(2.0, Point::new(200.0, 100.0)),
+            &|c| c.release(Vector::new(800.0, -300.0)),
+        ];
+        for (i, start) in starts.iter().enumerate() {
+            let mut plain = Camera::new();
+            start(&mut plain);
+            for _ in 0..5 {
+                plain.tick(DT);
+            }
+            let mut shifted = plain;
+            shifted.shift(by);
+            let mut frames = 0;
+            loop {
+                for at in [Point::ORIGIN, Point::new(900.0, 400.0)] {
+                    let apart = shifted.to_screen(at + by).distance(plain.to_screen(at));
+                    assert!(apart < 0.05, "motion {i}, frame {frames}: {apart}");
+                }
+                assert_eq!(shifted.scale(), plain.scale());
+                let moving = plain.tick(DT);
+                assert_eq!(shifted.tick(DT), moving);
+                if !moving {
+                    break;
+                }
+                frames += 1;
+                assert!(frames < 1200);
+            }
+            assert!(frames > 5);
+        }
+        let mut camera = Camera::new();
+        camera.shift(Vector::new(f32::NAN, 1.0));
+        assert_eq!(camera.state(), Camera::new().state());
     }
 
     #[test]
