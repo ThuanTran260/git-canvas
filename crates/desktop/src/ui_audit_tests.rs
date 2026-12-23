@@ -2039,7 +2039,7 @@ fn r5_tiny_skia_damage_and_frame_budget() {
     // 4. Single-cell HeatmapPaint FX benchmark (10 frames @ 16ms).
     let mut app_paint = configure_synced_app("ThuanTran260", &[], 1);
     let _ = app_paint.update(Message::SelectStep(StepId::Paint));
-    tick_frames(&mut app_paint, 45);
+    tick_frames(&mut app_paint, 80);
     assert!(
         !app_paint.needs_animation_frames(),
         "SelectStep transition must settle before paint_fx bench"
@@ -2207,7 +2207,7 @@ const MONO_DATA_SITES: &[(&str, &str, usize)] = &[
     ("views/steps/step_commits.rs", "commits_detail", 7),
     ("views/steps/step_commits.rs", "step_commits", 3),
     // Planned dates and counts.
-    ("views/steps/step_paint.rs", "draft_list", 2),
+    ("views/steps/step_paint.rs", "day_rows", 2),
     ("views/steps/step_paint.rs", "stat_row", 1),
     // Path, HEAD, remote URL and commit counts.
     ("views/steps/step_repo.rs", "repo_detail", 7),

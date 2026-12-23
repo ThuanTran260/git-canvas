@@ -1194,6 +1194,7 @@ mod tests {
         let view = inspector(
             "Title",
             "Help",
+            1.0,
             space::Space::new().into(),
             row_for(&hold, NextAction::PreviewDraft(540)),
         );

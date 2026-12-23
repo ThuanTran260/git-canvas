@@ -9,6 +9,7 @@ use iced::{window, Element, Event, Length, Point, Rectangle, Renderer, Size, The
 use crate::theme::space;
 use crate::views::glass_gpu::{self, Redraw, SurfaceInput, SurfaceState, Uniforms, MAX_PANELS};
 use crate::views::glass_scene::SceneCache;
+use crate::widgets::veil;
 
 pub const SIDEBAR_W: f32 = 232.0;
 pub const RAIL_W: f32 = 64.0;
@@ -276,10 +277,12 @@ impl<M> Widget<M, Theme, Renderer> for GlassShell<'_, M> {
         let gpu = matches!(renderer, Renderer::Primary(_));
         // Fully covered, the panels and what is on them are not drawn at all.
         if cover < 1.0 {
-            if gpu {
-                // The moving glass is one shader. A layer of its own keeps it under the content.
+            let glass = gpu.then(|| {
                 let (panels, count) = panel_array(self.columns, layout);
-                let uniforms = Uniforms::new(state.surface.frame(), &panels[..count]);
+                Uniforms::new(state.surface.frame(), &panels[..count])
+            });
+            if let Some(uniforms) = glass {
+                // The moving glass is one shader. A layer of its own keeps it under the content.
                 renderer.with_layer(bounds, |renderer| {
                     glass_gpu::draw(renderer, bounds, uniforms, false);
                 });
@@ -290,6 +293,8 @@ impl<M> Widget<M, Theme, Renderer> for GlassShell<'_, M> {
                     .draw(renderer, bounds, self.scale, panel_bounds(self.columns, layout), 1.0);
             }
 
+            // Veils pushed above the shell since its last frame have no glass to show.
+            veil::take();
             let cursor = self.cursor_under(cursor);
             // A layer of its own: the scene image would otherwise cover the content.
             renderer.with_layer(bounds, |renderer| {
@@ -305,6 +310,13 @@ impl<M> Widget<M, Theme, Renderer> for GlassShell<'_, M> {
                             .draw(state, renderer, theme, style, layout, cursor, viewport);
                     });
             });
+
+            let veils = veil::take();
+            if let Some(uniforms) = glass.filter(|_| !veils.is_empty()) {
+                renderer.with_layer(bounds, |renderer| {
+                    glass_gpu::draw_veils(renderer, bounds, uniforms, &veils);
+                });
+            }
         }
 
         if cover > 0.0 {
@@ -447,7 +459,10 @@ mod tests {
     use iced::widget::{button, container, space as gap};
 
     use super::*;
+    use crate::views::glass_gpu::{tests::SUBMITTED, Pass};
     use crate::views::guide_zone::overlay_harness;
+    use crate::widgets::test_rig::{Rig, Shot};
+    use crate::widgets::wave_link::scroll_tracked;
 
     /// What `drive_surface` asks of the shell for one `RedrawRequested` at `now`.
     fn redraw_asked_after(surface: SurfaceInput<'_>, now: Instant) -> window::RedrawRequest {
@@ -640,6 +655,116 @@ mod tests {
         assert_eq!(panels, expected);
         let (array, count) = panel_array(Columns::Two, Layout::new(&node));
         assert_eq!(&array[..count], &expected[..]);
+    }
+
+    /// A shell whose center panel holds white blocks of 60 px, each seen at one of `opacities`:
+    /// the first at (256, 12), the others below it.
+    fn fading(opacities: &[f32], surface: SurfaceInput<'static>) -> Element<'static, u8> {
+        let blocks = opacities.iter().map(|&opacity| {
+            let block = container(gap()).width(Length::Fill).height(60).style(|_| {
+                container::Style { background: Some(iced::Color::WHITE.into()), ..Default::default() }
+            });
+            veil::faded(block, opacity)
+        });
+        let panel = iced::widget::column(blocks).height(Length::Fill);
+        three_column(gap().into(), gap().into(), iced::widget::column![panel].into(), gap().into(), 1.0, surface)
+    }
+
+    fn gpu_rig() -> Option<Rig> {
+        let rig = Rig::on_gpu(1360.0, 860.0);
+        if rig.is_none() {
+            eprintln!("SKIPPED: no wgpu adapter on this machine");
+        }
+        rig
+    }
+
+    /// One frame of `view`, and the passes of the glass it took.
+    fn passes(rig: &mut Rig, ms: u64, view: Element<'_, u8>) -> (Shot, Vec<Pass>) {
+        SUBMITTED.take();
+        let shot = rig.frame(ms, view);
+        (shot, SUBMITTED.take())
+    }
+
+    #[test]
+    fn no_veil_no_extra_pass() {
+        let Some(mut rig) = gpu_rig() else { return };
+        let still = SurfaceInput::STILL;
+        let (whole, drawn) = passes(&mut rig, 0, fading(&[1.0; 3], still));
+        assert_eq!(drawn, [Pass::Surface], "nothing fades");
+        assert_eq!(whole.pixel(500, 45), [255; 3]);
+        let (glass, drawn) = passes(&mut rig, 16, fading(&[0.0; 3], still));
+        assert_eq!(drawn, [Pass::Surface], "nothing is drawn, so nothing is veiled");
+        let (half, drawn) = passes(&mut rig, 32, fading(&[0.5, 1.0, 0.25], still));
+        assert_eq!(drawn, [Pass::Surface, Pass::Veils], "one pass for all veils");
+        for (y, opacity) in [(45, 0.5), (100, 1.0), (165, 0.25)] {
+            let (got, glass) = (half.pixel(500, y), glass.pixel(500, y));
+            for i in 0..3 {
+                let want = f32::from(glass[i]) + (255.0 - f32::from(glass[i])) * opacity;
+                assert!((f32::from(got[i]) - want).abs() <= 1.0, "at {y}: {got:?} over {glass:?}");
+            }
+        }
+        // Under the boot screen the cover comes on top.
+        let booting = SurfaceInput { cover: 0.5, ..still };
+        let (_, drawn) = passes(&mut rig, 48, fading(&[0.5], booting));
+        assert_eq!(drawn, [Pass::Surface, Pass::Veils, Pass::Cover]);
+    }
+
+    /// At a fractional display scale the edges of a block fall between pixels, and iced snaps
+    /// them. The veil takes the same pixels: none of the block is left, none of the next one
+    /// is taken.
+    #[test]
+    fn a_veil_covers_the_pixels_of_its_block_at_every_scale() {
+        let Some(mut rig) = gpu_rig() else { return };
+        // White blocks of 101 x 41 with a red border, each 1 px further to the right; every
+        // second one is seen at `opacity`, and the bottom of the list cuts the last.
+        let view = |opacity: f32| -> Element<'static, u8> {
+            let blocks = (0..8_u32).map(|i| {
+                let block = container(gap()).width(101).height(41).style(|_| container::Style {
+                    background: Some(iced::Color::WHITE.into()),
+                    border: iced::Border { color: iced::Color::from_rgb(1.0, 0.0, 0.0), width: 1.0, ..Default::default() },
+                    ..Default::default()
+                });
+                let seen = if i % 2 == 0 { 1.0 } else { opacity };
+                container(veil::faded(block, seen)).padding(iced::Padding::ZERO.left(i)).into()
+            });
+            let list = iced::widget::scrollable(iced::widget::column(blocks)).height(307).width(400);
+            let center = iced::widget::column![scroll_tracked(list)];
+            three_column(gap().into(), gap().into(), center.into(), gap().into(), 1.0, SurfaceInput::STILL)
+        };
+        for scale in [1.25, 1.5, 1.75] {
+            rig.scale = scale;
+            let bare = rig.frame(0, view(0.0));
+            // So faint that it adds less than 1 of 255, but drawn and veiled.
+            let (veiled, drawn) = passes(&mut rig, 16, view(0.001));
+            assert_eq!(drawn, [Pass::Surface, Pass::Veils]);
+            let width = (rig.size.width * scale) as usize;
+            let off: Vec<(usize, usize)> = bare
+                .pixels()
+                .chunks(4)
+                .zip(veiled.pixels().chunks(4))
+                .enumerate()
+                .filter(|(_, (a, b))| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 1))
+                .map(|(at, _)| (at % width, at / width))
+                .collect();
+            assert!(off.is_empty(), "at {scale}: {} pixels are off, the first at {:?}", off.len(), off[0]);
+        }
+    }
+
+    #[test]
+    fn veils_do_not_leak_into_the_next_frame() {
+        let Some(mut rig) = gpu_rig() else { return };
+        let still = SurfaceInput::STILL;
+        let (_, drawn) = passes(&mut rig, 0, fading(&[0.5], still));
+        assert_eq!(drawn, [Pass::Surface, Pass::Veils]);
+        // Something above the shell that thinks it can fade this way: too late for this frame.
+        veil::push(Rectangle::new(Point::new(256.0, 12.0), Size::new(760.0, 60.0)), 0.0);
+        let (shot, drawn) = passes(&mut rig, 16, fading(&[1.0], still));
+        assert_eq!(drawn, [Pass::Surface]);
+        assert_eq!(shot.pixel(500, 45), [255; 3]);
+        // The software renderer draws no veils, and keeps none either.
+        veil::push(Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0)), 0.0);
+        Rig::new(1360.0, 860.0).frame(0, fading(&[0.5], still));
+        assert!(veil::take().is_empty());
     }
 
     #[test]
