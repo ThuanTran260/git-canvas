@@ -11,6 +11,7 @@ use git_canvas_core::browse::{
 };
 use iced::Size;
 
+use super::failure::{Failure, RETRY};
 use super::key::{Key, Note};
 
 /// Days a first page of history opens by itself.
@@ -55,8 +56,7 @@ impl Kind {
 pub enum Branch {
     NotLoaded,
     Loading,
-    /// With the message to show.
-    Failed(String),
+    Failed(Failure),
     Empty,
     Loaded,
 }
@@ -244,7 +244,7 @@ impl Tree {
         }
         for gap in &detail.gaps {
             if let Gap::Extras(error) = gap {
-                self.attach_note(at, Note::Extras, "Thử lại", &error.message);
+                self.attach_note(at, Note::Extras, RETRY, &Failure::short(error));
             }
         }
         for file in &detail.files {
@@ -300,7 +300,7 @@ impl Tree {
     pub fn set_extras_loading(&mut self, commit: &Key, loading: bool) {
         let key = Key::Note(Box::new(commit.clone()), Note::Extras);
         let Some(at) = self.find(&key) else { return };
-        let title = if loading { "Đang tải…" } else { "Thử lại" };
+        let title = if loading { "Đang tải…" } else { RETRY };
         if self.nodes[at].title != title {
             self.nodes[at].title = title.into();
             self.revision += 1;
@@ -325,9 +325,9 @@ impl Tree {
                     self.attach(at, Node::new(key, Kind::Helper, "Đang tải…", ""));
                 }
             }
-            Branch::Failed(message) => {
+            Branch::Failed(Failure { title, short, .. }) => {
                 let node =
-                    Node::new(Key::Failed(under), Kind::Helper, "Thử lại", one_line(message));
+                    Node::new(Key::Failed(under), Kind::Helper, title.as_str(), one_line(short));
                 self.attach(at, node);
             }
             Branch::Empty => {
@@ -967,7 +967,8 @@ mod tests {
         ];
         assert_eq!(child_keys(&tree, &key), expected);
         let retry = tree.get(&note(Note::Extras)).unwrap();
-        assert_eq!((retry.title.as_str(), retry.detail.as_str()), ("Thử lại", "Hết giờ"));
+        let shown = (retry.title.as_str(), retry.detail.as_str());
+        assert_eq!(shown, ("Thử lại", "GitHub trả lời quá lâu"));
         for what in [Note::MorePrs, Note::MoreComments, Note::Extras] {
             assert_eq!(tree.get(&note(what)).unwrap().kind, Kind::Helper, "{what:?}");
         }

@@ -170,7 +170,7 @@ fn big_tree() -> Tree {
     tree.add_history(&repo(0), history(0, 600, "t", true), true, utc7());
     tree.add_history(&repo(1), history(0, 0, "t", false), true, utc7());
     tree.add_history(&repo(2), history(0, 1, "t", false), true, utc7());
-    tree.set_branch(&Key::Repo(repo(3)), Branch::Failed("x".repeat(100_000)));
+    tree.set_branch(&Key::Repo(repo(3)), Branch::Failed("x".repeat(100_000).as_str().into()));
     for at in 0..600 {
         let files: Vec<String> = (0..at % 4).map(|f| format!("src/{f}.rs")).collect();
         tree.set_detail(&repo(0), &sha(at), &detail(&files));

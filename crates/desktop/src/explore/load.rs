@@ -14,6 +14,7 @@ use git_canvas_core::browse::{
 };
 use git_canvas_core::gh_cli::GhService;
 
+use super::failure::Failure;
 use super::key::{Key, Note};
 use super::tree::{Branch, Kind, Tree};
 
@@ -106,8 +107,8 @@ pub struct Loader {
     /// Ticket numbers are never used twice, so a reply that is not pending is out of date.
     last_ticket: u64,
     pending: HashMap<u64, Pending>,
-    /// The request a failed branch asks again, and the message it shows.
-    failed: HashMap<Key, (Request, String)>,
+    /// The request a failed branch asks again, and what it says.
+    failed: HashMap<Key, (Request, Failure)>,
     /// The request for the next page of a branch.
     next: HashMap<Key, Request>,
     /// Pages of a branch that have been loaded.
@@ -268,9 +269,9 @@ impl Loader {
                 Request::Comments(pr, Some(_)) if pending.first => Request::Comments(pr, None),
                 request => request,
             };
-            let message = message(error, offset);
-            self.failed.insert(branch.clone(), (retry, message.clone()));
-            tree.set_branch(&branch, Branch::Failed(message));
+            let failure = Failure::new(&error, offset);
+            self.failed.insert(branch.clone(), (retry, failure.clone()));
+            tree.set_branch(&branch, Branch::Failed(failure));
         }
         self.sweep(tree);
         let reloaded = waiting && self.reload.as_ref().is_some_and(HashSet::is_empty);
@@ -344,9 +345,9 @@ impl Loader {
                                 // The refresh failed while the commit was away: its old
                                 // content is back, with a word that it is old.
                                 self.show_detail(repo, sha, &detail, tree);
-                                if let Some((request, message)) = failed {
-                                    tree.set_branch(key, Branch::Failed(message.clone()));
-                                    self.failed.insert(key.clone(), (request, message));
+                                if let Some((request, failure)) = failed {
+                                    tree.set_branch(key, Branch::Failed(failure.clone()));
+                                    self.failed.insert(key.clone(), (request, failure));
                                 }
                                 return;
                             }
@@ -592,8 +593,7 @@ impl Loader {
                     self.target.remove(pr);
                     if self.bodies.awaits(pr) {
                         let ask = Request::Comments(pr.clone(), None);
-                        let message = "Chưa tìm thấy bình luận".to_string();
-                        self.failed.insert(pr.clone(), (ask, message));
+                        self.failed.insert(pr.clone(), (ask, "Chưa tìm thấy bình luận".into()));
                     }
                 } else if !self.advance(pr, tree, out) && (last || pages >= self.bodies.depth(pr))
                 {
@@ -659,15 +659,6 @@ fn append(files: &mut Vec<Arc<FileDiff>>, more: &[Arc<FileDiff>]) {
     files.extend(new);
 }
 
-/// The message of a failed branch.
-fn message(error: BrowseError, offset: FixedOffset) -> String {
-    match error.kind {
-        BrowseErrorKind::RateLimited { reset: Some(reset) } => {
-            format!("GitHub tạm giới hạn đến {}", reset.with_timezone(&offset).format("%H:%M"))
-        }
-        _ => error.message,
-    }
-}
 
 #[cfg(test)]
 #[path = "load_tests.rs"]

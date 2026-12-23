@@ -220,10 +220,14 @@ pub(super) fn rich_desk(repos: usize, many: usize) -> (Desk, Arc<Rich>) {
         repos,
         many,
     });
-    // Only the fields of the desk are used; its own `gh` is asked nothing.
+    (desk_on(rich.clone()), rich)
+}
+
+/// [`start`], with `gh` behind the app and `u1` signed in.
+pub(super) fn desk_on(gh: Arc<dyn GhRunner>) -> Desk {
     let mut desk = start(1);
     let mut services = test_services();
-    Arc::get_mut(&mut services).expect("not shared yet").gh = GhService::with_runner(rich.clone());
+    Arc::get_mut(&mut services).expect("not shared yet").gh = GhService::with_runner(gh);
     let (mut app, _) = App::boot(services);
     let config = sample_config_and_status(r"C:\ContribFillerTests\default-repo", 0);
     let _ = app.update(Message::RepoConfigLoaded(Ok(config)));
@@ -232,7 +236,7 @@ pub(super) fn rich_desk(repos: usize, many: usize) -> (Desk, Arc<Rich>) {
     app.software_gpu = true;
     tick_frames(&mut app, 120);
     desk.app = app;
-    (desk, rich)
+    desk
 }
 
 struct Rng(u64);

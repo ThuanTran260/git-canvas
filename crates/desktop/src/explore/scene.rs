@@ -6,6 +6,7 @@ mod edges;
 mod links;
 
 use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
 
 use git_canvas_core::browse::Ci;
 use iced::advanced::{renderer, Renderer as _};
@@ -477,29 +478,56 @@ impl<'a> Scene<'a> {
         let two = (height - title_height - DETAIL_SIZE * LINE_HEIGHT) / 2.0;
         let top = one + (two - one) * detail_alpha;
         let left = rect.x + text_left(node) * scale;
-        let room = text_room(self.tree, node);
-        let cut = if node.kind == Kind::File { Cut::Start } else { Cut::End };
-
-        let held = is_repo && size * scale < NAME_PX;
-        let (px, title, y) = if held {
-            // The name keeps its size while the node shrinks, so it is cut again in small steps,
-            // to a room that is never wider than the node's.
-            let step = ((scale.log2() * CUT_STEPS).floor() / CUT_STEPS).exp2();
-            let title = texts.fit(&node.title, font, NAME_PX, room * step, cut);
-            (NAME_PX, title, rect.center_y() - NAME_PX * LINE_HEIGHT / 2.0)
+        let title = self.title(node);
+        let (px, y) = if self.holds_name(node) {
+            (NAME_PX, rect.center_y() - NAME_PX * LINE_HEIGHT / 2.0)
         } else {
-            (size * scale, texts.fit(&node.title, font, size, room, cut), rect.y + top * scale)
+            (size * scale, rect.y + top * scale)
         };
         let colour = faded(Color::WHITE, title_alpha * ink);
         texts.draw(renderer, text_id(&title), &title, font, px, Point::new(left, y), colour, clip);
         if detail_alpha > 0.0 {
             let font = detail_font(node.kind);
-            let detail = texts.fit(&node.detail, font, DETAIL_SIZE, room, Cut::End);
+            let detail = self.detail(node);
             let at = Point::new(left, rect.y + (two + title_height) * scale);
             let colour = faded(Color::WHITE, DETAIL_ALPHA * detail_alpha * ink);
             let px = DETAIL_SIZE * scale;
             texts.draw(renderer, text_id(&detail), &detail, font, px, at, colour, clip);
         }
+    }
+
+    /// Whether the name keeps its size while the node shrinks.
+    fn holds_name(&self, node: &Node) -> bool {
+        node.kind == Kind::Repo && title_style(node.kind).0 * self.scale < NAME_PX
+    }
+
+    /// The title as it is drawn, cut to the node.
+    fn title(&self, node: &Node) -> Arc<str> {
+        let (size, font) = title_style(node.kind);
+        let room = text_room(self.tree, node);
+        let cut = if node.kind == Kind::File { Cut::Start } else { Cut::End };
+        if self.holds_name(node) {
+            // Cut again in small steps, to a room that is never wider than the node's.
+            let step = ((self.scale.log2() * CUT_STEPS).floor() / CUT_STEPS).exp2();
+            return self.state.texts.fit(&node.title, font, NAME_PX, room * step, cut);
+        }
+        self.state.texts.fit(&node.title, font, size, room, cut)
+    }
+
+    /// The second line as it is drawn, cut to the node.
+    fn detail(&self, node: &Node) -> Arc<str> {
+        let room = text_room(self.tree, node);
+        self.state.texts.fit(&node.detail, detail_font(node.kind), DETAIL_SIZE, room, Cut::End)
+    }
+
+    /// The lines of a node that can be read now, as they are drawn.
+    #[cfg(test)]
+    pub fn drawn_words(&self, at: usize) -> Vec<String> {
+        let node = &self.tree.nodes()[at];
+        let shows = |fade| ramp(self.scale, fade) > 0.0;
+        let title = shows(TITLE_FADE).then(|| self.title(node).to_string());
+        let detail = shows(DETAIL_FADE).then(|| self.detail(node).to_string());
+        title.into_iter().chain(detail).collect()
     }
 
     /// CI dot, "+n" and the lock of a private repository.
