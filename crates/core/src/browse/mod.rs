@@ -177,7 +177,23 @@ pub struct CommitDetail {
     pub prs: Vec<PrEntry>,
     pub comments: Vec<CommentEntry>,
     pub merge: bool,
+    /// What `prs` and `comments` are missing; empty when both are complete.
+    pub gaps: Vec<Gap>,
 }
+
+/// A part of a commit's details that could not be had.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Gap {
+    /// The query for pull requests and comments failed, so both are unknown.
+    Extras(BrowseError),
+    /// The commit has more pull requests than were asked for.
+    MorePrs,
+    /// The commit has more comments than were asked for.
+    MoreComments,
+}
+
+/// The last page of files GitHub serves: it stops at 3,000 files.
+pub const MAX_FILE_PAGE: u32 = 10;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrowseErrorKind {

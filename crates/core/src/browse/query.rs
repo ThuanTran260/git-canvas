@@ -1,5 +1,6 @@
 //! The GitHub queries of Explore, run through `gh`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -9,15 +10,16 @@ use serde::Deserialize;
 use super::patch::parse_patch;
 use super::{
     BrowseError, BrowseErrorKind, Ci, CommentEntry, CommentPage, CommitDetail, CommitEntry,
-    FileDiff, FileStatus, History, PrEntry, PrState, RepoEntry, RepoId, Sha,
+    FileDiff, FileStatus, Gap, History, PrEntry, PrState, RepoEntry, RepoId, Sha, MAX_FILE_PAGE,
 };
 use crate::gh_cli::{GhFailure, GhRunError, GhService};
 use crate::path_guard::redact_secrets;
 
 const REPOS_PER_PAGE: usize = 100;
-/// GitHub lists a commit's files 300 to a page and stops at 3,000.
+/// Stops a listing that never ends.
+const MAX_REPO_PAGES: u32 = 100;
+/// GitHub lists a commit's files 300 to a page.
 const FILES_PER_PAGE: usize = 300;
-const LAST_FILE_PAGE: u32 = 10;
 
 const HISTORY_QUERY: &str = "query($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
@@ -39,9 +41,13 @@ const COMMIT_QUERY: &str = "query($owner: String!, $name: String!, $oid: GitObje
   repository(owner: $owner, name: $name) {
     object(oid: $oid) { ... on Commit {
       associatedPullRequests(first: 10) {
+        pageInfo { hasNextPage }
         nodes { number title body state isDraft url author { login } comments { totalCount } }
       }
-      comments(first: 50) { nodes { id author { login } body createdAt url } }
+      comments(first: 50) {
+        pageInfo { hasNextPage }
+        nodes { id author { login } body createdAt url }
+      }
     } }
   }
 }";
@@ -66,7 +72,9 @@ impl GhService {
     /// Every repository of the signed-in account, most recently pushed first.
     pub async fn browse_repos(&self) -> Result<Vec<RepoEntry>, BrowseError> {
         let mut repos = Vec::new();
-        for page in 1.. {
+        // A push between two requests can move a repository onto the next page as well.
+        let mut seen = HashSet::new();
+        for page in 1..=MAX_REPO_PAGES {
             let items: Vec<RawRepo> = self
                 .rest(format!(
                     "user/repos?sort=pushed&per_page={REPOS_PER_PAGE}&page={page}"
@@ -74,17 +82,21 @@ impl GhService {
                 .await?;
             let last = items.len() < REPOS_PER_PAGE;
             repos.extend(items.into_iter().filter_map(|raw| {
-                Some(RepoEntry {
-                    id: RepoId::parse(&raw.full_name)?,
+                let id = RepoId::parse(&raw.full_name)?;
+                seen.insert(id.clone()).then_some(RepoEntry {
+                    id,
                     private: raw.private,
                     url: raw.html_url,
                 })
             }));
             if last {
-                break;
+                return Ok(repos);
             }
         }
-        Ok(repos)
+        Err(BrowseError {
+            kind: BrowseErrorKind::TooLarge,
+            message: "Có quá nhiều repository để tải hết.".into(),
+        })
     }
 
     /// 30 commits of the default branch, starting after the cursor `after`.
@@ -126,8 +138,10 @@ impl GhService {
             self.graphql::<CommitData>(COMMIT_QUERY, repo, vec![oid])
         );
         let commit = files?;
+        let details = details.and_then(|data| data.repository.object.ok_or_else(not_found));
+        let mut gaps = Vec::new();
         let details = match details {
-            Ok(data) => data.repository.object,
+            Ok(details) => details,
             Err(error)
                 if matches!(
                     error.kind,
@@ -137,9 +151,17 @@ impl GhService {
                 return Err(error);
             }
             // The files are worth showing without them.
-            Err(_) => None,
+            Err(error) => {
+                gaps.push(Gap::Extras(error));
+                RawDetails::default()
+            }
         };
-        let details = details.unwrap_or_default();
+        if details.associated_pull_requests.page_info.has_next_page {
+            gaps.push(Gap::MorePrs);
+        }
+        if details.comments.page_info.has_next_page {
+            gaps.push(Gap::MoreComments);
+        }
         let merge = commit.parents.len() > 1;
         let (files, next_files) = commit.files(1);
         Ok(CommitDetail {
@@ -158,6 +180,7 @@ impl GhService {
                 .filter_map(RawComment::entry)
                 .collect(),
             merge,
+            gaps,
         })
     }
 
@@ -236,7 +259,17 @@ impl GhService {
             args.push(value);
         }
         let reply: Envelope<T> = self.call(args, "graphql").await?;
-        Ok(reply.data)
+        // `gh` normally fails on these itself; data that comes with errors is not complete.
+        if let Some(first) = reply.errors.into_iter().flatten().next() {
+            let error = GhRunError {
+                message: format!("gh: {}", first.message),
+                not_found: false,
+                status: None,
+                kind: GhFailure::Other,
+            };
+            return Err(self.browse_error(error, "graphql").await);
+        }
+        reply.data.ok_or_else(|| unreadable("thiếu dữ liệu"))
     }
 
     /// `resource` names the rate limit this call counts against.
@@ -249,9 +282,14 @@ impl GhService {
             Ok(stdout) => stdout,
             Err(error) => return Err(self.browse_error(error, resource).await),
         };
-        serde_json::from_str(&stdout).map_err(|e| BrowseError {
-            kind: BrowseErrorKind::Other,
-            message: redact_secrets(&format!("Không đọc được dữ liệu từ GitHub CLI: {e}")),
+        // serde's own message can quote the reply, so only its place is reported.
+        serde_json::from_str(&stdout).map_err(|e| {
+            unreadable(&format!(
+                "lỗi {:?} ở dòng {}, cột {}",
+                e.classify(),
+                e.line(),
+                e.column()
+            ))
         })
     }
 
@@ -290,10 +328,7 @@ impl GhService {
                 "Đã vượt giới hạn yêu cầu của GitHub.".into(),
             )
         } else if matches!(status, Some(404 | 422)) || lower.contains("could not resolve to") {
-            (
-                BrowseErrorKind::NotFound,
-                "Không tìm thấy trên GitHub.".into(),
-            )
+            return not_found();
         } else {
             (
                 BrowseErrorKind::Other,
@@ -311,6 +346,20 @@ impl GhService {
         let stdout = self.runner.run(&args).await.ok()?;
         let reply: serde_json::Value = serde_json::from_str(&stdout).ok()?;
         DateTime::from_timestamp(reply["resources"][resource]["reset"].as_i64()?, 0)
+    }
+}
+
+fn not_found() -> BrowseError {
+    BrowseError {
+        kind: BrowseErrorKind::NotFound,
+        message: "Không tìm thấy trên GitHub.".into(),
+    }
+}
+
+fn unreadable(why: &str) -> BrowseError {
+    BrowseError {
+        kind: BrowseErrorKind::Other,
+        message: format!("Không đọc được dữ liệu từ GitHub CLI: {why}"),
     }
 }
 
@@ -338,7 +387,13 @@ struct RawRepo {
 
 #[derive(Deserialize)]
 struct Envelope<T> {
-    data: T,
+    data: Option<T>,
+    errors: Option<Vec<GraphqlError>>,
+}
+
+#[derive(Deserialize)]
+struct GraphqlError {
+    message: String,
 }
 
 #[derive(Deserialize)]
@@ -373,7 +428,16 @@ struct Page<T> {
     nodes: Vec<T>,
 }
 
-#[derive(Deserialize)]
+impl<T> Default for Page<T> {
+    fn default() -> Self {
+        Self {
+            page_info: PageInfo::default(),
+            nodes: Vec::new(),
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct PageInfo {
     has_next_page: bool,
@@ -459,7 +523,7 @@ struct RawDetail {
 impl RawDetail {
     /// The files of page `page`, and the number of the next page.
     fn files(self, page: u32) -> (Vec<Arc<FileDiff>>, Option<u32>) {
-        let more = self.files.len() >= FILES_PER_PAGE && page < LAST_FILE_PAGE;
+        let more = self.files.len() >= FILES_PER_PAGE && page < MAX_FILE_PAGE;
         let commit_url = self.html_url;
         let files = self
             .files
@@ -509,19 +573,8 @@ struct RawObject {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct RawDetails {
-    associated_pull_requests: Nodes<RawPr>,
-    comments: Nodes<RawComment>,
-}
-
-#[derive(Deserialize)]
-struct Nodes<T> {
-    nodes: Vec<T>,
-}
-
-impl<T> Default for Nodes<T> {
-    fn default() -> Self {
-        Self { nodes: Vec::new() }
-    }
+    associated_pull_requests: Page<RawPr>,
+    comments: Page<RawComment>,
 }
 
 #[derive(Deserialize)]
@@ -870,7 +923,7 @@ mod tests {
 
     fn details_reply() -> String {
         json!({ "data": { "repository": { "object": {
-            "associatedPullRequests": { "nodes": [
+            "associatedPullRequests": { "pageInfo": { "hasNextPage": false }, "nodes": [
                 {
                     "number": 7, "title": "Seven", "body": "why", "state": "MERGED",
                     "isDraft": false, "url": "https://github.com/cli/cli/pull/7",
@@ -892,7 +945,7 @@ mod tests {
                     "comments": { "totalCount": 0 },
                 },
             ] },
-            "comments": { "nodes": [
+            "comments": { "pageInfo": { "hasNextPage": false }, "nodes": [
                 {
                     "id": "CC_1", "author": { "login": "octo" }, "body": "nice",
                     "createdAt": "2026-12-02T08:00:00Z",
@@ -958,6 +1011,29 @@ mod tests {
         assert!(query.contains("object(oid: $oid)"));
         assert!(query.contains("associatedPullRequests(first: 10)"));
         assert!(query.contains("comments(first: 50)"));
+        assert_eq!(query.matches("pageInfo { hasNextPage }").count(), 2);
+        assert_eq!(detail.gaps, []);
+    }
+
+    #[tokio::test]
+    async fn commit_says_when_a_list_was_cut_off() {
+        let (gh, _) = service(|args| {
+            Ok(if graphql(args) {
+                let mut reply: Value = serde_json::from_str(&details_reply()).expect("JSON");
+                let commit = &mut reply["data"]["repository"]["object"];
+                for list in ["associatedPullRequests", "comments"] {
+                    commit[list]["pageInfo"]["hasNextPage"] = true.into();
+                }
+                reply.to_string()
+            } else {
+                files_reply(1, 1)
+            })
+        });
+
+        let detail = gh.browse_commit(&repo(), &sha()).await.expect("commit");
+
+        assert_eq!(detail.gaps, [Gap::MorePrs, Gap::MoreComments]);
+        assert_eq!((detail.prs.len(), detail.comments.len()), (4, 1));
     }
 
     #[tokio::test]
@@ -1025,7 +1101,12 @@ mod tests {
         assert_eq!((files.len(), next), (300, Some(3)));
         let (files, next) = gh.browse_more_files(&repo(), &sha(), 3).await.expect("3");
         assert_eq!((files.len(), next), (153, None));
-        let (_, next) = gh.browse_more_files(&repo(), &sha(), 10).await.expect("10");
+        let (_, next) = gh.browse_more_files(&repo(), &sha(), 9).await.expect("9");
+        assert_eq!(next, Some(MAX_FILE_PAGE));
+        let (_, next) = gh
+            .browse_more_files(&repo(), &sha(), MAX_FILE_PAGE)
+            .await
+            .expect("10");
         assert_eq!(next, None);
         assert_eq!(
             calls(&mock).last().expect("call").join(" "),
@@ -1050,6 +1131,115 @@ mod tests {
 
         assert_eq!(detail.files.len(), 1);
         assert!(detail.prs.is_empty() && detail.comments.is_empty());
+        assert_eq!(
+            detail.gaps,
+            [Gap::Extras(BrowseError {
+                kind: BrowseErrorKind::Other,
+                message: "GitHub CLI báo lỗi: gh: something went wrong".into(),
+            })]
+        );
+    }
+
+    #[tokio::test]
+    async fn unusable_details_are_a_gap() {
+        for (reply, kind) in [
+            (
+                json!({ "data": { "repository": { "object": null } } }),
+                BrowseErrorKind::NotFound,
+            ),
+            (
+                json!({ "data": { "repository": { "object": null } },
+                        "errors": [{ "message": "timed out" }] }),
+                BrowseErrorKind::Other,
+            ),
+        ] {
+            let (gh, _) = service(move |args| {
+                Ok(if graphql(args) {
+                    reply.to_string()
+                } else {
+                    files_reply(1, 1)
+                })
+            });
+
+            let detail = gh.browse_commit(&repo(), &sha()).await.expect("files");
+
+            assert!(
+                matches!(&detail.gaps[..], [Gap::Extras(e)] if e.kind == kind),
+                "{:?}",
+                detail.gaps
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_with_errors_is_not_read_as_an_empty_repo() {
+        let (gh, _) = service(|_| {
+            Ok(json!({ "data": { "repository": { "defaultBranchRef": null } },
+                       "errors": [{ "message": "Something broke" }] })
+            .to_string())
+        });
+
+        let err = gh
+            .browse_history(&repo(), None)
+            .await
+            .expect_err("not an empty repo");
+
+        assert_eq!(err.kind, BrowseErrorKind::Other);
+        assert!(err.message.contains("Something broke"), "{}", err.message);
+    }
+
+    fn repo_page(names: impl Iterator<Item = usize>) -> String {
+        let items: Vec<Value> = names
+            .map(|n| json!({ "full_name": format!("me/r{n}"), "private": false, "html_url": "u" }))
+            .collect();
+        Value::from(items).to_string()
+    }
+
+    #[tokio::test]
+    async fn a_repo_that_moved_between_pages_is_listed_once() {
+        let (gh, _) = service(|args| {
+            Ok(if args[1].ends_with("page=1") {
+                repo_page(0..100)
+            } else {
+                repo_page(99..101)
+            })
+        });
+
+        let repos = gh.browse_repos().await.expect("repos");
+
+        assert_eq!(repos.len(), 101);
+        assert_eq!(repos[100].id.as_str(), "me/r100");
+    }
+
+    #[tokio::test]
+    async fn repos_stop_after_100_pages_and_say_so() {
+        // Full pages up to one past the cap, then an error, so a missing cap fails instead of
+        // looping for ever.
+        let (gh, mock) = service(|args| {
+            let page: u32 = args[1].rsplit('=').next().unwrap().parse().unwrap();
+            if page <= 101 {
+                Ok(repo_page(0..100))
+            } else {
+                Err(failure("asked too far", None, GhFailure::Other))
+            }
+        });
+
+        let err = gh.browse_repos().await.expect_err("endless list");
+
+        assert_eq!(err.kind, BrowseErrorKind::TooLarge);
+        assert_eq!(calls(&mock).len(), 100);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_reply_does_not_quote_the_reply() {
+        let (gh, _) = service(|_| {
+            Ok(json!([{ "full_name": "a/b", "private": "private text", "html_url": "u" }])
+                .to_string())
+        });
+
+        let err = gh.browse_repos().await.expect_err("wrong type");
+
+        assert!(!err.message.contains("private text"), "{}", err.message);
     }
 
     #[tokio::test]

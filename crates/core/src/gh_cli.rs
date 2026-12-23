@@ -998,7 +998,21 @@ mod tests {
         };
         let mut out = std::io::stdout();
         match mode.as_str() {
-            "spew" => while out.write_all(&[b'x'; 4096]).is_ok() {},
+            // Both linger past their parent's patience, then mark that they are still alive.
+            "spew" | "linger" => {
+                if mode == "spew" {
+                    // 1 MB, past the test's limit; a write fails once the reader is gone.
+                    for _ in 0..256 {
+                        if out.write_all(&[b'x'; 4096]).is_err() {
+                            break;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(2));
+                let marker = std::env::var_os("GH_CAPPED_MARKER").expect("marker path");
+                std::fs::write(marker, b"alive").expect("marker");
+                std::process::exit(0);
+            }
             "noisy" => {
                 std::io::stderr()
                     .write_all(&vec![b'e'; 512 * 1024])
@@ -1011,17 +1025,13 @@ mod tests {
                 eprint!("gh: No commit found (HTTP 422) ghp_1234567890abcdef");
                 std::process::exit(1);
             }
-            _ => std::thread::sleep(Duration::from_secs(30)),
+            other => panic!("unknown mode {other}"),
         }
         out.flush().expect("flush");
         std::process::exit(0);
     }
 
-    async fn run_child(
-        mode: &str,
-        limit: usize,
-        timeout: Duration,
-    ) -> Result<String, GhRunError> {
+    fn child(mode: &str) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new(std::env::current_exe().expect("test binary"));
         cmd.args([
             "gh_cli::tests::capped_child",
@@ -1032,14 +1042,34 @@ mod tests {
         .env("GH_CAPPED_CHILD", mode);
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
-        run_capped(cmd, limit, timeout).await
+        cmd
+    }
+
+    async fn run_child(
+        mode: &str,
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<String, GhRunError> {
+        run_capped(child(mode), limit, timeout).await
+    }
+
+    /// Runs a child that would leave a marker file 2 s from now, and checks that it never does.
+    async fn stopped_child(mode: &str, limit: usize, timeout: Duration) -> GhRunError {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let marker = dir.path().join("alive");
+        let mut cmd = child(mode);
+        cmd.env("GH_CAPPED_MARKER", &marker);
+        let err = run_capped(cmd, limit, timeout).await.expect_err("stopped");
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!marker.exists(), "the child outlived the call");
+        err
     }
 
     const AMPLE: Duration = Duration::from_secs(10);
 
     #[tokio::test]
     async fn output_over_the_limit_stops_gh() {
-        let err = run_child("spew", 64 * 1024, AMPLE).await.expect_err("too large");
+        let err = stopped_child("spew", 64 * 1024, AMPLE).await;
         assert_eq!(err.kind, GhFailure::TooLarge);
         assert!(err.message.contains("Dữ liệu quá lớn"), "{}", err.message);
     }
@@ -1061,9 +1091,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_silent_gh_times_out() {
-        let err = run_child("sleep", GH_OUTPUT_LIMIT, Duration::from_millis(500))
-            .await
-            .expect_err("timeout");
+        let err = stopped_child("linger", GH_OUTPUT_LIMIT, Duration::from_millis(500)).await;
         assert_eq!(err.kind, GhFailure::Timeout);
     }
 }

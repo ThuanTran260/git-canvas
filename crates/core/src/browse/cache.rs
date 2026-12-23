@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::Arc;
 
-use super::{CommentEntry, CommitDetail, FileDiff, Line, PrEntry, RepoId, Sha};
+use super::{CommentEntry, CommitDetail, FileDiff, Gap, Line, PrEntry, RepoId, Sha};
 
 struct Entry {
     detail: Arc<CommitDetail>,
@@ -47,14 +47,16 @@ impl DetailCache {
     }
 
     /// Keeps `detail`, dropping the oldest entries to make room. One larger
-    /// than the limit is not kept.
+    /// than the limit is not kept, nor one whose extras failed.
     pub fn insert(&mut self, repo: RepoId, sha: Sha, detail: Arc<CommitDetail>) {
         let bytes = size(&repo, &sha, &detail);
         let key = (repo, sha);
         if let Some(old) = self.entries.remove(&key) {
             self.bytes -= old.bytes;
         }
-        if bytes > self.limit {
+        // A failed query is worth asking again.
+        let failed = detail.gaps.iter().any(|gap| matches!(gap, Gap::Extras(_)));
+        if failed || bytes > self.limit {
             return;
         }
         while self.bytes > self.limit - bytes {
@@ -103,7 +105,10 @@ fn size(repo: &RepoId, sha: &Sha, detail: &CommitDetail) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{CommentEntry, FileDiff, FileStatus, Line, LineKind, PrEntry, PrState};
+    use super::super::{
+        BrowseError, BrowseErrorKind, CommentEntry, FileDiff, FileStatus, Gap, Line, LineKind,
+        PrEntry, PrState,
+    };
     use super::*;
 
     fn repo() -> RepoId {
@@ -115,7 +120,14 @@ mod tests {
     }
 
     fn empty() -> CommitDetail {
-        CommitDetail { files: Vec::new(), next_files: None, prs: Vec::new(), comments: Vec::new(), merge: false }
+        CommitDetail {
+            files: Vec::new(),
+            next_files: None,
+            prs: Vec::new(),
+            comments: Vec::new(),
+            merge: false,
+            gaps: Vec::new(),
+        }
     }
 
     fn file(line: Line) -> Arc<FileDiff> {
@@ -238,6 +250,27 @@ mod tests {
         cache.insert(repo(), sha(1), detail(500));
         assert_eq!(cache.bytes(), once);
         assert!(once >= 500);
+    }
+
+    #[test]
+    fn a_detail_whose_extras_failed_is_not_kept() {
+        let mut cache = DetailCache::new(DetailCache::LIMIT);
+        let with = |gap: Gap| Arc::new(CommitDetail { gaps: vec![gap], ..empty() });
+        let failed = Gap::Extras(BrowseError {
+            kind: BrowseErrorKind::Timeout,
+            message: "slow".into(),
+        });
+        cache.insert(repo(), sha(1), with(failed.clone()));
+        assert!(cache.get(&repo(), &sha(1)).is_none());
+        assert_eq!(cache.bytes(), 0);
+        // A cut-off list is what GitHub gave, so asking again would not help.
+        for gap in [Gap::MorePrs, Gap::MoreComments] {
+            cache.insert(repo(), sha(1), with(gap));
+            assert!(cache.get(&repo(), &sha(1)).is_some());
+        }
+        cache.insert(repo(), sha(1), with(failed));
+        assert!(cache.get(&repo(), &sha(1)).is_none(), "the stale value goes");
+        assert_eq!(cache.bytes(), 0);
     }
 
     #[test]
