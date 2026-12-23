@@ -21,6 +21,19 @@ pub enum Key {
     Pending(Box<Key>, u8),
     Failed(Box<Key>),
     Empty(Box<Key>),
+    /// Something a commit could not show.
+    Note(Box<Key>, Note),
+}
+
+/// What is missing from a commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Note {
+    /// The query for pull requests and comments failed; the node asks again.
+    Extras,
+    MorePrs,
+    MoreComments,
+    /// GitHub serves no files after the last page.
+    FileLimit,
 }
 
 impl Key {
@@ -37,7 +50,8 @@ impl Key {
             Key::More(parent)
             | Key::Pending(parent, _)
             | Key::Failed(parent)
-            | Key::Empty(parent) => parent.repo(),
+            | Key::Empty(parent)
+            | Key::Note(parent, _) => parent.repo(),
         }
     }
 
@@ -52,7 +66,8 @@ impl Key {
             Key::More(parent)
             | Key::Pending(parent, _)
             | Key::Failed(parent)
-            | Key::Empty(parent) => parent.commit(),
+            | Key::Empty(parent)
+            | Key::Note(parent, _) => parent.commit(),
         }
     }
 

@@ -6,11 +6,12 @@ use std::sync::Arc;
 use chrono::{FixedOffset, NaiveDate};
 use git_canvas_core::browse::patch::unsafe_to_draw;
 use git_canvas_core::browse::{
-    Ci, CommentEntry, CommentPage, CommitDetail, FileDiff, History, PrState, RepoEntry, RepoId, Sha,
+    Ci, CommentEntry, CommentPage, CommitDetail, FileDiff, Gap, History, PrState, RepoEntry,
+    RepoId, Sha,
 };
 use iced::Size;
 
-use super::key::Key;
+use super::key::{Key, Note};
 
 /// Days a first page of history opens by itself.
 const OPEN_DAYS: usize = 3;
@@ -214,7 +215,8 @@ impl Tree {
         self.finish();
     }
 
-    /// What a commit holds: its pull requests, comments and first files.
+    /// What a commit holds: its pull requests, comments and first files, and what is missing
+    /// from them.
     pub fn set_detail(&mut self, repo: &RepoId, sha: &Sha, detail: &CommitDetail) {
         let Some(at) = self.find(&Key::Commit(repo.clone(), sha.clone())) else { return };
         self.nodes[at].children.clear();
@@ -231,8 +233,19 @@ impl Tree {
             node.url = pr.url.clone();
             self.attach(at, node);
         }
+        if detail.gaps.contains(&Gap::MorePrs) {
+            self.attach_note(at, Note::MorePrs, "Chưa hiện hết PR", "Xem đủ trên GitHub");
+        }
         for comment in &detail.comments {
             self.attach_comment(at, repo, sha, None, comment);
+        }
+        if detail.gaps.contains(&Gap::MoreComments) {
+            self.attach_note(at, Note::MoreComments, "Chưa hiện hết bình luận", "Xem đủ trên GitHub");
+        }
+        for gap in &detail.gaps {
+            if let Gap::Extras(error) = gap {
+                self.attach_note(at, Note::Extras, "Thử lại", &error.message);
+            }
         }
         for file in &detail.files {
             self.attach_file(at, repo, sha, file);
@@ -273,6 +286,13 @@ impl Tree {
             self.attach_more(at, "Tải thêm bình luận");
         }
         self.close_branch(at);
+        self.finish();
+    }
+
+    /// Says under a commit that GitHub serves no more of its files.
+    pub fn add_file_limit(&mut self, repo: &RepoId, sha: &Sha) {
+        let Some(at) = self.find(&Key::Commit(repo.clone(), sha.clone())) else { return };
+        self.attach_note(at, Note::FileLimit, "Tối đa 3.000 file", "GitHub không gửi thêm");
         self.finish();
     }
 
@@ -423,6 +443,11 @@ impl Tree {
         self.attach(parent, Node::new(key, Kind::Helper, title, ""));
     }
 
+    fn attach_note(&mut self, parent: usize, note: Note, title: &str, detail: &str) {
+        let key = Key::Note(Box::new(self.nodes[parent].key.clone()), note);
+        self.attach(parent, Node::new(key, Kind::Helper, title, one_line(detail)));
+    }
+
     fn attach_empty(&mut self, parent: usize) {
         let title = match self.nodes[parent].kind {
             Kind::Root => "Chưa có repo",
@@ -541,7 +566,7 @@ fn one_line(text: &str) -> String {
 mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
-    use git_canvas_core::browse::{CommitEntry, FileStatus, PrEntry};
+    use git_canvas_core::browse::{BrowseError, BrowseErrorKind, CommitEntry, FileStatus, Gap, PrEntry};
 
     fn repo_id(name: &str) -> RepoId {
         RepoId::parse(&format!("me/{name}")).expect("valid repo")
@@ -902,6 +927,52 @@ mod tests {
 
         tree.add_files(&repo_id("a"), &sha(1), &[file("w.rs")], true);
         assert_eq!(child_keys(&tree, &key).last(), Some(&more));
+    }
+
+    #[test]
+    fn a_commit_says_what_it_is_missing() {
+        let mut tree = loaded();
+        let key = commit_key("a", 1);
+        let note = |what| Key::Note(Box::new(commit_key("a", 1)), what);
+        let mut partial = detail(&[7], &["k"], &["x.rs"], true);
+        partial.gaps = vec![
+            Gap::MorePrs,
+            Gap::MoreComments,
+            Gap::Extras(BrowseError { kind: BrowseErrorKind::Timeout, message: "Hết giờ".into() }),
+        ];
+        tree.set_detail(&repo_id("a"), &sha(1), &partial);
+        check(&tree);
+        let pr = Key::Pr(repo_id("a"), sha(1), 7);
+        let comment = Key::Comment(repo_id("a"), sha(1), None, "k".into());
+        let more = Key::More(Box::new(key.clone()));
+        let expected = [
+            pr,
+            note(Note::MorePrs),
+            comment,
+            note(Note::MoreComments),
+            note(Note::Extras),
+            file_key("a", 1, "x.rs"),
+            more.clone(),
+        ];
+        assert_eq!(child_keys(&tree, &key), expected);
+        let retry = tree.get(&note(Note::Extras)).unwrap();
+        assert_eq!((retry.title.as_str(), retry.detail.as_str()), ("Thử lại", "Hết giờ"));
+        for what in [Note::MorePrs, Note::MoreComments, Note::Extras] {
+            assert_eq!(tree.get(&note(what)).unwrap().kind, Kind::Helper, "{what:?}");
+        }
+
+        // They outlast a later page of files and a failed one.
+        tree.set_branch(&key, Branch::Failed("x".into()));
+        tree.add_files(&repo_id("a"), &sha(1), &[file("y.rs")], false);
+        tree.add_file_limit(&repo_id("a"), &sha(1));
+        check(&tree);
+        assert!(tree.find(&note(Note::Extras)).is_some());
+        assert_eq!(child_keys(&tree, &key).last(), Some(&note(Note::FileLimit)));
+        assert_eq!(tree.get(&note(Note::FileLimit)).unwrap().title, "Tối đa 3.000 file");
+
+        tree.set_detail(&repo_id("a"), &sha(1), &detail(&[7], &[], &["x.rs"], false));
+        assert!(tree.find(&note(Note::Extras)).is_none());
+        assert!(tree.find(&note(Note::MorePrs)).is_none());
     }
 
     #[test]
