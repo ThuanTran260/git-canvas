@@ -17,7 +17,8 @@ use iced::{
 use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::theme::{self, role, radii};
-use crate::views::steps::{banner, input_style};
+use crate::views::steps::input_style;
+use crate::widgets::notice::{with_notice, Notice};
 use crate::widgets::overlay::{inert, reveal};
 use crate::widgets::wave_link::acted;
 use crate::widgets::pressable::{pressable, ButtonKind};
@@ -947,10 +948,12 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
             .style(input_style),
         );
     }
-    body = body.push(preview_card).push(cards_row).push(checkboxes_row);
-    if let Some(err) = props.state.validation_error.as_deref() {
-        body = body.push(banner(err, role::DANGER));
-    }
+    let invalid = props.state.validation_error.as_deref();
+    body = body.push(preview_card).push(cards_row).push(with_notice(
+        Some(checkboxes_row.into()),
+        invalid.map(|err| Notice::new(err, role::DANGER)),
+        12.0,
+    ));
     body = body.push(footer);
 
     let modal_card = mouse_area(reveal(

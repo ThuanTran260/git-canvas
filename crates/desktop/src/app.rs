@@ -42,6 +42,7 @@ use crate::anim::AnimState;
 use crate::cell_fx::{CellFx, CellKey, FxKind, PaintOrigin};
 use crate::explore::{self, Explore};
 use crate::glass::{self, glass_panel, glass_panel_fit};
+use crate::widgets::notice::with_strip;
 use crate::widgets::wave_link::wave_scope;
 use crate::motion::{self, WaveField};
 use crate::pending::PendingPush;
@@ -3641,20 +3642,13 @@ impl App {
         };
 
         let active_stage = self.stage_activity();
-        let inner: Element<'_, Message> = match active_stage {
-            Some(kind) => column![
-                activity_status_strip(
-                    activity_label(kind),
-                    self.anim.spinner_phase,
-                    self.anim.reduced_motion,
-                ),
-                inner,
-            ]
-            .spacing(10)
-            .width(Length::Fill)
-            .into(),
-            None => inner,
-        };
+        let (phase, reduced_motion) = (self.anim.spinner_phase, self.anim.reduced_motion);
+        let inner: Element<'_, Message> =
+            with_strip(inner, active_stage, 10.0, move |&kind, alpha| {
+                activity_status_strip(activity_label(kind), phase, reduced_motion, alpha)
+            })
+            .above()
+            .into();
 
         let mut card_stack = Stack::new()
             .width(Length::Fill)
@@ -3744,6 +3738,7 @@ impl App {
 
     pub fn view(&self) -> Element<'_, Message> {
         motion::set_reduced_motion(self.anim.reduced_motion);
+        motion::set_software_gpu(self.software_gpu);
         let target_meta = resolve_target_repo_meta(self.repo_status.as_ref(), &self.repos);
         let is_git_repo = self.repo_status.as_ref().is_some_and(|s| s.is_git_repo);
         let ahead_count = self.repo_status.as_ref().map_or(0, |s| s.ahead_count);

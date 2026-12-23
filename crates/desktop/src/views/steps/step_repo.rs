@@ -16,8 +16,9 @@ use crate::theme::{self, role};
 use crate::widgets::wave_link::acted;
 use crate::views::inspector::ACTION_H;
 use crate::views::split_wrap_row;
+use crate::widgets::notice::{with_notice, Notice};
 use crate::views::steps::{
-    banner, grouped_list, input_style, pick_list_menu_style, pick_list_style, status_pill,
+    grouped_list, input_style, pick_list_menu_style, pick_list_style, status_pill,
     sub_card, Stagger,
 };
 
@@ -386,13 +387,13 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
         ));
     }
 
-    if let Some(message) = refusal {
-        repo_block = repo_block.push(banner(message, role::DANGER));
-    }
-    if form.repo_unbound {
-        repo_block = repo_block.push(banner(UNBOUND_REPO_HINT, role::WARNING));
-    }
-    blocks.push(sub_card(repo_block));
+    let repo_block = with_notice(
+        Some(repo_block.into()),
+        refusal.map(|message| Notice::new(message, role::DANGER)),
+        8.0,
+    );
+    let unbound = || form.repo_unbound.then(|| Notice::new(UNBOUND_REPO_HINT, role::WARNING));
+    blocks.push(sub_card(with_notice(Some(repo_block), unbound(), 8.0)));
 
     // Block 2: Author & Email
     let fallback_acc = unauthenticated_account();
@@ -420,14 +421,20 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
             .size(12)
             .width(Length::Fill)
             .style(input_style),
-        text_input("git user.email", form.author_email)
-            .on_input(props.on_author_email_input)
-            .padding([8, 10])
-            .size(12)
-            .font(theme::UI_FONT)
-            .width(Length::Fill)
-            .style(input_style),
-        banner(eval.hint, badge_color),
+        with_notice(
+            Some(
+                text_input("git user.email", form.author_email)
+                    .on_input(props.on_author_email_input)
+                    .padding([8, 10])
+                    .size(12)
+                    .font(theme::UI_FONT)
+                    .width(Length::Fill)
+                    .style(input_style)
+                    .into(),
+            ),
+            Some(Notice::new(eval.hint, badge_color)),
+            8.0,
+        ),
     ]
     .spacing(8);
     if form.action != RepoAction::SaveAuthor {
@@ -445,10 +452,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
         }
     }
 
-    if form.repo_unbound {
-        author_block = author_block.push(banner(UNBOUND_REPO_HINT, role::WARNING));
-    }
-    blocks.push(sub_card(author_block));
+    blocks.push(sub_card(with_notice(Some(author_block.into()), unbound(), 8.0)));
 
     // Block 3: Integrated GitHub Origin
     let origin_badge = if let Some(remote) = form.existing_remote {
@@ -527,14 +531,14 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
         } else {
             "Tải lại DS repo"
         };
-        origin_block = origin_block.push(wide_button(
-            refresh_repos_label,
-            (!props.repos_loading).then_some(props.on_refresh_repos),
+        origin_block = origin_block.push(with_notice(
+            Some(wide_button(
+                refresh_repos_label,
+                (!props.repos_loading).then_some(props.on_refresh_repos),
+            )),
+            props.repos_error.map(|err| Notice::new(err, role::DANGER)),
+            8.0,
         ));
-
-        if let Some(repos_err) = props.repos_error {
-            origin_block = origin_block.push(banner(repos_err, role::DANGER));
-        }
 
         if form.action != RepoAction::SaveOrigin {
             origin_block = origin_block.push(wide_button(
@@ -558,10 +562,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
             .push(wide_button("Đổi Origin", Some(props.on_start_edit_origin)));
     }
 
-    if form.repo_unbound {
-        origin_block = origin_block.push(banner(UNBOUND_REPO_HINT, role::WARNING));
-    }
-    blocks.push(sub_card(origin_block));
+    blocks.push(sub_card(with_notice(Some(origin_block.into()), unbound(), 8.0)));
 
     if props.step2_done && form.action != RepoAction::NextStep {
         blocks.push(wide_button(

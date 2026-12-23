@@ -12,6 +12,7 @@ use iced::{
 use crate::anim::{AnimState, STAGE_MAX_BLOCKS};
 use crate::glass;
 use crate::theme;
+use crate::widgets::notice::{with_strip, Notice};
 
 pub mod step_commits;
 pub mod step_paint;
@@ -266,19 +267,45 @@ pub(crate) fn pick_list_menu_style(theme: &Theme) -> menu::Style {
     glass::pick_list_menu_style(theme)
 }
 
+#[cfg(test)]
 pub(crate) fn banner<'a, Message: 'a>(
     message: impl Into<String>,
     accent: Color,
 ) -> Element<'a, Message> {
+    banner_faded(message, accent, 1.0)
+}
+
+/// A banner that opens under `content` while `notice` is some, and slides in with the step's
+/// block `block`.
+#[track_caller]
+pub(crate) fn staggered_notice<'a, Message: 'a>(
+    stagger: Stagger,
+    block: usize,
+    content: Element<'a, Message>,
+    notice: Option<Notice>,
+    gap: f32,
+) -> Element<'a, Message> {
+    with_strip(content, notice, gap, move |notice, alpha| {
+        stagger.block(block, banner_faded(notice.text.clone(), notice.accent, alpha))
+    })
+    .into()
+}
+
+/// [`banner`] with its text, fill and border at `alpha`.
+pub(crate) fn banner_faded<'a, Message: 'a>(
+    message: impl Into<String>,
+    accent: Color,
+    alpha: f32,
+) -> Element<'a, Message> {
     container(
         text(message.into())
             .size(12)
-            .color(glass::readable_accent_text(accent))
+            .color(glass::readable_accent_text(accent).scale_alpha(alpha))
             .wrapping(text::Wrapping::WordOrGlyph),
     )
     .padding([8, 10])
     .width(Length::Fill)
-    .style(glass::banner_style(accent))
+    .style(move |theme| glass::faded(glass::banner_style(accent)(theme), alpha))
     .into()
 }
 

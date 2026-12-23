@@ -1,5 +1,6 @@
 pub mod heatmap;
 pub mod hold_button;
+pub mod notice;
 pub mod overlay;
 pub mod selection_bar;
 pub mod timeline;
