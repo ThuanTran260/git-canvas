@@ -15,8 +15,9 @@ pub const GROW_STIFFNESS: f32 = 170.0;
 /// The painted square on its way to the draft badge.
 pub const FLIGHT_STIFFNESS: f32 = 110.0;
 /// Switches and marks.
-#[allow(dead_code)] // for the transitions built on this
 pub const MARK_STIFFNESS: f32 = 420.0;
+/// The point of light from a finished step to the next.
+pub const LIGHT_STIFFNESS: f32 = 60.0;
 /// Opening and closing of the drawer, the modal and menus.
 pub const OPEN_STIFFNESS: f32 = 300.0;
 pub const CLOSE_STIFFNESS: f32 = 500.0;

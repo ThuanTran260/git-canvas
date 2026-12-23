@@ -234,6 +234,7 @@ pub(super) fn desk_on(gh: Arc<dyn GhRunner>) -> Desk {
     let _ = app.update(Message::AccountStatusLoaded(gh_account(Some("u1"))));
     let _ = app.update(Message::SyncCompleted(Ok(sample_sync("u1", &[]))));
     app.software_gpu = true;
+    app.anim.software_gpu = true;
     tick_frames(&mut app, 120);
     desk.app = app;
     desk

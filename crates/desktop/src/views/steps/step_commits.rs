@@ -10,8 +10,9 @@ use iced::{Alignment, Border, Element, Length};
 use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::glass;
 use crate::icons::{self, IconKind};
+use crate::commit_ticks::CommitTicks;
 use crate::theme::{self, role, radii, tokens};
-use crate::widgets::moving_list::{moving_list, row_key, Cell, Look, Row};
+use crate::widgets::moving_list::{row_key, screen_ticked_list, Cell, Look, Row};
 use crate::widgets::notice::{with_notice, Notice};
 use crate::views::steps::{
     input_style, status_pill, sub_card, text_editor_style, Stagger,
@@ -194,6 +195,8 @@ pub struct StepCommitsProps<'a, Message> {
     pub on_schedule_templates_action: fn(text_editor::Action) -> Message,
     pub on_save_schedule: Message,
     pub stagger: Stagger,
+    /// The ticks running down the rows of a dry run whose commits now exist.
+    pub ticks: Option<&'a CommitTicks>,
 }
 
 /// Preview table columns, sized to their mono text so the message takes the rest of the row.
@@ -346,7 +349,8 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
         let list_rows = rows
             .iter()
             .zip(commit_keys(rows))
-            .map(|(item, key)| {
+            .enumerate()
+            .map(|(index, (item, key))| {
                 let time = format_commit_time(&item.iso_timestamp);
                 Row {
                     key,
@@ -376,7 +380,7 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
                             wrap: true,
                         },
                     ],
-                    ticked: None,
+                    ticked: props.ticks.map(|ticks| ticks.row(index)),
                 }
             })
             .collect();
@@ -385,7 +389,7 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
             column![
                 table_header,
                 row_divider(),
-                moving_list(list_rows, Look::Table),
+                screen_ticked_list(list_rows, Look::Table),
             ]
             .spacing(0)
             .width(Length::Fill),
@@ -971,6 +975,7 @@ mod tests {
             on_schedule_templates_action: |_| (),
             on_save_schedule: (),
             stagger: Stagger::settled(),
+            ticks: None,
         });
         blocks.len()
     }
@@ -1032,6 +1037,7 @@ mod tests {
             on_schedule_templates_action: |_| Hit::Other,
             on_save_schedule: Hit::Other,
             stagger: Stagger::settled(),
+            ticks: None,
         });
 
         let hits = overlay_harness::click_each(
@@ -1103,6 +1109,7 @@ mod tests {
             on_schedule_templates_action: TestMsg::TemplatesAction,
             on_save_schedule: TestMsg::SaveSchedule,
             stagger: Stagger::settled(),
+            ticks: None,
         });
 
         // The tools lead the inspector body.
@@ -1172,6 +1179,7 @@ mod tests {
             on_schedule_templates_action: TestMsg::TemplatesAction,
             on_save_schedule: TestMsg::SaveSchedule,
             stagger: Stagger::settled(),
+            ticks: None,
         });
 
         // Inspector width: the confirmation sits under the warning, at the callout's left edge.

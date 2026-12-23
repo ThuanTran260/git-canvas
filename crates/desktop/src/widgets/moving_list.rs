@@ -91,6 +91,15 @@ pub fn moving_list<'a, M: 'a>(rows: Vec<Row>, look: Look) -> Element<'a, M> {
     list(rows, look).into()
 }
 
+/// [`moving_list`] whose ticks are counted from the first row on screen: the `n`-th row seen
+/// draws the tick of `rows[n]`, so they run down what is seen however far the list is scrolled.
+#[track_caller]
+pub fn screen_ticked_list<'a, M: 'a>(rows: Vec<Row>, look: Look) -> Element<'a, M> {
+    let mut list = list(rows, look);
+    list.ticks_on_screen = true;
+    list.into()
+}
+
 /// [`moving_list`] with what stands there while there is no row, built at an opacity. The two
 /// swap through a fade.
 #[track_caller]
@@ -110,6 +119,7 @@ fn list<'a, M>(rows: Vec<Row>, look: Look) -> MovingList<'a, M> {
         empty: None,
         current: None,
         still_in_software: true,
+        ticks_on_screen: false,
         site: Location::caller(),
     }
 }
@@ -124,6 +134,7 @@ struct MovingList<'a, M> {
     /// The empty message while it can be seen; built by `layout`.
     current: Option<Element<'a, M>>,
     still_in_software: bool,
+    ticks_on_screen: bool,
     /// Where the view made this list: state handed over from another one starts afresh.
     site: &'static Location<'static>,
 }
@@ -711,6 +722,8 @@ impl<M> Widget<M, Theme, Renderer> for MovingList<'_, M> {
             draw_background(renderer, &look, surface);
         }
 
+        // Rows drawn so far.
+        let mut seen = 0;
         for (item, slot) in slots(&state.items) {
             let top = bounds.y + slot.top;
             if top >= viewport.y + viewport.height {
@@ -719,6 +732,12 @@ impl<M> Widget<M, Theme, Renderer> for MovingList<'_, M> {
             if top + slot.line + slot.height <= viewport.y {
                 continue;
             }
+            let ticked = if self.ticks_on_screen {
+                state.items.get(seen).and_then(|item| item.ticked)
+            } else {
+                item.ticked
+            };
+            seen += 1;
             if slot.line > 0.0 {
                 let line = Rectangle { y: top, height: slot.line, ..bounds };
                 // The hairline of a row that fades in its place fades with it.
@@ -744,7 +763,7 @@ impl<M> Widget<M, Theme, Renderer> for MovingList<'_, M> {
                 let at = Point::new(row.x + PAD_X + place.x, row.y + PAD_Y + place.y);
                 renderer.fill_paragraph(paragraph, at, cell.color.scale_alpha(item.alpha), clip);
             }
-            if let Some(progress) = item.ticked {
+            if let Some(progress) = ticked {
                 let tick = Rectangle {
                     x: row.x + row.width - (PAD_X + TICK_SIZE) / 2.0,
                     y: row.y + (item.height - TICK_SIZE) / 2.0,
@@ -1762,6 +1781,39 @@ mod tests {
         motion::set_software_gpu(true);
         jumps(moving);
         motion::set_software_gpu(false);
+    }
+
+    #[test]
+    fn ticks_counted_on_screen_run_down_what_is_seen() {
+        // Only the first two ticks of the list are drawn so far.
+        let view = |ticked: bool, on_screen: bool| -> Element<'static, ()> {
+            let names = numbered(60);
+            let mut rows = days(&refs(&names));
+            if ticked {
+                for (index, row) in rows.iter_mut().enumerate() {
+                    row.ticked = Some(if index < 2 { 1.0 } else { 0.0 });
+                }
+            }
+            let list = if on_screen {
+                screen_ticked_list(rows, Look::Grouped)
+            } else {
+                moving_list(rows, Look::Grouped)
+            };
+            // Clear of the scrollbar, as the panels of the app are.
+            scrollable(container(list).padding(iced::Padding::ZERO.right(16))).height(Length::Fill).into()
+        };
+        let scrolled = |ticked: bool, on_screen: bool| {
+            let mut rig = rig();
+            rig.frame(0, view(ticked, on_screen));
+            rig.point(100.0, 100.0);
+            let delta = mouse::ScrollDelta::Pixels { x: 0.0, y: -732.0 };
+            rig.send(view(ticked, on_screen), &[Event::Mouse(mouse::Event::WheelScrolled { delta })]);
+            rig.leave();
+            rig.frame(16, view(ticked, on_screen)).pixels().to_vec()
+        };
+        let bare = scrolled(false, true);
+        assert_ne!(scrolled(true, true), bare, "the rows now on top are ticked");
+        assert_eq!(scrolled(true, false), bare, "by their place in the list they are not");
     }
 
     #[test]

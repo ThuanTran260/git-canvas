@@ -188,6 +188,7 @@ fn start(repos: usize) -> Desk {
     let _ = app.update(Message::SyncCompleted(Ok(sample_sync("me", &[]))));
     // The moving glass asks for frames of its own.
     app.software_gpu = true;
+    app.anim.software_gpu = true;
     tick_frames(&mut app, 120);
     crate::theme::register_bundled_fonts_for_test();
     Desk {

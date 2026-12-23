@@ -63,6 +63,8 @@ pub mod role {
     use iced::{color, Color};
 
     pub const PRIMARY: Color = color!(0x0a84ff);
+    /// The point of light from a finished step to the next.
+    pub const HANDOVER_LIGHT: Color = color!(0x8fc4ff);
     /// Lighter tint of the accent for text, rims and marks on dark surfaces. A fill
     /// that carries a white label uses `PRIMARY_FILL_HOVER` instead.
     pub const PRIMARY_HOVER: Color = color!(0x409cff);

@@ -40,12 +40,14 @@ use iced::{Element, Length, Point, Size, Subscription, Task};
 
 use crate::anim::AnimState;
 use crate::cell_fx::{level_color, CellFx, CellKey, FxKind, PaintOrigin};
+use crate::commit_ticks::CommitTicks;
 use crate::explore::{self, Explore};
 use crate::flight::{flight_layer, pill, Flights};
 use crate::glass::{glass_panel, glass_panel_fit};
+use crate::handover::HandOver;
 use crate::widgets::notice::with_strip;
 use crate::widgets::wave_link::wave_scope;
-use crate::motion::{self, WaveField};
+use crate::motion::{self, FrameClock, WaveField};
 use crate::pending::PendingPush;
 use crate::refresh::{level_changes, RefreshOutcome, RefreshVeil, TotalTween};
 use crate::theme::{self, radii, role};
@@ -65,7 +67,8 @@ use crate::views::paint_toolbar::{
     NextAction, NextActionInput, MAX_BRUSH_COUNT, MIN_BRUSH_COUNT,
 };
 use crate::views::glass_gpu::SurfaceInput;
-use crate::views::shell::{three_column, two_column};
+use crate::views::shell::{shell, ShellProps};
+use crate::views::shell_stage::STEPS_GONE;
 use crate::views::sidebar::{
     authenticated_login, icon_rail, sidebar, RepoChipTone,
     ExploreEntry, SidebarProps, StepGlyph, StepRow,
@@ -347,6 +350,8 @@ pub enum Message {
     EscapePressed,
     DismissToast(u64),
     AnimationTick(Instant),
+    /// A press, a touch, a wheel turn or a key while new commits are ticked.
+    EndCommitTicks,
     /// "Thử lại" on the boot screen.
     BootRetry,
     /// "Vào app" on the boot screen.
@@ -369,6 +374,8 @@ pub struct App {
     pub software_gpu: bool,
     /// No activity strip stood above the content a step change takes away.
     strip_waits: bool,
+    /// The step changed under Explore, out of reach of a scroll: it still has to open at its top.
+    opens_at_top: bool,
     pub window_focused: bool,
     pub window_minimized: bool,
     pub window_size: Size,
@@ -469,6 +476,12 @@ pub struct App {
     pub last_drawer_tab: DrawerTab,
     pub toasts: ToastStack,
     pub explore: Explore,
+    /// The marks of finished steps, and the light from one to the next.
+    pub handover: HandOver,
+    /// New commits being ticked: step 4 is drawn from the preview they keep.
+    pub commit_ticks: Option<CommitTicks>,
+    /// The time between the frames of those two.
+    mark_clock: FrameClock,
     /// Where the interactions that reach the moving glass happened.
     links: WaveLinks,
 }
@@ -617,6 +630,22 @@ fn window_event(
     }
 }
 
+/// While new commits are ticked, any press, touch, wheel turn or key ends the ticks.
+fn commit_ticks_event(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    matches!(
+        event,
+        iced::Event::Mouse(
+            iced::mouse::Event::ButtonPressed(_) | iced::mouse::Event::WheelScrolled { .. }
+        ) | iced::Event::Touch(iced::touch::Event::FingerPressed { .. })
+            | iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { .. })
+    )
+    .then_some(Message::EndCommitTicks)
+}
+
 /// Panel padding around a vertical scrollable, whose gutter is part of the right padding.
 fn scrolling_panel_body(content: Element<'_, Message>) -> container::Container<'_, Message> {
     scrolling_body(
@@ -672,6 +701,7 @@ impl App {
             motion_background: false,
             software_gpu: false,
             strip_waits: false,
+            opens_at_top: false,
             window_focused: true,
             window_minimized: false,
             window_size: DEFAULT_WINDOW_SIZE,
@@ -752,6 +782,9 @@ impl App {
             last_drawer_tab: DrawerTab::Repo,
             toasts: ToastStack::default(),
             explore: Explore::new(),
+            handover: HandOver::default(),
+            commit_ticks: None,
+            mark_clock: FrameClock::default(),
             links: WaveLinks::default(),
         };
         // The probe is for the adapters wgpu would use: a forced software backend says itself.
@@ -791,7 +824,8 @@ impl App {
     fn use_software_renderer(&mut self) {
         self.software_gpu = true;
         self.anim.software_gpu = true;
-        self.anim.finish_stage_transition();
+        self.anim.land();
+        self.commit_ticks = None;
         self.waves.clear();
     }
 
@@ -908,6 +942,10 @@ impl App {
         persist_username: bool,
     ) -> Task<Message> {
         self.begin_refresh();
+        // A retry under the boot screen is still the first fetch.
+        if !self.boot_screen_up() {
+            self.handover.arm(StepId::Sync);
+        }
         self.sync_loading = true;
         self.sync_error = None;
         self.session.activity_start(ActivityKind::Sync);
@@ -1089,14 +1127,76 @@ impl App {
         // The new blocks come partly from the height of the click that asked for them.
         let from_y = self.links.acted_at.map(|at| at.y);
         self.anim.start_stage_transition(from, direction, from_y);
+        // Under Explore nothing of the old step is on screen.
+        if self.anim.explore_stage() >= STEPS_GONE {
+            self.anim.skip_stage_leave();
+        }
         if self.window_minimized {
             self.anim.finish_stage_transition();
         }
     }
 
-    /// The step whose controls and lists are on screen: the old one while it leaves.
+    /// The step whose controls and lists are on screen: the old one while it leaves, and step 4
+    /// while its new commits are ticked.
     fn shown_step(&self) -> StepId {
-        self.anim.shown_step(self.session.selected_step_id)
+        match &self.commit_ticks {
+            Some(ticks) if !ticks.is_over() => StepId::Commits,
+            _ => self.anim.shown_step(self.session.selected_step_id),
+        }
+    }
+
+    /// The ticks whose preview step 4 is drawn from, while it is on screen.
+    fn held_step_4(&self) -> Option<&CommitTicks> {
+        self.commit_ticks.as_ref().filter(|_| self.shown_step() == StepId::Commits)
+    }
+
+    /// The poses of the step's blocks. Step 4 held for its ticks takes no input.
+    fn stagger(&self) -> Stagger {
+        let stagger = Stagger::from_anim(&self.anim);
+        if self.held_step_4().is_some() {
+            stagger.inert()
+        } else {
+            stagger
+        }
+    }
+
+    /// Ends the ticks: step 4 hands over to the selected step, as at any step change.
+    fn end_commit_ticks(&mut self) {
+        if self.commit_ticks.as_ref().is_none_or(CommitTicks::is_over) {
+            return;
+        }
+        // While the ticks still hold step 4, so that its activity strip leaves with it.
+        self.hand_over_stage(StepId::Commits, Direction::Forward);
+        if let Some(ticks) = &mut self.commit_ticks {
+            ticks.finish();
+        }
+    }
+
+    /// The sidebar's marks, with every unfinished step as its number: a dot or a warning over it
+    /// does not say that.
+    fn hand_over_marks(&self) -> [StepGlyph; 5] {
+        let workflow = self.compute_workflow();
+        self.step_rows_of(&workflow).map(|row| {
+            if workflow.steps[row.id.index()].state == StepState::Done {
+                row.glyph
+            } else {
+                StepGlyph::Number(row.id.as_u8())
+            }
+        })
+    }
+
+    /// Lets the finished steps hand over, as far as this window shows motion.
+    fn watch_marks(&mut self) {
+        // With nothing painted, only commits can finish step 3, and no painting made those.
+        if self.heatmap_grid.total_planned == 0 {
+            self.handover.disarm(StepId::Paint);
+        }
+        self.handover.observe(self.hand_over_marks());
+        if self.anim.reduced_motion || self.window_minimized {
+            self.handover.snap();
+        } else if self.software_gpu {
+            self.handover.drop_light();
+        }
     }
 
     /// A heatmap stroke brings up the Paint step, so the brush is on screen.
@@ -1435,6 +1535,9 @@ impl App {
 
     /// The activity shown in the stage card's status strip; a sync dims the heatmap instead.
     fn stage_activity(&self) -> Option<ActivityKind> {
+        if self.held_step_4().is_some() {
+            return Some(ActivityKind::Execute);
+        }
         self.session
             .running_activity()
             .filter(|&kind| kind != ActivityKind::Sync)
@@ -1726,6 +1829,8 @@ impl App {
 
     pub fn needs_animation_frames(&self) -> bool {
         self.anim.is_active()
+            || self.commit_ticks.is_some()
+            || self.handover.is_active()
             || self.boot_waiting()
             || self.session.running_activity().is_some()
             || self.is_any_holding()
@@ -1840,7 +1945,7 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let mut subs = Vec::with_capacity(4);
+        let mut subs = Vec::with_capacity(5);
         subs.push(iced::event::listen_with(window_event));
         subs.push(iced::window::close_requests().map(Message::CloseRequested));
         if self.needs_animation_frames() {
@@ -1854,6 +1959,9 @@ impl App {
         if self.boot_takes_enter() {
             subs.push(iced::event::listen_with(boot::key_event));
         }
+        if self.commit_ticks.as_ref().is_some_and(|ticks| !ticks.is_over()) {
+            subs.push(iced::event::listen_with(commit_ticks_event));
+        }
         Subscription::batch(subs)
     }
 
@@ -1865,6 +1973,10 @@ impl App {
         let person = from_the_person(&message);
         let link = person && !makes_its_own_wave(&message);
         self.links.acted_at = person.then(motion::take_action).flatten();
+        // Whatever the person does ends the ticks first, and then acts on the step change.
+        if person {
+            self.end_commit_ticks();
+        }
         let mut task = self.handle_message(message);
         self.settle_flights();
         // The map takes the keys when the drawer goes, and when it replaces the panel that asks
@@ -1881,6 +1993,15 @@ impl App {
             task = Task::batch([task, Explore::focus().map(Message::Explore)]);
         }
         self.anim.set_modal_open(self.autofill_modal.open);
+        let exploring = self.explore.is_open();
+        self.anim.set_exploring(exploring);
+        if exploring && self.anim.explore_stage() >= STEPS_GONE {
+            // The steps are not drawn any more: nothing of them moves where nobody sees it.
+            self.anim.settle_steps();
+        }
+        if self.window_minimized {
+            self.anim.land();
+        }
         if link {
             self.link_wave(step, drawer, modal);
         }
@@ -1888,11 +2009,24 @@ impl App {
             let status = self.boot_status();
             self.boot_screen.say(status);
         }
+        // The kept preview goes once step 4 has left the screen.
+        if self.commit_ticks.as_ref().is_some_and(CommitTicks::is_over)
+            && !self.anim.is_stage_leaving()
+        {
+            self.commit_ticks = None;
+        }
+        self.watch_marks();
+        if self.commit_ticks.is_none() && !self.handover.is_active() {
+            self.mark_clock = FrameClock::default();
+        }
         // Whatever the message stopped, with no frames to come the clock stops with it.
         if !self.needs_animation_frames() {
             self.anim.rest_clock();
         }
-        if self.shown_step() == shown {
+        let changed = self.shown_step() != shown;
+        let returns = self.opens_at_top && !exploring;
+        self.opens_at_top = exploring && (changed || self.opens_at_top);
+        if !changed && !returns {
             return task;
         }
         // Every step shares one detail scrollable: each opens at its top, once it is on screen.
@@ -1951,13 +2085,8 @@ impl App {
             }
             Message::SelectStep(step) => {
                 self.heatmap_focus_active = false;
-                let covered = self.explore.is_open();
                 self.explore.leave();
                 self.show_step(step);
-                // Explore covered the steps: nothing of the old one was on screen.
-                if covered {
-                    self.anim.skip_stage_leave();
-                }
             }
             Message::FocusRepoStep(target) => {
                 self.heatmap_focus_active = false;
@@ -2034,7 +2163,9 @@ impl App {
                 }
                 // Nothing travels through a resize, and nothing moves off screen.
                 if minimized || size != self.window_size {
-                    self.anim.finish_stage_transition();
+                    self.anim.land();
+                    self.commit_ticks = None;
+                    self.handover.snap();
                 }
                 if !minimized {
                     self.window_size = size;
@@ -2065,6 +2196,7 @@ impl App {
                     brush,
                     self.session.is_repo_busy(),
                 ) {
+                    self.handover.arm(StepId::Paint);
                     self.invalidate_preview();
                     self.rebuild_heatmap_grid();
                     if let Some((cell, old_level)) = before {
@@ -2110,6 +2242,7 @@ impl App {
                 let before = self.visible_cell(&date);
                 if !self.session.is_repo_busy() && adjust_cell(&mut self.draft_counts, &date, delta)
                 {
+                    self.handover.arm(StepId::Paint);
                     self.invalidate_preview();
                     self.rebuild_heatmap_grid();
                     if let Some((cell, old_level)) = before {
@@ -2268,6 +2401,7 @@ impl App {
                             );
                         } else {
                             self.draft_counts = plan.next_draft;
+                            self.handover.arm(StepId::Paint);
                             self.invalidate_preview();
                             self.autofill_modal.open = false;
                             self.autofill_modal.validation_error = None;
@@ -2526,6 +2660,8 @@ impl App {
                     }
                     Err(err) => {
                         self.session.activity_end(ActivityKind::Sync, false);
+                        // Before the follow-up fetch below, which arms again.
+                        self.handover.disarm(StepId::Sync);
                         if !superseded {
                             let reveal = self.refresh_veil.finish(now, RefreshOutcome::Failure);
                             self.pending_reveal = Some(reveal);
@@ -2615,6 +2751,7 @@ impl App {
                 if !self.config_loaded || self.session.is_repo_busy() || path.is_empty() {
                     return Task::none();
                 }
+                self.handover.arm(StepId::Repo);
                 self.session.activity_start(ActivityKind::Repo);
                 let services = Arc::clone(&self.services);
                 return Task::perform(
@@ -2631,6 +2768,7 @@ impl App {
                 if !self.config_loaded || self.session.is_repo_busy() || path.is_empty() {
                     return Task::none();
                 }
+                self.handover.arm(StepId::Repo);
                 self.session.activity_start(ActivityKind::Repo);
                 let services = Arc::clone(&self.services);
                 return Task::perform(
@@ -2661,6 +2799,7 @@ impl App {
                 }
                 Err(err) => {
                     self.session.activity_end(ActivityKind::Repo, false);
+                    self.handover.disarm(StepId::Repo);
                     self.toasts.push(ToastKind::Error, err, Instant::now());
                 }
             },
@@ -2697,6 +2836,7 @@ impl App {
                 let name = self.current_author_name().trim().to_string();
                 if !disabled && !name.is_empty() {
                     let repo_path = self.bound_repo_path().to_string();
+                    self.handover.arm(StepId::Repo);
                     self.session.activity_start(ActivityKind::Repo);
                     let services = Arc::clone(&self.services);
                     return Task::perform(
@@ -2722,6 +2862,7 @@ impl App {
                 let repo_path = self.bound_repo_path().to_string();
                 let name = self.current_author_name().trim().to_string();
                 let email = self.current_author_email().trim().to_string();
+                self.handover.arm(StepId::Repo);
                 self.session.activity_start(ActivityKind::Repo);
                 let services = Arc::clone(&self.services);
                 return Task::perform(
@@ -2760,6 +2901,7 @@ impl App {
                     return Task::none();
                 }
                 let repo_path = self.bound_repo_path().to_string();
+                self.handover.arm(StepId::Repo);
                 self.session.activity_start(ActivityKind::Repo);
                 let services = Arc::clone(&self.services);
                 return Task::perform(
@@ -2785,6 +2927,7 @@ impl App {
                 }
                 Err(err) => {
                     self.session.activity_end(ActivityKind::Repo, false);
+                    self.handover.disarm(StepId::Repo);
                     self.toasts.push(ToastKind::Error, err, Instant::now());
                 }
             },
@@ -2982,6 +3125,7 @@ impl App {
                     *self.executing_counts.entry(commit.date.clone()).or_insert(0) += 1;
                 }
                 let repo_path = self.bound_repo_path().to_string();
+                self.handover.arm(StepId::Commits);
                 self.session.activity_start(ActivityKind::Execute);
                 let services = Arc::clone(&self.services);
                 return Task::perform(
@@ -2999,6 +3143,14 @@ impl App {
                     let executed = std::mem::take(&mut self.executing_counts);
                     self.draft_counts.retain(|date, _| !executed.contains_key(date));
                     self.pending_push.record_batch(&resp.batch.id, executed);
+                    // Step 4 stays for its ticks if it was seen when the reply came.
+                    let seen = self.session.selected_step_id == StepId::Commits
+                        && !self.explore.is_open()
+                        && !self.anim.is_stage_leaving();
+                    let moves = !(self.anim.reduced_motion
+                        || self.software_gpu
+                        || self.window_minimized);
+                    let kept = self.preview.take().filter(|_| seen && moves);
                     self.invalidate_preview();
                     self.just_pushed = false;
                     self.last_push_summary = None;
@@ -3011,9 +3163,15 @@ impl App {
                     self.rebuild_heatmap_grid();
                     let prev_step = self.session.selected_step_id;
                     self.session.advance_after_execute();
-                    self.hand_over_stage(prev_step, Direction::Forward);
-                    // As on the way back: step 4 has no preview left to leave with.
-                    self.anim.skip_stage_leave();
+                    match kept {
+                        // The hand-over follows the ticks.
+                        Some(preview) => self.commit_ticks = Some(CommitTicks::new(preview)),
+                        None => {
+                            self.hand_over_stage(prev_step, Direction::Forward);
+                            // As on the way back: step 4 has no preview left to leave with.
+                            self.anim.skip_stage_leave();
+                        }
+                    }
                     self.toasts.push(
                         ToastKind::Success,
                         format!("Đã tạo {count} commit cục bộ (chỉ local, chưa push)."),
@@ -3022,6 +3180,7 @@ impl App {
                 }
                 Err(err) => {
                     self.session.activity_end(ActivityKind::Execute, false);
+                    self.handover.disarm(StepId::Commits);
                     self.executing_counts.clear();
                     return self.recover_failed_mutation(err);
                 }
@@ -3141,6 +3300,7 @@ impl App {
                 }
                 Err(err) => {
                     self.session.activity_end(ActivityKind::Push, false);
+                    self.handover.disarm(StepId::Push);
                     return self.recover_failed_mutation(err);
                 }
             },
@@ -3211,6 +3371,7 @@ impl App {
                     }
                 }
             }
+            Message::EndCommitTicks => {}
             Message::AnimationTick(frame_at) => {
                 // A frame instant can arrive late, older than a clock a reply has already
                 // used. Keep the clock monotonic so a stale frame cannot reopen the veil.
@@ -3284,6 +3445,7 @@ impl App {
                     {
                         self.links.push = self.links.hold;
                         self.hold_wave();
+                        self.handover.arm(StepId::Push);
                         self.session.activity_start(ActivityKind::Push);
                         let services = Arc::clone(&self.services);
                         let repo_path = self.bound_repo_path().to_string();
@@ -3299,6 +3461,13 @@ impl App {
                         );
                     }
                 }
+                let dt = self.mark_clock.dt(now);
+                self.handover.step(dt);
+                if self.commit_ticks.as_mut().is_some_and(|t| !t.is_over() && !t.step(dt)) {
+                    self.end_commit_ticks();
+                }
+                self.mark_clock
+                    .mark(now, self.commit_ticks.is_some() || self.handover.is_active());
                 self.toasts.tick(now);
                 if self.boot_waiting() && self.boot_screen.wait(now) {
                     self.spawn_wave(boot::mark_center(self.window_size), boot::PULSE_STRENGTH);
@@ -3307,7 +3476,9 @@ impl App {
                 // The reload button's spinner outlasts the sync activity by the veil's hold.
                 let has_running_activity = self.session.running_activity().is_some()
                     || self.is_boot_pending()
-                    || self.refresh_veil.shows_loading(now);
+                    || self.refresh_veil.shows_loading(now)
+                    // The held step 4 keeps its spinner turning.
+                    || self.commit_ticks.is_some();
                 self.anim.tick(now, has_running_activity);
                 if !tasks.is_empty() {
                     return Task::batch(tasks);
@@ -3466,7 +3637,9 @@ impl App {
         }
     }
 
+    /// While step 4 is held for its ticks it reads as it did when its commits were sent off.
     fn step_commits_props(&self) -> StepCommitsProps<'_, Message> {
+        let held = self.held_step_4();
         let lock = self.current_lock();
         let planned_entries = self.planned_entries();
         let planned_commit_total: u32 = planned_entries
@@ -3477,17 +3650,21 @@ impl App {
 
         StepCommitsProps {
             config_loaded: self.config_loaded,
-            busy: self.session.is_repo_busy(),
+            busy: held.is_some() || self.session.is_repo_busy(),
             status_unconfirmed: self.status_unconfirmed,
             reloading_status: self.reloading_status,
-            repo_ready: self.repo_ready(),
+            repo_ready: held.is_some() || self.repo_ready(),
             email_mismatch: self.email_mismatch(),
-            lock_unverified: lock.lock_unverified,
-            planned_entries_empty: planned_entries.is_empty(),
+            lock_unverified: held.is_none() && lock.lock_unverified,
+            planned_entries_empty: held.is_none() && planned_entries.is_empty(),
             planned_commit_total,
             repo_status: self.repo_status.as_ref(),
-            preview: self.preview.as_ref(),
-            confirmed_large_batch: self.is_large_batch_confirmed_now(),
+            preview: held.map(CommitTicks::preview).or(self.preview.as_ref()),
+            // A batch over the threshold was sent off with its box ticked.
+            confirmed_large_batch: held.map_or_else(
+                || self.is_large_batch_confirmed_now(),
+                |ticks| ticks.preview().exceeds_safe_threshold,
+            ),
             undo_hold: &self.undo_hold,
             ahead_count: self.repo_status.as_ref().map_or(0, |s| s.ahead_count),
             schedule_expanded: self.schedule_expanded,
@@ -3509,7 +3686,8 @@ impl App {
             on_schedule_end_input: Message::ScheduleEndInput,
             on_schedule_templates_action: Message::ScheduleTemplatesAction,
             on_save_schedule: Message::SaveSchedule,
-            stagger: Stagger::from_anim(&self.anim),
+            stagger: self.stagger(),
+            ticks: held,
         }
     }
 
@@ -3552,7 +3730,7 @@ impl App {
     /// The panel under the hero: the lists and tables of `step`. Controls stay in
     /// the inspector.
     fn view_detail_area(&self, step: StepId) -> Element<'_, Message> {
-        let stagger = Stagger::from_anim(&self.anim);
+        let stagger = self.stagger();
         let (title, content) = match step {
             StepId::Sync => (
                 Some("Chi tiết đồng bộ".to_string()),
@@ -3579,7 +3757,11 @@ impl App {
             // The checklist carries its own title.
             StepId::Push => (
                 None,
-                push_detail(self.repo_status.as_ref(), self.just_pushed),
+                push_detail(
+                    self.repo_status.as_ref(),
+                    self.just_pushed,
+                    self.anim.reduced_motion,
+                ),
             ),
         };
 
@@ -3684,7 +3866,7 @@ impl App {
 
     /// The right column: the controls of `step` over the selected step's action row.
     fn view_inspector(&self, step: StepId) -> Element<'_, Message> {
-        let stagger = Stagger::from_anim(&self.anim);
+        let stagger = self.stagger();
 
         let (title, help, inner): (_, _, Element<'_, Message>) = match step {
             StepId::Sync => (
@@ -3771,7 +3953,11 @@ impl App {
 
     /// The five rows of the sidebar, from the same state the workflow is computed from.
     pub(crate) fn step_rows(&self) -> [StepRow; 5] {
-        let workflow = self.compute_workflow();
+        self.step_rows_of(&self.compute_workflow())
+    }
+
+    /// [`Self::step_rows`] for a caller that has the workflow already.
+    fn step_rows_of(&self, workflow: &ComputedWorkflow) -> [StepRow; 5] {
         let running = self.session.running_activity();
         let warning_step = self.warning_step();
         StepId::all().map(|id| {
@@ -3810,6 +3996,27 @@ impl App {
         })
     }
 
+    /// Which sides of the shell are on screen or on their way there: the steps, and Explore.
+    /// Only a change from one to the other needs both, and on the way to Explore only until the
+    /// steps are gone.
+    fn sides(&self) -> (bool, bool) {
+        let (exploring, stage) = (self.explore.is_open(), self.anim.explore_stage());
+        (!exploring || stage < STEPS_GONE, exploring || stage > 0.0)
+    }
+
+    /// The main panel of Explore.
+    fn view_explore(&self) -> Element<'_, Message> {
+        glass_panel(self.explore.view(explore::ViewProps {
+            still: self.anim.reduced_motion,
+            awake: self.active_drawer.is_none()
+                && !self.autofill_modal.open
+                && !self.boot_screen_up(),
+            has_account: authenticated_login(self.account_status.as_ref()).is_some(),
+            on_sign_in: Message::SelectStep(StepId::Sync),
+            wrap: Message::Explore,
+        }))
+    }
+
     /// The hero panel over the detail panel.
     fn view_center_column(&self) -> Element<'_, Message> {
         column![
@@ -3832,7 +4039,7 @@ impl App {
 
         let steps = self.step_rows();
         let exploring = self.explore.is_open();
-        let sidebar_props = || SidebarProps {
+        let sidebar_props = |below| SidebarProps {
             auth_mode: self.auth_mode,
             account: self.account_status.as_ref(),
             synced_user: self.matched_sync().map(|sync| sync.username.as_str()),
@@ -3855,38 +4062,27 @@ impl App {
             on_toggle_drawer: Message::ToggleDrawer,
             on_select_step: Message::SelectStep,
             steps: steps.clone(),
+            handover: Some(&self.handover),
             explore: ExploreEntry {
                 selected: exploring,
                 on_select: Message::Explore(explore::Message::Enter),
-                below: exploring.then(|| self.explore.chosen(Message::Explore)).flatten(),
+                below,
             },
         };
-        let shell = if exploring {
-            let map = self.explore.view(explore::ViewProps {
-                still: self.anim.reduced_motion,
-                awake: self.active_drawer.is_none()
-                    && !self.autofill_modal.open
-                    && !self.boot_screen_up(),
-                has_account: authenticated_login(self.account_status.as_ref()).is_some(),
-                on_sign_in: Message::SelectStep(StepId::Sync),
-                wrap: Message::Explore,
-            });
-            two_column(
-                glass_panel(sidebar(sidebar_props())),
-                glass_panel(map),
-                self.window_scale,
-                self.surface_input(),
-            )
-        } else {
-            three_column(
-                glass_panel(sidebar(sidebar_props())),
-                glass_panel(icon_rail(sidebar_props())),
-                self.view_center_column(),
-                glass_panel(self.view_inspector(self.shown_step())),
-                self.window_scale,
-                self.surface_input(),
-            )
-        };
+        let chosen = exploring.then(|| self.explore.chosen(Message::Explore)).flatten();
+        let (steps_side, explore_side) = self.sides();
+        let shell = shell(ShellProps {
+            sidebar: glass_panel(sidebar(sidebar_props(chosen))),
+            rail: glass_panel(icon_rail(sidebar_props(None))),
+            steps: steps_side.then(|| {
+                (self.view_center_column(), glass_panel(self.view_inspector(self.shown_step())))
+            }),
+            map: explore_side.then(|| self.view_explore()),
+            stage: self.anim.explore_stage(),
+            exploring,
+            scale: self.window_scale,
+            surface: self.surface_input(),
+        });
 
         let mut content_stack = Stack::new()
             .width(Length::Fill)
@@ -3995,6 +4191,10 @@ impl App {
         self.current_preview_input_key()
     }
 }
+
+#[cfg(test)]
+#[path = "app_handover_tests.rs"]
+mod handover_tests;
 
 #[cfg(test)]
 pub mod tests {
@@ -4647,6 +4847,7 @@ pub mod tests {
         let mut app = settled_boot_app();
         let _ = app.update(Message::Explore(explore::Message::Enter));
         assert!(app.explore.is_open());
+        tick_frames(&mut app, 80);
         let _ = app.update(Message::SelectStep(StepId::Repo));
         assert_eq!(app.shown_step(), StepId::Repo);
         assert!(app.anim.is_stage_staggering(), "the blocks still arrive");
@@ -4657,6 +4858,261 @@ pub mod tests {
         tick_frames(&mut app, 80);
         let _ = app.update(Message::FocusRepoStep(RepoFocusTarget::Origin));
         assert_eq!(app.shown_step(), StepId::Repo);
+    }
+
+    fn enter_explore(app: &mut App) {
+        let _ = app.update(Message::Explore(explore::Message::Enter));
+        assert!(app.explore.is_open());
+    }
+
+    /// Explore on its way in, with some of the steps still on screen.
+    fn opening_explore() -> App {
+        let mut app = settled_boot_app();
+        enter_explore(&mut app);
+        tick_frames(&mut app, 5);
+        let stage = app.anim.explore_stage();
+        assert!(stage > 0.0 && stage < STEPS_GONE, "{stage}");
+        app
+    }
+
+    const STEPS_ONLY: (bool, bool) = (true, false);
+    const EXPLORE_ONLY: (bool, bool) = (false, true);
+
+    #[test]
+    fn at_rest_only_one_side_is_built() {
+        let mut app = settled_boot_app();
+        assert_eq!(app.sides(), STEPS_ONLY);
+        enter_explore(&mut app);
+        assert_eq!(app.sides(), (true, true), "both, for the first frame of the change");
+        tick_frames(&mut app, 5);
+        assert_eq!(app.sides(), (true, true));
+        tick_frames(&mut app, 80);
+        assert_eq!(app.sides(), EXPLORE_ONLY);
+        let _ = app.update(Message::SelectStep(StepId::Repo));
+        assert_eq!(app.sides(), (true, true));
+        tick_frames(&mut app, 80);
+        assert_eq!(app.sides(), STEPS_ONLY);
+    }
+
+    #[test]
+    fn on_the_way_to_explore_the_steps_are_built_only_while_they_are_seen() {
+        let mut app = opening_explore();
+        let (mut now, mut without) = (app.fx_now, 0);
+        for _ in 0..80 {
+            now += Duration::from_millis(16);
+            let _ = app.update(Message::AnimationTick(now));
+            let gone = app.anim.explore_stage() >= STEPS_GONE;
+            assert_eq!(app.sides(), (!gone, true));
+            without += usize::from(gone && app.anim.explore_stage() < 1.0);
+        }
+        assert!(without > 10, "{without}");
+
+        // Turned round where they are gone, they are there from the first frame.
+        let mut app = opening_explore();
+        for _ in 0..60 {
+            if app.anim.explore_stage() >= STEPS_GONE {
+                break;
+            }
+            tick_frames(&mut app, 1);
+        }
+        assert_eq!(app.sides(), EXPLORE_ONLY);
+        let _ = app.update(Message::SelectStep(StepId::Repo));
+        assert_eq!(app.sides(), (true, true));
+    }
+
+    #[test]
+    fn work_that_runs_under_explore_keeps_its_spinner_turning() {
+        let mut app = synced_ready_app();
+        let _ = app.update(Message::SubmitFetch);
+        enter_explore(&mut app);
+        tick_frames(&mut app, 80);
+        assert_eq!(app.sides(), EXPLORE_ONLY);
+        let phase = app.anim.spinner_phase;
+        tick_frames(&mut app, 5);
+        assert_ne!(app.anim.spinner_phase, phase);
+    }
+
+    #[test]
+    fn the_drawer_over_explore_keeps_its_own_motion() {
+        let mut app = settled_boot_app();
+        enter_explore(&mut app);
+        let _ = app.update(Message::ToggleDrawer(DrawerTab::Repo));
+        tick_frames(&mut app, 80);
+        assert!(app.anim.is_drawer_visible() && !app.anim.is_active());
+        app.anim.set_repo_counters(400, 30);
+        app.anim.trigger_push_glow();
+        tick_frames(&mut app, 3);
+        assert!(app.anim.commits_display() < 400 && app.anim.is_active());
+        tick_frames(&mut app, 200);
+        assert_eq!(app.anim.commits_display(), 400);
+        assert!(!app.anim.is_active());
+    }
+
+    #[test]
+    fn after_the_change_to_explore_or_back_no_frames() {
+        let mut app = settled_boot_app();
+        assert!(!app.needs_animation_frames());
+        enter_explore(&mut app);
+        assert!(app.needs_animation_frames());
+        tick_frames(&mut app, 80);
+        assert!(!app.needs_animation_frames(), "Explore rests");
+        let _ = app.update(Message::SelectStep(StepId::Repo));
+        assert!(app.needs_animation_frames());
+        tick_frames(&mut app, 120);
+        assert!(!app.needs_animation_frames(), "the steps rest");
+    }
+
+    #[test]
+    fn a_step_and_explore_again_turn_round_from_where_things_are() {
+        let mut app = opening_explore();
+        let there = app.anim.explore_stage();
+        let _ = app.update(Message::SelectStep(StepId::Repo));
+        assert!(!app.explore.is_open());
+        assert_eq!(app.anim.explore_stage(), there);
+        tick_frames(&mut app, 3);
+        let there = app.anim.explore_stage();
+        assert!(there > 0.0);
+        enter_explore(&mut app);
+        assert_eq!(app.anim.explore_stage(), there);
+        tick_frames(&mut app, 80);
+        assert_eq!(app.anim.explore_stage(), 1.0);
+        assert_eq!(app.sides(), EXPLORE_ONLY);
+        assert!(!app.needs_animation_frames());
+    }
+
+    #[test]
+    fn a_step_change_goes_on_until_explore_covers_the_steps() {
+        for frames_before in [2, 9] {
+            let mut app = settled_boot_app();
+            let _ = app.update(Message::SelectStep(StepId::Repo));
+            let mut now = tick_frames(&mut app, frames_before);
+            let blocks = |app: &App| [0, 1, 2].map(|index| app.anim.stage_block(index));
+            let before = blocks(&app);
+            enter_explore(&mut app);
+            assert_eq!(blocks(&app), before, "nothing jumps after {frames_before} frames");
+
+            let (mut drawn, mut last) = (0, before);
+            for _ in 0..60 {
+                now += Duration::from_millis(16);
+                let _ = app.update(Message::AnimationTick(now));
+                if app.anim.explore_stage() >= STEPS_GONE {
+                    break;
+                }
+                assert!(app.anim.is_stage_staggering());
+                assert_ne!(blocks(&app), last, "it moves on while it is seen");
+                last = blocks(&app);
+                drawn += 1;
+            }
+            assert!(drawn > 2, "{drawn}");
+            assert!(!app.anim.is_stage_staggering(), "it lands once nobody sees it");
+            assert_eq!(app.shown_step(), StepId::Repo);
+            assert!(app.anim.explore_stage() < 1.0, "Explore still has its way to go");
+        }
+    }
+
+    /// Step 4 with a long dry run, whose commits are being made.
+    fn app_making_many_commits() -> App {
+        let mut app = app_on_step4_with_commits_ahead();
+        // The end of the boot screen, which goes to the step to do next.
+        let _ = app.update(Message::AccountStatusLoaded(gh_account(None)));
+        app.session.selected_step_id = StepId::Commits;
+        app.preview_request_key = Some(app.current_preview_input_key());
+        app.preview = Some(long_preview());
+        app.session.activity_start(ActivityKind::Execute);
+        app
+    }
+
+    #[test]
+    fn commits_done_under_explore_leave_nothing_moving_and_push_at_its_top() {
+        crate::theme::register_bundled_fonts_for_test();
+        // So low that step 5 has something to scroll too.
+        let window = Size::new(1360.0, 420.0);
+        let mut app = app_making_many_commits();
+        tick_frames(&mut app, 80);
+        let mut tree = iced::advanced::widget::Tree::empty();
+        let mut run = |app: &App, operations| {
+            run_on_view_in(window, app, &mut tree, operations, DETAIL_SCROLL_ID)
+        };
+        let scroll = iced::widget::operation::scroll_to(
+            DETAIL_SCROLL_ID,
+            iced::widget::scrollable::AbsoluteOffset { x: None, y: Some(60.0) },
+        );
+        let read = run(&app, widget_operations(scroll)).expect("step 4 is on screen");
+        assert_eq!(read.2, 60.0);
+
+        enter_explore(&mut app);
+        tick_frames(&mut app, 80);
+        assert!(run(&app, Vec::new()).is_none(), "Explore covers the steps");
+        let done = Message::ExecuteCommitsCompleted(Ok(sample_execute_response()));
+        let task = app.update(done);
+        run(&app, widget_operations(task));
+        assert_eq!(app.shown_step(), StepId::Push);
+        assert!(!app.anim.is_active() && !app.needs_animation_frames(), "nobody sees the change");
+
+        let task = app.update(Message::SelectStep(StepId::Push));
+        let (viewport, content, offset) =
+            run(&app, widget_operations(task)).expect("step 5 is on screen");
+        assert!(content > viewport + 60.0, "nothing to scroll: {content} in {viewport}");
+        assert_eq!(offset, 0.0, "step 5 opens part-way down");
+
+        // The wish was for that one time.
+        tick_frames(&mut app, 80);
+        let task = app.update(Message::SelectStep(StepId::Push));
+        assert!(widget_operations(task).is_empty());
+    }
+
+    #[test]
+    fn a_step_change_as_explore_leaves_shows_nothing_of_the_old_step() {
+        let mut app = settled_boot_app();
+        enter_explore(&mut app);
+        tick_frames(&mut app, 80);
+        let _ = app.update(Message::SelectStep(StepId::Sync));
+        tick_frames(&mut app, 2);
+        assert!(app.anim.explore_stage() >= STEPS_GONE);
+        // Not a click on a step: a stroke, a reply and the like.
+        app.show_step(StepId::Repo);
+        assert_eq!(app.shown_step(), StepId::Repo);
+    }
+
+    #[test]
+    fn resize_mid_way_lands() {
+        // Across the width at which the rail becomes the sidebar, and back out again.
+        for (open, width) in [(true, 1100.0), (true, 1900.0), (false, 1100.0), (false, 1900.0)] {
+            let mut app = opening_explore();
+            if !open {
+                let _ = app.update(Message::SelectStep(StepId::Repo));
+            }
+            let _ = app.update(Message::WindowResized(Size::new(width, 800.0)));
+            assert_eq!(app.sides(), if open { EXPLORE_ONLY } else { STEPS_ONLY });
+            assert!(!app.anim.is_active());
+        }
+    }
+
+    #[test]
+    fn reduced_motion_mid_way_lands() {
+        let mut app = opening_explore();
+        let _ = app.update(Message::ToggleReducedMotion);
+        assert_eq!(app.sides(), EXPLORE_ONLY);
+        assert!(!app.anim.is_active());
+        let _ = app.update(Message::SelectStep(StepId::Repo));
+        assert_eq!(app.sides(), STEPS_ONLY);
+    }
+
+    #[test]
+    fn minimising_or_losing_the_gpu_mid_way_lands() {
+        for event in [
+            Message::WindowResized(Size::ZERO),
+            Message::AdaptersProbed { software_only: true },
+        ] {
+            let mut app = opening_explore();
+            let _ = app.update(event);
+            assert_eq!(app.sides(), EXPLORE_ONLY);
+            assert!(!app.needs_animation_frames());
+        }
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::WindowResized(Size::ZERO));
+        enter_explore(&mut app);
+        assert_eq!(app.sides(), EXPLORE_ONLY, "nobody sees the way of a minimised window");
     }
 
     #[test]
@@ -4721,17 +5177,17 @@ pub mod tests {
         app
     }
 
-    /// Makes `change` on step 4 and checks the window's first frame after it: the controls of
+    /// Makes `change` on step 4 and checks the window's next frame after it: the controls of
     /// step `title`, and step 4's list gone from where its title stood. A leaving block takes no
     /// part in `operate`, so only the pixels say whether the list is still drawn.
-    fn assert_nothing_of_step_4(app: &mut App, title: &str, change: Message) {
+    fn assert_nothing_of_step_4(app: &mut App, title: &str, change: impl FnOnce(&mut App)) {
         let dry_run = window_texts(app)
             .into_iter()
             .find(|(_, text)| text == "Danh sách dry-run")
             .expect("step 4 is on screen")
             .0;
         let before = drawn_in(app, dry_run);
-        let _ = app.update(change);
+        change(app);
         let texts = window_texts(app);
         let has = |label: &str| texts.iter().any(|(_, text)| text == label);
         assert!(has(title), "{texts:?}");
@@ -4742,15 +5198,21 @@ pub mod tests {
     #[test]
     fn back_to_the_draft_shows_nothing_of_step_4() {
         let mut app = step4_past_boot();
-        assert_nothing_of_step_4(&mut app, "Bước 3 — Tô & Auto-fill", Message::BackToEditDraft);
+        assert_nothing_of_step_4(&mut app, "Bước 3 — Tô & Auto-fill", |app| {
+            let _ = app.update(Message::BackToEditDraft);
+        });
     }
 
     #[test]
     fn after_the_commits_nothing_of_step_4_is_shown() {
         let mut app = step4_past_boot();
         app.session.activity_start(ActivityKind::Execute);
-        let done = Message::ExecuteCommitsCompleted(Ok(sample_execute_response()));
-        assert_nothing_of_step_4(&mut app, "Bước 5 — Push lên GitHub", done);
+        assert_nothing_of_step_4(&mut app, "Bước 5 — Push lên GitHub", |app| {
+            let _ = app.update(Message::ExecuteCommitsCompleted(Ok(sample_execute_response())));
+            // Past the ticks and the leaving of step 4.
+            let _ = app.update(Message::EndCommitTicks);
+            tick_frames(app, 8);
+        });
     }
 
     /// The inspector's texts after the frame at `at`, on a widget tree that lives on in `cache`.
@@ -5636,9 +6098,11 @@ pub mod tests {
         assert_eq!(app.last_created_batch, Some(batch));
         assert_eq!(app.repo_status, Some(status));
         assert_eq!(app.session.selected_step_id, StepId::Push);
-        // Step 4 has nothing left to leave: step 5 comes from the right at once.
+        // Step 4 stays for the ticks of its commits, then hands over: step 5 comes from the right.
+        assert_eq!(app.shown_step(), StepId::Commits);
+        let _ = app.update(Message::EndCommitTicks);
+        tick_frames(&mut app, 8);
         assert_eq!(app.shown_step(), StepId::Push);
-        tick_frames(&mut app, 6);
         assert!(app.anim.stage_block(0).x > 0.0);
     }
 
@@ -5693,7 +6157,7 @@ pub mod tests {
         }
     }
 
-    fn sample_execute_response() -> ExecuteResponse {
+    pub fn sample_execute_response() -> ExecuteResponse {
         ExecuteResponse {
             batch: BatchRecord {
                 id: "b1".to_string(),
@@ -5735,7 +6199,7 @@ pub mod tests {
     }
 
     /// A bound, ready repo with one drafted day that is inside the "last year" range.
-    fn app_with_ready_repo_and_draft() -> (App, String) {
+    pub fn app_with_ready_repo_and_draft() -> (App, String) {
         let (mut app, _) = App::boot(test_services());
         pin_mid_year(&mut app);
         let _ = app.update(Message::RepoConfigLoaded(Ok(sample_config_and_status(
@@ -7388,6 +7852,20 @@ pub mod tests {
             .collect()
     }
 
+    /// A dry run of 120 commits.
+    fn long_preview() -> PreviewResponse {
+        PreviewResponse {
+            total_commits: 120,
+            commits: (0..120)
+                .map(|n| PlannedCommit {
+                    message: format!("chore: log {n}"),
+                    ..sample_preview_with_commit().commits.remove(0)
+                })
+                .collect(),
+            ..sample_preview_with_commit()
+        }
+    }
+
     /// Lays out `app`'s view on `tree`, runs `operations` on it, then probes the scrollable.
     fn run_on_view(
         app: &App,
@@ -7395,6 +7873,18 @@ pub mod tests {
         operations: Vec<Box<dyn iced::advanced::widget::Operation>>,
         target: &'static str,
     ) -> (f32, f32, f32) {
+        run_on_view_in(Size::new(1360.0, 860.0), app, tree, operations, target)
+            .expect("the scrollable is on screen")
+    }
+
+    /// [`run_on_view`] in a window of `size`; `None` when the scrollable is not on screen.
+    fn run_on_view_in(
+        size: Size,
+        app: &App,
+        tree: &mut iced::advanced::widget::Tree,
+        operations: Vec<Box<dyn iced::advanced::widget::Operation>>,
+        target: &'static str,
+    ) -> Option<(f32, f32, f32)> {
         use iced::advanced::layout::{Layout, Limits};
         let renderer = crate::theme::test_renderer(13.0);
         let mut element = app.view();
@@ -7402,7 +7892,7 @@ pub mod tests {
         let node = element.as_widget_mut().layout(
             tree,
             &renderer,
-            &Limits::new(Size::ZERO, Size::new(1360.0, 860.0)),
+            &Limits::new(Size::ZERO, size),
         );
         for mut operation in operations {
             element
@@ -7416,7 +7906,7 @@ pub mod tests {
         element
             .as_widget_mut()
             .operate(tree, Layout::new(&node), &renderer, &mut probe);
-        probe.found.expect("the scrollable is on screen")
+        probe.found
     }
 
     #[test]
@@ -7430,16 +7920,7 @@ pub mod tests {
         }
         app.rebuild_heatmap_grid();
         app.preview_request_key = Some(app.current_preview_input_key());
-        app.preview = Some(PreviewResponse {
-            total_commits: 120,
-            commits: (0..120)
-                .map(|n| PlannedCommit {
-                    message: format!("chore: log {n}"),
-                    ..sample_preview_with_commit().commits.remove(0)
-                })
-                .collect(),
-            ..sample_preview_with_commit()
-        });
+        app.preview = Some(long_preview());
         let _ = app.update(Message::SelectStep(StepId::Commits));
         tick_frames(&mut app, 80);
 

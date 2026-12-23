@@ -22,7 +22,7 @@ use super::{Explore, ViewProps};
 use crate::glass::glass_panel;
 use crate::theme;
 use crate::views::glass_gpu::SurfaceInput;
-use crate::views::shell::two_column;
+use crate::views::shell::{shell, ShellProps};
 use crate::views::sidebar::{
     sidebar, ExploreEntry, RepoChipTone, SidebarProps, StepGlyph, StepRow,
 };
@@ -225,6 +225,7 @@ fn sidebar_props<'a>(
         on_toggle_drawer: |_| Message::Explore,
         on_select_step: |_| Message::Explore,
         steps,
+        handover: None,
         explore: ExploreEntry { selected: true, on_select: Message::Explore, below },
     }
 }
@@ -276,7 +277,16 @@ impl Bench {
         // The glass moves behind the map as in the app, and stands still at rest.
         let drift = !self.software && !self.resting;
         let surface = SurfaceInput { awake: drift, drift, ..SurfaceInput::STILL };
-        two_column(glass_panel(side), glass_panel(map), 1.0, surface)
+        shell(ShellProps {
+            sidebar: glass_panel(side),
+            rail: iced::widget::space().into(),
+            steps: None,
+            map: Some(glass_panel(map)),
+            stage: 1.0,
+            exploring: true,
+            scale: 1.0,
+            surface,
+        })
     }
 }
 

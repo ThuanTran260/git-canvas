@@ -39,8 +39,10 @@ pub struct AnimState {
     pub drawer: Progress,
     pub drawer_content_slide: f32,
     pub modal: Progress,
+    /// From the steps (`0.0`) to Explore (`1.0`).
+    pub explore: Progress,
     pub reduced_motion: bool,
-    /// No real GPU: a step change only slides.
+    /// No real GPU: a step change only slides, and Explore is there at once.
     pub software_gpu: bool,
     pub last_tick: Option<Instant>,
 }
@@ -62,6 +64,7 @@ impl Default for AnimState {
             drawer: Progress::new(0.0, OPEN_STIFFNESS),
             drawer_content_slide: 0.0,
             modal: Progress::new(0.0, OPEN_STIFFNESS),
+            explore: Progress::new(0.0, GROW_STIFFNESS),
             reduced_motion: false,
             software_gpu: false,
             last_tick: None,
@@ -153,6 +156,7 @@ impl AnimState {
             || !self.drawer.is_settled()
             || self.drawer_tab_moving()
             || !self.modal.is_settled()
+            || !self.explore.is_settled()
     }
 
     pub fn tick(&mut self, now: Instant, has_running_activity: bool) {
@@ -174,6 +178,7 @@ impl AnimState {
                 self.drawer.step(dt);
                 self.step_drawer_tab(dt);
                 self.modal.step(dt);
+                self.explore.step(dt);
             }
         }
 
@@ -246,6 +251,37 @@ impl AnimState {
     pub fn finish_stage_transition(&mut self) {
         self.stage = None;
         self.rest_clock();
+    }
+
+    /// Puts what nobody sees while Explore covers the steps in place: the selected step, and
+    /// without the drawer what moves on its card of the repository. The clock goes on, for work
+    /// that is still running.
+    pub fn settle_steps(&mut self) {
+        self.stage = None;
+        if !self.is_drawer_visible() {
+            self.commits.snap();
+            self.ahead.snap();
+            self.push_glow = 0.0;
+        }
+    }
+
+    /// Heads for Explore or for the steps, from where the change is and at the speed it has.
+    pub fn set_exploring(&mut self, open: bool) {
+        self.explore.aim(if open { 1.0 } else { 0.0 });
+        if self.reduced_motion || self.software_gpu {
+            self.explore.snap();
+        }
+    }
+
+    /// 0 at the steps, 1 at Explore.
+    pub fn explore_stage(&self) -> f32 {
+        self.explore.value()
+    }
+
+    /// Puts the panels where they are going: the selected step, and Explore or the steps.
+    pub fn land(&mut self) {
+        self.explore.snap();
+        self.finish_stage_transition();
     }
 
     /// With nothing left moving, forgets when the last frame was: the time until something moves
@@ -429,6 +465,7 @@ impl AnimState {
         self.drawer.snap();
         self.drawer_content_slide = 0.0;
         self.modal.snap();
+        self.explore.snap();
         self.last_tick = None;
     }
 
@@ -589,6 +626,59 @@ mod tests {
             assert!(anim.is_stage_staggering(), "the eighth block is still coming");
             run(&mut anim, t0, 484, 500);
             assert!(!anim.is_stage_staggering() && !anim.is_active());
+        }
+    }
+
+    #[test]
+    fn explore_opens_on_a_spring_and_turns_round_without_a_jump() {
+        reverses_without_a_jump((AnimState::set_exploring, AnimState::explore_stage));
+
+        let mut anim = AnimState::default();
+        let t0 = Instant::now();
+        anim.set_exploring(true);
+        assert_eq!(anim.explore_stage(), 0.0, "it starts where the steps are");
+        assert!(anim.is_active());
+        run(&mut anim, t0, 0, 1200);
+        assert_eq!(anim.explore_stage(), 1.0);
+        assert!(!anim.is_active() && anim.last_tick.is_none());
+        anim.set_exploring(true);
+        assert!(!anim.is_active(), "told again, it stays");
+    }
+
+    #[test]
+    fn covered_steps_have_nothing_moving() {
+        let mut anim = AnimState::default();
+        anim.start_stage_transition(StepId::Sync, Direction::Forward, None);
+        anim.set_repo_counters(40, 3);
+        anim.trigger_push_glow();
+        run(&mut anim, Instant::now(), 0, 32);
+        assert!(anim.is_active());
+        anim.settle_steps();
+        assert!(!anim.is_active() && anim.last_tick.is_some());
+        assert_eq!((anim.commits_display(), anim.ahead_display()), (40, 3));
+    }
+
+    #[test]
+    fn explore_is_there_at_once_without_motion_or_gpu() {
+        let still = AnimState { reduced_motion: true, ..AnimState::default() };
+        let software = AnimState { software_gpu: true, ..AnimState::default() };
+        for mut anim in [still, software] {
+            for (open, stage) in [(true, 1.0), (false, 0.0)] {
+                anim.set_exploring(open);
+                assert_eq!(anim.explore_stage(), stage);
+                assert!(!anim.is_active());
+            }
+        }
+        // Reduced motion switched on, or the window resized, in the middle of the way.
+        let ends: [fn(&mut AnimState); 2] = [|anim| anim.set_reduced_motion(true), AnimState::land];
+        for end in ends {
+            let mut anim = AnimState::default();
+            anim.set_exploring(true);
+            run(&mut anim, Instant::now(), 0, 100);
+            assert!(anim.explore_stage() > 0.0 && anim.explore_stage() < 1.0);
+            end(&mut anim);
+            assert_eq!(anim.explore_stage(), 1.0);
+            assert!(!anim.is_active() && anim.last_tick.is_none());
         }
     }
 

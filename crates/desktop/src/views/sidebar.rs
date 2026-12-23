@@ -2,9 +2,10 @@
 
 use git_canvas_core::models::{AuthMode, GitHubAccountStatus};
 use git_canvas_core::workflow::{StepId, TargetRepoMeta};
-use iced::widget::{column, container, image, row, scrollable, space, text, tooltip};
+use iced::widget::{column, container, image, row, scrollable, space, stack, text, tooltip};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
+use crate::handover::HandOver;
 use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::glass;
 use crate::icons::{self, IconKind};
@@ -12,6 +13,9 @@ use crate::theme::{radii, role, space as layout_space, type_scale, TextStyle};
 use crate::views::guide_zone::DrawerTab;
 use crate::views::loading;
 use crate::widgets::selection_bar::{selection_list, Axis};
+use crate::widgets::step_light::step_light;
+use crate::widgets::tick::tick_mark;
+use crate::widgets::check_mark::TICK_WIDTH;
 use crate::widgets::wave_link::scroll_tracked;
 
 const APP_NAME: &str = "Contribution Filler";
@@ -19,6 +23,8 @@ const APP_NAME: &str = "Contribution Filler";
 const EXPLORE_LABEL: &str = "Khám phá";
 const SIDE_PAD: f32 = 10.0;
 const GLYPH_SIZE: f32 = 18.0;
+const STEP_SPACING: f32 = 2.0;
+const ROW_SIDE_PAD: f32 = 8.0;
 const AVATAR_SIZE: f32 = 28.0;
 const STATUS_DOT_SIZE: f32 = 8.0;
 const RAIL_BUTTON_W: f32 = 40.0;
@@ -117,10 +123,17 @@ pub struct SidebarProps<'a, M> {
     pub on_toggle_drawer: fn(DrawerTab) -> M,
     pub on_select_step: fn(StepId) -> M,
     pub steps: [StepRow; 5],
+    /// The ticks of finished steps and the light between them; `None` shows them done.
+    pub handover: Option<&'a HandOver>,
     pub explore: ExploreEntry<'a, M>,
 }
 
 impl<M> SidebarProps<'_, M> {
+    /// How much of the done mark of `step` is drawn.
+    fn tick(&self, step: StepId) -> f32 {
+        self.handover.map_or(1.0, |handover| handover.tick(step))
+    }
+
     fn drawer_open(&self, tab: DrawerTab) -> bool {
         self.interactive_chips && self.active_drawer == Some(tab)
     }
@@ -213,7 +226,8 @@ fn hairline<'a, M: 'a>(width: Length) -> Element<'a, M> {
         .into()
 }
 
-fn glyph<'a, M: 'a>(glyph: StepGlyph) -> Element<'a, M> {
+/// The mark of a step; `tick` is how much of a done step's tick is drawn.
+fn glyph<'a, M: 'a>(glyph: StepGlyph, tick: f32) -> Element<'a, M> {
     let boxed = |content: Element<'a, M>| -> Element<'a, M> {
         container(content)
             .center_x(Length::Fixed(GLYPH_SIZE))
@@ -227,6 +241,7 @@ fn glyph<'a, M: 'a>(glyph: StepGlyph) -> Element<'a, M> {
             None,
             role::TERTIARY_LABEL,
         ),
+        StepGlyph::Done if tick < 1.0 => boxed(tick_mark(tick, role::SUCCESS, 14.0, TICK_WIDTH)),
         StepGlyph::Done => boxed(icons::icon(IconKind::Check, 14.0, role::SUCCESS)),
         StepGlyph::Warning => boxed(icons::icon(IconKind::WarningTriangle, 15.0, role::WARNING)),
         StepGlyph::Active => boxed(dot(10.0, role::PRIMARY)),
@@ -370,7 +385,7 @@ fn source_row<'a, M: Clone + 'a>(
     }
     pressable(content, ButtonKind::Row, None)
         .width(Length::Fill)
-        .padding([(layout_space::ROW_MIN_H - GLYPH_SIZE) / 2.0, 8.0])
+        .padding([(layout_space::ROW_MIN_H - GLYPH_SIZE) / 2.0, ROW_SIDE_PAD])
         .selected(selected)
         .on_press_maybe(on_press)
         .into()
@@ -396,7 +411,7 @@ fn step_list<'a, M: Clone + 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
             _ => (role::LABEL, glass::ROW_DETAIL_LABEL),
         };
         rows.push(source_row(
-            glyph(step.glyph),
+            glyph(step.glyph, p.tick(step.id)),
             step.label,
             label_color,
             step.trailing.clone().map(|t| (t, trailing_color)),
@@ -425,15 +440,27 @@ fn step_list<'a, M: Clone + 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
         p.explore.selected,
         p.select_explore(),
     );
+    let steps = selection_list(
+        rows,
+        step_selection(p),
+        Axis::Vertical,
+        STEP_SPACING,
+        p.reduced_motion,
+        glass::source_row_bar(),
+    );
+    // Always laid over when there is a hand-over, so the list keeps its state.
+    let steps = match p.handover {
+        Some(handover) => {
+            let way = handover
+                .light()
+                .map(|(from, to, share)| (from.index(), to.index(), share));
+            let mark_x = ROW_SIDE_PAD + GLYPH_SIZE / 2.0;
+            stack![steps, step_light(way, p.steps.len(), STEP_SPACING, mark_x)].into()
+        }
+        None => steps,
+    };
     column![
-        selection_list(
-            rows,
-            step_selection(p),
-            Axis::Vertical,
-            2.0,
-            p.reduced_motion,
-            glass::source_row_bar(),
-        ),
+        steps,
         selection_list(
             vec![guide],
             p.drawer_open(DrawerTab::Guide).then_some(0),
@@ -602,7 +629,7 @@ pub fn icon_rail<'a, M: Clone + 'a>(p: SidebarProps<'a, M>) -> Element<'a, M> {
         .iter()
         .map(|step| {
             rail_button(
-                glyph(step.glyph),
+                glyph(step.glyph, p.tick(step.id)),
                 rail_step_tip(&p, step),
                 step_marked(&p, step.id),
                 p.select(step.id),
@@ -659,7 +686,7 @@ mod tests {
 
     use super::*;
     use crate::views::guide_zone::overlay_harness;
-    use crate::views::shell::{RAIL_W, SIDEBAR_W};
+    use crate::views::shell_stage::{RAIL_W, SIDEBAR_W};
 
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Msg {
@@ -730,8 +757,36 @@ mod tests {
             on_toggle_drawer: Msg::Drawer,
             on_select_step: Msg::Step,
             steps: rows(),
+            handover: None,
             explore: ExploreEntry { selected: false, on_select: Msg::Explore, below: None },
         }
+    }
+
+    /// The step list and the rail as drawn, with what `handover` shows of its ticks.
+    fn step_shots(handover: Option<&HandOver>) -> [Vec<u8>; 2] {
+        use crate::widgets::test_rig::Rig;
+        crate::theme::register_bundled_fonts_for_test();
+        let mut p = props("owner/repo", 0);
+        p.handover = handover;
+        let list = Rig::new(220.0, 200.0).frame(0, step_list(&p)).pixels().to_vec();
+        let rail = Rig::new(64.0, 600.0).frame(0, icon_rail(p)).pixels().to_vec();
+        [list, rail]
+    }
+
+    #[test]
+    fn a_tick_under_way_stands_where_the_done_mark_goes() {
+        let mut handover = HandOver::default();
+        handover.arm(StepId::Sync);
+        let mut marks = [StepGlyph::Number(0); 5];
+        marks[0] = StepGlyph::Done;
+        handover.observe(marks);
+        let [list, rail] = step_shots(None);
+        let [drawing_list, drawing_rail] = step_shots(Some(&handover));
+        assert_ne!(drawing_list, list, "nothing of the tick is drawn yet");
+        assert_ne!(drawing_rail, rail);
+
+        handover.snap();
+        assert_eq!(step_shots(Some(&handover)), [list, rail]);
     }
 
     #[test]

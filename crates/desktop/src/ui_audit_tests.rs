@@ -42,7 +42,7 @@ use crate::widgets::heatmap::{
 use crate::widgets::hold_button::{
     hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone,
 };
-use crate::views::shell;
+use crate::views::shell_stage;
 use crate::widgets::toast::ToastKind;
 
 const DEFAULT_VIEWPORT: Size = Size::new(1360.0, 900.0);
@@ -840,7 +840,7 @@ fn public_mode_long_username_keeps_the_sync_label_on_one_line() {
     let in_sidebar = |text: &str| {
         op.texts
             .iter()
-            .find(|(bounds, t)| t == text && bounds.x < shell::SIDEBAR_W)
+            .find(|(bounds, t)| t == text && bounds.x < shell_stage::SIDEBAR_W)
             .map(|(bounds, _)| *bounds)
             .unwrap_or_else(|| panic!("sidebar is missing {text:?}"))
     };
@@ -848,7 +848,7 @@ fn public_mode_long_username_keeps_the_sync_label_on_one_line() {
     assert!(label.height < 20.0, "label wrapped: {label:?}");
     let name = in_sidebar(&format!("@{user}"));
     assert!(
-        name.x + name.width <= shell::SIDEBAR_W + 12.0,
+        name.x + name.width <= shell_stage::SIDEBAR_W + 12.0,
         "username leaves the sidebar: {name:?}"
     );
 }
@@ -890,7 +890,7 @@ fn layout_bounds_pass_across_all_states_and_viewports() {
                 let content_stack = &_node.children()[0].children()[0];
                 let columns = &content_stack.children()[0];
                 let rail = columns.children()[0].bounds();
-                assert_eq!(rail.width, shell::RAIL_W, "long names must not widen the rail");
+                assert_eq!(rail.width, shell_stage::RAIL_W, "long names must not widen the rail");
                 let drawer = content_stack.children()[2].bounds();
                 assert_eq!(
                     (drawer.y, drawer.height),
@@ -2504,7 +2504,8 @@ fn unstyled_scrollables(source: &str) -> Vec<usize> {
     for (at, _) in source.match_indices(CALL) {
         let before = &source[..at];
         let line_start = before.rfind('\n').map_or(0, |n| n + 1);
-        let is_call = !before.ends_with(|c: char| c.is_alphanumeric() || c == '_')
+        // After a dot it is what an operation does with one, not a widget.
+        let is_call = !before.ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.')
             && !before[line_start..].trim_start().starts_with("//")
             && !before.ends_with("fn ");
         if !is_call {
@@ -2537,7 +2538,8 @@ fn scrollable_audit_tells_styled_from_unstyled() {
     let bare = "let a = scrollable(container(\"(\")).width(Length::Fill);\nlet b = scrollable(x);";
     assert!(unstyled_scrollables(styled).is_empty());
     assert_eq!(unstyled_scrollables(bare), [1, 2]);
-    // Imports, declarations and comments are not calls.
+    // Imports, declarations, comments and methods are not calls.
+    assert!(unstyled_scrollables("operation.scrollable(id, bounds);").is_empty());
     assert!(unstyled_scrollables("use iced::widget::{row, scrollable};\nfn scrollable(a: u8) {}\n// scrollable(x)").is_empty());
 }
 

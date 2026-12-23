@@ -15,9 +15,11 @@ use single_instance::SingleInstance;
 mod anim;
 mod app;
 mod cell_fx;
+mod commit_ticks;
 mod explore;
 mod flight;
 mod glass;
+mod handover;
 mod icons;
 mod motion;
 #[cfg(feature = "explore-bench")]
