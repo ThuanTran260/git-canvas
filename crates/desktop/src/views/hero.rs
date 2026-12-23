@@ -5,6 +5,7 @@ use iced::{Alignment, Border, Element, Length, Theme};
 
 use git_canvas_core::calendar::YearOption;
 
+use crate::widgets::dropdown::dropdown;
 use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::glass;
 use crate::theme::{radii, role, space as layout, type_scale, TextStyle};
@@ -121,7 +122,7 @@ pub fn year_control<'a, Message: Clone + 'a>(
         let hidden_selection = overflow.contains(&selected).then_some(selected);
         items.push(if enabled {
             acted(
-                pick_list(overflow, hidden_selection, on_select)
+                dropdown(overflow, hidden_selection, on_select)
                     .placeholder("Khác")
                     .padding([3, 8])
                     .text_size(type_scale::CALLOUT.size)
@@ -135,7 +136,7 @@ pub fn year_control<'a, Message: Clone + 'a>(
                 .border,
             )
         } else {
-            // A pick list cannot be disabled; an inert segment stands in while busy.
+            // A dropdown cannot be disabled; an inert segment stands in while busy.
             let label = hidden_selection.map_or_else(|| "Khác".to_string(), |y| y.to_string());
             segment(label, hidden_selection.is_some()).into()
         });

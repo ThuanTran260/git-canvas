@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use iced::advanced::renderer::{Headless as _, Style};
+use iced::advanced::widget::operation::{Operation, Outcome};
 use iced::{mouse, window, Color, Element, Event, Point, Rectangle, Size};
 use iced_runtime::user_interface::{Cache, State, UserInterface};
 
@@ -78,6 +79,22 @@ impl Rig {
 
     pub fn leave(&mut self) {
         self.cursor = mouse::Cursor::Unavailable;
+    }
+
+    /// Runs a widget operation on the view, following a chained one, as the runtime would.
+    pub fn operate<M>(&mut self, view: Element<'_, M>, operation: impl Operation<()> + 'static) {
+        let cache = std::mem::take(&mut self.cache);
+        let mut ui = UserInterface::build(view, self.size, cache, &mut self.renderer);
+        let mut next: Option<Box<dyn Operation<()>>> = Some(Box::new(operation));
+        // No operation of iced chains more than once.
+        for _ in 0..4 {
+            let Some(mut current) = next.take() else { break };
+            ui.operate(&self.renderer, current.as_mut());
+            if let Outcome::Chain(chained) = current.finish() {
+                next = Some(chained);
+            }
+        }
+        self.cache = ui.into_cache();
     }
 
     /// Sends `events` to the view, as the runtime would; returns what was published and

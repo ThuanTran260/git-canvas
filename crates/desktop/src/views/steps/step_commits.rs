@@ -15,6 +15,7 @@ use crate::views::steps::{
 };
 use crate::widgets::hold_button::{hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone};
 use crate::widgets::check::check;
+use crate::widgets::field::field;
 
 pub const PREVIEW_DISPLAY_LIMIT: usize = 250;
 
@@ -203,12 +204,15 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
                 text("Giờ bắt đầu (0–23)")
                     .size(11)
                     .color(role::SECONDARY_LABEL),
-                text_input("9", &props.schedule_start_text)
-                    .on_input(props.on_schedule_start_input)
-                    .padding([7, 10])
-                    .size(12)
-                    .font(theme::MONO_FONT)
-                    .style(input_style),
+                field(
+                    text_input("9", &props.schedule_start_text)
+                        .on_input(props.on_schedule_start_input)
+                        .padding([7, 10])
+                        .size(12)
+                        .font(theme::MONO_FONT)
+                        .style(input_style),
+                    true,
+                ),
             ]
             .spacing(4)
             .width(Length::Fill),
@@ -216,12 +220,15 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
                 text("Giờ kết thúc (0–23)")
                     .size(11)
                     .color(role::SECONDARY_LABEL),
-                text_input("22", &props.schedule_end_text)
-                    .on_input(props.on_schedule_end_input)
-                    .padding([7, 10])
-                    .size(12)
-                    .font(theme::MONO_FONT)
-                    .style(input_style),
+                field(
+                    text_input("22", &props.schedule_end_text)
+                        .on_input(props.on_schedule_end_input)
+                        .padding([7, 10])
+                        .size(12)
+                        .font(theme::MONO_FONT)
+                        .style(input_style),
+                    true,
+                ),
             ]
             .spacing(4)
             .width(Length::Fill),
@@ -232,14 +239,17 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
             text("Mẫu commit message (mỗi dòng một mẫu, hỗ trợ {date})")
                 .size(11)
                 .color(role::SECONDARY_LABEL),
-            text_editor(props.schedule_templates_editor)
-                .placeholder("chore: update activity log ({date})")
-                .on_action(props.on_schedule_templates_action)
-                .height(Length::Fixed(86.0))
-                .padding([6, 8])
-                .size(12)
-                .font(theme::MONO_FONT)
-                .style(text_editor_style),
+            field(
+                text_editor(props.schedule_templates_editor)
+                    .placeholder("chore: update activity log ({date})")
+                    .on_action(props.on_schedule_templates_action)
+                    .height(Length::Fixed(86.0))
+                    .padding([6, 8])
+                    .size(12)
+                    .font(theme::MONO_FONT)
+                    .style(text_editor_style),
+                true,
+            ),
         ]
         .spacing(4);
 

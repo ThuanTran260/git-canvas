@@ -19,6 +19,7 @@ use crate::icons::{self, IconKind};
 use crate::theme::{self, role, radii};
 use crate::views::steps::input_style;
 use crate::widgets::check::check;
+use crate::widgets::field::field;
 use crate::widgets::notice::{with_notice, Notice};
 use crate::widgets::overlay::{inert, reveal, SWALLOWS_FROM};
 use crate::widgets::pressable::{pressable, ButtonKind};
@@ -803,21 +804,27 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
                 .style(theme::github_slider_style),
             row![
                 text("Cường độ:").size(12).color(role::SECONDARY_LABEL),
-                text_input("1", &props.state.min_commits)
-                    .on_input(props.on_min_commits_change)
-                    .padding([4, 6])
-                    .size(11)
-                    .font(theme::UI_FONT)
-                    .width(Length::Fixed(40.0))
-                    .style(input_style),
+                field(
+                    text_input("1", &props.state.min_commits)
+                        .on_input(props.on_min_commits_change)
+                        .padding([4, 6])
+                        .size(11)
+                        .font(theme::UI_FONT)
+                        .width(Length::Fixed(40.0))
+                        .style(input_style),
+                    true,
+                ),
                 text("–").size(12).color(role::SECONDARY_LABEL),
-                text_input("5", &props.state.max_commits)
-                    .on_input(props.on_max_commits_change)
-                    .padding([4, 6])
-                    .size(11)
-                    .font(theme::UI_FONT)
-                    .width(Length::Fixed(40.0))
-                    .style(input_style),
+                field(
+                    text_input("5", &props.state.max_commits)
+                        .on_input(props.on_max_commits_change)
+                        .padding([4, 6])
+                        .size(11)
+                        .font(theme::UI_FONT)
+                        .width(Length::Fixed(40.0))
+                        .style(input_style),
+                    true,
+                ),
                 text("commit/ô")
                     .size(12)
                     .color(role::SECONDARY_LABEL)
@@ -839,21 +846,27 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
                 .size(12)
                 .color(role::LABEL),
             row![
-                text_input("2026-01-01", &props.state.from_date)
-                    .on_input(props.on_from_date_change)
-                    .padding([5, 8])
-                    .size(11)
-                    .font(theme::MONO_FONT_MEDIUM)
-                    .width(Length::Fill)
-                    .style(input_style),
+                field(
+                    text_input("2026-01-01", &props.state.from_date)
+                        .on_input(props.on_from_date_change)
+                        .padding([5, 8])
+                        .size(11)
+                        .font(theme::MONO_FONT_MEDIUM)
+                        .width(Length::Fill)
+                        .style(input_style),
+                    true,
+                ),
                 text("→").size(12).color(role::SECONDARY_LABEL),
-                text_input("2026-12-31", &props.state.to_date)
-                    .on_input(props.on_to_date_change)
-                    .padding([5, 8])
-                    .size(11)
-                    .font(theme::MONO_FONT_MEDIUM)
-                    .width(Length::Fill)
-                    .style(input_style),
+                field(
+                    text_input("2026-12-31", &props.state.to_date)
+                        .on_input(props.on_to_date_change)
+                        .padding([5, 8])
+                        .size(11)
+                        .font(theme::MONO_FONT_MEDIUM)
+                        .width(Length::Fill)
+                        .style(input_style),
+                    true,
+                ),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -933,15 +946,18 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
     let mut body = column![header, mode_tabs].spacing(12);
     if props.state.mode == AutoFillMode::TextPixel {
         body = body.push(
-            text_input(
-                "Chữ hiển thị trên biểu đồ (A–Z, 0–9)",
-                &props.state.pixel_text,
-            )
-            .on_input(props.on_pixel_text_change)
-            .padding([7, 10])
-            .size(12)
-            .font(theme::UI_FONT)
-            .style(input_style),
+            field(
+                text_input(
+                    "Chữ hiển thị trên biểu đồ (A–Z, 0–9)",
+                    &props.state.pixel_text,
+                )
+                .on_input(props.on_pixel_text_change)
+                .padding([7, 10])
+                .size(12)
+                .font(theme::UI_FONT)
+                .style(input_style),
+                true,
+            ),
         );
     }
     let invalid = props.state.validation_error.as_deref();

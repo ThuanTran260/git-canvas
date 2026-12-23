@@ -12,6 +12,8 @@ use crate::glass;
 use crate::refresh::RefreshStatus;
 use crate::theme::{self, role};
 use crate::widgets::wave_link::acted;
+use crate::widgets::dropdown::dropdown;
+use crate::widgets::field::field;
 use crate::views::inspector::ACTION_H;
 use crate::views::loading::spinner_canvas;
 use crate::views::split_wrap_row;
@@ -314,7 +316,7 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
     }
 
     let year_picker = acted(
-        pick_list(
+        dropdown(
             year_choices,
             Some(YearChoice {
                 option: props.year_option,
@@ -333,7 +335,7 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
     let stagger = props.stagger;
     let mut blocks: Vec<Element<'a, Message>> = vec![
         stagger.block(0, source_bar),
-        stagger.block(1, username_field),
+        stagger.block(1, field(username_field, !props.username_locked)),
     ];
     let mut account = column![stagger.block(2, year_picker)].spacing(10);
 
@@ -358,7 +360,7 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
                     .size(12)
                     .color(role::LABEL),
                 with_notice(
-                    Some(pat_field.into()),
+                    Some(field(pat_field, true)),
                     Some(Notice::new(
                         "PAT chỉ giữ tạm trong RAM, tự xóa khi đổi chế độ hoặc hoàn tất tải dữ liệu và không bao giờ ghi ra đĩa.",
                         role::WARNING,
