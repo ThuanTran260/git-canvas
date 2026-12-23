@@ -1,15 +1,15 @@
 //! A tick that can be drawn part of the way: the short arm first, then the long one.
 
 use iced::advanced::graphics::geometry::Renderer as _;
-use iced::advanced::Renderer as _;
+use iced::advanced::widget::Tree;
+use iced::advanced::{layout, renderer, Layout, Renderer as _, Widget};
 use iced::widget::canvas::{Frame, LineCap, LineJoin, Path, Stroke};
-use iced::{Color, Point, Rectangle, Renderer, Vector};
+use iced::{mouse, Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, Vector};
 
 /// Start, corner and end of the tick, as shares of its bounds.
 const POINTS: [(f32, f32); 3] = [(0.18, 0.52), (0.42, 0.74), (0.82, 0.30)];
 
 /// The tick, drawn up to `progress` of its length, short arm first, inside `bounds`.
-#[allow(dead_code)] // for the step marks built on this
 pub fn draw_tick(
     renderer: &mut Renderer,
     bounds: Rectangle,
@@ -47,6 +47,41 @@ pub fn draw_tick(
     renderer.with_translation(Vector::new(bounds.x, bounds.y), |renderer| {
         renderer.draw_geometry(geometry);
     });
+}
+
+struct TickMark {
+    progress: f32,
+    color: Color,
+    size: f32,
+    width: f32,
+}
+
+/// [`draw_tick`] as a square of `size`.
+pub fn tick_mark<'a, M: 'a>(progress: f32, color: Color, size: f32, width: f32) -> Element<'a, M> {
+    Element::new(TickMark { progress, color, size, width })
+}
+
+impl<M> Widget<M, Theme, Renderer> for TickMark {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(self.size), Length::Fixed(self.size))
+    }
+
+    fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
+        layout::atomic(limits, self.size, self.size)
+    }
+
+    fn draw(
+        &self,
+        _: &Tree,
+        renderer: &mut Renderer,
+        _: &Theme,
+        _: &renderer::Style,
+        layout: Layout<'_>,
+        _: mouse::Cursor,
+        _: &Rectangle,
+    ) {
+        draw_tick(renderer, layout.bounds(), self.progress, self.color, self.width);
+    }
 }
 
 #[cfg(test)]

@@ -2,8 +2,9 @@ use git_canvas_core::draft::is_batch_pushed;
 use git_canvas_core::models::{PushRepoResponse, RepoStatus};
 use git_canvas_core::workflow::StepId;
 use iced::widget::{column, container, row, space, text};
-use iced::{Alignment, Element, Length, Theme};
+use iced::{Alignment, Color, Element, Length, Theme};
 
+use crate::widgets::check_mark::check_mark_over;
 use crate::widgets::notice::with_strip;
 use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::glass;
@@ -203,18 +204,20 @@ pub struct StepPushProps<'a, Message> {
     pub stagger: Stagger,
 }
 
-fn check_row<'a, Message: 'a>(item: &PushCheckItem) -> Element<'a, Message> {
+/// The mark of a check: it draws its tick when the check turns good while on screen.
+fn check_mark<'a, Message: 'a>(ok: bool, accent: Color, reduced_motion: bool) -> Element<'a, Message> {
+    let kind = if ok { IconKind::Check } else { IconKind::Alert };
+    check_mark_over(icons::icon(kind, 14.0, accent), ok, accent, reduced_motion)
+}
+
+fn check_row<'a, Message: 'a>(item: &PushCheckItem, reduced_motion: bool) -> Element<'a, Message> {
     let (accent, badge) = match item.state {
         PushCheckState::Ok => (role::SUCCESS, "OK"),
         PushCheckState::Warning => (role::WARNING, "Chờ"),
         PushCheckState::Blocked => (role::DANGER, "Chặn"),
     };
 
-    let icon_el: Element<'a, Message> = if item.state == PushCheckState::Ok {
-        icons::icon(IconKind::Check, 14.0, accent)
-    } else {
-        icons::icon(IconKind::Alert, 14.0, accent)
-    };
+    let icon_el = check_mark(item.state == PushCheckState::Ok, accent, reduced_motion);
 
     row![
         icon_el,
@@ -243,8 +246,8 @@ pub fn checklist_grid_rows(items: &[PushCheckItem]) -> Vec<&[PushCheckItem]> {
     items.chunks(2).collect()
 }
 
-fn check_card<'a, Message: 'a>(item: &PushCheckItem) -> Element<'a, Message> {
-    container(check_row(item))
+fn check_card<'a, Message: 'a>(item: &PushCheckItem, reduced_motion: bool) -> Element<'a, Message> {
+    container(check_row(item, reduced_motion))
         .padding([10, 12])
         .width(Length::Fill)
         .style(glass::elevated_panel_style)
@@ -255,6 +258,7 @@ fn check_card<'a, Message: 'a>(item: &PushCheckItem) -> Element<'a, Message> {
 pub fn push_detail<'a, Message: 'a>(
     status: Option<&RepoStatus>,
     just_pushed: bool,
+    reduced_motion: bool,
 ) -> Vec<Element<'a, Message>> {
     let checklist = build_push_checklist(status, just_pushed);
     let passed = passed_check_count(status, just_pushed);
@@ -286,7 +290,7 @@ pub fn push_detail<'a, Message: 'a>(
     for pair in checklist_grid_rows(&checklist) {
         let mut grid_row = row![].spacing(8).width(Length::Fill);
         for item in pair {
-            grid_row = grid_row.push(check_card(item));
+            grid_row = grid_row.push(check_card(item, reduced_motion));
         }
         checklist_col = checklist_col.push(grid_row);
     }
@@ -500,6 +504,39 @@ mod tests {
             let faded = Rig::new(320.0, 220.0).frame(0, strip(0.0));
             assert_eq!(faded.pixels(), empty.pixels(), "strip {index}");
         }
+    }
+
+    const MARK: f32 = 14.0;
+
+    fn mark_frame(rig: &mut crate::widgets::test_rig::Rig, ms: u64, ok: bool, still: bool) -> (Vec<u8>, bool) {
+        let shot = rig.frame(ms, check_mark::<()>(ok, role::SUCCESS, still));
+        (shot.pixels().to_vec(), shot.asks)
+    }
+
+    #[test]
+    fn a_check_that_turns_good_on_screen_draws_its_tick() {
+        use crate::widgets::test_rig::Rig;
+        let rig = || Rig::new(MARK, MARK);
+
+        // Good from the start: it just shows.
+        let mut settled = rig();
+        let (check, asks) = mark_frame(&mut settled, 0, true, false);
+        assert!(!asks);
+
+        let mut turning = rig();
+        let (alert, _) = mark_frame(&mut turning, 0, false, false);
+        assert_ne!(alert, check);
+        let (first, asks) = mark_frame(&mut turning, 16, true, false);
+        assert!(asks && first != check && first != alert);
+        let mut last = (first, asks);
+        for n in 2..60 {
+            last = mark_frame(&mut turning, 16 * n, true, false);
+        }
+        assert_eq!(last, (check.clone(), false), "it rests as the icon and asks for nothing");
+
+        let mut still = rig();
+        mark_frame(&mut still, 0, false, true);
+        assert_eq!(mark_frame(&mut still, 16, true, true), (check, false));
     }
 
     #[test]

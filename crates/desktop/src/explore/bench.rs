@@ -210,7 +210,8 @@ fn sidebar_props<'a>(
         on_toggle_drawer: |_| Message::Explore,
         on_select_step: |_| Message::Explore,
         steps,
-        explore: ExploreEntry { selected: true, on_select: Message::Explore, below },
+        handover: None,
+                explore: ExploreEntry { selected: true, on_select: Message::Explore, below },
     }
 }
 

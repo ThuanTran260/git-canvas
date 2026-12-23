@@ -28,7 +28,7 @@ pub mod step_sync;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Stagger {
     poses: [BlockPose; ARRIVE_MAX],
-    /// The content is the old step's: it takes no input.
+    /// The content is the old step's, or held: it takes no input.
     leaving: bool,
 }
 
@@ -42,6 +42,11 @@ impl Stagger {
 
     pub fn settled() -> Self {
         Self { poses: [BlockPose::REST; ARRIVE_MAX], leaving: false }
+    }
+
+    /// The same poses for content that takes no input.
+    pub fn inert(self) -> Self {
+        Self { leaving: true, ..self }
     }
 
     fn slot(block: usize) -> usize {
