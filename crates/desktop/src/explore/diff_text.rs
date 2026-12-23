@@ -130,11 +130,10 @@ fn pair(lines: &[Line]) -> Vec<(Option<usize>, Option<usize>)> {
 /// shorter one, without its indent, is still in the other. Sharing only brackets or punctuation
 /// does not count. A side with nothing of its own has no mark.
 fn changed(old: &str, new: &str) -> [Option<Range<usize>>; 2] {
-    let split = |text: &'_ str| {
+    fn split(text: &str) -> (usize, Vec<&str>) {
         let code = text.trim_start();
-        let parts: Vec<String> = clusters(code).map(|(_, cluster)| cluster.to_string()).collect();
-        (text.len() - code.len(), parts)
-    };
+        (text.len() - code.len(), clusters(code).map(|(_, cluster)| cluster).collect())
+    }
     let ((old_indent, a), (new_indent, b)) = (split(old), split(new));
     let shortest = a.len().min(b.len());
     let start = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
@@ -145,7 +144,7 @@ fn changed(old: &str, new: &str) -> [Option<Range<usize>>; 2] {
     if !words || (start + end) * 2 < shortest {
         return [None, None];
     }
-    let bytes = |parts: &[String]| parts.iter().map(String::len).sum::<usize>();
+    let bytes = |parts: &[&str]| parts.iter().map(|part| part.len()).sum::<usize>();
     [(old, old_indent, &a), (new, new_indent, &b)].map(|(text, indent, parts)| {
         let from = indent + bytes(&parts[..start]);
         let to = text.len() - bytes(&parts[parts.len() - end..]);
@@ -327,6 +326,22 @@ impl Wrapped {
         } else {
             let rest = (line.min(text.lines.len())..text.lines.len()).map(|line| (Some(line), None));
             Self::cut(text, columns, rest, rows)
+        }
+    }
+
+    /// Only the last rows, until they are `rows` text rows high: what a frame at the end of the
+    /// content needs while it is dragged. Tops and `row_of_line` are as in [`Self::window`].
+    pub fn tail(text: &DiffText, columns: Columns, rows: f32) -> Self {
+        let rows = rows.max(0.0).ceil() as usize;
+        if columns.two {
+            let back = text.pairs.iter().rev().copied();
+            let from = text.pairs.len() - Self::cut(text, columns, back, rows).rows.len();
+            Self::cut(text, columns, text.pairs[from..].iter().copied(), usize::MAX)
+        } else {
+            let one_each = |line| (Some(line), None);
+            let back = (0..text.lines.len()).rev().map(one_each);
+            let from = text.lines.len() - Self::cut(text, columns, back, rows).rows.len();
+            Self::cut(text, columns, (from..text.lines.len()).map(one_each), usize::MAX)
         }
     }
 
@@ -828,6 +843,34 @@ mod tests {
         let taken = start.elapsed();
         assert!(wrapped.height() > 10_000);
         assert!(taken < limit, "{taken:?}");
+    }
+
+    /// Pairing and marking alone: 10,000 removed lines beside 10,000 added ones.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "timed in a release build")]
+    fn a_large_diff_is_marked_fast_in_release() {
+        let lines: Vec<Line> = (0..20_000)
+            .map(|at| {
+                let kind = if (at / 100) % 2 == 0 { Remove } else { Add };
+                // The two lines of a pair differ only in their last number.
+                let name = at % 100;
+                line(kind, &format!("    let wait_{name} = backoff_delay(state, {at});"))
+            })
+            .collect();
+        let file = FileDiff {
+            path: "a.rs".into(),
+            old_path: None,
+            status: FileStatus::Modified,
+            added: 0,
+            removed: 0,
+            lines: Some(lines),
+            url: String::new(),
+        };
+        let start = std::time::Instant::now();
+        let text = DiffText::new(&file);
+        let taken = start.elapsed();
+        assert!(text.mark(100).is_some(), "the lines are paired and marked");
+        assert!(taken < std::time::Duration::from_millis(25), "{taken:?}");
     }
 
     #[test]

@@ -5,7 +5,7 @@ use super::super::card_body::{SectionText, HEAD, INFO, SEC};
 use super::super::cards::Card;
 use super::*;
 use super::super::card_zone::{
-    header_buttons, section_buttons, stacked, zone, CORNER,
+    divider_x, header_buttons, section_buttons, stacked, zone, CORNER,
 };
 
 struct Map {
@@ -89,6 +89,10 @@ impl Map {
             drag: &mut self.drag,
         };
         let outcome = input.take(self.now, &event, at);
+        // As the map does.
+        if matches!(outcome, Outcome::Changed | Outcome::Look(_)) {
+            self.sync();
+        }
         self.cards.snap();
         outcome
     }
@@ -779,6 +783,11 @@ fn what_is_held_is_told_to_whoever_draws() {
     let Outcome::Look(out) = map.release(to) else { panic!("pulled out") };
     assert_eq!(map.drag.ghost(), None);
 
+    // A second card pulled out, which lies over the first until that one is held.
+    let above = map.cards.pull_out(&key(1), Some(Point::new(0.0, 700.0))).expect("pull out");
+    map.sync();
+    assert_eq!(stacked(&map.cards, None).last().map(|card| card.id), Some(above));
+
     let held = map.camera.to_screen(map.cards.get(out).expect("card").rect().position());
     map.now += Duration::from_secs(1);
     map.press(held + Vector::new(20.0, 10.0));
@@ -861,13 +870,124 @@ fn a_pulled_out_card_says_the_path_and_a_renamed_file_its_old_one() {
 
 #[test]
 fn a_divider_is_offered_only_beside_lines_that_show() {
-    let mut map = Map::new(2);
+    let mut map = Map::new(3);
     let id = map.id();
-    let card = map.cards.get_mut(id).expect("card");
-    card.two = true;
-    card.sections[0].folded = true;
-    card.sections[1].folded = true;
+    map.cards.get_mut(id).expect("card").two = true;
+    // Two files without a patch fill the frame; the diff of the third is below it.
+    for file in &mut map.files[..2] {
+        let mut without = (**file).clone();
+        without.lines = None;
+        *file = std::sync::Arc::new(without);
+    }
+    map.sync();
+    let top = map.card().rect().y;
+    map.cards.drag_edge(id, Edge::Bottom, Point::new(0.0, top + 150.0), view_of_the_world());
     map.bodies.reflow(&mut map.cards);
     map.cards.snap();
-    assert!(!map.body().shows_columns(0.0, map.card().rect().height));
+    assert!(map.body().slot(&key(2)).expect("slot").wrapped.is_some());
+    let height = map.card().rect().height;
+    assert!(!map.body().shows_columns(0.0, height), "{height}");
+    let middle = map.card().rect().width / 2.0;
+    assert_eq!(map.zone(middle, HEAD + SEC + 5.0), Some(Zone::Body));
+}
+
+fn view_of_the_world() -> Rectangle {
+    Rectangle::new(Point::new(-5_000.0, -5_000.0), Size::new(10_000.0, 10_000.0))
+}
+
+/// The room the shown sections leave empty at the bottom of the card.
+fn empty_below(map: &Map) -> f32 {
+    let (slots, scroll) = map.body().shown(map.card().scroll);
+    let end = slots.last().map_or(0.0, |slot| slot.top + slot.head + slot.body);
+    (CardBody::view_height(map.card().rect().height) - (end - scroll)).max(0.0)
+}
+
+#[test]
+fn a_frame_that_grows_at_the_end_shows_the_lines_above_not_empty_space() {
+    for files in [1, 3] {
+        let mut map = Map::new(1);
+        if files == 3 {
+            // Short files, so that the sections above are needed too.
+            map = Map::new(3);
+            map.files = (0..3).map(|n| file(n, &numbered("short", 6))).collect();
+            map.sync();
+        }
+        let id = map.id();
+        let top = map.card().rect().y;
+        map.cards.drag_edge(id, Edge::Bottom, Point::new(0.0, top + 250.0), view_of_the_world());
+        map.bodies.reflow(&mut map.cards);
+        map.cards.snap();
+        let at = map.on((100.0, 100.0));
+        map.wheel(-10_000.0, at);
+        let scroll = map.card().scroll;
+        assert!(scroll > 0.0 && empty_below(&map) < 0.5, "{files}: {scroll}");
+        let rect = map.card().rect();
+        let edge = map.on((rect.width / 2.0, rect.height - 3.0));
+        map.press(edge);
+        map.moved(edge + Vector::new(0.0, 200.0));
+        assert!(empty_below(&map) < 0.5, "{files}: {} px empty", empty_below(&map));
+        // The place from the start of the drag is kept.
+        map.moved(edge);
+        map.release(edge);
+        assert!((map.card().scroll - scroll).abs() < 1.0, "{} {scroll}", map.card().scroll);
+    }
+}
+
+#[test]
+fn the_label_counts_only_lines_that_are_there() {
+    let mut map = Map::with_patch("@@ -1,2 +1,2 @@\n a\n b");
+    let rect = map.card().rect();
+    let edge = map.on((rect.width / 2.0, rect.height - 3.0));
+    map.press(edge);
+    map.moved(edge + Vector::new(0.0, 300.0));
+    assert_eq!(map.label(), Some("Thấy 3 dòng"));
+}
+
+#[test]
+fn the_label_takes_off_the_header_of_the_section_in_view() {
+    let mut map = Map::new(2);
+    let mut renamed = (*map.files[1]).clone();
+    renamed.old_path = Some("src/old.rs".into());
+    map.files[1] = std::sync::Arc::new(renamed);
+    map.sync();
+    let id = map.id();
+    map.bodies.show(&mut map.cards, &key(1));
+    map.cards.snap();
+    let width = map.card().rect().width;
+    let edge = map.on((width - 3.0, 100.0));
+    map.press(edge);
+    let body = map.bodies.get(id).expect("body");
+    let room = CardBody::view_height(map.card().rect().height) - SEC - INFO;
+    let lines = (room / body.row_height()).floor() as usize;
+    assert_eq!(map.label(), Some(format!("Thấy {lines} dòng").as_str()));
+}
+
+#[test]
+fn the_path_line_is_not_the_divider_it_covers() {
+    let mut map = Map::new(2);
+    let out = map.cards.pull_out(&key(1), None).expect("pull out");
+    map.cards.get_mut(out).expect("card").two = true;
+    map.sync();
+    let card = map.cards.get(out).expect("card");
+    let body = map.bodies.get(out).expect("body");
+    let x = divider_x(card, body);
+    assert_eq!(zone(card, body, 1.0, Point::new(x, HEAD + INFO / 2.0)), Some(Zone::Body));
+    assert_eq!(zone(card, body, 1.0, Point::new(x, HEAD + INFO + 20.0)), Some(Zone::Divider));
+}
+
+#[test]
+fn the_ghost_of_a_pull_request_shows_its_whole_title() {
+    let mut map = Map::new(1);
+    let Key::File(repo, sha, _) = key(0) else { panic!("a file") };
+    map.cards.toggle(Key::Pr(repo, sha, 7));
+    map.bodies.sync(&mut map.cards, &|_| SectionText::Prose {
+        title: "Fix input/output errors".into(),
+        text: "text".into(),
+        url: String::new(),
+    });
+    map.cards.snap();
+    map.files.clear();
+    map.press(map.on((20.0, HEAD + 10.0)));
+    map.moved(map.on((-300.0, 200.0)));
+    assert_eq!(map.drag.ghost().map(|(name, _)| name), Some("Fix input/output errors"));
 }

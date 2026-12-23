@@ -260,11 +260,17 @@ impl View<'_> {
             .sum();
         let from = 12.0;
         let y = (HEAD - TITLE_PX * 1.3) / 2.0;
-        let to = from + self.measure(&title, UI_FONT_SEMIBOLD, TITLE_PX).min(right - from - counts);
-        let to = to.max(from);
-        self.fitted(renderer, &title, UI_FONT_SEMIBOLD, TITLE_PX, (from, to, y), false, role::LABEL, clip);
+        let wide = self.measure(&title, UI_FONT_SEMIBOLD, TITLE_PX);
+        let room = right - from - counts;
+        // A pulled-out card says the whole path under its header, so a part of the name is no use.
+        let named = self.card.shared || first.source.is_prose() || wide <= room + 0.5;
+        let to = (from + wide.min(room)).max(from);
+        if named {
+            let span = (from, to, y);
+            self.fitted(renderer, &title, UI_FONT_SEMIBOLD, TITLE_PX, span, false, role::LABEL, clip);
+        }
         let Some(clip) = self.place(0.0, 0.0, right, HEAD).intersection(&clip) else { return };
-        let mut x = to + GAP;
+        let mut x = if named { to + GAP } else { from };
         for (content, color) in shown {
             let at = (x, y + 0.5);
             x += self.write(renderer, &content, UI_FONT_MEDIUM, LABEL_PX, at, Align::Left, color, clip);

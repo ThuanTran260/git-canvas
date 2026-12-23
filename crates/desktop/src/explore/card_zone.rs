@@ -199,6 +199,9 @@ pub fn zone(card: &Card, body: &CardBody, scale: f32, at: Point) -> Option<Zone>
         if let Some(slot) = header {
             return Some(Zone::Section(slot.key.clone()));
         }
+    } else if slots.first().is_some_and(|slot| y < slot.head) {
+        // The path lines of a pulled-out card cover the divider.
+        return Some(Zone::Body);
     }
     if scrollbar(card, body).is_some_and(|bar| {
         let from = bar.track.x + BAR_WIDTH - BAR_REACH;
