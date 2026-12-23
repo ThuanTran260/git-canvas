@@ -5,10 +5,11 @@
 //! to show any more, the last thing stays while the place closes. The springs live in the
 //! widget tree. A place is simply at its end state on its first layout, after a resize, off
 //! screen, with reduced motion and with a software renderer or GPU. While a button or a finger is
-//! down, a change waits for the release, so nothing slips from under the pointer.
+//! down, a change waits for the release, so nothing slips from under the pointer; with motion
+//! or without. A release may never arrive, so the wait ends after [`LONGEST_WAIT`].
 
 use std::panic::Location;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{tree, Operation, Tree, Widget};
@@ -25,6 +26,8 @@ const FADE_SECS: f32 = 0.2;
 /// A height this close to its target (px) and this slow (px/s) has landed.
 const LAND_DISTANCE: f32 = 0.5;
 const LAND_SPEED: f32 = 5.0;
+/// The longest a change waits for a release.
+const LONGEST_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Notice {
@@ -115,8 +118,11 @@ struct State<K> {
     /// Share of the cross-fade from `before` to `key`.
     swap: f32,
     clock: FrameClock,
-    /// A mouse button or a finger is down.
-    down: bool,
+    /// The mouse buttons and fingers that are down.
+    buttons: Vec<mouse::Button>,
+    fingers: Vec<touch::Finger>,
+    /// When a change was first seen to be waiting for them.
+    since: Option<Instant>,
     /// Width of the last layout.
     width: f32,
     /// False until the first layout.
@@ -134,7 +140,9 @@ impl<K> Default for State<K> {
             alpha: 0.0,
             swap: 1.0,
             clock: FrameClock::default(),
-            down: false,
+            buttons: Vec::new(),
+            fingers: Vec::new(),
+            since: None,
             width: 0.0,
             placed: false,
         }
@@ -148,6 +156,15 @@ impl<K: PartialEq> State<K> {
             Some(wanted) => !self.shown || self.key.as_ref() != Some(wanted),
             None => self.shown,
         }
+    }
+
+    fn is_down(&self) -> bool {
+        !self.buttons.is_empty() || !self.fingers.is_empty()
+    }
+
+    fn let_go(&mut self) {
+        self.buttons.clear();
+        self.fingers.clear();
     }
 
     fn goal(&self) -> f32 {
@@ -269,10 +286,13 @@ where
             || (self.still_in_software && matches!(renderer, Renderer::Secondary(_)));
 
         let state = tree.state.downcast_mut::<State<K>>();
-        let jump = still || !state.placed || (state.width - width).abs() > 0.5;
+        // Only a first layout and a resize go past a press; `still` takes the travel out of
+        // a change, not the wait.
+        let fresh = !state.placed || (state.width - width).abs() > 0.5;
+        let jump = still || fresh;
         state.placed = true;
         state.width = width;
-        if (!state.down || jump) && state.behind(&self.wanted) {
+        if (!state.is_down() || fresh) && state.behind(&self.wanted) {
             if let Some(wanted) = &self.wanted {
                 if state.key.as_ref() != Some(wanted) {
                     let old = state.key.replace(wanted.clone());
@@ -462,22 +482,35 @@ where
             }
         }
 
+        let was_down = state.is_down();
         match event {
-            Event::Mouse(mouse::Event::ButtonPressed(_))
-            | Event::Touch(touch::Event::FingerPressed { .. }) => state.down = true,
-            Event::Mouse(mouse::Event::ButtonReleased(_))
-            | Event::Touch(
-                touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. },
-            )
-            // A release outside the window may never arrive.
-            | Event::Window(window::Event::Unfocused) => {
-                state.down = false;
-                if state.behind(&self.wanted) {
-                    shell.invalidate_layout();
-                    shell.request_redraw();
-                }
+            Event::Mouse(mouse::Event::ButtonPressed(button)) => state.buttons.push(*button),
+            Event::Mouse(mouse::Event::ButtonReleased(button)) => {
+                state.buttons.retain(|held| held != button);
             }
-            Event::Window(window::Event::RedrawRequested(now)) if state.is_moving() => {
+            Event::Touch(touch::Event::FingerPressed { id, .. }) => state.fingers.push(*id),
+            Event::Touch(
+                touch::Event::FingerLifted { id, .. } | touch::Event::FingerLost { id, .. },
+            ) => state.fingers.retain(|held| held != id),
+            // A release outside the window may never arrive.
+            Event::Window(window::Event::Unfocused) => state.let_go(),
+            Event::Window(window::Event::RedrawRequested(now)) => {
+                if state.is_down() && state.behind(&self.wanted) {
+                    let until = *state.since.get_or_insert(*now) + LONGEST_WAIT;
+                    if *now < until {
+                        shell.request_redraw_at(until);
+                    } else {
+                        state.let_go();
+                        state.since = None;
+                        shell.invalidate_layout();
+                        shell.request_redraw();
+                    }
+                } else {
+                    state.since = None;
+                }
+                if !state.is_moving() {
+                    return;
+                }
                 let bounds = layout.bounds();
                 if bounds.y >= viewport.y + viewport.height || bounds.y + bounds.height < viewport.y
                 {
@@ -492,6 +525,13 @@ where
                 }
             }
             _ => {}
+        }
+        if was_down && !state.is_down() {
+            state.since = None;
+            if state.behind(&self.wanted) {
+                shell.invalidate_layout();
+                shell.request_redraw();
+            }
         }
     }
 
@@ -768,7 +808,7 @@ mod tests {
         rig.send(moving(None), &[left(mouse::Event::ButtonPressed)]);
         let held = run(&mut rig, 16, 320, Some(LONG));
         assert_eq!(marker_top(&held), HEAD);
-        assert!(!held.asks);
+        assert_eq!(held.wake, window::RedrawRequest::At(rig.at(16 + 2000)));
         let (messages, _) = rig.send(moving(Some(LONG)), &[left(mouse::Event::ButtonReleased)]);
         assert_eq!(messages, vec![Msg::Below]);
         rig.leave();
@@ -779,6 +819,148 @@ mod tests {
         assert_eq!(marker_top(&run(&mut rig, 1700, 320, None)), open_top(LONG));
         rig.send(moving(None), &[Event::Window(window::Event::Unfocused)]);
         assert_eq!(marker_top(&run(&mut rig, 2100, 1200, None)), HEAD);
+    }
+
+    fn press(button: mouse::Button) -> Event {
+        Event::Mouse(mouse::Event::ButtonPressed(button))
+    }
+
+    fn release(button: mouse::Button) -> Event {
+        Event::Mouse(mouse::Event::ButtonReleased(button))
+    }
+
+    /// The pointer over the button below a closed place.
+    fn over_marker(rig: &mut Rig) {
+        rig.point(100.0, HEAD as f32 + 15.0);
+    }
+
+    #[test]
+    fn a_release_that_never_comes_is_waited_for_two_seconds() {
+        let mut rig = rig();
+        rig.frame(0, moving(None));
+        rig.send(moving(None), &[press(mouse::Button::Left)]);
+        let wake = window::RedrawRequest::At(rig.at(16 + 2000));
+        for at in [16, 500, 1900] {
+            let held = rig.frame(at, moving(Some(LONG)));
+            assert_eq!(marker_top(&held), HEAD, "{at} ms");
+            // Only that one wake-up, no stream of frames.
+            assert_eq!(held.wake, wake, "{at} ms");
+        }
+        let woken = rig.frame(2016, moving(Some(LONG)));
+        assert!(woken.asks);
+        assert_eq!(marker_top(&run(&mut rig, 2032, 1200, Some(LONG))), open_top(LONG));
+    }
+
+    #[test]
+    fn the_wait_for_two_seconds_starts_over_at_each_wait() {
+        let mut rig = rig();
+        rig.frame(0, moving(None));
+        rig.send(moving(None), &[press(mouse::Button::Left)]);
+        rig.frame(16, moving(Some(LONG)));
+        rig.send(moving(Some(LONG)), &[release(mouse::Button::Left)]);
+        run(&mut rig, 32, 1200, Some(LONG));
+        rig.send(moving(Some(LONG)), &[press(mouse::Button::Left)]);
+        let held = rig.frame(3000, moving(None));
+        assert_eq!(held.wake, window::RedrawRequest::At(rig.at(5000)));
+    }
+
+    /// Presses the button below, lets the notice arrive, releases: the button publishes and
+    /// the place is open at once.
+    fn waits_then_opens_at_once(view: fn(Option<&str>) -> Element<'static, Msg>) {
+        // Not `open_top`: that turns motion back on.
+        let height = marker_top(&Rig::new(WIDTH, HEIGHT).frame(0, moving(Some(LONG))));
+        let mut rig = Rig::new(WIDTH, HEIGHT);
+        rig.frame(0, view(None));
+        over_marker(&mut rig);
+        rig.send(view(None), &[press(mouse::Button::Left)]);
+        let held = rig.frame(16, view(Some(LONG)));
+        assert_eq!(marker_top(&held), HEAD);
+        let (messages, _) = rig.send(view(Some(LONG)), &[release(mouse::Button::Left)]);
+        assert_eq!(messages, vec![Msg::Below]);
+        rig.leave();
+        let open = rig.frame(32, view(Some(LONG)));
+        assert_eq!(marker_top(&open), height);
+        assert!(!open.asks);
+    }
+
+    fn still_view<'a>(words: Option<&str>) -> Element<'a, Msg> {
+        column![Element::from(placed(words.and_then(some))), marker()].into()
+    }
+
+    #[test]
+    fn reduced_motion_waits_for_the_release() {
+        motion::set_reduced_motion(true);
+        waits_then_opens_at_once(moving);
+        motion::set_reduced_motion(false);
+    }
+
+    #[test]
+    fn software_renderer_waits_for_the_release() {
+        waits_then_opens_at_once(still_view);
+    }
+
+    #[test]
+    fn a_software_gpu_waits_for_the_release() {
+        motion::set_software_gpu(true);
+        waits_then_opens_at_once(moving);
+        motion::set_software_gpu(false);
+    }
+
+    #[test]
+    fn the_wait_goes_on_until_everything_is_released() {
+        use iced::touch;
+
+        let finger = touch::Finger(7);
+        let position = iced::Point::new(1.0, 1.0);
+        let holds: [(Event, Event); 2] = [
+            (press(mouse::Button::Left), release(mouse::Button::Left)),
+            (
+                Event::Touch(touch::Event::FingerPressed { id: finger, position }),
+                Event::Touch(touch::Event::FingerLifted { id: finger, position }),
+            ),
+        ];
+        for (down, up) in holds {
+            let mut rig = rig();
+            rig.frame(0, moving(None));
+            let click = [press(mouse::Button::Right), release(mouse::Button::Right)];
+            rig.send(moving(None), &[down]);
+            rig.send(moving(Some(LONG)), &click);
+            assert_eq!(marker_top(&run(&mut rig, 16, 320, Some(LONG))), HEAD);
+            rig.send(moving(Some(LONG)), &[up]);
+            assert_eq!(marker_top(&run(&mut rig, 400, 1200, Some(LONG))), open_top(LONG));
+        }
+    }
+
+    #[test]
+    fn two_notices_in_one_block_stand_apart_while_one_opens() {
+        fn two<'a>(second: Option<&str>) -> Element<'a, Msg> {
+            let first = Element::from(placed(some("Một.")).moving_in_software());
+            let place = notice_place(Some(first), second.and_then(some), GAP);
+            column![Element::from(place.moving_in_software()), marker()].into()
+        }
+        let plain = |texts: &[&'static str]| -> Element<'static, Msg> {
+            let mut list = column![head()].spacing(GAP);
+            for words in texts {
+                list = list.push(banner(*words, role::DANGER));
+            }
+            column![list, marker()].into()
+        };
+        let one = rig().frame(0, plain(&["Một."]));
+        let both = rig().frame(0, plain(&["Một.", LONG]));
+        let mut rig = rig();
+        assert_eq!(rig.frame(0, two(None)).pixels(), one.pixels());
+        rig.frame(16, two(Some(LONG)));
+        rig.frame(32, two(Some(LONG)));
+        let mid = rig.frame(80, two(Some(LONG)));
+        assert!(marker_top(&mid) > marker_top(&one) && marker_top(&mid) < marker_top(&both));
+        // The first notice does not move while the second opens under it.
+        // The row above the marker is shared with it in part.
+        let above = ((marker_top(&one) - 1) * WIDTH as u32 * 4) as usize;
+        assert_eq!(mid.pixels()[..above], one.pixels()[..above]);
+        for at in (96..1200).step_by(16) {
+            rig.frame(at, two(Some(LONG)));
+        }
+        assert_eq!(rig.frame(1216, two(Some(LONG))).pixels(), both.pixels());
     }
 
     #[test]

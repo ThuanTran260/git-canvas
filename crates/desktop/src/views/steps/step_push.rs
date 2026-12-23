@@ -376,6 +376,7 @@ fn not_ready_strip<'a, Message: Clone + 'a>(
                 .color(role::WARNING.scale_alpha(alpha))
                 .wrapping(text::Wrapping::WordOrGlyph),
             pressable(text("Tới Bước 2 →").size(11), ButtonKind::Secondary, None)
+                .opacity(alpha)
                 .padding([5, 10])
                 .width(Length::Fill)
                 .on_press(to_repo),
@@ -395,6 +396,7 @@ fn unconfirmed_strip<'a, Message: Clone + 'a>(
     alpha: f32,
 ) -> Element<'a, Message> {
     let mut reload_btn = pressable(text(label).size(11), ButtonKind::Secondary, None)
+        .opacity(alpha)
         .padding([5, 10])
         .width(Length::Fill);
     if let Some(reload) = reload {
@@ -436,6 +438,7 @@ fn success_strip<'a, Message: Clone + 'a>(
                 .color(role::SECONDARY_LABEL.scale_alpha(alpha))
                 .wrapping(text::Wrapping::WordOrGlyph),
             pressable(text("Làm mới biểu đồ").size(12), ButtonKind::Secondary, None)
+                .opacity(alpha)
                 .padding([6, 12])
                 .width(Length::Fill)
                 .on_press(refetch),
@@ -478,6 +481,24 @@ mod tests {
             total_commit_count: ahead_count,
             unsafe_config_key: None,
             latest_batch: None,
+        }
+    }
+
+    #[test]
+    fn a_strip_that_has_faded_out_leaves_nothing_to_see_buttons_included() {
+        use crate::widgets::test_rig::Rig;
+
+        let blank = || -> Element<'static, ()> { space::Space::new().into() };
+        let strips: [fn(f32) -> Element<'static, ()>; 3] = [
+            |alpha| not_ready_strip((), alpha),
+            |alpha| unconfirmed_strip("Tải lại trạng thái", Some(()), alpha),
+            |alpha| success_strip("Đã push 1 commit.".to_string(), (), alpha),
+        ];
+        let empty = Rig::new(320.0, 220.0).frame(0, blank());
+        for (index, strip) in strips.into_iter().enumerate() {
+            assert_ne!(Rig::new(320.0, 220.0).frame(0, strip(1.0)).pixels(), empty.pixels());
+            let faded = Rig::new(320.0, 220.0).frame(0, strip(0.0));
+            assert_eq!(faded.pixels(), empty.pixels(), "strip {index}");
         }
     }
 

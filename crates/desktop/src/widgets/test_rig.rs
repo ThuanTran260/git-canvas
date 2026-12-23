@@ -14,6 +14,8 @@ pub struct Shot {
     width: u32,
     /// Whether this frame asked for another one.
     pub asks: bool,
+    /// When that one is wanted.
+    pub wake: window::RedrawRequest,
 }
 
 impl Shot {
@@ -51,6 +53,11 @@ impl Rig {
         }
     }
 
+    /// The time of the frame drawn at `ms`.
+    pub fn at(&self, ms: u64) -> Instant {
+        self.t0 + Duration::from_millis(ms)
+    }
+
     pub fn point(&mut self, x: f32, y: f32) {
         self.cursor = mouse::Cursor::Available(Point::new(x, y));
     }
@@ -82,7 +89,7 @@ impl Rig {
 
     /// One redraw at `ms` after the start: the view is built anew, updated and drawn.
     pub fn frame<M>(&mut self, ms: u64, view: Element<'_, M>) -> Shot {
-        let now = self.t0 + Duration::from_millis(ms);
+        let now = self.at(ms);
         let cache = std::mem::take(&mut self.cache);
         let mut ui = UserInterface::build(view, self.size, cache, &mut self.renderer);
         let mut messages = Vec::new();
@@ -93,10 +100,11 @@ impl Rig {
             &mut iced::advanced::clipboard::Null,
             &mut messages,
         );
-        let asks = match state {
-            State::Outdated => true,
-            State::Updated { redraw_request, .. } => redraw_request != window::RedrawRequest::Wait,
+        let wake = match state {
+            State::Outdated => window::RedrawRequest::NextFrame,
+            State::Updated { redraw_request, .. } => redraw_request,
         };
+        let asks = wake != window::RedrawRequest::Wait;
         iced::advanced::Renderer::reset(&mut self.renderer, Rectangle::with_size(self.size));
         ui.draw(
             &mut self.renderer,
@@ -111,6 +119,6 @@ impl Rig {
             1.0,
             Color { a: 1.0, ..role::BACKDROP_BASE },
         );
-        Shot { rgba, width, asks }
+        Shot { rgba, width, asks, wake }
     }
 }
