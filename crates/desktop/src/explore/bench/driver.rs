@@ -26,8 +26,9 @@ const PAN_RADIUS: f32 = 220.0;
 const PAN_TURN_SECS: f32 = 2.0;
 /// World px of the long file that go by in a second.
 const SCROLL_SPEED: f32 = 6000.0;
-/// A drag of a card's edge or divider is let go after this long, and taken up again.
-const DRAG_SECS: f32 = 2.0;
+/// A drag of a card's edge or divider is let go after this long, and taken up again while there
+/// is time to let it go once more inside the phase. The pointer is back where it began then.
+const DRAG_SECS: f32 = 1.5;
 /// How far the corner and the divider travel from where they were taken: screen px, and a share
 /// of the card's width.
 const CORNER_TRAVEL: Vector = Vector { x: 160.0, y: 100.0 };
@@ -54,6 +55,8 @@ pub struct Drive {
     from_scale: f32,
     anchor: Point,
     drew_ms: Cell<f32>,
+    /// The camera and the cards as the frame before left them.
+    seen: Vec<f32>,
 }
 
 /// The events one frame sends, each with the place of the pointer.
@@ -137,7 +140,7 @@ impl Drive {
                     self.release(out);
                 }
             }
-            Phase::OpenFrame | Phase::DividerDrag => {
+            Phase::OpenFrame | Phase::OpenDivider => {
                 state.unfill();
                 state.cards.snap();
                 let card = state.cards.holds(long).and_then(|id| state.cards.get(id));
@@ -182,7 +185,8 @@ impl Drive {
             }
             Phase::FrameDrag | Phase::DividerDrag => {
                 let Some(held) = &self.held else {
-                    if let Some(at) = handle(explore, phase) {
+                    let in_time = t + DRAG_SECS < phase.secs();
+                    if let Some(at) = handle(explore, phase).filter(|_| in_time) {
                         self.press(out, at, t);
                     }
                     return;
@@ -262,6 +266,19 @@ fn probe(explore: &Explore, phase: Phase) -> Option<f32> {
         Phase::DividerDrag => card().map(|card| card.split),
         _ => None,
     }
+}
+
+/// All that a frame can change: the camera, and of each card its frame, scroll and columns.
+fn scene(explore: &Explore) -> Vec<f32> {
+    let state = explore.state.borrow();
+    let corner = state.camera.to_screen(Point::ORIGIN);
+    let mut scene = vec![corner.x, corner.y, state.scale()];
+    for card in state.cards.all() {
+        let rect = card.rect();
+        let two = f32::from(u8::from(card.two));
+        scene.extend([rect.x, rect.y, rect.width, rect.height, card.scroll, card.split, two]);
+    }
+    scene
 }
 
 /// When the driver wants the next frame.
@@ -389,7 +406,13 @@ impl Driver<'_> {
         let asks = self.forward(on, event, pointer);
         if let Some(step) = step {
             let value = probe(self.explore, step.phase);
-            self.drive.borrow_mut().bench.note(value);
+            let scene = scene(self.explore);
+            let mut drive = self.drive.borrow_mut();
+            drive.bench.note(value);
+            if drive.seen != scene {
+                drive.seen = scene;
+                drive.bench.changed();
+            }
         }
         if let Some(step) = step {
             if step.phase == Phase::Rest && step.t >= REST_GRACE_SECS && asks != RedrawRequest::Wait {
@@ -643,13 +666,15 @@ mod tests {
     #[test]
     fn the_frame_is_dragged_wider_and_narrower_and_let_go() {
         let seen = of(Phase::FrameDrag);
+        // Both drags are let go inside the phase, so that both wraps are timed in it.
+        assert!(!seen.last().unwrap().held);
         assert!(seen.iter().all(|seen| !seen.filled && seen.two));
         let (low, high) = range(seen.iter().map(|seen| seen.width));
         assert!(high - low > 150.0, "{low}..{high}");
         assert!(seen.iter().any(|seen| seen.held));
         // Two drags, each let go: the wrap of the whole file is part of the phase.
         let releases = seen.windows(2).filter(|w| w[0].held && !w[1].held).count();
-        assert!(releases >= 1, "{releases}");
+        assert_eq!(releases, 2);
     }
 
     #[test]
@@ -675,12 +700,18 @@ mod tests {
             assert!(cells[4].parse::<usize>().unwrap() > 50, "{line}");
         }
         // Each phase says how far what it drives went: a run in which nothing moved shows it.
-        let moved = |line: &str| line.rsplit(',').next().unwrap().parse::<f32>().unwrap();
+        let cell = |line: &str, at: usize| line.split(',').nth(at).unwrap().parse::<f32>().unwrap();
+        let moved = |line: &str| cell(line, 9);
+        // In software the wheel goes in whole steps: most frames of a zoom change nothing.
+        for line in &lines[1..3] {
+            assert!(cell(line, 10) > 10.0 && cell(line, 10) < cell(line, 4) / 2.0, "{line}");
+        }
         let least = [2.0, 2.0, 300.0, 1.0, 8000.0, 150.0, 20.0];
         for (line, least) in lines[1..8].iter().zip(least) {
             assert!(moved(line) > least, "{line}");
         }
         assert!(lines[8].starts_with("rest,tiny-skia,1360,860,0,"), "{}", lines[8]);
+        assert!(!played.csv.contains("!invalid"), "{}", played.csv);
     }
 
     #[test]

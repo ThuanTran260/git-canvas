@@ -6,8 +6,12 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use std::sync::Arc;
+
 use chrono::FixedOffset;
-use iced::widget::space;
+use git_canvas_core::browse::CommitDetail;
+use git_canvas_core::models::{AuthMode, GitHubAccountStatus};
+use git_canvas_core::workflow::{RepoVisibility, StepId, TargetRepoMeta};
 use iced::{window, Element, Size, Task};
 
 use super::key::Key;
@@ -19,7 +23,11 @@ use crate::glass::glass_panel;
 use crate::theme;
 use crate::views::glass_gpu::SurfaceInput;
 use crate::views::shell::two_column;
+use crate::views::sidebar::{
+    sidebar, ExploreEntry, RepoChipTone, SidebarProps, StepGlyph, StepRow,
+};
 
+mod data;
 mod driver;
 mod script;
 
@@ -28,6 +36,9 @@ const DEFAULT_SIZE: (u16, u16) = (1360, 860);
 const WIDTHS: std::ops::RangeInclusive<u16> = 800..=3840;
 const HEIGHTS: std::ops::RangeInclusive<u16> = 600..=2160;
 const NODES: usize = 600;
+/// Lines of the long file the scroll and the drags work on, and of the other cards.
+const LONG_LINES: usize = 2000;
+const OTHER_LINES: usize = 80;
 const LOGIN: &str = "mau";
 const BACKEND_VAR: &str = "ICED_BACKEND";
 const SOFTWARE_BACKEND: &str = "tiny-skia";
@@ -108,9 +119,9 @@ fn chosen(tree: &Tree) -> Vec<Key> {
     keys
 }
 
-/// An Explore with `sample(NODES)` on the map and the text of [`chosen`] at hand. It has the
-/// look of an account but no way to one: the tickets of its loader are answered here and no
-/// request is ever run.
+/// An Explore with `sample(NODES)` on the map and, for the files of [`chosen`], the text of
+/// `data::modified`. It has the look of an account but no way to one: the tickets of its loader
+/// are answered here and no request is ever run.
 fn sample_explore() -> Explore {
     let mut explore = Explore::new();
     explore.open = true;
@@ -126,7 +137,18 @@ fn sample_explore() -> Explore {
             let Request::Commit(repo, sha) = ticket.request else { continue };
             let found = details.iter().find(|(r, s, _)| (r, s) == (&repo, &sha));
             let Some((.., detail)) = found else { continue };
-            let reply = Reply::Commit(repo, sha, Ok(detail.clone()));
+            let mut detail = CommitDetail::clone(detail);
+            for file in &mut detail.files {
+                let is = |key: &Key| {
+                    matches!(key, Key::File(r, s, path)
+                        if (r, s) == (&repo, &sha) && **path == *file.path)
+                };
+                if let Some(at) = keys.iter().position(is) {
+                    let lines = if at == 0 { LONG_LINES } else { OTHER_LINES };
+                    *file = Arc::new(data::modified(file, lines));
+                }
+            }
+            let reply = Reply::Commit(repo, sha, Ok(Arc::new(detail)));
             let _ = explore.loader.receive(ticket.id, reply, offset, &mut explore.tree);
         }
     }
@@ -134,7 +156,66 @@ fn sample_explore() -> Explore {
     explore
 }
 
+/// The made-up account the sidebar names.
+fn account() -> GitHubAccountStatus {
+    GitHubAccountStatus {
+        gh_installed: true,
+        authenticated: true,
+        login: Some(LOGIN.into()),
+        name: Some("Người dùng mẫu".into()),
+        avatar_url: None,
+        html_url: None,
+        user_id: None,
+        noreply_email: None,
+        verified_emails: Vec::new(),
+        email_scope_missing: false,
+        error: None,
+    }
+}
+
+/// The sidebar as the app shows it beside Explore, of made-up facts.
+fn sidebar_props<'a>(
+    account: &'a GitHubAccountStatus,
+    below: Option<Element<'a, Message>>,
+) -> SidebarProps<'a, Message> {
+    let labels = ["Đồng bộ GitHub", "Repo đích", "Tô biểu đồ", "Tạo commit", "Push lên GitHub"];
+    let steps = StepId::all().map(|id| StepRow {
+        id,
+        label: labels[id.index()],
+        glyph: StepGlyph::Number(id.as_u8()),
+        trailing: None,
+    });
+    SidebarProps {
+        auth_mode: AuthMode::Gh,
+        account: Some(account),
+        synced_user: Some(LOGIN),
+        avatar_handle: None,
+        target_meta: TargetRepoMeta {
+            visibility: RepoVisibility::Private,
+            github_web_url: None,
+            display_remote: Some("mau/contribution-repo".into()),
+            repo_parent_path: None,
+            repo_leaf_name: Some("contribution-repo".into()),
+        },
+        is_git_repo: true,
+        repo_chip_tone: RepoChipTone::Ready,
+        ahead_count: 2,
+        branch: Some("main"),
+        selected_step_id: StepId::Sync,
+        active_drawer: None,
+        is_syncing: false,
+        spinner_phase: 0.0,
+        reduced_motion: false,
+        interactive_chips: true,
+        on_toggle_drawer: |_| Message::Explore,
+        on_select_step: |_| Message::Explore,
+        steps,
+        explore: ExploreEntry { selected: true, on_select: Message::Explore, below },
+    }
+}
+
 struct Bench {
+    account: GitHubAccountStatus,
     explore: Explore,
     drive: RefCell<driver::Drive>,
     file: PathBuf,
@@ -143,6 +224,12 @@ struct Bench {
 }
 
 impl Bench {
+    fn new(file: PathBuf, software: bool) -> Self {
+        let drive = RefCell::new(driver::Drive::new(software));
+        let explore = sample_explore();
+        Self { account: account(), explore, drive, file, software, resting: false }
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             // Every message builds the view anew, which is all these two ask for.
@@ -169,7 +256,8 @@ impl Bench {
         });
         let backend = if self.software { SOFTWARE_BACKEND } else { "wgpu" };
         let map = driver::driver(map, &self.explore, &self.drive, backend);
-        let side = self.explore.chosen(|_| Message::Explore).unwrap_or_else(|| space().into());
+        let below = self.explore.chosen(|_| Message::Explore);
+        let side = sidebar(sidebar_props(&self.account, below));
         // The glass moves behind the map as in the app, and stands still at rest.
         let drift = !self.software && !self.resting;
         let surface = SurfaceInput { awake: drift, drift, ..SurfaceInput::STILL };
@@ -208,13 +296,7 @@ pub fn run(args: Args) -> iced::Result {
     let builder = theme::BUNDLED_FONTS.into_iter().fold(
         iced::application(
             move || {
-                let app = Bench {
-                    explore: sample_explore(),
-                    drive: RefCell::new(driver::Drive::new(args.software)),
-                    file: args.file.clone(),
-                    software: args.software,
-                    resting: false,
-                };
+                let app = Bench::new(args.file.clone(), args.software);
                 // Asked for once: rows measured without the focus say so.
                 let focus = window::latest().and_then(window::gain_focus);
                 (app, focus)
@@ -235,8 +317,17 @@ pub fn run(args: Args) -> iced::Result {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
+    use git_canvas_core::browse::{FileStatus, LineKind};
+    use iced::advanced::widget::Operation;
+    use iced::{Event, Rectangle};
+    use iced_runtime::user_interface::{Cache, UserInterface};
+
     use super::*;
     use crate::explore::card_source::SectionText;
+    use crate::explore::diff_text::DiffText;
+    use crate::widgets::test_rig::Rig;
     use crate::explore::map::Details;
     use crate::explore::tree::Branch;
 
@@ -287,4 +378,125 @@ mod tests {
         // The map is on screen without a login to read with.
         assert!(explore.is_open() && explore.login().is_some());
     }
+
+    /// A bench played with the whole window until `phase` begins.
+    fn played_to(phase: script::Phase, size: (f32, f32)) -> Bench {
+        let bench = Bench::new("unused.csv".into(), true);
+        let mut rig = Rig::new(size.0, size.1);
+        let start = Instant::now();
+        for frame in 0..2000 {
+            let now = start + Duration::from_millis(frame * 25);
+            let redraw = Event::Window(window::Event::RedrawRequested(now));
+            rig.send(bench.view(), &[redraw]);
+            if bench.drive.borrow().bench.phase == phase {
+                return bench;
+            }
+        }
+        panic!("{phase:?} never came");
+    }
+
+    #[test]
+    fn the_long_file_is_a_modification_of_2000_lines() {
+        let explore = sample_explore();
+        let keys = chosen(&explore.tree);
+        for (at, key) in keys.iter().enumerate() {
+            let SectionText::Diff(file) = explore.section(key) else { panic!("{at}: no text") };
+            assert_eq!(file.status, FileStatus::Modified);
+            let lines = file.lines.as_ref().unwrap();
+            let count = |kind| lines.iter().filter(|line| line.kind == kind).count();
+            assert_eq!(count(LineKind::Add) as u32, file.added);
+            assert_eq!(count(LineKind::Remove) as u32, file.removed);
+            assert!(file.added > 0 && file.removed > 0, "{at}");
+            if at > 0 {
+                continue;
+            }
+            let body = lines.len() - count(LineKind::Hunk);
+            let share = |n: usize| n as f32 / body as f32;
+            assert_eq!(body, 2000);
+            assert!(count(LineKind::Hunk) >= 5);
+            assert!(share(count(LineKind::Context)) >= 0.3);
+            // Removed lines that stand beside an added one with a changed word marked.
+            let text = DiffText::new(&file);
+            let text = &text;
+            let marked = |kind| {
+                lines.iter().enumerate().filter(move |(i, l)| l.kind == kind && text.mark(*i).is_some())
+            };
+            let pairs = marked(LineKind::Remove).count().min(marked(LineKind::Add).count());
+            assert!(share(2 * pairs) >= 0.3, "{pairs}");
+            // Some adds and removes have no partner.
+            let lone = |kind, beside| {
+                lines.windows(3).any(|w| {
+                    w[1].kind == kind && w[0].kind != beside && w[0].kind != kind
+                        && w[2].kind != beside && w[2].kind != kind
+                })
+            };
+            assert!(lone(LineKind::Add, LineKind::Remove));
+            assert!(lone(LineKind::Remove, LineKind::Add));
+            assert!(lines.iter().any(|line| line.text.contains("giữ")));
+            assert!(lines.iter().any(|line| line.text.contains("let ")));
+            let (mut old, mut new) = (0, 0);
+            for line in lines {
+                assert!(line.old.is_none_or(|n| n > old) && line.new.is_none_or(|n| n > new));
+                (old, new) = (line.old.unwrap_or(old), line.new.unwrap_or(new));
+            }
+        }
+    }
+
+    #[test]
+    fn the_filled_frame_wraps_and_fills_both_columns_all_the_way_down() {
+        for size in [(1360.0, 860.0), (1900.0, 980.0)] {
+            let bench = played_to(script::Phase::CardScroll, size);
+            let long = chosen(&bench.explore.tree).swap_remove(0);
+            let state = bench.explore.state.borrow();
+            let id = state.cards.filled().expect("a filled card");
+            assert_eq!(state.cards.holds(&long), Some(id));
+            let slot = state.bodies.get(id).and_then(|body| body.slot(&long)).expect("a slot");
+            let (wrapped, text) = (slot.wrapped.as_ref().expect("lines"), &slot.source.text);
+            // What a frame of this window shows at once, at the least.
+            let view = ((size.1 - 150.0) / (12.0 * 1.55)) as usize;
+            for rows in wrapped.rows().windows(view) {
+                assert!(rows.iter().any(|row| row.height > 1), "{size:?} {}", rows[0].top);
+                assert!(rows.iter().any(|row| row.left.is_some()), "{size:?} {}", rows[0].top);
+                assert!(rows.iter().any(|row| row.right.is_some()), "{size:?} {}", rows[0].top);
+            }
+            if size.0 > 1500.0 {
+                let mut wraps = 0;
+                for row in wrapped.rows() {
+                    for (line, right) in [(row.left, false), (row.right, true)] {
+                        // A context line is in both columns, and one line.
+                        let Some(line) = line.filter(|_| !(right && row.left == row.right)) else {
+                            continue;
+                        };
+                        wraps += usize::from(wrapped.pieces(text, line, right).len() > 1);
+                    }
+                }
+                let share = wraps as f32 / 2000.0;
+                assert!((0.25..=0.42).contains(&share), "{share}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_sidebar_of_the_app_stands_beside_the_map() {
+        #[derive(Default)]
+        struct Words(Vec<String>);
+        impl Operation for Words {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn text(&mut self, _: Option<&iced::widget::Id>, _: Rectangle, text: &str) {
+                self.0.push(text.to_string());
+            }
+        }
+        let bench = Bench::new("unused.csv".into(), true);
+        let mut renderer = theme::test_renderer(13.0);
+        let size = Size::new(1360.0, 860.0);
+        let mut ui = UserInterface::build(bench.view(), size, Cache::new(), &mut renderer);
+        let mut words = Words::default();
+        ui.operate(&renderer, &mut words);
+        for word in ["Contribution Filler", "Khám phá", "Đồng bộ GitHub", "Push lên GitHub", "@mau"] {
+            assert!(words.0.iter().any(|w| w.contains(word)), "{word}: {:?}", words.0);
+        }
+    }
 }
+

@@ -17,13 +17,14 @@ pub enum Phase {
     CardScroll,
     OpenFrame,
     FrameDrag,
+    OpenDivider,
     DividerDrag,
     Rest,
     Done,
 }
 
 /// Every phase with its seconds.
-const SCRIPT: [(Phase, f32); 12] = [
+const SCRIPT: [(Phase, f32); 13] = [
     (Phase::Settle, 2.0),
     (Phase::ZoomCold, 4.0),
     (Phase::ZoomWarm, 4.0),
@@ -34,6 +35,7 @@ const SCRIPT: [(Phase, f32); 12] = [
     (Phase::CardScroll, 4.0),
     (Phase::OpenFrame, 1.0),
     (Phase::FrameDrag, 4.0),
+    (Phase::OpenDivider, 1.0),
     (Phase::DividerDrag, 4.0),
     (Phase::Rest, 4.0),
 ];
@@ -95,6 +97,10 @@ pub struct Stats {
     pub draw_p95_ms: f32,
     /// How far what the phase drives went; a phase that did nothing shows 0.
     pub moved: f32,
+    /// The intervals of the frames that left something other than it was, and theirs alone.
+    pub changed: usize,
+    pub changed_p95_ms: f32,
+    pub changed_max_ms: f32,
 }
 
 /// Nearest rank: the smallest of `sorted` that `percent` of them do not exceed; 0 when empty.
@@ -126,18 +132,24 @@ pub struct Row {
 }
 
 /// The file's first line.
-pub const HEADER: &str = "phase,backend,width,height,frames,p50_ms,p95_ms,max_ms,draw_p95_ms,moved";
+pub const HEADER: &str = "phase,backend,width,height,frames,p50_ms,p95_ms,max_ms,draw_p95_ms,moved,changed,\
+    changed_p95_ms,changed_max_ms";
 
 pub fn csv(run: &Run, rows: &[Row]) -> String {
     let mut out = format!("{HEADER}\n");
     for row in rows {
         let name = MEASURED.iter().find(|(phase, _)| *phase == row.phase).map_or("", |m| m.1);
+        // A row that timed nothing, or a phase in which nothing happened, is no measurement.
+        let empty = row.stats.frames == 0 || row.stats.moved == 0.0 || row.stats.changed == 0;
+        let invalid = if row.phase != Phase::Rest && empty { "!invalid" } else { "" };
         let mark = if row.unfocused { "!unfocused" } else { "" };
         let Run { backend, width, height } = *run;
-        let Stats { frames, p50_ms, p95_ms, max_ms, draw_p95_ms, moved } = row.stats;
+        let Stats { frames, p50_ms, p95_ms, max_ms, draw_p95_ms, moved, .. } = row.stats;
+        let Stats { changed, changed_p95_ms, changed_max_ms, .. } = row.stats;
         out += &format!(
-            "{name}{mark},{backend},{width:.0},{height:.0},{frames},{p50_ms:.2},{p95_ms:.2},\
-             {max_ms:.2},{draw_p95_ms:.2},{moved:.2}\n"
+            "{name}{invalid}{mark},{backend},{width:.0},{height:.0},{frames},{p50_ms:.2},{p95_ms:.2},\
+             {max_ms:.2},{draw_p95_ms:.2},{moved:.2},{changed},{changed_p95_ms:.2},\
+             {changed_max_ms:.2}\n"
         );
     }
     out
@@ -159,6 +171,8 @@ pub struct Step {
 struct Tally {
     intervals: Vec<f32>,
     draws: Vec<f32>,
+    /// The intervals of the frames that changed something.
+    changes: Vec<f32>,
     /// The least and the most of what was noted.
     span: Option<(f32, f32)>,
     unfocused: bool,
@@ -176,6 +190,8 @@ pub struct Bench {
     focused: bool,
     /// The focus was lost since the frame before.
     lost: bool,
+    /// The frame seen last left something other than it was.
+    changed: bool,
     /// The frames the map itself asked for while at rest.
     pub rest_requests: usize,
 }
@@ -194,7 +210,11 @@ impl Bench {
         if let Some(last) = self.last {
             if self.phase.timed() {
                 let tally = &mut self.tallies[self.phase as usize];
-                tally.intervals.push((now.duration_since(last).as_secs_f64() * 1000.0) as f32);
+                let interval = (now.duration_since(last).as_secs_f64() * 1000.0) as f32;
+                tally.intervals.push(interval);
+                if self.changed {
+                    tally.changes.push(interval);
+                }
                 tally.draws.push(drew_ms);
             }
         }
@@ -206,6 +226,7 @@ impl Bench {
             ran.for_each(|tally| tally.unfocused = true);
         }
         self.lost = false;
+        self.changed = false;
         self.last = Some(now);
         self.phase = phase;
         let left = (before != phase).then_some(before);
@@ -225,6 +246,11 @@ impl Bench {
             let (low, high) = tally.span.unwrap_or((value, value));
             tally.span = Some((low.min(value), high.max(value)));
         }
+    }
+
+    /// The frame just seen left the camera or a card other than it was.
+    pub fn changed(&mut self) {
+        self.changed = true;
     }
 
     /// The window gained or lost the focus.
@@ -248,6 +274,7 @@ impl Bench {
                     Stats { frames: self.rest_requests, ..Stats::default() }
                 } else {
                     let intervals = sorted(&tally.intervals);
+                    let changes = sorted(&tally.changes);
                     Stats {
                         frames: intervals.len(),
                         p50_ms: percentile(&intervals, 50),
@@ -255,6 +282,9 @@ impl Bench {
                         max_ms: percentile(&intervals, 100),
                         draw_p95_ms: percentile(&sorted(&tally.draws), 95),
                         moved: tally.span.map_or(0.0, |(low, high)| high - low),
+                        changed: changes.len(),
+                        changed_p95_ms: percentile(&changes, 95),
+                        changed_max_ms: percentile(&changes, 100),
                     }
                 };
                 Row { phase, unfocused: tally.unfocused, stats }
@@ -297,11 +327,11 @@ mod tests {
             seen,
             [
                 Settle, ZoomCold, ZoomWarm, Pan, OpenCards, CardZoom, OpenFill, CardScroll,
-                OpenFrame, FrameDrag, DividerDrag, Rest, Done
+                OpenFrame, FrameDrag, OpenDivider, DividerDrag, Rest, Done
             ]
         );
         // The window may stay open 45 s at most, and needs some of them to open.
-        assert!((34.0..=40.0).contains(&total_secs()), "{}", total_secs());
+        assert!((35.0..=40.0).contains(&total_secs()), "{}", total_secs());
     }
 
     #[test]
@@ -309,10 +339,13 @@ mod tests {
         let mut bench = Bench::default();
         bench.focus(true);
         let start = Instant::now();
-        for tick in 0..3800 {
+        for tick in 0..3900 {
             bench.frame(at(start, tick * 10), 1.0);
             // How far the phase's quantity went; without a number nothing is noted.
             bench.note(bench.phase.timed().then_some(if tick % 2 == 0 { 2.0 } else { 3.5 }));
+            if tick % 4 == 0 {
+                bench.changed();
+            }
         }
         bench.rest_requests = 2;
         let run = Run { backend: "wgpu", width: 1360.0, height: 860.0 };
@@ -333,9 +366,9 @@ mod tests {
                 "rest"
             ]
         );
-        assert_eq!(lines[1], "zoom_cold,wgpu,1360,860,400,10.00,10.00,10.00,1.00,1.50");
+        assert_eq!(lines[1], "zoom_cold,wgpu,1360,860,400,10.00,10.00,10.00,1.00,1.50,100,10.00,10.00");
         // At rest only the frames the map asked for count, and nothing is timed.
-        assert_eq!(lines[8], "rest,wgpu,1360,860,2,0.00,0.00,0.00,0.00,0.00");
+        assert_eq!(lines[8], "rest,wgpu,1360,860,2,0.00,0.00,0.00,0.00,0.00,0,0.00,0.00");
     }
 
     #[test]
@@ -351,6 +384,40 @@ mod tests {
         assert_eq!(bench.frame(at(start, 6030), 9.0), None);
         let cold = bench.rows()[0].stats;
         assert_eq!((cold.frames, cold.max_ms, cold.draw_p95_ms), (1, 40.0, 2.0));
+    }
+
+    #[test]
+    fn only_the_frames_that_changed_something_are_counted_apart() {
+        let mut bench = Bench::default();
+        bench.focus(true);
+        let start = Instant::now();
+        bench.frame(at(start, 2000), 0.0);
+        bench.frame(at(start, 2000 + 2000), 0.0);
+        // The frame at 4000 changes something; its interval is the one up to 4030.
+        bench.changed();
+        bench.frame(at(start, 4030), 0.0);
+        bench.frame(at(start, 4035), 0.0);
+        let cold = bench.rows()[0].stats;
+        assert_eq!((cold.changed, cold.changed_p95_ms, cold.changed_max_ms), (1, 30.0, 30.0));
+    }
+
+    #[test]
+    fn a_row_that_measured_nothing_is_marked_invalid() {
+        let run = Run { backend: "wgpu", width: 10.0, height: 10.0 };
+        let good = Stats { frames: 5, moved: 1.0, changed: 2, ..Stats::default() };
+        let row = |phase, stats| Row { phase, unfocused: false, stats };
+        let names = |rows: &[Row]| -> Vec<String> {
+            let text = csv(&run, rows);
+            text.lines().skip(1).map(|l| l.split(',').next().unwrap().to_string()).collect()
+        };
+        let rows = [
+            row(Phase::Pan, good),
+            row(Phase::Pan, Stats { frames: 0, ..good }),
+            row(Phase::Pan, Stats { moved: 0.0, ..good }),
+            row(Phase::Pan, Stats { changed: 0, ..good }),
+            row(Phase::Rest, Stats::default()),
+        ];
+        assert_eq!(names(&rows), ["pan", "pan!invalid", "pan!invalid", "pan!invalid", "rest"]);
     }
 
     #[test]
@@ -372,6 +439,6 @@ mod tests {
             bench.rows().iter().filter(|row| row.unfocused).map(|row| row.phase).collect();
         assert_eq!(marked, [Phase::ZoomCold, Phase::Pan, Phase::CardZoom]);
         let run = Run { backend: "tiny-skia", width: 10.0, height: 10.0 };
-        assert!(csv(&run, &bench.rows()).contains("\nzoom_cold!unfocused,tiny-skia,10,10,"));
+        assert!(csv(&run, &bench.rows()).contains("\nzoom_cold!invalid!unfocused,tiny-skia,10,10,"));
     }
 }
