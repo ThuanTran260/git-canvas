@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use git_canvas_core::draft::{is_batch_pushed, validate_schedule};
 use git_canvas_core::git::unsafe_repo_config_message;
 use git_canvas_core::models::{PlannedCommit, PreviewResponse, RepoStatus};
@@ -9,6 +11,7 @@ use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::theme::{self, role, radii, tokens};
+use crate::widgets::moving_list::{moving_list, row_key, Cell, Look, Row};
 use crate::widgets::notice::{with_notice, Notice};
 use crate::views::steps::{
     input_style, status_pill, sub_card, text_editor_style, Stagger,
@@ -314,44 +317,53 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
                 .style(glass::hairline_style)
         };
 
-        let mut list = column![].spacing(0).width(Length::Fill);
-        for (idx, item) in rows.iter().enumerate() {
-            if idx > 0 {
-                list = list.push(row_divider());
-            }
-            list = list.push(
-                container(
-                    row![
-                        text(&item.date)
-                            .font(theme::MONO_FONT)
-                            .size(12)
-                            .color(role::LABEL)
-                            .width(Length::Fixed(DATE_COLUMN_W)),
-                        text(format_commit_time(&item.iso_timestamp))
-                            .font(theme::MONO_FONT)
-                            .size(12)
-                            .color(role::SECONDARY_LABEL)
-                            .width(Length::Fixed(TIME_COLUMN_W)),
-                        text(&item.message)
-                            .font(theme::MONO_FONT)
-                            .size(12)
-                            .color(role::LABEL)
-                            .width(Length::Fill)
-                            .wrapping(text::Wrapping::WordOrGlyph),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .padding([10, 12])
-                .width(Length::Fill),
-            );
-        }
+        // Commits of one second of one day are told apart by their running number.
+        let mut equals: HashMap<(&str, &str), usize> = HashMap::new();
+        let list_rows = rows
+            .iter()
+            .map(|item| {
+                let time = format_commit_time(&item.iso_timestamp);
+                let before = equals.entry((&item.date, time)).or_default();
+                let key = row_key(&[&item.date, time, &before.to_string()]);
+                *before += 1;
+                Row {
+                    key,
+                    cells: vec![
+                        Cell {
+                            text: item.date.clone(),
+                            font: theme::MONO_FONT,
+                            size: 12.0,
+                            color: role::LABEL,
+                            width: Length::Fixed(DATE_COLUMN_W),
+                            wrap: false,
+                        },
+                        Cell {
+                            text: time.to_string(),
+                            font: theme::MONO_FONT,
+                            size: 12.0,
+                            color: role::SECONDARY_LABEL,
+                            width: Length::Fixed(TIME_COLUMN_W),
+                            wrap: false,
+                        },
+                        Cell {
+                            text: item.message.clone(),
+                            font: theme::MONO_FONT,
+                            size: 12.0,
+                            color: role::LABEL,
+                            width: Length::Fill,
+                            wrap: true,
+                        },
+                    ],
+                    ticked: None,
+                }
+            })
+            .collect();
 
         let table_card = container(
             column![
                 table_header,
                 row_divider(),
-                list,
+                moving_list(list_rows, Look::Table),
             ]
             .spacing(0)
             .width(Length::Fill),

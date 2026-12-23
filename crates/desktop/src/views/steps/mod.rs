@@ -328,10 +328,18 @@ pub(crate) fn status_pill<'a, Message: 'a>(
 pub(crate) fn sub_card<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
+    sub_card_faded(content, 1.0)
+}
+
+/// [`sub_card`] with its fill and border at `alpha`; the content fades itself.
+pub(crate) fn sub_card_faded<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    alpha: f32,
+) -> Element<'a, Message> {
     container(content)
         .padding(12)
         .width(Length::Fill)
-        .style(glass::sub_card_style)
+        .style(move |theme| glass::faded(glass::sub_card_style(theme), alpha))
         .into()
 }
 

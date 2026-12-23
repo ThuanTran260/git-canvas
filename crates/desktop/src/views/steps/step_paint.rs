@@ -4,7 +4,8 @@ use iced::{Element, Length};
 
 use crate::theme::{self, role};
 use crate::views::paint_toolbar::{brush_controls, BrushProps};
-use crate::views::steps::{grouped_list, staggered_notice, sub_card, Stagger};
+use crate::views::steps::{grouped_list, staggered_notice, sub_card_faded, Stagger};
+use crate::widgets::moving_list::{moving_list_or, row_key, Cell, Look, Row};
 use crate::widgets::notice::Notice;
 
 pub struct StepPaintProps<Message> {
@@ -43,31 +44,42 @@ pub fn step_paint<'a, Message: Clone + 'a>(props: StepPaintProps<Message>) -> El
     staggered_notice(stagger, slot, blocks.into(), unverified, 12.0)
 }
 
-/// Step 3's detail area: every day the draft would commit on, oldest first.
+/// Step 3's detail area: every day the draft would commit on, oldest first. The same single
+/// block with days and without, so its rows can move.
 pub fn draft_list<'a, Message: 'a>(entries: Vec<CommitEntryInput>) -> Vec<Element<'a, Message>> {
-    if entries.is_empty() {
-        return vec![sub_card(
+    let rows = entries
+        .into_iter()
+        .map(|entry| Row {
+            key: row_key(&[&entry.date]),
+            cells: vec![
+                Cell {
+                    text: entry.date,
+                    font: theme::MONO_FONT,
+                    size: 12.0,
+                    color: role::LABEL,
+                    width: Length::Fill,
+                    wrap: false,
+                },
+                Cell {
+                    text: format!("{} commit", entry.count),
+                    font: theme::MONO_FONT,
+                    size: 12.0,
+                    color: role::SECONDARY_LABEL,
+                    width: Length::Shrink,
+                    wrap: false,
+                },
+            ],
+            ticked: None,
+        })
+        .collect();
+    vec![moving_list_or(rows, Look::Grouped, |alpha| {
+        sub_card_faded(
             text("Chưa có ô nháp nào — tô trên biểu đồ hoặc dùng Auto-fill.")
                 .size(12)
-                .color(role::SECONDARY_LABEL),
-        )];
-    }
-    let rows = entries.into_iter().map(|entry| {
-        row![
-            text(entry.date)
-                .font(theme::MONO_FONT)
-                .size(12)
-                .color(role::LABEL)
-                .width(Length::Fill),
-            text(format!("{} commit", entry.count))
-                .font(theme::MONO_FONT)
-                .size(12)
-                .color(role::SECONDARY_LABEL),
-        ]
-        .spacing(8)
-        .into()
-    });
-    vec![grouped_list(rows)]
+                .color(role::SECONDARY_LABEL.scale_alpha(alpha)),
+            alpha,
+        )
+    })]
 }
 
 /// One draft figure: its caption and, at the right edge, the mono value.
