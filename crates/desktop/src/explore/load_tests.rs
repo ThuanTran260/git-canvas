@@ -674,9 +674,12 @@ fn a_later_page_of_files_never_stands_alone_on_a_commit_listed_again() {
         rig.answer(&next, history(&[2], None));
         assert_eq!(rig.branch(&commit_key(2)), Branch::Loading, "waits for the reply");
 
+        let ok = matches!(reply, Reply::Files(.., Ok(_)));
         assert!(rig.answer(&files, reply).iter().all(|t| !matches!(t.request, Request::Files(..))));
+        // The old content is on the node again, so the page joins it and does not stand alone.
         assert!(rig.has(&file_key(2, "x")) && rig.has(&pr_key(2)));
-        assert!(rig.has(&more(commit_key(2))), "the page can be asked for again");
+        assert_eq!(rig.has(&file_key(2, "y")), ok);
+        assert_eq!(rig.has(&Key::Failed(Box::new(commit_key(2)))), !ok);
     }
 }
 
@@ -1439,4 +1442,58 @@ fn a_commit_reply_from_before_a_refresh_does_not_overwrite_the_newer_one() {
     assert_eq!(rig.receive(&old[0], commit_reply(1, noted("older"))), Received::Stale);
     assert_eq!(shown(&rig, &note_key()), "Bình luận của me | new | u");
     assert_eq!(title(&rig, &pr_key(1)), "#7 new");
+}
+
+/// A commit of the second history page, open with its PR, refreshed: taken away and listed
+/// again while the commit is still being asked.
+fn restored_in_flight() -> (Rig, Vec<Ticket>) {
+    let mut rig = second_page_rig();
+    let [_, h, c, _] = split(rig.refresh());
+    let next = rig.answer(&h, history(&[3], Some("n1")));
+    rig.answer(&next, history(&[2], None));
+    (rig, c)
+}
+
+#[test]
+fn a_commit_listed_again_shows_its_old_content_until_the_reply() {
+    let (rig, _) = restored_in_flight();
+    assert_eq!(rig.branch(&commit_key(2)), Branch::Loading);
+    assert!(rig.has(&file_key(2, "x")) && rig.has(&pr_key(2)), "{:?}", rig.children(&commit_key(2)));
+    assert!(rig.tree.get(&pr_key(2)).expect("pr").open);
+}
+
+#[test]
+fn a_commit_listed_again_keeps_its_old_content_when_the_request_fails() {
+    let (mut rig, c) = restored_in_flight();
+    rig.answer(&c, Reply::Commit(repo("a"), sha(2), Err(no())));
+    assert!(rig.has(&file_key(2, "x")) && rig.has(&pr_key(2)), "{:?}", rig.children(&commit_key(2)));
+    assert!(rig.has(&Key::Failed(Box::new(commit_key(2)))), "and can be tried again");
+}
+
+#[test]
+fn an_open_commit_in_a_closed_repo_is_asked_again_when_it_is_opened() {
+    let mut rig = open_commit();
+    rig.tree.set_open(&repo_key(), false);
+    let tickets = rig.refresh();
+    rig.answer(&tickets, repos(&["a"]));
+    let listing = rig.open(&repo_key());
+    rig.answer(&listing, history(&[1], None));
+    let asked = rig.open(&commit_key(1));
+    assert_eq!(requests(&asked), [Request::Commit(repo("a"), sha(1))]);
+}
+
+#[test]
+fn the_note_of_a_commit_listed_again_says_it_is_being_asked() {
+    let mut rig = Rig::new();
+    rig.expand(&repo_key(), history(&[3], Some("c1")));
+    let tickets = rig.open(&more(repo_key()));
+    rig.answer(&tickets, history(&[2], None));
+    let mut partial = detail(&["x"], None);
+    partial.gaps = vec![Gap::Extras(error(BrowseErrorKind::Timeout, "no"))];
+    rig.expand(&commit_key(2), commit_reply(2, partial));
+    let [_, h, _, _] = split(rig.refresh());
+    let next = rig.answer(&h, history(&[3], Some("n1")));
+    rig.answer(&next, history(&[2], None));
+    let note = Key::Note(Box::new(commit_key(2)), Note::Extras);
+    assert_eq!(rig.tree.get(&note).expect("note").title, "Đang tải…");
 }

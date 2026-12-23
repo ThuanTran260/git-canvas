@@ -20,8 +20,9 @@ impl Rng {
     }
 }
 
-/// Commit 20 and then 18, a page each; two pages of files and two of comments.
-fn github(request: &Request) -> Reply {
+/// Commit 20 and then 18, a page each; two pages of files and two of comments. The title of a
+/// commit's PR says after how many refreshes it was answered.
+fn github(request: &Request, refreshes: u32) -> Reply {
     match request {
         Request::Repos => repos(&["a", "b"]),
         Request::History(r, after) => {
@@ -34,8 +35,9 @@ fn github(request: &Request) -> Reply {
             Reply::History(r.clone(), first, result)
         }
         Request::Commit(r, s) => {
-            let found = Arc::new(detail(&["f1"], Some(2)));
-            Reply::Commit(r.clone(), s.clone(), Ok(found))
+            let mut found = detail(&["f1"], Some(2));
+            found.prs[0].title = format!("after {refreshes}");
+            Reply::Commit(r.clone(), s.clone(), Ok(Arc::new(found)))
         }
         Request::Files(r, s, _) => {
             Reply::Files(r.clone(), s.clone(), Ok((vec![file("f2")], None)))
@@ -69,7 +71,22 @@ fn blank(rig: &Rig) -> Option<String> {
             && node.branch == Branch::NotLoaded
             && rig.tree.path(&node.key).iter().all(|&i| nodes[i].open)
     });
-    blank.map(|node| format!("{:?} open, with nothing and not loading", node.kind))
+    if let Some(node) = blank {
+        return Some(format!("{:?} open, with nothing and not loading", node.kind));
+    }
+    let commit = commit_key(18);
+    let open = rig.tree.get(&commit).is_some_and(|node| node.open)
+        && rig.tree.path(&commit).iter().all(|&i| nodes[i].open);
+    let at_hand = rig.loader.detail(&repo("a"), &sha(18)).is_some();
+    let drawn = open && rig.children(&commit).iter().any(|k| matches!(k, Key::File(..)));
+    (open && at_hand && !drawn).then(|| "commit at hand but not drawn".into())
+}
+
+/// Without failures, nothing from before the last refresh may still be served.
+fn old(rig: &Rig, refreshes: u32) -> Option<String> {
+    let detail = rig.loader.detail(&repo("a"), &sha(18))?;
+    (detail.prs[0].title != format!("after {refreshes}"))
+        .then(|| "pull requests from before the refresh".into())
 }
 
 /// What is wrong with the tree once every reply has come.
@@ -105,7 +122,7 @@ fn start() -> Rig {
     let mut rig = Rig::new();
     for key in [repo_key(), more(repo_key())] {
         let tickets = rig.open(&key);
-        rig.answer(&tickets, github(&tickets[0].request));
+        rig.answer(&tickets, github(&tickets[0].request, 0));
     }
     rig.tree.set_open(&repo_key(), true);
     let days: Vec<Key> =
@@ -116,7 +133,7 @@ fn start() -> Rig {
     for key in [commit_key(18), pr_key(18)] {
         let tickets = rig.open(&key);
         rig.tree.set_open(&key, true);
-        rig.answer(&tickets, github(&tickets[0].request));
+        rig.answer(&tickets, github(&tickets[0].request, 0));
     }
     rig
 }
@@ -125,6 +142,7 @@ fn start() -> Rig {
 fn click(rig: &mut Rig, rng: &mut Rng) -> Vec<Ticket> {
     let failed = |key| Key::Failed(Box::new(key));
     let keys = [
+        repo_key(),
         commit_key(18),
         pr_key(18),
         more(commit_key(18)),
@@ -163,9 +181,14 @@ fn walk(seed: u64, failures: bool) -> Option<String> {
     }
     let mut flying: Vec<Ticket> = Vec::new();
     let mut waiting = false;
+    let mut refreshes = 0;
+    // A repository closed at a refresh forgets its pages, so it may no longer list the commit.
+    let mut forgotten = false;
     for _ in 0..STEPS {
         match rng.below(16) {
             0 => {
+                refreshes += 1;
+                forgotten |= !rig.tree.get(&repo_key()).expect("repo").open;
                 flying.extend(rig.refresh());
                 waiting = true;
             }
@@ -174,7 +197,11 @@ fn walk(seed: u64, failures: bool) -> Option<String> {
             _ => {
                 let ticket = flying.swap_remove(rng.below(flying.len()));
                 let bad = failures && rng.below(5) == 0;
-                let reply = if bad { fail(&ticket.request) } else { github(&ticket.request) };
+                let reply = if bad {
+                    fail(&ticket.request)
+                } else {
+                    github(&ticket.request, refreshes)
+                };
                 if let Received::Applied { more, reloaded } = rig.receive(&ticket, reply) {
                     flying.extend(more);
                     if reloaded {
@@ -182,7 +209,7 @@ fn walk(seed: u64, failures: bool) -> Option<String> {
                             return Some("reloaded said twice".into());
                         }
                         waiting = false;
-                        if !keeps(&rig.tree, &held) {
+                        if !forgotten && !keeps(&rig.tree, &held) {
                             return Some("a listed card would close".into());
                         }
                     }
@@ -195,7 +222,7 @@ fn walk(seed: u64, failures: bool) -> Option<String> {
     }
     for _ in 0..500 {
         let Some(ticket) = flying.pop() else { break };
-        let reply = github(&ticket.request);
+        let reply = github(&ticket.request, refreshes);
         if let Received::Applied { more, reloaded } = rig.receive(&ticket, reply) {
             flying.extend(more);
             waiting &= !reloaded;
@@ -209,6 +236,11 @@ fn walk(seed: u64, failures: bool) -> Option<String> {
     }
     if shown(&rig, &held) == "gone" {
         return Some("held comment said to be gone".into());
+    }
+    if !failures {
+        if let Some(what) = old(&rig, refreshes) {
+            return Some(what);
+        }
     }
     blank(&rig).or_else(|| wrong(&rig))
 }

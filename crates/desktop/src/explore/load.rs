@@ -336,7 +336,7 @@ impl Loader {
                         // page, is not where it starts.
                         self.failed.remove(key);
                         if self.in_flight(key) {
-                            tree.set_branch(key, Branch::Loading);
+                            self.show_while_loading(key, tree);
                         }
                     }
                     _ => return,
@@ -367,6 +367,24 @@ impl Loader {
         };
         if let Some(request) = request.filter(|_| !self.in_flight(&branch)) {
             self.issue(request, tree, out);
+        }
+    }
+
+    /// A node listed again while its request is in flight shows that it is loading, over
+    /// what is at hand of a commit: that stays until the reply, and after a failure.
+    fn show_while_loading(&mut self, key: &Key, tree: &mut Tree) {
+        let at_hand = match key {
+            Key::Commit(repo, sha) => self.detail(repo, sha).map(|detail| (repo, sha, detail)),
+            _ => None,
+        };
+        if let Some((repo, sha, detail)) = &at_hand {
+            self.show_detail(repo, sha, detail, tree);
+        }
+        tree.set_branch(key, Branch::Loading);
+        if self.pending.values().any(|p| p.request.branch() == *key
+            && matches!(p.request, Request::Commit(..)))
+        {
+            tree.set_extras_loading(key, true);
         }
     }
 

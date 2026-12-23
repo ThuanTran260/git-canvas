@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use super::{without_extras, Branch, CommitId, Key, Kind, Loader, Request, Ticket, Tree};
+use super::{without_extras, Branch, CommitId, Key, Kind, Loader, RepoId, Request, Ticket, Tree};
 
 impl Loader {
     /// Loads the repositories and every open branch again, as many pages as there were;
@@ -20,8 +20,12 @@ impl Loader {
         let mut held: Vec<CommitId> = self.held.keys().cloned().collect();
         held.sort();
         let mut keep: HashSet<CommitId> = held.iter().cloned().collect();
+        // A closed repository asks none of its commits again, so nothing of them may stay.
+        let shown = |repo: &RepoId| tree.get(&Key::Repo(repo.clone())).is_some_and(|n| n.open);
         keep.extend(tree.nodes().iter().filter_map(|node| match &node.key {
-            Key::Commit(repo, sha) if node.open && node.branch != Branch::NotLoaded => {
+            Key::Commit(repo, sha)
+                if node.open && node.branch != Branch::NotLoaded && shown(repo) =>
+            {
                 Some((repo.clone(), sha.clone()))
             }
             _ => None,
