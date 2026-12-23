@@ -609,4 +609,3 @@ fn quad(renderer: &mut Renderer, bounds: Rectangle, color: Color, border: Border
 #[cfg(test)]
 #[path = "card_view_tests.rs"]
 mod tests;
-

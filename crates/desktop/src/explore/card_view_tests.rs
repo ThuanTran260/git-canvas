@@ -571,4 +571,3 @@ fn render_the_cards_to_png() {
     });
     save("no-patch.png", &note, None);
 }
-
