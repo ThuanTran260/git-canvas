@@ -532,6 +532,39 @@ mod tests {
     }
 
     #[test]
+    fn old_content_takes_no_focus() {
+        #[derive(Default)]
+        struct Focusables(usize);
+        impl Operation for Focusables {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+
+            fn focusable(
+                &mut self,
+                _: Option<&iced::advanced::widget::Id>,
+                _: Rectangle,
+                _: &mut dyn iced::advanced::widget::operation::Focusable,
+            ) {
+                self.0 += 1;
+            }
+        }
+
+        let renderer = crate::theme::test_renderer(13.0);
+        for (leaving, expected) in [(false, 1), (true, 0)] {
+            let field: iced::widget::TextInput<'_, TestMsg> = text_input("", "").width(100);
+            let mut view = posed(BlockPose::REST, leaving).block(0, field);
+            let mut tree = Tree::new(view.as_widget());
+            let limits = layout::Limits::new(Size::ZERO, SIZE);
+            let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            let mut found = Focusables::default();
+            view.as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut found);
+            assert_eq!(found.0, expected, "leaving {leaving}");
+        }
+    }
+
+    #[test]
     fn a_fading_block_is_veiled_where_it_is_drawn() {
         use crate::widgets::{test_rig::Rig, veil};
 

@@ -66,14 +66,14 @@ pub struct StageChange {
 }
 
 impl StageChange {
-    /// Away from `from`, towards the side `sign` says, after a click at window height
-    /// `from_y`, with the old content seen at `seen`.
-    pub fn new(from: StepId, sign: f32, from_y: Option<f32>, seen: f32) -> Self {
+    /// Away from `from`, at rest, towards the side `sign` says, after a click at window height
+    /// `from_y`.
+    pub fn new(from: StepId, sign: f32, from_y: Option<f32>) -> Self {
         Self {
             from,
             sign,
             from_y,
-            old: [BlockPose { opacity: seen, ..BlockPose::REST }; ARRIVE_MAX],
+            old: [BlockPose::REST; ARRIVE_MAX],
             elapsed: 0.0,
             slides: false,
         }
@@ -81,7 +81,7 @@ impl StageChange {
 
     /// The software renderer's change: the new blocks slide, nothing leaves.
     pub fn slide(from: StepId, sign: f32) -> Self {
-        Self { slides: true, ..Self::new(from, sign, None, 1.0) }
+        Self { slides: true, ..Self::new(from, sign, None) }
     }
 
     /// Takes over from a change under way: the old blocks leave from where they are seen.
@@ -117,7 +117,8 @@ impl StageChange {
             BlockPose {
                 x: self.sign * SLIDE_PX * (1.0 - ease_out_quint(since / SLIDE_SECS)),
                 y: Rise::NONE,
-                opacity: if since >= 0.0 { 1.0 } else { 0.0 },
+                // A block still waiting takes clicks, so it is seen.
+                opacity: 1.0,
             }
         } else if self.leaving() {
             let gone = self.elapsed / LEAVE_SECS;
@@ -160,7 +161,7 @@ mod tests {
     }
 
     fn forward(from_y: Option<f32>) -> StageChange {
-        StageChange::new(StepId::Sync, 1.0, from_y, 1.0)
+        StageChange::new(StepId::Sync, 1.0, from_y)
     }
 
     #[test]
@@ -201,7 +202,7 @@ mod tests {
     #[test]
     fn blocks_come_from_the_side_of_the_new_step() {
         for sign in [1.0, -1.0] {
-            let mut change = StageChange::new(StepId::Paint, sign, None, 1.0);
+            let mut change = StageChange::new(StepId::Paint, sign, None);
             let mut seen_leaving = 0.0_f32;
             while change.shown(StepId::Push) == StepId::Paint {
                 let x = change.block(0).x * sign;
@@ -239,6 +240,21 @@ mod tests {
         assert_eq!(unclicked.block(0).y.at(250.0), 0.0);
     }
 
+    /// A block not yet on its way still takes clicks, so it must be there to see.
+    #[test]
+    fn the_software_slide_hides_nothing() {
+        let mut change = StageChange::slide(StepId::Sync, 1.0);
+        for _ in 0..100 {
+            for index in 0..ARRIVE_MAX {
+                assert_eq!(change.block(index).opacity, 1.0, "{index}");
+            }
+            if !change.step(0.016) {
+                return;
+            }
+        }
+        panic!("the slide never ended");
+    }
+
     #[test]
     fn a_change_mid_way_starts_from_what_is_seen() {
         let mut first = forward(Some(300.0));
@@ -246,7 +262,7 @@ mod tests {
         let seen: Vec<_> = (0..ARRIVE_MAX).map(|i| first.block(i)).collect();
         assert!(seen[0].x > 0.0 && seen[0].opacity < 1.0, "{:?}", seen[0]);
 
-        let mut second = StageChange::new(StepId::Repo, -1.0, None, seen[0].opacity).after(&first);
+        let mut second = StageChange::new(StepId::Repo, -1.0, None).after(&first);
         for (index, pose) in seen.iter().enumerate() {
             assert_eq!(second.block(index), *pose, "{index}");
         }

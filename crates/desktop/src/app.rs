@@ -366,6 +366,8 @@ pub struct App {
     /// Only a software adapter (see `probe_adapters_task`): no drift, waves or pointer light
     /// for this session.
     pub software_gpu: bool,
+    /// No activity strip stood above the content a step change takes away.
+    strip_waits: bool,
     pub window_focused: bool,
     pub window_minimized: bool,
     pub window_size: Size,
@@ -647,15 +649,17 @@ impl App {
             .find(|c| c.in_range && !c.locked)
             .map(|c| c.date.clone());
 
+        let explicit_backend = std::env::var_os("ICED_BACKEND");
+        let forced_software = Self::forces_software(explicit_backend.as_deref());
         let startup_task = Task::batch([
             Self::load_config_task(&services),
             Self::load_account_task(&services, false),
             Self::load_repos_task(&services, 0, false),
             Self::measure_monitor_task(),
-            Self::probe_adapters_task(std::env::var_os("ICED_BACKEND")),
+            Self::probe_adapters_task(explicit_backend),
         ]);
 
-        let app = Self {
+        let mut app = Self {
             services,
             session: WorkflowSession::default(),
             anim: AnimState::for_boot(),
@@ -664,6 +668,7 @@ impl App {
             waves: WaveField::new(),
             motion_background: false,
             software_gpu: false,
+            strip_waits: false,
             window_focused: true,
             window_minimized: false,
             window_size: DEFAULT_WINDOW_SIZE,
@@ -745,6 +750,10 @@ impl App {
             explore: Explore::new(),
             links: WaveLinks::default(),
         };
+        // The probe is for the adapters wgpu would use: a forced software backend says itself.
+        if forced_software {
+            app.use_software_renderer();
+        }
         (app, startup_task)
     }
 
@@ -764,6 +773,22 @@ impl App {
             },
             |software_only| Message::AdaptersProbed { software_only },
         )
+    }
+
+    /// Whether `ICED_BACKEND` names the software renderer first: iced then takes it.
+    fn forces_software(explicit_backend: Option<&std::ffi::OsStr>) -> bool {
+        explicit_backend
+            .and_then(std::ffi::OsStr::to_str)
+            .and_then(|list| list.split(',').find(|name| !name.is_empty()))
+            .is_some_and(|name| matches!(name, "tiny-skia" | "tiny_skia"))
+    }
+
+    /// The CPU draws: the glass stands still and nothing leaves at a step change.
+    fn use_software_renderer(&mut self) {
+        self.software_gpu = true;
+        self.anim.software_gpu = true;
+        self.anim.finish_stage_transition();
+        self.waves.clear();
     }
 
     fn measure_monitor_task() -> Task<Message> {
@@ -1051,6 +1076,11 @@ impl App {
     fn hand_over_stage(&mut self, from: StepId, direction: Direction) {
         if from == self.session.selected_step_id {
             return;
+        }
+        // Over content with no strip above it, one that comes up now is the new step's. A change
+        // still leaving has the same content on screen, so it keeps its answer.
+        if !self.anim.is_stage_leaving() {
+            self.strip_waits = self.stage_activity().is_none();
         }
         // The new blocks come partly from the height of the click that asked for them.
         let from_y = self.links.acted_at.map(|at| at.y);
@@ -1852,6 +1882,10 @@ impl App {
             let status = self.boot_status();
             self.boot_screen.say(status);
         }
+        // Whatever the message stopped, with no frames to come the clock stops with it.
+        if !self.needs_animation_frames() {
+            self.anim.rest_clock();
+        }
         if self.shown_step() == shown {
             return task;
         }
@@ -1922,10 +1956,7 @@ impl App {
             }
             Message::AdaptersProbed { software_only } => {
                 if software_only {
-                    self.software_gpu = true;
-                    self.anim.software_gpu = true;
-                    self.anim.finish_stage_transition();
-                    self.waves.clear();
+                    self.use_software_renderer();
                 }
             }
             Message::ToggleDrawer(tab) => {
@@ -2857,6 +2888,8 @@ impl App {
                 let prev_step = self.session.selected_step_id;
                 self.session.select_step(StepId::Paint);
                 self.hand_over_stage(prev_step, Direction::Backward);
+                // Step 4 lost its preview above: what would leave was never on screen.
+                self.anim.skip_stage_leave();
             }
             Message::PreviewCompleted(result) => match result {
                 Ok(preview) => {
@@ -2942,6 +2975,8 @@ impl App {
                     let prev_step = self.session.selected_step_id;
                     self.session.advance_after_execute();
                     self.hand_over_stage(prev_step, Direction::Forward);
+                    // As on the way back: step 4 has no preview left to leave with.
+                    self.anim.skip_stage_leave();
                     self.toasts.push(
                         ToastKind::Success,
                         format!("Đã tạo {count} commit cục bộ (chỉ local, chưa push)."),
@@ -3659,8 +3694,10 @@ impl App {
 
         let active_stage = self.stage_activity();
         let (phase, reduced_motion) = (self.anim.spinner_phase, self.anim.reduced_motion);
+        // Opening over the leaving content, the strip would push that content down.
+        let strip = active_stage.filter(|_| !(self.strip_waits && self.anim.is_stage_leaving()));
         let inner: Element<'_, Message> =
-            with_strip(inner, active_stage, 10.0, move |&kind, alpha| {
+            with_strip(inner, strip, 10.0, move |&kind, alpha| {
                 activity_status_strip(activity_label(kind), phase, reduced_motion, alpha)
             })
             .above()
@@ -4592,6 +4629,137 @@ pub mod tests {
         assert!(app.anim.is_stage_staggering() && !app.anim.is_stage_leaving());
     }
 
+    /// The first two frames of a change that is started long after `t0`.
+    fn frames_long_after(app: &mut App, t0: Instant) {
+        for ms in [5000, 5016] {
+            let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(ms)));
+        }
+    }
+
+    #[test]
+    fn a_change_after_one_cut_short_still_plays() {
+        let mut app = settled_boot_app();
+        let _ = app.update(Message::SelectStep(StepId::Repo));
+        let t0 = tick_frames(&mut app, 6);
+        let _ = app.update(Message::WindowResized(Size::new(1200.0, 800.0)));
+        let _ = app.update(Message::SelectStep(StepId::Paint));
+        // The time between the two clicks is no part of the change.
+        frames_long_after(&mut app, t0);
+        assert!(app.anim.is_stage_leaving());
+    }
+
+    #[test]
+    fn a_change_after_a_reply_stopped_the_frames_still_plays() {
+        let mut app = settled_boot_app();
+        app.session.activity_start(ActivityKind::Repo);
+        let t0 = tick_frames(&mut app, 6);
+        let _ = app.update(Message::RepoConfigUpdated(Err("no".to_string())));
+        // An error stays on screen and asks for no ticks.
+        assert!(!app.needs_animation_frames() && !app.needs_toast_expiry_ticks());
+        let _ = app.update(Message::SelectStep(StepId::Repo));
+        frames_long_after(&mut app, t0);
+        assert!(app.anim.is_stage_leaving());
+    }
+
+    /// The window's first frame after step 4 is gone: the panels of step `title` and `detail`,
+    /// none of step 4's.
+    fn assert_nothing_of_step_4(app: &App, title: &str) {
+        let texts = window_texts(app);
+        let has = |label: &str| texts.iter().any(|(_, text)| text == label);
+        assert!(has(title), "{texts:?}");
+        assert!(!has("Bước 4 — Xem trước & kiểm tra") && !has("Danh sách dry-run"), "{texts:?}");
+    }
+
+    #[test]
+    fn back_to_the_draft_shows_nothing_of_step_4() {
+        let mut app = app_on_step4_with_commits_ahead();
+        app.preview = Some(sample_preview_with_commit());
+        let _ = app.update(Message::BackToEditDraft);
+        assert_nothing_of_step_4(&app, "Bước 3 — Tô & Auto-fill");
+    }
+
+    #[test]
+    fn after_the_commits_nothing_of_step_4_is_shown() {
+        let mut app = app_on_step4_with_commits_ahead();
+        app.preview = Some(sample_preview_with_commit());
+        app.session.activity_start(ActivityKind::Execute);
+        let _ = app.update(Message::ExecuteCommitsCompleted(Ok(sample_execute_response())));
+        assert_nothing_of_step_4(&app, "Bước 5 — Push lên GitHub");
+    }
+
+    /// The inspector's texts after the frame at `at`, on a widget tree that lives on in `cache`.
+    fn inspector_frame(
+        app: &App,
+        cache: &mut iced_runtime::user_interface::Cache,
+        renderer: &mut iced::Renderer,
+        at: Instant,
+    ) -> Vec<(iced::Rectangle, String)> {
+        let mut ui = iced_runtime::UserInterface::build(
+            app.view_inspector(app.shown_step()),
+            Size::new(320.0, 900.0),
+            std::mem::take(cache),
+            renderer,
+        );
+        let _ = ui.update(
+            &[iced::Event::Window(iced::window::Event::RedrawRequested(at))],
+            iced::mouse::Cursor::Unavailable,
+            renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut Vec::new(),
+        );
+        let mut texts = Texts::default();
+        ui.operate(renderer, &mut texts);
+        *cache = ui.into_cache();
+        texts.0
+    }
+
+    fn shows(texts: &[(iced::Rectangle, String)], label: &str) -> bool {
+        texts.iter().any(|(_, text)| text == label)
+    }
+
+    #[test]
+    fn a_strip_that_comes_up_with_the_change_waits_for_the_new_content() {
+        let mut app = synced_ready_app();
+        let day = days_ago(&app, 3);
+        let _ = app.update(Message::HeatmapPaint(day, PaintOrigin::Press));
+        let _ = app.update(Message::SelectStep(StepId::Paint));
+        let t0 = tick_frames(&mut app, 80);
+        let label = activity_label(ActivityKind::Preview);
+        let (mut cache, mut renderer) = (Default::default(), headless_renderer());
+        let _ = inspector_frame(&app, &mut cache, &mut renderer, t0);
+
+        let _ = app.update(Message::ProceedToCommitsFromDraft);
+        assert_eq!(app.stage_activity(), Some(ActivityKind::Preview));
+        assert!(app.anim.is_stage_leaving());
+        // Over the leaving content it would push that content down.
+        let texts = inspector_frame(&app, &mut cache, &mut renderer, t0 + Duration::from_millis(16));
+        assert!(!shows(&texts, label), "{texts:?}");
+
+        tick_frames(&mut app, 6);
+        assert_eq!(app.shown_step(), StepId::Commits);
+        let texts = inspector_frame(&app, &mut cache, &mut renderer, t0 + Duration::from_millis(96));
+        assert!(shows(&texts, label), "{texts:?}");
+    }
+
+    #[test]
+    fn a_strip_already_up_stays_while_the_old_content_leaves() {
+        let mut app = settled_boot_app();
+        app.session.activity_start(ActivityKind::Repo);
+        let _ = app.update(Message::SelectStep(StepId::Repo));
+        assert!(app.anim.is_stage_leaving());
+        let (mut cache, mut renderer) = (Default::default(), headless_renderer());
+        let texts = inspector_frame(&app, &mut cache, &mut renderer, Instant::now());
+        assert!(shows(&texts, activity_label(ActivityKind::Repo)), "{texts:?}");
+    }
+
+    #[test]
+    fn a_forced_software_backend_counts_as_no_gpu() {
+        let forced = |value: &str| App::forces_software(Some(value.as_ref()));
+        assert!(forced("tiny-skia") && forced("tiny_skia,wgpu"));
+        assert!(!forced("wgpu") && !forced("wgpu,tiny-skia"));
+        assert!(!App::forces_software(None));
+    }
+
     #[test]
     fn proceed_to_commits_warns_without_preview_when_lock_unverified() {
         let mut app = settled_boot_app();
@@ -5402,10 +5570,9 @@ pub mod tests {
         assert_eq!(app.last_created_batch, Some(batch));
         assert_eq!(app.repo_status, Some(status));
         assert_eq!(app.session.selected_step_id, StepId::Push);
-        // Step 4 leaves first; step 5 then comes from the right.
-        assert_eq!(app.shown_step(), StepId::Commits);
-        tick_frames(&mut app, 6);
+        // Step 4 has nothing left to leave: step 5 comes from the right at once.
         assert_eq!(app.shown_step(), StepId::Push);
+        tick_frames(&mut app, 6);
         assert!(app.anim.stage_block(0).x > 0.0);
     }
 
@@ -6947,23 +7114,27 @@ pub mod tests {
         assert_eq!(app.draft_counts.get(&d).copied(), Some(2), "draft survives a failure");
     }
 
+    /// Gathers the texts of a widget tree, with where they are laid out.
+    #[derive(Default)]
+    struct Texts(Vec<(iced::Rectangle, String)>);
+
+    impl iced_runtime::core::widget::Operation<()> for Texts {
+        fn traverse(
+            &mut self,
+            operate: &mut dyn FnMut(&mut dyn iced_runtime::core::widget::Operation<()>),
+        ) {
+            operate(self);
+        }
+
+        fn text(&mut self, _: Option<&iced::widget::Id>, bounds: iced::Rectangle, text: &str) {
+            self.0.push((bounds, text.to_string()));
+        }
+    }
+
     /// Every text of the whole window at the default size, with where it is laid out.
     fn window_texts(app: &App) -> Vec<(iced::Rectangle, String)> {
         use iced_runtime::core::layout::{Layout, Limits};
-        use iced_runtime::core::widget::{Operation, Tree};
-
-        #[derive(Default)]
-        struct Texts(Vec<(iced::Rectangle, String)>);
-
-        impl Operation<()> for Texts {
-            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
-                operate(self);
-            }
-
-            fn text(&mut self, _: Option<&iced::widget::Id>, bounds: iced::Rectangle, text: &str) {
-                self.0.push((bounds, text.to_string()));
-            }
-        }
+        use iced_runtime::core::widget::Tree;
 
         theme::register_bundled_fonts_for_test();
         let renderer = headless_renderer();

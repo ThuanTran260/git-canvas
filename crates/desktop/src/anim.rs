@@ -216,10 +216,9 @@ impl AnimState {
             match &self.stage {
                 // Mid-way, what is on screen is what leaves, from where it is.
                 Some(under_way) => {
-                    let seen = under_way.block(0).opacity;
-                    StageChange::new(under_way.shown(from), sign, from_y, seen).after(under_way)
+                    StageChange::new(under_way.shown(from), sign, from_y).after(under_way)
                 }
-                None => StageChange::new(from, sign, from_y, 1.0),
+                None => StageChange::new(from, sign, from_y),
             }
         });
     }
@@ -234,6 +233,15 @@ impl AnimState {
     /// Puts the selected step in place.
     pub fn finish_stage_transition(&mut self) {
         self.stage = None;
+        self.rest_clock();
+    }
+
+    /// With nothing left moving, forgets when the last frame was: the time until something moves
+    /// again is no part of its first step.
+    pub fn rest_clock(&mut self) {
+        if !self.is_active() {
+            self.last_tick = None;
+        }
     }
 
     pub fn set_repo_counters(&mut self, total_commits: u32, ahead_count: u32) {
@@ -479,6 +487,22 @@ mod tests {
     }
 
     #[test]
+    fn a_change_put_in_place_leaves_no_clock_unless_something_else_moves() {
+        let t0 = Instant::now();
+        let mut anim = AnimState::default();
+        anim.start_stage_transition(StepId::Sync, Direction::Forward, None);
+        run(&mut anim, t0, 0, 32);
+        anim.finish_stage_transition();
+        assert!(anim.last_tick.is_none());
+
+        anim.start_stage_transition(StepId::Sync, Direction::Forward, None);
+        anim.set_drawer_open(true);
+        run(&mut anim, t0, 40, 72);
+        anim.finish_stage_transition();
+        assert!(anim.last_tick.is_some(), "the drawer is still on its way");
+    }
+
+    #[test]
     fn reduced_motion_has_no_change() {
         let mut anim = AnimState::default();
         anim.set_reduced_motion(true);
@@ -506,7 +530,7 @@ mod tests {
             assert!(anim.is_stage_staggering() && !anim.is_stage_leaving());
             assert_eq!(anim.shown_step(StepId::Repo), StepId::Repo, "nothing leaves");
             let (first, second) = (anim.stage_block(0), anim.stage_block(1));
-            assert_eq!((first.x, first.opacity, second.opacity), (sign * 16.0, 1.0, 0.0));
+            assert_eq!((first.x, first.opacity, second.opacity), (sign * 16.0, 1.0, 1.0));
             assert_eq!(first.y.at(100.0), 0.0);
 
             anim.tick(t0, false);
@@ -514,10 +538,8 @@ mod tests {
             let (first, second) = (anim.stage_block(0), anim.stage_block(1));
             assert!(first.x * sign > 0.0 && first.x * sign < second.x * sign, "{first:?} {second:?}");
             for index in 0..ARRIVE_MAX {
-                let opacity = anim.stage_block(index).opacity;
-                assert!(opacity == 0.0 || opacity == 1.0, "no veil: {opacity}");
+                assert_eq!(anim.stage_block(index).opacity, 1.0, "no veil: {index}");
             }
-            assert_eq!(second.opacity, 1.0);
 
             run(&mut anim, t0, 124, 480);
             assert!(anim.is_stage_staggering(), "the eighth block is still coming");
