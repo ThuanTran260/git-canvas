@@ -55,9 +55,9 @@ fn headless_renderer(font_size: f32) -> iced::Renderer {
 }
 
 #[derive(Debug, Default)]
-struct AuditOperation {
-    scrollables: Vec<(Rectangle, Rectangle)>,
-    texts: Vec<(Rectangle, String)>,
+pub(crate) struct AuditOperation {
+    pub(crate) scrollables: Vec<(Rectangle, Rectangle)>,
+    pub(crate) texts: Vec<(Rectangle, String)>,
 }
 
 impl Operation<()> for AuditOperation {
@@ -250,7 +250,7 @@ fn walk_layout_node(
     }
 }
 
-fn measure_and_audit<'a, M>(
+pub(crate) fn measure_and_audit<'a, M>(
     mut element: Element<'a, M>,
     size: Size,
     state_name: &str,

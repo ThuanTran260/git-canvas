@@ -65,7 +65,7 @@ use crate::views::glass_gpu::SurfaceInput;
 use crate::views::shell::three_column;
 use crate::views::sidebar::{
     authenticated_login, icon_rail, sidebar, RepoChipTone,
-    SidebarProps, StepGlyph, StepRow,
+    ExploreEntry, SidebarProps, StepGlyph, StepRow,
 };
 use crate::views::steps::step_commits::{commits_detail, step_commits, StepCommitsProps};
 use crate::views::steps::step_paint::{draft_list, step_paint, StepPaintProps};
@@ -3732,6 +3732,12 @@ impl App {
             on_toggle_drawer: Message::ToggleDrawer,
             on_select_step: Message::SelectStep,
             steps: steps.clone(),
+            // Explore is not wired in yet, so its entry sends a message that changes nothing here.
+            explore: ExploreEntry {
+                selected: false,
+                on_select: Message::CloseDrawer,
+                below: None,
+            },
         };
         let shell = three_column(
             glass_panel(sidebar(sidebar_props())),

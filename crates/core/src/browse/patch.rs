@@ -54,6 +54,13 @@ fn hunk_start(header: &str) -> Option<(u32, u32)> {
     Some((start(old)?, start(new)?))
 }
 
+/// Whether a character could break or reorder the screen: a control, a direction
+/// mark or a line separator. U+200D is not one, because emoji need it.
+pub fn unsafe_to_draw(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 /// One line made safe to draw: tabs reach the next multiple of 4, characters
 /// that could break or reorder the screen become U+FFFD, and no more than
 /// [`LINE_LIMIT`] characters are kept. `full` holds `code` whenever `text`
@@ -65,11 +72,7 @@ fn line(kind: LineKind, old: Option<u32>, new: Option<u32>, code: &str) -> Line 
     for c in code.chars() {
         let (shown, times) = match c {
             '\t' => (' ', 4 - count % 4),
-            // Direction marks and line separators. U+200D stays: emoji need it.
-            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => {
-                ('\u{fffd}', 1)
-            }
-            c if c.is_control() => ('\u{fffd}', 1),
+            c if unsafe_to_draw(c) => ('\u{fffd}', 1),
             c => (c, 1),
         };
         let fits = times.min(LINE_LIMIT - count);
