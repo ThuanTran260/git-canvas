@@ -45,6 +45,8 @@ pub struct Camera {
     flying: bool,
     /// The smallest scale now: `MIN_SCALE`, or less after "Vừa khung" had to go below it.
     floor: f32,
+    /// What the floor rises to once the zoom rests above it: that of the latest fit of everything.
+    rest_floor: f32,
 }
 
 impl Camera {
@@ -58,6 +60,7 @@ impl Camera {
             glide: Vector::ZERO,
             flying: false,
             floor: MIN_SCALE,
+            rest_floor: MIN_SCALE,
         }
     }
 
@@ -152,15 +155,16 @@ impl Camera {
         }
         let scale = scale.max(TINY_SCALE);
         // The floor never rises here: the scale on screen may still be under the new one.
-        self.floor = self.floor.min(scale * FIT_SLACK).max(TINY_SCALE);
+        self.rest_floor = (scale * FIT_SLACK).clamp(TINY_SCALE, MIN_SCALE);
+        self.floor = self.floor.min(self.rest_floor);
         self.fly(world.center(), middle, scale);
     }
 
-    /// Where the camera is heading.
+    /// Where the camera is heading, the rest of a glide included.
     pub fn state(&self) -> CameraState {
         CameraState {
             world: self.world,
-            screen: Point::new(self.x.target, self.y.target),
+            screen: Point::new(self.x.target, self.y.target) + self.glide * GLIDE_SECS,
             scale: (self.zoom.target / LOG_UNITS).exp(),
             floor: self.floor,
         }
@@ -168,6 +172,7 @@ impl Camera {
 
     /// Flies back to a state taken earlier.
     pub fn restore(&mut self, state: CameraState) {
+        self.rest_floor = state.floor;
         self.floor = self.floor.min(state.floor);
         self.fly(state.world, state.screen, state.scale);
     }
@@ -244,10 +249,14 @@ impl Camera {
         self.glide != Vector::ZERO || ![self.x, self.y, self.zoom].iter().all(resting)
     }
 
-    /// Puts the floor back once the zoom is at rest in the normal range again.
+    /// Raises the floor once the zoom is at rest: back to `MIN_SCALE` in the normal range,
+    /// else to that of the latest fit.
     fn raise_floor(&mut self) {
-        if self.zoom.value >= log(MIN_SCALE) && self.zoom.target >= log(MIN_SCALE) {
+        let at_least = |scale| self.zoom.value.min(self.zoom.target) >= log(scale);
+        if at_least(MIN_SCALE) {
             self.floor = MIN_SCALE;
+        } else if at_least(self.rest_floor) {
+            self.floor = self.rest_floor;
         }
     }
 
@@ -579,6 +588,33 @@ mod tests {
             assert!(camera.to_screen(watched).distance(place) < 0.5, "{place:?}");
             assert!((camera.scale() / scale - 1.0).abs() < 1e-3, "{}", camera.scale());
         }
+    }
+
+    #[test]
+    fn a_later_smaller_fit_raises_the_floor_once_it_rests() {
+        let (mut camera, ..) = fitted_far_out();
+        let smaller = Rectangle::new(Point::ORIGIN, Size::new(1000.0, 14_000.0));
+        camera.fit_all(smaller, Size::new(1000.0, 700.0));
+        settle(&mut camera, |_| {});
+        assert!((camera.scale() - 0.05).abs() < 1e-4, "{}", camera.scale());
+        camera.zoom_at(1e-9, Point::ORIGIN);
+        camera.jump();
+        assert!((camera.scale() - 0.025).abs() < 1e-4, "{}", camera.scale());
+    }
+
+    #[test]
+    fn a_state_taken_in_a_glide_is_where_it_would_stop() {
+        let mut camera = Camera::new();
+        camera.release(Vector::new(1000.0, -400.0));
+        camera.tick(DT);
+        let state = camera.state();
+        let mut landed = camera;
+        landed.jump();
+        camera.stop();
+        camera.restore(state);
+        camera.jump();
+        let (a, b) = (camera.to_screen(Point::ORIGIN), landed.to_screen(Point::ORIGIN));
+        assert!(a.distance(b) < 0.05, "{a:?} {b:?}");
     }
 
     #[test]
