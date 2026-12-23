@@ -19,9 +19,10 @@ use iced_runtime::{task, Action};
 use super::cards::Card;
 use super::key::Key;
 
+use super::load::Loader;
 use super::map::MapEvent;
 use super::state::Command;
-use super::tree::Branch;
+use super::tree::{Branch, Tree};
 use super::Message as Explored;
 use crate::app::tests::{gh_account, sample_config_and_status, sample_sync, test_services, tick_frames};
 use crate::app::{App, Message};
@@ -454,6 +455,20 @@ fn clicks_lead_from_a_repo_to_the_lines_of_a_file() {
         let at = state.camera.to_screen(corner);
         assert!(Rectangle::with_size(state.view()).expand(0.5).contains(at), "{at:?}");
     }
+}
+
+#[test]
+fn a_file_whose_commit_the_cache_has_dropped_is_loaded_again_when_it_is_chosen() {
+    let mut desk = exploring(1);
+    desk.open_commit();
+    // A loader that knows nothing of what the tree shows, as after the cache made room.
+    let mut empty = Loader::new();
+    empty.set_account(Some("me"), &mut Tree::new());
+    desk.app.explore.loader = empty;
+    let a = file(1, "src/a.rs");
+    desk.click_node(&a);
+    assert_eq!(desk.asked("/commits/"), 2);
+    assert_eq!(desk.lines(&a)[1..], ["old src/a.rs", "new src/a.rs"]);
 }
 
 #[test]
