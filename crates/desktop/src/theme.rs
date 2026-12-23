@@ -176,6 +176,23 @@ pub mod explore {
     pub const TINT: f32 = 0.16;
     /// Alpha of the tint behind a changed word.
     pub const MARK_TINT: f32 = 0.35;
+
+    /// Line numbers and other quiet text on a card.
+    pub const FAINT: Color = color!(0x98a6ca);
+    /// Links, hunk headers and whatever is being pointed at.
+    pub const LINK: Color = color!(0x8fc4ff);
+    pub const BUTTON: Color = color!(0xffffff, 0.10);
+    pub const BUTTON_HOVER: Color = color!(0xffffff, 0.24);
+    pub const BUTTON_OFF: Color = color!(0xffffff, 0.04);
+    /// The empty side of a two-column row.
+    pub const NO_LINE: Color = color!(0xaac3ff, 0.06);
+    pub const DIVIDER: Color = color!(0xaac3ff, 0.35);
+    pub const DIVIDER_HANDLE: Color = color!(0xc9dcff);
+    pub const GRIP: Color = color!(0xc9dcff, 0.75);
+    pub const GRIP_HOVER: Color = color!(0x8fc4ff, 0.45);
+    /// The size label shown while a frame or divider is dragged.
+    pub const BADGE: Color = color!(0xffffff);
+    pub const BADGE_TEXT: Color = color!(0x11214f);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
