@@ -263,20 +263,24 @@ fn bodies_of_closed_cards_and_dropped_files_go() {
     assert_eq!(bodies.url(&key(0)), None);
 }
 
+/// Less than this of a row or header, in px, does not count as seen. Heights are multiples of
+/// 0.2 px, so nothing ends right here, where rounding would decide.
+const SLIVER: f32 = 1.1;
+
 /// What shows of `slots` at `scroll`: each header and each row that starts a line, with its y
 /// from the top of the body. What the sticky header covers is left out.
 fn picture(slots: &[Slot], scroll: f32, view: f32, row: f32) -> Vec<(Key, Option<usize>, f32)> {
     let mut shown = Vec::new();
     for slot in slots {
         let header = slot.header_y(scroll);
-        if header + slot.head > 1.0 && header < view - 1.0 {
+        if header + slot.head > SLIVER && header < view - SLIVER {
             shown.push((slot.key.clone(), None, header));
         }
         let Some(wrapped) = &slot.wrapped else { continue };
         for line in wrapped.rows() {
             let y = slot.top + slot.head + line.top as f32 * row - scroll;
             let under = header + slot.head;
-            if y + line.height as f32 * row > under + 1.0 && y < view - 1.0 {
+            if y + line.height as f32 * row > under + SLIVER && y < view - SLIVER {
                 shown.push((slot.key.clone(), line.left.or(line.right), y));
             }
         }
@@ -314,11 +318,27 @@ fn reference(card: &Card, body: &CardBody, anchor: Option<&Anchor>) -> Vec<(Key,
 /// Compares what the card shows with the reference; `what` names the step.
 fn shows_the_reference(cards: &Cards, bodies: &CardBodies, anchor: Option<&Anchor>, what: &str) {
     let card = shared(cards);
+    let wanted = reference(card, bodies.get(card.id).expect("body"), anchor);
+    shows(cards, bodies, &wanted, what);
+}
+
+/// What the shared card shows now.
+fn scene(cards: &Cards, bodies: &CardBodies) -> Vec<(Key, Option<usize>, f32)> {
+    let card = shared(cards);
     let body = bodies.get(card.id).expect("body");
     let view = CardBody::view_height(card.target().height);
     let (slots, scroll) = body.shown(card.scroll);
-    let shown = picture(slots, scroll, view, body.row_height());
-    let wanted = reference(card, body, anchor);
+    picture(slots, scroll, view, body.row_height())
+}
+
+/// Checks that the card shows `wanted`; `what` names the step.
+fn shows(
+    cards: &Cards,
+    bodies: &CardBodies,
+    wanted: &[(Key, Option<usize>, f32)],
+    what: &str,
+) {
+    let shown = scene(cards, bodies);
     let brief = |picture: &[(Key, Option<usize>, f32)]| {
         let name = |key: &Key| match key {
             Key::File(_, _, path) => path.to_string(),
@@ -328,10 +348,10 @@ fn shows_the_reference(cards: &Cards, bodies: &CardBodies, anchor: Option<&Ancho
         picture.iter().take(4).map(item).collect::<Vec<_>>()
     };
     let same = shown.len() == wanted.len()
-        && shown.iter().zip(&wanted).all(|(a, b)| {
+        && shown.iter().zip(wanted).all(|(a, b)| {
             a.0 == b.0 && a.1 == b.1 && (a.2 - b.2).abs() < 0.5
         });
-    assert!(same, "{what}: shows {:?}, not {:?}", brief(&shown), brief(&wanted));
+    assert!(same, "{what}: shows {:?}, not {:?}", brief(&shown), brief(wanted));
 }
 
 /// The map as large as any frame a test drags.
@@ -357,6 +377,7 @@ fn an_edge_dragged_while_a_header_is_pushed_out_keeps_the_place() {
         let now = cards.get(id).expect("card").scroll;
         bodies.scroll_by(&mut cards, id, next - before - now);
         let anchor = bodies.get(id).expect("body").anchor(cards.get(id).expect("card").scroll);
+        let first = scene(&cards, &bodies);
         bodies.hold(&cards, id);
         for width in [520.0, 900.0, 360.0, 500.0] {
             drag_to_size(&mut cards, id, Edge::Right, width, 0.0);
@@ -364,8 +385,10 @@ fn an_edge_dragged_while_a_header_is_pushed_out_keeps_the_place() {
             let what = format!("{before} px of the file left, {width} wide");
             shows_the_reference(&cards, &bodies, anchor.as_ref(), &what);
         }
+        // The reference counts on the anchor itself; this does not.
+        shows(&cards, &bodies, &first, "back at the first width");
         bodies.release(&mut cards);
-        shows_the_reference(&cards, &bodies, anchor.as_ref(), "released");
+        shows(&cards, &bodies, &first, "released");
         cards.snap();
     }
 }
@@ -424,6 +447,9 @@ fn every_step_of_any_drag_shows_what_a_full_layout_would() {
         bodies.scroll_by(&mut cards, id, scroll - now);
         let at = cards.get(id).expect("card").scroll;
         let anchor = bodies.get(id).expect("body").anchor(at).filter(|_| at > 0.0);
+        let first = scene(&cards, &bodies);
+        let card = cards.get(id).expect("card");
+        let (size, split) = (card.target().size(), card.split);
         bodies.hold(&cards, id);
         for step in 0..3 {
             let edge = [Edge::Right, Edge::Bottom, Edge::Corner];
@@ -437,7 +463,19 @@ fn every_step_of_any_drag_shows_what_a_full_layout_would() {
             let what = format!("case {case}, step {step}");
             shows_the_reference(&cards, &bodies, anchor.as_ref(), &what);
         }
+        // Half of the drags end where they began. The reference counts on the anchor itself;
+        // what was there before the drag does not.
+        let back = case % 2 == 0;
+        if back {
+            cards.get_mut(id).expect("card").split = split;
+            drag_to_size(&mut cards, id, Edge::Corner, size.width, size.height);
+            bodies.reflow(&mut cards);
+            shows(&cards, &bodies, &first, &format!("case {case}, back"));
+        }
         bodies.release(&mut cards);
         shows_the_reference(&cards, &bodies, anchor.as_ref(), &format!("case {case}, released"));
+        if back {
+            shows(&cards, &bodies, &first, &format!("case {case}, back and released"));
+        }
     }
 }
