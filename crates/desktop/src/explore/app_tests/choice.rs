@@ -1,9 +1,10 @@
-//! What the cards say of merge commits.
+//! What the cards say of merge commits, and a choice that is called off before its answer comes.
 
 use super::walk::{rich_desk, Rich};
 use super::*;
 use crate::explore::shaped::text_id;
 use crate::theme::UI_FONT;
+use keyboard::key::Named::Escape;
 
 const MERGE: &str = "Commit merge: so với commit cha đầu tiên";
 
@@ -102,4 +103,30 @@ fn a_card_says_once_for_each_merge_what_it_is_compared_with() {
         state.bodies.reflow(&mut state.cards);
     }
     assert!(says_merge(&desk, &second) && !says_merge(&desk, &other));
+}
+
+#[test]
+fn esc_calls_off_a_choice_whose_answer_has_not_come() {
+    let mut desk = exploring(1);
+    desk.click_node(&repo(0));
+    desk.held = Some(Vec::new());
+    let at = desk.node(&commit(0, 1));
+    desk.ctrl_click(at);
+    let selected = |desk: &Desk| desk.app.explore.state.borrow().selected.clone();
+    desk.press(Escape);
+    assert_eq!(selected(&desk), Some(repo(0)), "a step of its own");
+    desk.press(Escape);
+    assert_eq!(selected(&desk), None);
+
+    let tasks = desk.held.take().expect("held back");
+    for message in desk.finish(Task::batch(tasks)) {
+        desk.tell(message);
+    }
+    desk.settle();
+    assert!(desk.cards().is_empty(), "{:?}", desk.chosen());
+    // The answer is there for a click.
+    let asked = desk.gh.calls.lock().expect("calls").len();
+    choose(&mut desk, &file(1, "src/a.rs"), false);
+    assert_eq!(desk.lines(&file(1, "src/a.rs")).len(), 3);
+    assert_eq!(desk.gh.calls.lock().expect("calls").len(), asked);
 }
