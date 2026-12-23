@@ -124,7 +124,8 @@ impl Explore {
         self.open
     }
 
-    /// Another screen takes its place; the map stays as it is.
+    /// Another screen takes its place; the map stays as it is. The calls that run may end, those
+    /// in line wait for the next visit.
     pub fn leave(&mut self) {
         self.open = false;
     }
@@ -266,7 +267,11 @@ impl Explore {
         }
         self.queue.add(tickets);
         self.queue.add(chosen);
-        let start = self.queue.start(|id| self.loader.is_pending(id));
+        let start = if self.open {
+            self.queue.start(|id| self.loader.is_pending(id))
+        } else {
+            Vec::new()
+        };
         let mut tasks = Vec::with_capacity(start.len());
         for Ticket { id, request } in start {
             let services = Arc::clone(services);

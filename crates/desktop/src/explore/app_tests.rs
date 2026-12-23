@@ -655,6 +655,29 @@ fn at_most_four_calls_run_at_once_and_all_of_them_come_through() {
 }
 
 #[test]
+fn calls_in_line_wait_while_another_screen_shows() {
+    let mut desk = exploring(9);
+    desk.held = Some(Vec::new());
+    for n in 0..9 {
+        desk.tell(explored(MapEvent::Load(repo(n))));
+    }
+    desk.tell(Message::SelectStep(StepId::Paint));
+    let tasks = desk.held.take().expect("held back");
+    for message in desk.finish(Task::batch(tasks)) {
+        desk.tell(message);
+    }
+    desk.settle();
+    assert_eq!(desk.asked("name=r"), 4, "those that ran come to their end, no more begin");
+
+    desk.tell(Message::Explore(Explored::Enter));
+    desk.settle();
+    assert_eq!(desk.asked("name=r"), 9);
+    for n in 0..9 {
+        assert_eq!(desk.app.explore.tree.get(&repo(n)).map(|node| &node.branch), Some(&Branch::Loaded));
+    }
+}
+
+#[test]
 fn calls_stop_and_leave_their_places_when_the_account_goes() {
     let mut desk = exploring(9);
     desk.held = Some(Vec::new());
