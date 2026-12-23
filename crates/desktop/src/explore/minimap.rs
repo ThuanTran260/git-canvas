@@ -66,8 +66,15 @@ impl<M> canvas::Program<M> for Minimap<'_, M> {
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<M>> {
         let at = match event {
+            // What happens over the minimap is not for the map under it.
+            Event::Mouse(mouse::Event::WheelScrolled { .. }) => {
+                return cursor.is_over(bounds).then(canvas::Action::capture);
+            }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let at = cursor.position_in(bounds)?;
+                if Projection::new(self.rects).is_none() {
+                    return Some(canvas::Action::capture());
+                }
                 *dragging = true;
                 at
             }
@@ -243,6 +250,49 @@ mod tests {
         assert!(run(&world(), SEEN, &[button((200.0, 40.0), true)]).is_empty());
     }
 
+    /// Whether the minimap kept `event`, with the pointer at `at`, to itself.
+    fn captures(rects: &[Option<Rectangle>], at: (f32, f32), event: mouse::Event) -> bool {
+        let view: Element<'_, Point> = minimap(rects, SEEN, |point| point);
+        let mut renderer = crate::theme::test_renderer(13.0);
+        let mut ui = UserInterface::build(view, Size::new(400.0, 300.0), Cache::new(), &mut renderer);
+        let (_, statuses) = ui.update(
+            &[Event::Mouse(event)],
+            mouse::Cursor::Available(Point::new(at.0, at.1)),
+            &mut renderer,
+            &mut Null,
+            &mut Vec::new(),
+        );
+        statuses == [iced::event::Status::Captured]
+    }
+
+    #[test]
+    fn nothing_over_it_reaches_the_map_below() {
+        let press = mouse::Event::ButtonPressed(mouse::Button::Left);
+        let wheel = mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 } };
+        for rects in [world(), vec![]] {
+            for event in [press, wheel] {
+                assert!(captures(&rects, (75.0, 46.0), event), "{event:?} {rects:?}");
+                assert!(!captures(&rects, (200.0, 46.0), event), "outside: {event:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_press_with_no_world_starts_no_drag() {
+        use iced::widget::canvas::Program as _;
+
+        let program = Minimap { rects: &[], seen: SEEN, on_centre: |point: Point| point };
+        let mut dragging = false;
+        let at = Point::new(75.0, 46.0);
+        let _ = program.update(
+            &mut dragging,
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Rectangle::new(Point::ORIGIN, SIZE),
+            mouse::Cursor::Available(at),
+        );
+        assert!(!dragging);
+    }
+
     #[test]
     fn the_whole_world_stays_inside() {
         let projection = Projection::new(&world()).expect("a world");
@@ -264,6 +314,7 @@ mod tests {
             Rectangle { x: f32::NAN, y: 0.0, width: f32::INFINITY, height: -1.0 },
         ] {
             let hits = run(&world(), seen, &press);
+            assert!(!hits.is_empty(), "a broken view does not stop a click: {seen:?}");
             assert!(hits.iter().all(|hit| hit.x.is_finite() && hit.y.is_finite()), "{hits:?}");
         }
     }

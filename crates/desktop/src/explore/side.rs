@@ -1,11 +1,13 @@
 //! The list of chosen files in the sidebar.
 
 use git_canvas_core::browse::Ci;
-use iced::widget::{button, column, container, row, space, text};
-use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Theme};
+use iced::widget::{column, container, row, space, text};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
+use super::chrome::{label, row_style};
 use super::key::Key;
-use crate::theme::{explore as palette, radii, role, type_scale, TextStyle, MONO_FONT};
+use crate::theme::{explore as palette, radii, role, type_scale, MONO_FONT};
+use crate::views::shell::SIDEBAR_W;
 use crate::widgets::pressable::{pressable, ButtonKind};
 
 /// The chosen files of one commit.
@@ -30,13 +32,6 @@ pub struct ChosenRow {
 
 const CI_DOT: f32 = 7.0;
 const BAR_H: f32 = 4.0;
-
-fn label<'a>(content: impl text::IntoFragment<'a>, style: TextStyle, color: Color) -> text::Text<'a> {
-    text(content)
-        .font(style.font)
-        .size(style.size)
-        .color(color)
-}
 
 /// A rounded strip of one colour.
 fn fill<'a, M: 'a>(width: Length, height: f32, color: Color) -> Element<'a, M> {
@@ -93,34 +88,79 @@ fn change_bar<'a, M: 'a>(added: u64, removed: u64) -> Element<'a, M> {
         .into()
 }
 
-/// A file row darkens under the pointer: a lighter wash would take the red of "−n" below
-/// 4.5:1.
-fn row_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-    button::Style {
-        background: hovered.then_some(Background::Color(role::INSET_FILL)),
-        text_color: role::LABEL,
-        border: Border {
-            radius: radii::CONTROL.into(),
-            ..Border::default()
-        },
-        ..button::Style::default()
+/// The width left to a file row: the sidebar less its padding, the list's and the row's own.
+const ROW_W: f32 = SIDEBAR_W - 38.0;
+/// Advance of one column of the mono face at the size of a file name.
+const COLUMN_W: f32 = 7.2;
+
+/// Columns `c` takes in the mono face; from the Hangul block up, most glyphs take two.
+fn columns(c: char) -> usize {
+    if c < '\u{1100}' {
+        1
+    } else {
+        2
     }
 }
 
+/// `name`, or when it is wider than `room` columns its end behind "…": the file name is what
+/// tells paths apart.
+fn keep_end(name: &str, room: usize) -> String {
+    if name.chars().map(columns).sum::<usize>() <= room {
+        return name.to_string();
+    }
+    let mut left = room.saturating_sub(1);
+    let start = name
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| {
+            let fits = columns(c) <= left;
+            left = if fits { left - columns(c) } else { 0 };
+            fits
+        })
+        .last()
+        .map_or(name.len(), |(at, _)| at);
+    format!("…{}", &name[start..])
+}
+
+/// Whether a name can share a line with its mark and numbers. Widths are estimates on the
+/// generous side.
+fn fits_one_line(file: &ChosenRow) -> bool {
+    let digits = |n: u32| n.checked_ilog10().unwrap_or(0) + 2;
+    let numbers = (digits(file.added) + digits(file.removed)) as f32 * 7.0 + 6.0;
+    let mark = if file.pulled { 46.0 } else { 0.0 };
+    let name = file.name.chars().map(columns).sum::<usize>() as f32 * COLUMN_W;
+    name + 6.0 + mark + numbers <= ROW_W
+}
+
+/// One line: name, mark, numbers. A name too long for that has a line of its own above them.
 fn file_row<'a, M: Clone + 'a>(file: &ChosenRow, on_show: fn(Key) -> M) -> Element<'a, M> {
-    let mut content = row![label(file.name.clone(), type_scale::CAPTION, role::LABEL)
-        .font(MONO_FONT)
-        .width(Length::Fill)
-        .wrapping(text::Wrapping::WordOrGlyph)]
-    .spacing(6)
-    .align_y(Alignment::Center);
+    let name = |shown: String| {
+        label(shown, type_scale::CAPTION, role::LABEL)
+            .font(MONO_FONT)
+            .width(Length::Fill)
+            .wrapping(text::Wrapping::None)
+    };
+    let mut rest = row![].spacing(6).align_y(Alignment::Center);
     if file.pulled {
-        content = content.push(
+        rest = rest.push(
             label("đã tách", type_scale::CAPTION2, role::LABEL).wrapping(text::Wrapping::None),
         );
     }
-    content = content.push(counts(file.added.into(), file.removed.into()));
+    rest = rest.push(counts(file.added.into(), file.removed.into()));
+    let content: Element<'a, M> = if fits_one_line(file) {
+        row![name(file.name.clone()), rest]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        let room = (ROW_W / COLUMN_W) as usize;
+        column![
+            name(keep_end(&file.name, room)),
+            row![space().width(Length::Fill), rest],
+        ]
+        .spacing(2)
+        .into()
+    };
     pressable(content, ButtonKind::Row, Some(on_show(file.key.clone())))
         .width(Length::Fill)
         .padding([4, 6])
@@ -299,6 +339,38 @@ mod tests {
             found.iter().filter(|(_, text)| text == "đã tách").map(|(at, _)| *at).collect();
         assert_eq!(marks.len(), 1, "only the pulled-out one");
         assert!((marks[0].center_y() - row.center_y()).abs() < row.height);
+    }
+
+    /// The width `name` takes on one line in a row's font.
+    fn natural_width(name: &str) -> f32 {
+        let line: Element<'_, Msg> = iced::widget::text(name)
+            .font(crate::theme::MONO_FONT)
+            .size(crate::theme::type_scale::CAPTION.size)
+            .wrapping(iced::widget::text::Wrapping::None)
+            .into();
+        overlay_harness::layout(line, Size::new(10_000.0, 100.0)).bounds().width
+    }
+
+    #[test]
+    fn a_long_path_takes_one_line_of_its_own_and_keeps_the_file_name() {
+        let path = format!("{}/draw_the_map.rs", "very-deep-folder/".repeat(7).trim_end_matches('/'));
+        assert!(path.len() >= 120, "{}", path.len());
+        let wide = format!("{}/漢字漢字漢字漢字漢字.rs", "thư-mục/".repeat(14).trim_end_matches('/'));
+        for (name, tail) in [(path, "/draw_the_map.rs"), (wide, "漢字.rs")] {
+            let file = ChosenRow { name, added: 99_999, removed: 99_999, pulled: true, ..chosen(1, true) };
+            let found = texts(&[group("A", vec![file])], COLUMN);
+            let (at, shown) = found.iter().find(|(_, text)| text.ends_with(tail)).expect("the name");
+            assert!(shown.starts_with('…'), "{shown}");
+            assert!(at.height < 20.0, "one line: {at:?}");
+            // The column, less the list's right padding and the row's own.
+            assert!(natural_width(shown) <= COLUMN.width - 18.0, "{shown}: {}", natural_width(shown));
+            for wanted in ["đã tách", "+99999", "−99999"] {
+                // The last of each: the totals above show the same numbers.
+                let mark = found.iter().rev().find(|(_, text)| text == wanted).expect(wanted).0;
+                assert!(mark.y >= at.y + at.height - 0.5, "{wanted} under the name: {mark:?} {at:?}");
+                assert!(mark.x + mark.width <= COLUMN.width - 6.0 && mark.height < 20.0, "{mark:?}");
+            }
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! The breadcrumb and the zoom bar.
 
-use iced::widget::{container, row, text};
+use iced::widget::{button, container, row, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 
 use super::key::Key;
@@ -32,17 +32,34 @@ pub fn chip_style(_theme: &Theme) -> container::Style {
     }
 }
 
-fn label<'a>(content: impl text::IntoFragment<'a>, style: TextStyle, color: Color) -> text::Text<'a> {
+/// Text in a style of the type scale.
+pub(super) fn label<'a>(content: impl text::IntoFragment<'a>, style: TextStyle, color: Color) -> text::Text<'a> {
     text(content)
         .font(style.font)
         .size(style.size)
         .color(color)
 }
 
+/// A button over the map or in the list of chosen files: no fill at rest, darker under the
+/// pointer. A lighter wash would take secondary and red text below 4.5:1.
+pub(super) fn row_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: hovered.then_some(Background::Color(role::INSET_FILL)),
+        text_color: role::LABEL,
+        border: Border {
+            radius: radii::CONTROL.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
+    }
+}
+
 /// A button on a chip: no fill of its own until the pointer is on it.
 fn chip_button<'a, M: Clone + 'a>(word: String, color: Color, on_press: Option<M>) -> Element<'a, M> {
     pressable(label(word, type_scale::CAPTION, color), ButtonKind::Row, on_press)
         .padding([4, 8])
+        .style(row_style)
         .into()
 }
 
@@ -254,13 +271,27 @@ mod tests {
         }
     }
 
-    /// The map's brightest content must not take a chip's text below 4.5:1, hovered or not.
+    /// The map's brightest content must not take a chip's text below 4.5:1, at rest, under the
+    /// pointer or pressed.
     #[test]
     fn text_on_the_chips_keeps_its_contrast_over_anything() {
+        use iced::widget::button::Status;
+
         let chip = composite_over(palette::CHIP, iced::Color::WHITE);
-        for surface in [chip, composite_over(role::SEPARATOR, chip)] {
-            let ratio = contrast_ratio(composite_over(role::LABEL, surface), surface);
-            assert!(ratio >= 4.5, "{ratio}");
+        for status in [Status::Active, Status::Hovered, Status::Pressed] {
+            let surface = match row_style(&crate::theme::dark_theme(), status).background {
+                Some(iced::Background::Color(wash)) => composite_over(wash, chip),
+                Some(iced::Background::Gradient(iced::Gradient::Linear(linear))) => linear
+                    .stops
+                    .iter()
+                    .flatten()
+                    .fold(chip, |_, stop| composite_over(stop.color, chip)),
+                None => chip,
+            };
+            for colour in [role::LABEL, role::SECONDARY_LABEL] {
+                let ratio = contrast_ratio(composite_over(colour, surface), surface);
+                assert!(ratio >= 4.5, "{status:?} {colour:?}: {ratio}");
+            }
         }
         let style = chip_style(&crate::theme::dark_theme());
         assert_eq!(style.background, Some(iced::Background::Color(palette::CHIP)));
