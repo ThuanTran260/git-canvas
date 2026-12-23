@@ -190,13 +190,13 @@ fn fs(in: Vertex) -> @location(0) vec4<f32> {
     let radius = PANEL_RADIUS * scale;
     var shade = 0.0;
     // The first and the last panel that cover the pixel; at rest there is one at most.
-    var first = 8;
-    var last = -1;
-    let n = i32(u.b.x);
-    for (var i = 0; i < 8; i++) {
+    var first = 8u;
+    var last = 0u;
+    let n = u32(u.b.x);
+    for (var i = 0u; i < 8u; i++) {
         if (i >= n) { break; }
         let r = u.panels[i];
-        var shown = u.opacity[i / 4][i % 4];
+        var shown = u.opacity[i / 4u][i % 4u];
         if (shown <= 0.0) { continue; }
         let cover = clamp(0.5 - rounded(r, radius, p).x, 0.0, 1.0);
         if (cover > 0.0) {
@@ -216,7 +216,7 @@ fn fs(in: Vertex) -> @location(0) vec4<f32> {
     var color = wall_px(sp, 1.0) * (1.0 - shade);
     // Gaps carry no text: the wave may light them freely.
     color = color * exp(-dark * WAVE_GAP_DARK) + WAVE_GAP_TINT * lift + WAVE_LINE_TINT * line * WAVE_GAP_LINE;
-    if (last >= 0) {
+    if (first < 8u) {
         // All panels are one sheet of glass: the body is the same whichever covers the pixel.
         var body = frost(sp);
         let grey = (body.r + body.g + body.b) / 3.0;
@@ -241,7 +241,7 @@ fn fs(in: Vertex) -> @location(0) vec4<f32> {
         for (var i = first; i <= last; i++) {
             let r = u.panels[i];
             let cover = rounded(r, radius, p);
-            let shown = clamp(0.5 - cover.x, 0.0, 1.0) * u.opacity[i / 4][i % 4];
+            let shown = clamp(0.5 - cover.x, 0.0, 1.0) * u.opacity[i / 4u][i % 4u];
             if (shown <= 0.0) { continue; }
             let nrm = cover.yz;
             let depth = max(-cover.x / scale, 0.0);

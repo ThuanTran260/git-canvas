@@ -173,7 +173,8 @@ impl Uniforms {
     }
 
     /// How much each panel shows, in their order: its glass, rim and shadow together. A panel
-    /// without an entry shows in full.
+    /// without an entry shows in full. Where panels cross, later ones lie on top: one that
+    /// grows over others that fade comes last.
     pub fn with_panel_opacity(mut self, opacity: &[f32]) -> Self {
         for (slot, opacity) in opacity.iter().take(MAX_PANELS).enumerate() {
             self.floats[OPACITY + slot] = opacity.clamp(0.0, 1.0);
@@ -215,14 +216,25 @@ impl Uniforms {
             let at = WAVES + 4 * slot;
             floats[at..at + 3].iter_mut().for_each(|v| *v *= scale);
         }
-        let veils = VEILS..VEILS + 4 * self.veil_count();
-        floats[veils].iter_mut().for_each(|v| *v *= scale);
+        for slot in 0..self.veil_count() {
+            let at = VEILS + 4 * slot;
+            let [x, y, w, h] = [0, 1, 2, 3].map(|i| floats[at + i] * scale);
+            let [left, top] = [snapped(x), snapped(y)];
+            let size = [snapped(x + w) - left, snapped(y + h) - top];
+            floats[at..at + 4].copy_from_slice(&[left, top, size[0], size[1]]);
+        }
         let mut bytes = [0_u8; UNIFORM_BYTES];
         for (chunk, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(floats) {
             *chunk = value.to_le_bytes();
         }
         bytes
     }
+}
+
+/// The whole pixel that iced's quad shader puts an edge on (`quad/solid.wgsl` of iced_wgpu
+/// 0.14, its nudge included): a veil takes the pixels of what it covers.
+fn snapped(edge: f32) -> f32 {
+    (edge + 0.001).round()
 }
 
 /// Scales the bend profile `-x * exp(-sharp * x^2)` so that its steepest point is `WAVE_BEND`.
@@ -926,6 +938,10 @@ pub(crate) mod tests {
             alpha: i as f32 / 100.0,
         };
         let veils: Vec<Veil> = (0..MAX_VEILS + 3).map(veil).collect();
+        // Edges go to whole pixels as iced's do: a half one goes up.
+        let half = Veil { bounds: Rectangle::new(Point::new(1.0, 3.0), Size::new(2.0, 4.0)), alpha: 1.0 };
+        let snapped = bytes_of(plain.with_veils(&[half]));
+        assert_eq!([0, 1, 2, 3].map(|i| float(&snapped, VEILS + i)), [2.0, 5.0, 3.0, 6.0]);
         let bytes = bytes_of(plain.with_veils(&veils[..2]));
         let at = |i| float(&bytes, i);
         assert_eq!(at(POINTER + 3), 2.0);

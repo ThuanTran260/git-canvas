@@ -38,6 +38,8 @@ pub struct Rig {
     t0: Instant,
     pub size: Size,
     pub cursor: mouse::Cursor,
+    /// Display scale the frames are drawn at; a shot has its physical pixels.
+    pub scale: f32,
 }
 
 impl Rig {
@@ -48,6 +50,7 @@ impl Rig {
             t0: Instant::now(),
             size: Size::new(width, height),
             cursor: mouse::Cursor::Unavailable,
+            scale: 1.0,
         }
     }
 
@@ -116,10 +119,10 @@ impl Rig {
             self.cursor,
         );
         self.cache = ui.into_cache();
-        let width = self.size.width as u32;
+        let width = (self.size.width * self.scale).round() as u32;
         let rgba = self.renderer.screenshot(
-            Size::new(width, self.size.height as u32),
-            1.0,
+            Size::new(width, (self.size.height * self.scale).round() as u32),
+            self.scale,
             Color { a: 1.0, ..role::BACKDROP_BASE },
         );
         Shot { rgba, width, asks }

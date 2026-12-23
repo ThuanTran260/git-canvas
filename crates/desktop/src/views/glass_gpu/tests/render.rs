@@ -545,6 +545,16 @@ fn channels(image: &Image, x: u32, y: u32) -> [f32; 3] {
     [p[0], p[1], p[2]].map(f32::from)
 }
 
+/// Whether `panel` covers the pixel, the squares of its round corners left out.
+fn in_glass(x: u32, y: u32, panel: Rectangle) -> bool {
+    let (dx, dy) = (x as f32 + 0.5 - panel.x, y as f32 + 0.5 - panel.y);
+    let inside = |off: f32| {
+        (off..panel.width - off).contains(&dx)
+            && (radii::PANEL - off..panel.height - radii::PANEL + off).contains(&dy)
+    };
+    inside(0.0) || inside(radii::PANEL)
+}
+
 /// `top` over `base` at `alpha`.
 fn blend(base: [f32; 3], top: [f32; 3], alpha: f32) -> [f32; 3] {
     [0, 1, 2].map(|i| base[i] + (top[i] - base[i]) * alpha)
@@ -649,16 +659,12 @@ fn a_panel_at_opacity_zero_is_wallpaper() {
     let half = gpu.render(&whole.with_panel_opacity(&[1.0, 1.0, 0.5]));
     let whole = gpu.render(&whole);
     half.save("panel-half.png");
-    let (x, y, w, h) = PANELS_1360[2];
+    let panel = panels()[2];
     for py in 0..H {
         for px in 0..W {
             let (a, b) = (channels(&without, px, py), channels(&whole, px, py));
             let (got, want) = (channels(&half, px, py), blend(a, b, 0.5));
-            let (dx, dy) = (px as f32 + 0.5 - x, py as f32 + 0.5 - y);
-            let inside = |off: f32| {
-                (off..w - off).contains(&dx) && (radii::PANEL - off..h - radii::PANEL + off).contains(&dy)
-            };
-            let glass = inside(0.0) || inside(radii::PANEL);
+            let glass = in_glass(px, py, panel);
             for i in 0..3 {
                 if glass {
                     assert!((got[i] - want[i]).abs() <= 1.5, "({px},{py}): {got:?} {want:?}");
@@ -666,6 +672,54 @@ fn a_panel_at_opacity_zero_is_wallpaper() {
                 let (low, high) = (a[i].min(b[i]) - 3.0, a[i].max(b[i]) + 3.0);
                 assert!((low..=high).contains(&got[i]), "({px},{py}): {got:?} of {a:?} {b:?}");
             }
+        }
+    }
+}
+
+/// Pixels of the glass as it was before panels could fade and content could be veiled: x, y,
+/// the colour at rest and the colour of `busy`. Gaps, then rims, corners and bodies.
+type Spot = (u32, u32, [u8; 3], [u8; 3]);
+const SPOTS: [Spot; 26] = [
+    (4, 4, [11, 28, 82], [11, 28, 82]),
+    (700, 5, [10, 25, 75], [10, 25, 75]),
+    (1355, 430, [17, 106, 137], [14, 39, 87]),
+    (600, 855, [10, 67, 65], [9, 62, 69]),
+    (249, 60, [9, 23, 63], [9, 23, 63]),
+    (250, 400, [14, 38, 88], [36, 43, 108]),
+    (250, 700, [8, 27, 51], [11, 73, 96]),
+    (1021, 300, [29, 45, 112], [23, 59, 152]),
+    (640, 261, [58, 64, 166], [11, 32, 77]),
+    (13, 300, [30, 62, 132], [32, 66, 142]),
+    // The edge of a ribbon seen bent by the rim.
+    (15, 195, [29, 68, 165], [19, 48, 116]),
+    (15, 203, [28, 67, 161], [24, 58, 141]),
+    (243, 500, [80, 88, 152], [73, 84, 135]),
+    (600, 12, [175, 181, 199], [176, 181, 199]),
+    (900, 255, [107, 121, 186], [108, 117, 179]),
+    (500, 269, [31, 54, 108], [75, 98, 151]),
+    (1016, 620, [8, 49, 69], [8, 53, 74]),
+    (1347, 700, [51, 77, 98], [53, 101, 123]),
+    (1100, 847, [121, 162, 157], [119, 150, 154]),
+    (15, 15, [9, 22, 64], [9, 22, 64]),
+    (1343, 843, [7, 46, 47], [9, 60, 57]),
+    (262, 16, [197, 200, 209], [197, 200, 209]),
+    (128, 430, [12, 40, 93], [30, 43, 116]),
+    (640, 140, [11, 32, 81], [15, 45, 118]),
+    (640, 560, [12, 37, 81], [15, 39, 84]),
+    (1190, 430, [9, 51, 89], [13, 38, 91]),
+];
+
+/// The glass itself did not change with them. 3 of 255 leave room for another GPU's rounding.
+/// A wanted change of the look changes these numbers too.
+#[test]
+fn the_glass_looks_as_it_did_before_it_could_fade() {
+    let gpu = gpu_or_skip!();
+    let (rest, busy) = (rest_frame(&gpu), gpu.render(&busy()));
+    for (x, y, at_rest, when_busy) in SPOTS {
+        for (name, shown, want) in [("rest", &rest, at_rest), ("busy", &busy, when_busy)] {
+            let got = shown.at(x, y);
+            let off = (0..3).map(|i| got[i].abs_diff(want[i])).max().unwrap();
+            assert!(off <= 3, "{name} ({x},{y}): {got:?} instead of {want:?}");
         }
     }
 }
@@ -683,6 +737,16 @@ fn a_fading_panel_leaves_the_one_under_it_whole() {
     fading.save("panel-over-panel.png");
     for (x, y) in [(750, 400), (650, 350), (850, 450)] {
         assert_eq!(fading.at(x, y), alone.at(x, y), "the same body at {x},{y}");
+    }
+    // The panel that grows comes last: nothing of the fading ones shows on it, rims included.
+    let last = Uniforms::new(&busy_frame(), &[small, big]).with_panel_opacity(&[0.3, 1.0]);
+    let grown = gpu.render(&last);
+    for y in 0..H {
+        for x in 0..W {
+            if in_glass(x, y, big) {
+                assert_eq!(grown.at(x, y), alone.at(x, y), "({x},{y})");
+            }
+        }
     }
 }
 

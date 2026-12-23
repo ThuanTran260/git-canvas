@@ -199,16 +199,18 @@ impl<Message> Widget<Message, Theme, Renderer> for SlideX<'_, Message> {
         let cursor = self.content_cursor(cursor);
         let viewport = self.content_viewport(viewport);
         if let Some(content_layout) = layout.children().next() {
-            self.content.as_widget_mut().update(
-                &mut tree.children[0],
-                event,
-                content_layout,
-                cursor,
-                renderer,
-                clipboard,
-                shell,
-                &viewport,
-            );
+            motion::with_scroll(self.shift() * -1.0, || {
+                self.content.as_widget_mut().update(
+                    &mut tree.children[0],
+                    event,
+                    content_layout,
+                    cursor,
+                    renderer,
+                    clipboard,
+                    shell,
+                    &viewport,
+                );
+            });
         }
     }
 
@@ -385,6 +387,27 @@ mod tests {
         assert_eq!(hit, vec![TestMsg::Hit]);
         let miss = overlay_harness::click_each(shifted_button(18.0), SIZE, [Point::new(60.0, 20.0)]);
         assert!(miss.is_empty(), "{miss:?}");
+    }
+
+    /// The wave of a press starts where the button is drawn.
+    #[test]
+    fn a_press_in_a_shifted_block_is_noted_where_it_is_drawn() {
+        use crate::widgets::{pressable::{pressable, ButtonKind}, test_rig::Rig};
+
+        for offset in [18.0, -18.0] {
+            let view = || -> Element<'static, TestMsg> {
+                let button = pressable(space(), ButtonKind::Primary, Some(TestMsg::Hit)).width(100).height(40);
+                row![space().width(50), shifted(offset).block(0, button)].into()
+            };
+            let mut rig = Rig::new(SIZE.width, SIZE.height);
+            rig.point(100.0 + offset, 20.0);
+            motion::take_action();
+            let left = mouse::Button::Left;
+            rig.send(view(), &[Event::Mouse(mouse::Event::ButtonPressed(left))]);
+            let (messages, _) = rig.send(view(), &[Event::Mouse(mouse::Event::ButtonReleased(left))]);
+            assert_eq!(messages, [TestMsg::Hit]);
+            assert_eq!(motion::take_action(), Some(Point::new(100.0 + offset, 20.0)));
+        }
     }
 
     /// Content that fades in a sliding block is veiled where it is drawn.

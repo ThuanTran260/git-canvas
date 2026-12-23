@@ -462,6 +462,7 @@ mod tests {
     use crate::views::glass_gpu::{tests::SUBMITTED, Pass};
     use crate::views::guide_zone::overlay_harness;
     use crate::widgets::test_rig::{Rig, Shot};
+    use crate::widgets::wave_link::scroll_tracked;
 
     /// What `drive_surface` asks of the shell for one `RedrawRequested` at `now`.
     fn redraw_asked_after(surface: SurfaceInput<'_>, now: Instant) -> window::RedrawRequest {
@@ -706,6 +707,47 @@ mod tests {
         let booting = SurfaceInput { cover: 0.5, ..still };
         let (_, drawn) = passes(&mut rig, 48, fading(&[0.5], booting));
         assert_eq!(drawn, [Pass::Surface, Pass::Veils, Pass::Cover]);
+    }
+
+    /// At a fractional display scale the edges of a block fall between pixels, and iced snaps
+    /// them. The veil takes the same pixels: none of the block is left, none of the next one
+    /// is taken.
+    #[test]
+    fn a_veil_covers_the_pixels_of_its_block_at_every_scale() {
+        let Some(mut rig) = gpu_rig() else { return };
+        // White blocks of 101 x 41 with a red border, each 1 px further to the right; every
+        // second one is seen at `opacity`, and the bottom of the list cuts the last.
+        let view = |opacity: f32| -> Element<'static, u8> {
+            let blocks = (0..8_u32).map(|i| {
+                let block = container(gap()).width(101).height(41).style(|_| container::Style {
+                    background: Some(iced::Color::WHITE.into()),
+                    border: iced::Border { color: iced::Color::from_rgb(1.0, 0.0, 0.0), width: 1.0, ..Default::default() },
+                    ..Default::default()
+                });
+                let seen = if i % 2 == 0 { 1.0 } else { opacity };
+                container(veil::faded(block, seen)).padding(iced::Padding::ZERO.left(i)).into()
+            });
+            let list = iced::widget::scrollable(iced::widget::column(blocks)).height(307).width(400);
+            let center = iced::widget::column![scroll_tracked(list)];
+            three_column(gap().into(), gap().into(), center.into(), gap().into(), 1.0, SurfaceInput::STILL)
+        };
+        for scale in [1.25, 1.5, 1.75] {
+            rig.scale = scale;
+            let bare = rig.frame(0, view(0.0));
+            // So faint that it adds less than 1 of 255, but drawn and veiled.
+            let (veiled, drawn) = passes(&mut rig, 16, view(0.001));
+            assert_eq!(drawn, [Pass::Surface, Pass::Veils]);
+            let width = (rig.size.width * scale) as usize;
+            let off: Vec<(usize, usize)> = bare
+                .pixels()
+                .chunks(4)
+                .zip(veiled.pixels().chunks(4))
+                .enumerate()
+                .filter(|(_, (a, b))| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 1))
+                .map(|(at, _)| (at % width, at / width))
+                .collect();
+            assert!(off.is_empty(), "at {scale}: {} pixels are off, the first at {:?}", off.len(), off[0]);
+        }
     }
 
     #[test]
