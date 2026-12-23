@@ -155,7 +155,10 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Switch<'_, M> {
         | Event::Touch(touch::Event::FingerPressed { .. }) = event
         {
             if let Some(message) = self.on_toggle.as_ref().filter(|_| over) {
-                motion::note_action(motion::window_point(bounds.center()));
+                // What was already taken by something above is not the person acting here.
+                if !shell.is_event_captured() {
+                    motion::note_action(motion::window_point(bounds.center()));
+                }
                 shell.publish(message.clone());
                 shell.capture_event();
             }
@@ -386,6 +389,33 @@ mod tests {
             assert_eq!(messages, vec![Msg::Flip]);
             assert_eq!(motion::take_action(), Some(Point::new(28.0, 19.0)));
         }
+    }
+
+    #[test]
+    fn a_captured_event_is_not_noted_as_the_place() {
+        use iced::advanced::{clipboard, layout, Layout, Shell};
+
+        motion::take_action();
+        let renderer = crate::theme::test_renderer(13.0);
+        let mut view = view(false, true);
+        let mut tree = iced::advanced::widget::Tree::new(&view);
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(70.0, 40.0));
+        let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        shell.capture_event();
+        view.as_widget_mut().update(
+            &mut tree,
+            &press(),
+            Layout::new(&node),
+            mouse::Cursor::Available(Point::new(INSIDE.0, INSIDE.1)),
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &iced::Rectangle::with_size(iced::Size::new(70.0, 40.0)),
+        );
+        assert_eq!(messages, vec![Msg::Flip]);
+        assert_eq!(motion::take_action(), None);
     }
 
     #[test]

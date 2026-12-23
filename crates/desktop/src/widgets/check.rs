@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::text::{self, Renderer as _};
-use iced::advanced::widget::{text as label_text, tree, Operation, Tree, Widget};
+use iced::advanced::widget::{text as label_text, tree, Tree, Widget};
 use iced::advanced::{mouse, renderer, Clipboard, Renderer as _, Shell};
 use iced::widget::checkbox::{Status, Style};
 use iced::{
@@ -129,6 +129,9 @@ struct State {
     tick: Progress,
     /// The colours on their way; `None` before the first redraw.
     look: Option<Fade<Style>>,
+    /// While the tick is being undrawn: the box's look as that began, and how much of the tick
+    /// there was.
+    undraw: Option<(Style, f32)>,
     /// What the last redraw showed.
     status: Option<Status>,
     clock: FrameClock,
@@ -136,18 +139,34 @@ struct State {
 }
 
 impl State {
-    /// One redraw: moves the tick and the colours; true while either still moves.
+    /// One redraw: moves the tick and the colours; true while either still moves. Switched off,
+    /// the box fades by the same share of the way as the tick goes, so that the tick is seen
+    /// going.
     fn animate(&mut self, now: Instant, on: bool, target: Style) -> bool {
         let look = self.look.get_or_insert_with(|| Fade::new(target));
-        look.aim(target);
+        let share = self.tick.value();
+        if on || share <= 0.0 {
+            self.undraw = None;
+        } else if self.undraw.is_none() {
+            self.undraw = Some((look.value(), share));
+        }
         self.tick.aim(f32::from(u8::from(on)));
         let dt = self.clock.dt(now);
         if motion::reduced_motion() {
-            look.snap();
             self.tick.snap();
         } else {
-            look.step(dt, FADE_SECS);
             self.tick.step(dt);
+        }
+        if let Some((from, start)) = self.undraw {
+            let left = (self.tick.value() / start).min(1.0);
+            *look = Fade::new(Style::mix(target, from, left));
+        } else {
+            look.aim(target);
+            if motion::reduced_motion() {
+                look.snap();
+            } else {
+                look.step(dt, FADE_SECS);
+            }
         }
         let moving = !look.is_settled() || !self.tick.is_settled();
         self.clock.mark(now, moving);
@@ -164,6 +183,7 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Check<'_, M> {
         tree::State::new(State {
             tick: Progress::new(f32::from(u8::from(self.on)), MARK_STIFFNESS),
             look: None,
+            undraw: None,
             status: None,
             clock: FrameClock::default(),
             label: label_text::State::default(),
@@ -207,16 +227,6 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Check<'_, M> {
         )
     }
 
-    fn operate(
-        &mut self,
-        _tree: &mut Tree,
-        layout: Layout<'_>,
-        _renderer: &Renderer,
-        operation: &mut dyn Operation,
-    ) {
-        operation.text(None, layout.bounds(), self.label);
-    }
-
     fn update(
         &mut self,
         tree: &mut Tree,
@@ -234,7 +244,10 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Check<'_, M> {
         | Event::Touch(touch::Event::FingerPressed { .. }) = event
         {
             if let Some(message) = self.on_toggle.as_ref().filter(|_| over) {
-                motion::note_action(motion::window_point(bounds.center()));
+                // What was already taken by something above is not the person acting here.
+                if !shell.is_event_captured() {
+                    motion::note_action(motion::window_point(bounds.center()));
+                }
                 shell.publish(message.clone());
                 shell.capture_event();
             }
@@ -355,7 +368,7 @@ mod tests {
 
     use super::*;
     use crate::motion;
-    use crate::widgets::test_rig::{Rig, Shot};
+    use crate::widgets::test_rig::{distance, Rig, Shot};
 
     #[derive(Debug, Clone, PartialEq)]
     enum Msg {
@@ -481,6 +494,72 @@ mod tests {
         assert!(worst(gone.pixels(), off.pixels()) <= 8);
     }
 
+    /// The widget's own update, on a shell whose event something above has already taken.
+    fn pressed_after_capture<'a>(view: Element<'a, Msg>) -> Vec<Msg> {
+        use iced::advanced::{clipboard, layout, Layout, Shell};
+
+        let renderer = theme::test_renderer(13.0);
+        let mut view = view;
+        let mut tree = iced::advanced::widget::Tree::new(&view);
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(160.0, 40.0));
+        let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        shell.capture_event();
+        view.as_widget_mut().update(
+            &mut tree,
+            &press(),
+            Layout::new(&node),
+            mouse::Cursor::Available(Point::new(BOX.0, BOX.1)),
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &iced::Rectangle::with_size(iced::Size::new(160.0, 40.0)),
+        );
+        messages
+    }
+
+    #[test]
+    fn a_captured_event_is_not_noted_as_the_place() {
+        motion::take_action();
+        assert_eq!(pressed_after_capture(view(false, true)), vec![Msg::Flip]);
+        assert_eq!(motion::take_action(), None);
+    }
+
+    #[test]
+    fn a_touch_toggles_and_says_where() {
+        let mut rig = rig();
+        rig.point(LABEL.0, LABEL.1);
+        let touch = Event::Touch(iced::touch::Event::FingerPressed {
+            id: iced::touch::Finger(1),
+            position: Point::new(LABEL.0, LABEL.1),
+        });
+        let (messages, _) = rig.send(view(false, true), &[touch]);
+        assert_eq!(messages, vec![Msg::Flip]);
+        assert!(motion::take_action().is_some());
+    }
+
+    #[test]
+    fn the_tick_is_seen_going() {
+        let mut rig = rig();
+        let ticked = rig.frame(0, view(true, true));
+        // A pixel of the short arm: the darkest one on the left half of the box.
+        let (x, y) = (11..17)
+            .flat_map(|x| (13..23).map(move |y| (x, y)))
+            .min_by_key(|(x, y)| ticked.pixel(*x, *y)[2])
+            .expect("a pixel");
+        rig.frame(1000, view(false, true));
+        // Half of the undraw with spring 420.
+        let mid = rig.frame(1082, view(false, true));
+        assert!(mid.asks);
+        let (tick, face) = (mid.pixel(x, y), mid.pixel(12, 13));
+        assert!(distance(tick, face) >= 40, "tick {tick:?} on {face:?}");
+        let gone = settle(&mut rig, 1098, false);
+        let off = Rig::new(160.0, 40.0).frame(0, old(false, true, STYLES[0]));
+        assert!(worst(gone.pixels(), off.pixels()) <= 8);
+        assert!(!rig.frame(5000, view(false, true)).asks);
+    }
+
     #[test]
     fn a_click_on_the_label_toggles() {
         for at in [BOX, LABEL] {
@@ -519,37 +598,5 @@ mod tests {
         assert!(!now.asks);
         let on = Rig::new(160.0, 40.0).frame(0, old(true, true, STYLES[0]));
         assert!(worst(now.pixels(), on.pixels()) <= 8);
-    }
-
-    #[test]
-    fn the_label_is_read_by_operations() {
-        use iced::advanced::widget::{Id, Operation};
-        use iced::Rectangle;
-
-        #[derive(Default)]
-        struct Texts(Vec<String>);
-        impl Operation for Texts {
-            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-                operate(self);
-            }
-            fn text(&mut self, _id: Option<&Id>, _bounds: Rectangle, text: &str) {
-                self.0.push(text.to_owned());
-            }
-        }
-
-        let renderer = theme::test_renderer(13.0);
-        let mut element = view(false, true);
-        let mut tree = iced::advanced::widget::Tree::new(&element);
-        let limits = iced::advanced::layout::Limits::new(iced::Size::ZERO, iced::Size::new(160.0, 40.0));
-        let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
-        let mut texts = Texts::default();
-        element.as_widget_mut().operate(
-            &mut tree,
-            iced::advanced::Layout::new(&node),
-            &renderer,
-            &mut texts,
-        );
-
-        assert_eq!(texts.0, vec!["Chỉ tô ô trống".to_owned()]);
     }
 }
