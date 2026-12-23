@@ -7,6 +7,7 @@ use std::sync::{LazyLock, Mutex};
 use git_canvas_core::browse::{FileDiff, Line, LineKind};
 use iced::advanced::text::{self, Paragraph as _};
 use iced::{alignment, Pixels, Size};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::theme::MONO_FONT;
 
@@ -19,35 +20,45 @@ const MEASURE_SIZE: f32 = 100.0;
 /// What rounding may add to a sum of advances.
 const SLACK: f32 = 1e-3;
 
-/// Advance of `c`, drawn on its own, in advances of one [`MONO_FONT`] character. 0 for what only
-/// changes the character before it.
+/// Advance of `c`, drawn on its own, in advances of one [`MONO_FONT`] character.
 pub fn advance(c: char) -> f32 {
-    // ASCII, Latin and Vietnamese are all in the font, one advance each.
-    if matches!(c, '\0'..='\u{ac}' | '\u{ae}'..='\u{24f}' | '\u{1e00}'..='\u{1eff}' | '₫') {
-        return 1.0;
+    cluster_width(c.encode_utf8(&mut [0; 4]))
+}
+
+/// Width of one cluster as it is drawn. Fallback fonts differ between PCs, so what the bundled
+/// font does not cover is measured, once, and kept.
+fn cluster_width(cluster: &str) -> f32 {
+    let mut chars = cluster.chars();
+    let Some(first) = chars.next() else { return 0.0 };
+    let mut key = cluster;
+    if chars.next().is_none() {
+        // ASCII, Latin and Vietnamese are all in the font, one advance each.
+        if matches!(first, '\0'..='\u{ac}' | '\u{ae}'..='\u{24f}' | '\u{1e00}'..='\u{1eff}' | '₫')
+        {
+            return 1.0;
+        }
+        // Every ideograph or syllable of a block is as wide as the next one.
+        match first {
+            '\u{2e80}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}' => {
+                key = "中";
+            }
+            '\u{ac00}'..='\u{d7a3}' => key = "한",
+            _ => {}
+        }
     }
-    if is_extend(c) || matches!(c, '\u{ad}' | '\u{200b}' | '\u{2060}'..='\u{2064}' | '\u{feff}') {
-        return 0.0;
-    }
-    // Every ideograph, kana or syllable of a block is as wide as the next one.
-    let c = match c {
-        '\u{2e80}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}' => '中',
-        '\u{ac00}'..='\u{d7a3}' => '한',
-        _ => c,
-    };
-    static MEASURED: LazyLock<Mutex<HashMap<char, f32>>> = LazyLock::new(Default::default);
+    static MEASURED: LazyLock<Mutex<HashMap<Box<str>, f32>>> = LazyLock::new(Default::default);
     let cached = || MEASURED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let known = cached().get(&c).copied();
+    let known = cached().get(key).copied();
     known.unwrap_or_else(|| {
         // Not under the lock: shaping takes the font system's.
-        let wide = measure(c);
-        cached().insert(c, wide);
+        let wide = measure(key);
+        cached().insert(key.into(), wide);
         wide
     })
 }
 
-/// What iced's text shaping gives for `c`.
-fn measure(c: char) -> f32 {
+/// What iced's text shaping gives for `content`, in advances of "0".
+fn measure(content: &str) -> f32 {
     // Tests have no app to load the bundled fonts.
     #[cfg(test)]
     crate::theme::register_bundled_fonts_for_test();
@@ -66,68 +77,17 @@ fn measure(c: char) -> f32 {
         })
         .min_width()
     };
-    wide(c.encode_utf8(&mut [0; 4])) / wide("0")
+    wide(content) / wide("0")
 }
 
-/// Whether `c` belongs to the character before it: combining marks, joiners, variation
-/// selectors, skin tones, tags and the later letters of a Korean syllable.
-fn is_extend(c: char) -> bool {
-    matches!(c,
-        '\u{300}'..='\u{36f}' | '\u{483}'..='\u{489}' | '\u{591}'..='\u{5bd}'
-        | '\u{610}'..='\u{61a}' | '\u{64b}'..='\u{65f}' | '\u{6d6}'..='\u{6dc}'
-        | '\u{900}'..='\u{903}' | '\u{93a}'..='\u{93c}' | '\u{93e}'..='\u{94f}'
-        | '\u{951}'..='\u{957}' | '\u{981}'..='\u{983}' | '\u{9bc}' | '\u{9be}'..='\u{9d7}'
-        | '\u{e31}' | '\u{e34}'..='\u{e3a}' | '\u{e47}'..='\u{e4e}'
-        | '\u{eb1}' | '\u{eb4}'..='\u{ebc}' | '\u{ec8}'..='\u{ecd}'
-        | '\u{1160}'..='\u{11ff}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}'
-        | '\u{200c}' | '\u{200d}' | '\u{20d0}'..='\u{20ff}' | '\u{302a}'..='\u{302f}'
-        | '\u{3099}' | '\u{309a}' | '\u{fe00}'..='\u{fe0f}' | '\u{fe20}'..='\u{fe2f}'
-        | '\u{1f3fb}'..='\u{1f3ff}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
-}
-
-fn is_flag_letter(c: char) -> bool {
-    matches!(c, '\u{1f1e6}'..='\u{1f1ff}')
-}
-
-/// The first of what is never split: a character with what belongs to it, an emoji sequence or
-/// a flag. `text` is not empty.
-fn first_cluster(text: &str) -> &str {
-    let mut chars = text.char_indices();
-    let Some((_, first)) = chars.next() else { return text };
-    let mut joined = first == '\u{200d}';
-    let mut flag = is_flag_letter(first);
-    for (at, c) in chars {
-        let glued = is_extend(c) || (joined && !c.is_ascii()) || (flag && is_flag_letter(c));
-        if !glued {
-            return &text[..at];
-        }
-        joined = c == '\u{200d}';
-        flag = false;
-    }
-    text
-}
-
-/// The clusters of `text` with their byte offsets.
+/// The clusters of `text` with their byte offsets: extended grapheme clusters, which are never
+/// split.
 fn clusters(text: &str) -> impl Iterator<Item = (usize, &str)> {
-    let mut at = 0;
-    std::iter::from_fn(move || {
-        let rest = text.get(at..).filter(|rest| !rest.is_empty())?;
-        let cluster = first_cluster(rest);
-        at += cluster.len();
-        Some((at - cluster.len(), cluster))
-    })
-}
-
-fn cluster_width(cluster: &str) -> f32 {
-    let mut chars = cluster.chars();
-    let Some(first) = chars.next() else { return 0.0 };
-    // A flag, or a symbol asked to look like an emoji.
-    let emoji = chars.any(|c| c == '\u{fe0f}' || c == '\u{20e3}' || is_flag_letter(c));
-    if emoji {
-        advance('😀')
-    } else {
-        advance(first)
-    }
+    // In ASCII every byte is one (the data layer leaves no "\r\n" in a line).
+    let ascii = text.is_ascii();
+    let bytes = ascii.then(|| (0..text.len()).map(|at| (at, &text[at..at + 1])));
+    let others = (!ascii).then(|| text.grapheme_indices(true));
+    bytes.into_iter().flatten().chain(others.into_iter().flatten())
 }
 
 /// Width of `text` in character advances: where a mark or a piece of a line starts and ends.
@@ -280,7 +240,8 @@ fn wrap(line: &str, room: f32, mut piece: impl FnMut(Range<usize>, f32)) {
     let (mut start, mut used, mut indent) = (0, 0.0_f32, 0.0);
     // Where the current piece may end, and the width up to there.
     let mut breakable: Option<(usize, f32)> = None;
-    // The leading indent offers no break: it would leave an empty row.
+    // The leading indent offers no break, which would leave a row of spaces; only an indent as
+    // wide as the room fills one.
     let mut word_seen = false;
     for (at, cluster) in clusters(line) {
         let space = cluster.starts_with(char::is_whitespace);
@@ -458,7 +419,8 @@ mod tests {
         let upper = vietnamese.to_uppercase();
         for c in vietnamese.chars().chain(upper.chars()).chain("0 ~{}₫".chars()) {
             assert_eq!(advance(c), 1.0, "{c:?}");
-            assert!((measure(c) - 1.0).abs() < 0.01, "{c:?} measures {}", measure(c));
+            let drawn = measure(&c.to_string());
+            assert!((drawn - 1.0).abs() < 0.01, "{c:?} measures {drawn}");
         }
     }
 
@@ -469,19 +431,50 @@ mod tests {
             assert!((1.2..3.0).contains(&wide), "{c:?}: {wide}");
             assert_eq!(advance(c), wide, "the same from the cache");
         }
-        assert_eq!(advance('中'), advance('語'));        for c in ['\u{301}', '\u{323}', '\u{200d}', '\u{fe0f}'] {
+        assert_eq!(advance('中'), advance('語'));
+        for c in ['\u{301}', '\u{323}', '\u{200d}', '\u{fe0f}'] {
             assert_eq!(advance(c), 0.0, "{c:?}");
+        }
+    }
+
+    /// What a reader takes for one character, in scripts and sequences made of several.
+    const CLUSTERS: [(&str, &str); 13] = [
+        ("Hebrew with a sin dot", "\u{5e9}\u{5c2}"),
+        ("Hebrew with a rafe", "\u{5d1}\u{5bf}"),
+        ("Arabic with a superscript alef", "\u{644}\u{670}"),
+        ("Arabic with a small high mark", "\u{645}\u{6e2}"),
+        ("Tamil vowel sign", "\u{ba8}\u{bbf}"),
+        ("Tamil virama", "\u{bae}\u{bcd}"),
+        ("Khmer vowel", "\u{1780}\u{17b6}"),
+        ("half-width katakana", "\u{ff76}\u{ff9e}"),
+        ("decomposed Vietnamese", "e\u{302}\u{301}"),
+        ("ZWJ family", "👨\u{200d}👩\u{200d}👧"),
+        ("flag", "🇻🇳"),
+        ("Hangul jamo", "\u{1112}\u{1161}\u{11ab}"),
+        ("late Hangul jamo", "\u{1100}\u{d7b0}\u{d7cb}"),
+    ];
+
+    #[test]
+    fn marks_and_sequences_are_one_cluster_in_every_script() {
+        for (name, cluster) in CLUSTERS {
+            let content = cluster.repeat(3);
+            assert_eq!(texts(&content, 0.01), [cluster; 3], "{name}");
         }
     }
 
     #[test]
     fn a_cluster_is_as_wide_as_what_is_drawn() {
-        assert_eq!(width("Tie\u{302}\u{301}ng"), 5.0);
-        assert_eq!(width("👨\u{200d}👩\u{200d}👧"), advance('👨'));
-        assert_eq!(width("👍🏽"), advance('👍'));
-        assert_eq!(width("🇻🇳"), advance('😀'));
-        assert_eq!(width("❤\u{fe0f}"), advance('😀'));
-        assert_eq!(width(""), 0.0);
+        let more = [("skin tone", "👍🏽"), ("emoji style", "❤\u{fe0f}"), ("keycap", "1\u{fe0f}\u{20e3}")];
+        for (name, cluster) in CLUSTERS.into_iter().chain(more) {
+            let (shown, drawn) = (width(cluster), measure(cluster));
+            assert!((shown - drawn).abs() < 0.01, "{name}: {shown}, drawn {drawn}");
+        }
+        // Inside a line, where a mark is placed after it.
+        for content in ["ab🇻🇳cd🇯🇵ef", "x = \"👨\u{200d}👩\u{200d}👧\"; // Tie\u{302}\u{301}ng"] {
+            let (shown, drawn) = (width(content), measure(content));
+            assert!((shown - drawn).abs() < 0.05, "{content}: {shown}, drawn {drawn}");
+        }
+        assert_eq!(width("Tie\u{302}\u{301}ng"), 5.0);        assert_eq!(width(""), 0.0);
     }
 
     #[test]
