@@ -403,6 +403,11 @@ fn header_buttons_act_when_released_on_them() {
     assert_eq!(map.click(map.button(&Zone::Smaller)), Outcome::Captured, "at 10 px");
     assert_eq!(map.click(map.button(&Zone::Prev)), Outcome::Step(-1));
     assert_eq!(map.click(map.button(&Zone::Next)), Outcome::Step(1));
+    map.cards.set_steps(false);
+    for off in [Zone::Prev, Zone::Next] {
+        assert_eq!(map.click(map.button(&off)), Outcome::Captured, "{off:?} leads nowhere");
+    }
+    map.cards.set_steps(true);
     assert_eq!(map.click(map.button(&Zone::Fill)), Outcome::Look(id));
     assert_eq!(map.cards.filled(), Some(id));
     map.look();

@@ -357,6 +357,16 @@ impl Tree {
         path
     }
 
+    /// Whether the commit of a file has another one loaded.
+    pub fn has_siblings(&self, file: &Key) -> bool {
+        let commit = file.commit().and_then(|commit| self.get(&commit));
+        let files = commit.iter().flat_map(|node| &node.children).map(|&at| &self.nodes[at]);
+        let mut files = files.filter(|node| node.kind == Kind::File);
+        self.find(file).is_some()
+            && matches!(file, Key::File(..))
+            && files.any(|node| node.key != *file)
+    }
+
     /// The loaded files of a commit.
     pub fn files(&self, commit: &Key) -> Vec<Key> {
         let children = self.get(commit).map_or(&[][..], |node| &node.children);

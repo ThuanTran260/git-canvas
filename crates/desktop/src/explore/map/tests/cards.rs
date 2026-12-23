@@ -227,11 +227,18 @@ fn a_card_that_did_not_load_tells_why_and_how_to_try_again() {
 
 /// A filled quad of this colour, in the map's last picture.
 fn pixel(map: &mut Drive, at: Point) -> [u8; 3] {
+    pixels(map, [at])[0]
+}
+
+/// Several from one picture, as each takes long to draw.
+fn pixels<const N: usize>(map: &mut Drive, places: [Point; N]) -> [[u8; 3]; N] {
     let shot = map.draw();
     let width = (map.view.width + OFFSET.x) as usize;
-    let at = at + OFFSET;
-    let start = (at.y as usize * width + at.x as usize) * 4;
-    [shot[start], shot[start + 1], shot[start + 2]]
+    places.map(|at| {
+        let at = at + OFFSET;
+        let start = (at.y as usize * width + at.x as usize) * 4;
+        [shot[start], shot[start + 1], shot[start + 2]]
+    })
 }
 
 fn near(a: [u8; 3], b: iced::Color) -> bool {
@@ -559,6 +566,58 @@ fn with_several_files_up_and_down_go_from_section_to_section() {
     }
     assert_eq!(map.chosen(), files, "all are still chosen");
     assert_eq!(map.state.borrow().camera.state(), camera, "the map stays");
+}
+
+#[test]
+fn up_and_down_look_disabled_where_they_lead_nowhere() {
+    /// Whether ↑ and ↓ look like the button that cannot make the text smaller still.
+    fn off(map: &mut Drive, what: &str) -> bool {
+        map.centre(map.shared().target().center(), 1.0);
+        map.press_zone(&map.shared(), &Zone::Smaller);
+        map.rest();
+        map.pointer = Point::new(-1.0, -1.0);
+        let card = map.shared();
+        // The colour of each button, beside its label.
+        let places = [Zone::Smaller, Zone::Larger, Zone::Prev, Zone::Next]
+            .map(|zone| map.zone(&card, &zone) - Vector::new(8.0, 0.0));
+        let [off, on, up, down] = pixels(map, places);
+        assert_ne!(off, on, "{what}");
+        assert_eq!(up, down, "{what}");
+        assert!(up == off || up == on, "{what}: {up:?}");
+        up == off
+    }
+
+    let mut map = Drive::full(60);
+    let pr = map.first(Kind::Pr);
+    let at = map.look_at(&pr);
+    map.click(at);
+    assert!(off(&mut map, "a pull request"));
+
+    // One of three files, two of them, and one of two while the other has a card of its own.
+    assert!(!off(&mut Drive::chose(1).0, "one of three"));
+    let (mut map, files) = Drive::chose(2);
+    assert!(!off(&mut map, "two of three"));
+    map.press_zone(&map.shared(), &Zone::PullOut(files[1].clone()));
+    map.rest();
+    assert_eq!(map.count(), 2);
+    assert!(off(&mut map, "the last one on the shared card"));
+
+    // The only file of its commit.
+    let mut map = Drive::full(60);
+    let file = three_texts(&map.tree)[0].clone();
+    let commit = file.commit().expect("a commit");
+    let at = map.known.commits.iter().position(|(repo, sha, _)| {
+        Key::Commit(repo.clone(), sha.clone()) == commit
+    });
+    let (repo, sha, detail) = map.known.commits[at.expect("known")].clone();
+    let mut alone = (*detail).clone();
+    alone.files.truncate(1);
+    map.tree.set_detail(&repo, &sha, &alone);
+    let at = map.look_at(&file);
+    map.click(at);
+    assert!(off(&mut map, "the only file"));
+    let next = map.press_zone(&map.shared(), &Zone::Next);
+    assert_eq!((next, map.selected()), (vec![], Some(file)));
 }
 
 #[test]

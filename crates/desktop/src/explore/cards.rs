@@ -51,6 +51,8 @@ pub struct Card {
     pub scroll: f32,
     /// Put somewhere by hand, so `place` leaves it.
     pub moved: bool,
+    /// Whether ↑ and ↓ lead to another file or section, as `Cards::set_steps` was told.
+    pub steps: bool,
     pub frame: Frame,
     /// Whether the shared card has been given its place beside the files.
     placed: bool,
@@ -218,6 +220,14 @@ impl Cards {
         }
     }
 
+    /// Says whether ↑ and ↓ of the shared card lead anywhere, which only the tree can tell for
+    /// a single file.
+    pub fn set_steps(&mut self, steps: bool) {
+        if let Some(card) = &mut self.shared {
+            card.steps = steps;
+        }
+    }
+
     /// The ↑ and ↓ of the shared card, `by` being -1 or 1. With one file chosen it is replaced
     /// by a neighbour in `files`, round the ends; with several, the answer is the section to
     /// scroll to. `None` when there is nothing to go to.
@@ -277,6 +287,7 @@ impl Cards {
             split: shared.split,
             scroll: 0.0,
             moved: at.is_some(),
+            steps: false,
             frame: Frame::new(start, text_px, HandSize::default(), false, two),
             placed: true,
             current: None,
@@ -477,6 +488,7 @@ impl Cards {
             split: MIDDLE,
             scroll: 0.0,
             moved: false,
+            steps: true,
             frame: Frame::new(Point::ORIGIN, self.text_px(), self.shared_size, true, false),
             placed: false,
             current: None,

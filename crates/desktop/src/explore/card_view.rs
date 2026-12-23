@@ -268,8 +268,8 @@ impl<'a> View<'a> {
         match zone {
             Zone::Columns if self.card.two => ("Một cột", false),
             Zone::Columns => ("Hai cột", false),
-            Zone::Prev => ("↑", false),
-            Zone::Next => ("↓", false),
+            Zone::Prev => ("↑", !self.card.steps),
+            Zone::Next => ("↓", !self.card.steps),
             Zone::Smaller => ("A−", self.body.text_px <= 10.0),
             Zone::Larger => ("A+", self.body.text_px >= 20.0),
             Zone::PutBack => ("⇤", false),

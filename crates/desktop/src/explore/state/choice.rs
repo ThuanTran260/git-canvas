@@ -63,6 +63,8 @@ impl MapState {
     /// with its first file.
     pub fn place_cards(&mut self, tree: &Tree) {
         self.sync(tree);
+        let steps = self.can_step(tree);
+        self.cards.set_steps(steps);
         let shown = |key: &Key| tree.shown_or_ancestor(key).and_then(|at| self.layout[at]);
         let Some(first) = self.cards.chosen().find_map(shown) else { return };
         // Pull requests and comments are narrower than the files below them.
@@ -73,6 +75,15 @@ impl MapState {
             .filter_map(shown)
             .fold(column, |right, rect| right.max(rect.x + rect.width));
         self.cards.place(right, first.y, self.view);
+    }
+
+    /// Whether ↑ and ↓ lead to another section of the shared card, or put another file on it.
+    fn can_step(&self, tree: &Tree) -> bool {
+        let Some(card) = self.cards.all().find(|card| card.shared) else { return false };
+        match card.sections.as_slice() {
+            [only] => self.cards.chosen().count() == 1 && tree.has_siblings(&only.key),
+            several => several.len() > 1,
+        }
     }
 
     /// Opens or closes a branch and keeps it in place meanwhile.
