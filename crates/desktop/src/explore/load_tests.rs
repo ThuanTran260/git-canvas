@@ -363,16 +363,20 @@ fn a_rate_limit_shows_the_local_time_and_keeps_what_is_loaded() {
     let tickets = rig.open(&more(repo_key()));
     let kind = BrowseErrorKind::RateLimited { reset: Some(reset) };
     rig.answer(&tickets, failed_history(kind, "Đã vượt giới hạn."));
-    let message = "GitHub tạm giới hạn đến 03:05".to_string();
-    assert_eq!(rig.branch(&repo_key()), Branch::Failed(message));
+    let node = |rig: &Rig| {
+        let node = rig.tree.get(&failed(repo_key())).expect("a retry");
+        (node.title.clone(), node.detail.clone())
+    };
+    assert_eq!(node(&rig), ("Thử lại sau 03:05".into(), "GitHub tạm giới hạn".into()));
     assert!(rig.has(&commit_key(1)));
 
     let again = rig.open(&failed(repo_key()));
     assert_eq!(requests(&again), requests(&tickets), "the same page, not the first");
     let kind = BrowseErrorKind::RateLimited { reset: None };
     rig.answer(&again, failed_history(kind, "Đã vượt giới hạn."));
-    assert_eq!(rig.branch(&repo_key()), Branch::Failed("Đã vượt giới hạn.".into()));
+    assert_eq!(node(&rig), ("Thử lại".into(), "GitHub tạm giới hạn".into()));
 }
+
 
 #[test]
 fn more_asks_with_the_saved_cursor() {

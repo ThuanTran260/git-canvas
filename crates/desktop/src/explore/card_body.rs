@@ -19,7 +19,9 @@ pub const HEAD: f32 = 38.0;
 pub const SEC: f32 = 29.0;
 /// What stands before the old path of a renamed file.
 const RENAMED: &str = "Đổi tên từ ";
-/// Height of a line that says where a file is, or was.
+/// Under the first section of each merge commit on a card.
+const MERGED: &str = "Commit merge: so với commit cha đầu tiên";
+/// Height of a line that says where a file is, or was, or what it is compared with.
 pub const INFO: f32 = 18.0;
 /// Space under the body.
 pub const BOTTOM: f32 = 6.0;
@@ -48,8 +50,8 @@ pub struct Slot {
     pub wrapped: Option<Arc<Wrapped>>,
     /// The room `wrapped` was cut for.
     columns: Columns,
-    /// The lines under the header that say where the file is, or was: words that stay, and a
-    /// path that is cut at its start.
+    /// The lines under the header that say where the file is, or was, and what it is compared
+    /// with: words that stay, and a path, if any, that is cut at its start.
     pub info: Vec<(&'static str, String)>,
     /// Content px above the section.
     pub top: f32,
@@ -490,6 +492,7 @@ impl CardBodies {
         };
         // A set of the old sections, as there can be thousands.
         let kept: HashMap<&Key, &Slot> = old.slots.iter().map(|slot| (&slot.key, slot)).collect();
+        let mut merges: HashSet<Key> = HashSet::new();
         for section in &card.sections {
             let source = self.sources.entry(section.key.clone()).or_insert_with(|| {
                 Arc::new(Source::new(&section.key, SectionText::Loading))
@@ -516,7 +519,10 @@ impl CardBodies {
             let path = (!card.shared && matches!(section.key, Key::File(..)))
                 .then(|| ("", source.title.clone()));
             let renamed = source.old_path.as_ref().map(|old| (RENAMED, old.clone()));
-            let info: Vec<_> = path.into_iter().chain(renamed).collect();
+            let first = source.is_merged()
+                && section.key.commit().is_some_and(|commit| merges.insert(commit));
+            let merged = first.then(|| (MERGED, String::new()));
+            let info: Vec<_> = path.into_iter().chain(renamed).chain(merged).collect();
             let header = if card.shared { SEC } else { 0.0 };
             let head = header + info.len() as f32 * INFO;
             body.slots.push(Slot {

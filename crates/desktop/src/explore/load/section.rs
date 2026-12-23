@@ -12,7 +12,9 @@ impl Loader {
                 let detail = self.detail(repo, sha);
                 let mut files = detail.iter().flat_map(|detail| &detail.files);
                 if let Some(file) = files.find(|file| *file.path == **path) {
-                    return SectionText::Diff(file.clone());
+                    let merge = detail.as_ref().is_some_and(|detail| detail.merge);
+                    let show = if merge { SectionText::Merged } else { SectionText::Diff };
+                    return show(file.clone());
                 }
                 let commit = Key::Commit(repo.clone(), sha.clone());
                 self.on_its_way(&commit).or(detail.map(|_| Prose::Gone))

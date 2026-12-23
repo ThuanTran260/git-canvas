@@ -178,7 +178,7 @@ impl Loader {
         if self.in_flight(branch) {
             return Some(Prose::Loading);
         }
-        self.failed.get(branch).map(|(_, message)| failed(message))
+        self.failed.get(branch).map(|(_, failure)| failed(&failure.message))
     }
 
     /// Why an item is not in its commit's detail.

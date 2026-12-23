@@ -268,8 +268,8 @@ impl<'a> View<'a> {
         match zone {
             Zone::Columns if self.card.two => ("Một cột", false),
             Zone::Columns => ("Hai cột", false),
-            Zone::Prev => ("↑", false),
-            Zone::Next => ("↓", false),
+            Zone::Prev => ("↑", !self.card.steps),
+            Zone::Next => ("↓", !self.card.steps),
             Zone::Smaller => ("A−", self.body.text_px <= 10.0),
             Zone::Larger => ("A+", self.body.text_px >= 20.0),
             Zone::PutBack => ("⇤", false),
@@ -499,7 +499,8 @@ impl<'a> View<'a> {
         }
     }
 
-    /// Where the file is, or was: each path cut at its start, so that its name stays.
+    /// Where the file is, or was, and what it is compared with: each path cut at its start, so
+    /// that its name stays.
     fn info(&self, renderer: &mut Renderer, slot: &Slot, mut y: f32, clip: Rectangle) {
         let width = self.card.rect().width;
         for (words, path) in &slot.info {
@@ -509,8 +510,10 @@ impl<'a> View<'a> {
             let color = role::SECONDARY_LABEL;
             let at = (PAD, text_y);
             let wide = self.write(renderer, words, UI_FONT, LABEL_PX, at, Align::Left, color, clip);
-            let span = (PAD + wide, width - PAD, text_y);
-            self.fitted(renderer, path, MONO_FONT, LABEL_PX, span, true, color, clip);
+            if !path.is_empty() {
+                let span = (PAD + wide, width - PAD, text_y);
+                self.fitted(renderer, path, MONO_FONT, LABEL_PX, span, true, color, clip);
+            }
             y += INFO;
         }
     }

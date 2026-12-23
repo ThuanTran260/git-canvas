@@ -283,13 +283,13 @@ impl MapState {
         }
     }
 
-    /// Undoes one thing: a filled frame, then the cards, then the selection. `false` when
-    /// there is nothing left.
+    /// Undoes one thing: a filled frame, then the cards with the files still to come, then the
+    /// selection. `false` when there is nothing left.
     pub fn escape(&mut self) -> bool {
         self.busy = true;
         if self.cards.filled().is_some() {
             self.unfill();
-        } else if self.cards.all().next().is_some() {
+        } else if self.cards.all().next().is_some() || !self.awaited.is_empty() {
             self.awaited.clear();
             self.cards.retain(|_| false);
             self.synced = None;
@@ -324,6 +324,13 @@ impl MapState {
     fn let_go(&mut self) {
         self.follow = None;
         self.aim = None;
+    }
+
+    /// A press stops the map, whatever moves it.
+    pub fn stop(&mut self) {
+        self.busy = true;
+        self.let_go();
+        self.camera.stop();
     }
 
     /// Zooms around a screen point, as the wheel does.

@@ -598,6 +598,9 @@ impl Input<'_> {
                 let changed = self.cards.smaller();
                 self.reflowed(changed)
             }
+            Zone::Prev | Zone::Next if !self.cards.get(id).is_some_and(|card| card.steps) => {
+                Outcome::Captured
+            }
             Zone::Prev => Outcome::Step(-1),
             Zone::Next => Outcome::Step(1),
             Zone::PutBack => {

@@ -20,6 +20,8 @@ pub enum SectionText {
     /// GitHub no longer has it.
     Gone,
     Diff(Arc<FileDiff>),
+    /// A file of a merge commit, whose changes are those since its first parent.
+    Merged(Arc<FileDiff>),
     Prose { title: String, text: Arc<str>, url: String },
 }
 
@@ -32,6 +34,7 @@ impl std::fmt::Debug for SectionText {
             Self::Gone => "Gone",
 
             Self::Diff(_) => "Diff",
+            Self::Merged(_) => "Merged",
             Self::Prose { .. } => "Prose",
         })
     }
@@ -44,7 +47,9 @@ impl SectionText {
             (Self::Loading, Self::Loading) | (Self::Gone, Self::Gone) => true,
             (Self::Failed { message: a }, Self::Failed { message: b }) => a == b,
 
-            (Self::Diff(a), Self::Diff(b)) => Arc::ptr_eq(a, b),
+            (Self::Diff(a), Self::Diff(b)) | (Self::Merged(a), Self::Merged(b)) => {
+                Arc::ptr_eq(a, b)
+            }
             (
                 Self::Prose { title: a, text: b, url: c },
                 Self::Prose { title: d, text: e, url: f },
@@ -82,7 +87,7 @@ impl Source {
             SectionText::Loading | SectionText::Failed { .. } | SectionText::Gone => {
                 (name, diff_of(Vec::new()))
             }
-            SectionText::Diff(file) => {
+            SectionText::Diff(file) | SectionText::Merged(file) => {
                 (added, removed) = (file.added, file.removed);
                 old_path = file.old_path.as_deref().map(clean);
                 (clean(&file.path), DiffText::new(file))
@@ -101,8 +106,13 @@ impl Source {
         match &self.raw {
             SectionText::Loading | SectionText::Failed { .. } | SectionText::Gone => None,
             SectionText::Prose { url, .. } => Some(url),
-            SectionText::Diff(file) => Some(&file.url),
+            SectionText::Diff(file) | SectionText::Merged(file) => Some(&file.url),
         }
+    }
+
+    /// Whether the changes are those since the first of several parents.
+    pub fn is_merged(&self) -> bool {
+        matches!(self.raw, SectionText::Merged(_))
     }
 
     pub fn is_prose(&self) -> bool {
@@ -144,7 +154,7 @@ impl Source {
     pub fn can_copy(&self) -> bool {
         match &self.raw {
             SectionText::Prose { .. } => true,
-            SectionText::Diff(file) => file.lines.is_some(),
+            SectionText::Diff(file) | SectionText::Merged(file) => file.lines.is_some(),
             _ => false,
         }
     }
@@ -153,7 +163,7 @@ impl Source {
     pub fn copy(&self) -> Option<String> {
         match &self.raw {
             SectionText::Prose { text, .. } => Some(text.to_string()),
-            SectionText::Diff(file) => {
+            SectionText::Diff(file) | SectionText::Merged(file) => {
                 let lines = file.lines.as_ref()?;
                 let mut patch = String::new();
                 for line in lines {

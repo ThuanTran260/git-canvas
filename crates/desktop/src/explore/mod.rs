@@ -22,6 +22,7 @@ mod card_zone;
 mod cards;
 mod chrome;
 mod diff_text;
+mod failure;
 mod frame;
 mod key;
 mod layout;

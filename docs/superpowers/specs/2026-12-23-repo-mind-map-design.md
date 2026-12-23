@@ -135,7 +135,8 @@ A commit shows a CI dot (green, red, amber while running, grey for none) and "pr
 - The sidebar, under steps 1-5, lists the chosen files by commit (title, SHA, date, CI), with +n, −n, the
   totals and a bar, and marks the pulled-out ones. A click flies to that file. With nothing chosen it says
   how to choose.
-- Closing a branch keeps its chosen files; their lines then start at the closed node **[call]**.
+- Closing a branch keeps its chosen files; their lines then start at the closed node **[call]**. A click in
+  the sidebar on such a file flies to that node and leaves the branch closed **[call]**.
 
 ### Zoom and camera
 
@@ -150,7 +151,8 @@ A commit shows a CI dot (green, red, amber while running, grey for none) and "pr
   spike), 95 for fly-to.
 - Text must not visibly jump in size while zooming. The spike's steps of 1/16 octave were too coarse; use
   finer steps or continuous size, whichever stays inside the frame budget.
-- Opening a node keeps it in place and flies so that it and its children fit.
+- Opening a node keeps it in place and flies so that it and its children fit. The flight never goes below
+  50%, where titles can still be read, so a branch too large for that runs past the edge **[call]**.
 
 ### Effects
 
@@ -251,6 +253,7 @@ cards, then the selection.
 `app.rs` gets one `Message::Explore(..)` variant; its async replies are not "from the person" (`app.rs:493`).
 
 - The app owns the map state (camera, open branches, chosen files, cards), so it survives leaving Explore.
+  Another account starts with a fresh map, and with the default text and frame sizes **[call]**.
   The widget borrows it, updates it and asks for its own redraws, so moving does not rebuild the view.
 - A node is known by a stable key (repo, day, SHA, PR number, comment id, path), never by position. A branch
   is not loaded, loading, failed, empty or loaded.
