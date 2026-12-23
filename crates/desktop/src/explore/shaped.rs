@@ -21,9 +21,10 @@ type Paragraph = <Renderer as text::Renderer>::Paragraph;
 pub const LINE_HEIGHT: f32 = 1.3;
 /// The size every text is shaped at.
 const SHAPED_PX: f32 = 16.0;
-/// Texts kept. A renderer holds on to a text only weakly until the frame is over, so this must
-/// stay above the number of texts one frame can show.
-const KEPT: usize = 6000;
+/// Texts kept, about 11.5 KB each, so 23 MB at most. A renderer holds on to a text only weakly
+/// until the frame is over, so this must stay above the number of texts one frame can show: a
+/// 4K map at the lowest zoom with titles shows well under a thousand.
+const KEPT: usize = 2000;
 /// No node or label has room for more characters than this, so a longer text is not shaped whole.
 const CUT_LIMIT: usize = 300;
 
@@ -54,6 +55,11 @@ struct Recent<K, V> {
 impl<K: Clone + Eq + Hash, V: Clone> Recent<K, V> {
     fn new(limit: usize) -> Self {
         Self { entries: HashMap::new(), order: BTreeMap::new(), clock: 0, limit }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
     }
 
     fn get(&mut self, key: &K, make: impl FnOnce() -> V) -> V {
@@ -139,8 +145,14 @@ impl ShapedText {
     /// not even the "…" fits.
     pub fn fit(&self, content: &str, font: Font, px: f32, room: f32, cut: Cut) -> Arc<str> {
         let key = (text_id(content), font, px.to_bits(), room.to_bits(), cut);
-        let fitted = || fit_text(self, content, font, px, room, cut).into();
+        let fitted = || fit_text(content, font, px, room, cut).into();
         self.cuts.borrow_mut().get(&key, fitted)
+    }
+
+    /// Forgets every text. Not between drawing a frame and showing it.
+    pub fn clear(&self) {
+        self.texts.borrow_mut().clear();
+        self.cuts.borrow_mut().clear();
     }
 
     fn shaped(&self, id: u64, content: &str, font: Font) -> Arc<Paragraph> {
@@ -167,10 +179,10 @@ fn shape(content: &str, font: Font) -> Paragraph {
     })
 }
 
-/// Shapes the whole text once, reads from it where to cut, and shapes only what is kept: titles
-/// come into view many at a time. Cuts between what a reader sees as characters, so an emoji or
-/// a letter with its marks is kept or dropped whole.
-fn fit_text(texts: &ShapedText, content: &str, font: Font, px: f32, room: f32, cut: Cut) -> String {
+/// Shapes the whole text once, reads from it about where to cut, and tries a few cuts there:
+/// titles come into view many at a time. The trials are not kept. Cuts between what a reader
+/// sees as characters, so an emoji or a letter with its marks is kept or dropped whole.
+fn fit_text(content: &str, font: Font, px: f32, room: f32, cut: Cut) -> String {
     let characters: Vec<&str> = match cut {
         Cut::End => content.graphemes(true).take(CUT_LIMIT + 1).collect(),
         Cut::Start => {
@@ -180,7 +192,7 @@ fn fit_text(texts: &ShapedText, content: &str, font: Font, px: f32, room: f32, c
         }
     };
     let count = characters.len();
-    let fits = |text: &str| texts.width(text_id(text), text, font, px) <= room;
+    let width = |text: &str| shape(text, font).min_width() * px / SHAPED_PX;
     let part = |kept: usize| match cut {
         Cut::End => characters[..kept].concat(),
         Cut::Start => characters[count - kept..].concat(),
@@ -195,7 +207,7 @@ fn fit_text(texts: &ShapedText, content: &str, font: Font, px: f32, room: f32, c
         Cut::Start => format!("…{}", part(kept).trim_start()),
     };
     // Where each candidate ends in the whole text says about how many characters fit.
-    let left = room - texts.width(text_id("…"), "…", font, px);
+    let left = room - width("…");
     let wide = |kept: usize| {
         let at = |index| whole.grapheme_position(0, index).map_or(0.0, |point| point.x);
         match cut {
@@ -214,7 +226,7 @@ fn fit_text(texts: &ShapedText, content: &str, font: Font, px: f32, room: f32, c
     }
     // Only a guess: positions do not grow in text that runs right to left, and letters may join.
     // From there, steps that double find a cut that fits and one that does not.
-    let holds = |kept: usize| fits(&marked(kept));
+    let holds = |kept: usize| width(&marked(kept)) <= room;
     let (mut low, mut high) = (kept, kept + 1);
     let mut step = 1;
     if holds(kept) {
@@ -273,6 +285,25 @@ mod tests {
         assert_eq!(kept, [1, 3, 4]);
         assert_eq!(recent.order.len(), 3);
         assert_eq!(recent.get(&1, || panic!("still kept")), 10);
+    }
+
+    #[test]
+    fn only_texts_that_are_drawn_are_kept() {
+        let mut renderer = theme::test_renderer(13.0);
+        let texts = ShapedText::new();
+        let clip = Rectangle::with_size(Size::new(500.0, 100.0));
+        for i in 0..100 {
+            let title = format!("{i} Sửa lỗi giữ trạng thái đồng bộ khi đổi tài khoản {i}");
+            let cut = texts.fit(&title, UI_FONT, 13.0, 90.0 + i as f32, Cut::End);
+            assert!(cut.ends_with('…'));
+            assert_eq!(texts.len(), i, "a trial was kept");
+            texts.draw(&mut renderer, text_id(&cut), &cut, UI_FONT, 13.0, Point::ORIGIN, Color::WHITE, clip);
+            assert_eq!(texts.len(), i + 1);
+        }
+        texts.clear();
+        assert_eq!(texts.len(), 0);
+        assert!(texts.cuts.borrow().entries.is_empty() && texts.cuts.borrow().order.is_empty());
+        assert!(texts.width(1, "again", UI_FONT, 13.0) > 10.0);
     }
 
     #[test]

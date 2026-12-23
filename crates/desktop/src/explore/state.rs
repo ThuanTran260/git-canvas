@@ -2,6 +2,8 @@
 //!
 //! The app owns it, so it outlives the widget. Time is passed in and nothing is drawn here.
 
+mod choice;
+mod history;
 mod sync;
 
 use std::collections::BTreeSet;
@@ -13,10 +15,9 @@ use super::camera::{Camera, CameraState};
 use super::cards::{CardId, Cards};
 use super::key::Key;
 use super::layout;
-use super::map::MapEvent;
 use super::scene::EdgeCache;
 use super::shaped::ShapedText;
-use super::tree::{Branch, Direction, Kind, Node, Tree};
+use super::tree::{Direction, Kind, Tree};
 use crate::motion::Spring;
 
 /// The zoom a session starts at.
@@ -28,8 +29,6 @@ const FIT_MARGIN: f32 = 40.0;
 const CARD_MARGIN: f32 = 20.0;
 /// Zoom per press of + or −.
 const KEY_STEP: f32 = 1.25;
-/// Steps "Quay lại" can go.
-const HISTORY: usize = 30;
 
 /// Seconds a node takes to its place, and the wait between two that start together.
 const GROW_SECS: f32 = 0.26;
@@ -43,6 +42,9 @@ const DIM_SECS: f32 = 0.2;
 /// How strongly nodes off the selected path show.
 const OFF_PATH: f32 = 0.5;
 const LIGHT_STIFFNESS: f32 = 60.0;
+/// The light has arrived this close to its goal (world px) and this slow. It is wide and soft,
+/// so the rest cannot be seen, and it must not keep the map awake after the camera.
+const LIGHT_ARRIVE: (f32, f32) = (2.0, 20.0);
 
 /// What the app and the keys can ask of the map.
 #[derive(Debug, Clone, PartialEq)]
@@ -97,24 +99,6 @@ struct Follow {
     fly: bool,
 }
 
-/// A place "Quay lại" returns to.
-#[derive(Debug, Clone)]
-struct Stop {
-    camera: CameraState,
-    selected: Option<Key>,
-    /// The same view told from the node nearest to its middle, for when nodes have moved.
-    near: Option<Near>,
-}
-
-#[derive(Debug, Clone)]
-struct Near {
-    key: Key,
-    at: Point,
-    /// From there to the middle of the view.
-    middle: Vector,
-    scale: f32,
-}
-
 /// What one frame came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tick {
@@ -145,7 +129,7 @@ pub struct MapState {
     follow: Option<Follow>,
     /// Commits whose files are to be chosen as soon as they are loaded.
     awaited: Vec<Key>,
-    history: Vec<Stop>,
+    history: Vec<history::Stop>,
     /// The camera to return to when the filled card gets its frame back.
     before_fill: Option<CameraState>,
     /// Something changed since the map last rested.
@@ -207,20 +191,14 @@ impl MapState {
         self.camera.scale()
     }
 
-    pub fn can_go_back(&self) -> bool {
-        !self.history.is_empty()
-    }
-
-    /// Forgets the chosen files and the selection that the tree no longer has. For when a
-    /// reload is complete: during one, files are missing that will be back.
-    pub fn prune(&mut self, tree: &Tree) {
-        self.cards.retain(|key| tree.find(key).is_some());
-        self.selected = self.selected.take().filter(|key| tree.find(key).is_some());
-        self.place_cards(tree);
-        self.busy = true;
+    /// Forgets the text of every title shown so far, for when the account changes. Not between
+    /// drawing a frame and showing it. [`Self::new`] forgets the rest of the session as well.
+    pub fn forget_texts(&self) {
+        self.texts.clear();
     }
 
     pub fn command(&mut self, tree: &Tree, command: Command) {
+        self.sync(tree);
         self.busy = true;
         // A filled card holds the map still.
         if self.cards.filled().is_some() && !matches!(command, Command::Show(_)) {
@@ -273,43 +251,9 @@ impl MapState {
         }
     }
 
-    /// Does what a click on `key` does; `add` is Ctrl or the box of the node. Returns what the
-    /// app has to do.
-    pub fn click(&mut self, tree: &Tree, key: &Key, add: bool) -> Option<MapEvent> {
-        let node = tree.get(key)?;
-        self.busy = true;
-        if add && (key.is_item() || node.kind == Kind::Commit) {
-            return self.toggle_choice(tree, node);
-        }
-        match node.kind {
-            Kind::Helper => self.ask_again(tree, node),
-            Kind::File | Kind::Comment | Kind::Pr => {
-                let again = self.selected.as_ref() == Some(key);
-                self.remember();
-                self.follow = None;
-                self.awaited.clear();
-                self.cards.choose_only(key.clone());
-                self.select(key.clone());
-                self.place_cards(tree);
-                self.fly_to_card(tree, key);
-                (node.kind == Kind::Pr && (again || !node.open)).then(|| self.toggle(node, false))
-            }
-            Kind::Root | Kind::Repo | Kind::Day | Kind::Commit => {
-                let again = self.selected.as_ref() == Some(key);
-                self.remember();
-                self.follow = None;
-                self.select(key.clone());
-                if again || !node.open {
-                    return Some(self.toggle(node, true));
-                }
-                self.fly_to_family(tree, key);
-                None
-            }
-        }
-    }
-
     /// Moves the selection as an arrow key does; without one it starts at the root.
     pub fn walk(&mut self, tree: &Tree, to: Direction) {
+        self.sync(tree);
         let next = match &self.selected {
             Some(key) if tree.find(key).is_some() => tree.neighbour(key, to),
             _ => Some(Key::Root),
@@ -371,24 +315,10 @@ impl MapState {
         self.camera.pan(by);
     }
 
-    /// Lines the cards up with their files: a new shared card right of the file column, level
-    /// with its first file.
-    pub fn place_cards(&mut self, tree: &Tree) {
-        let shown = |key: &Key| tree.shown_or_ancestor(key).and_then(|at| self.layout[at]);
-        let Some(first) = self.cards.chosen().find_map(shown) else { return };
-        // Pull requests and comments are narrower than the files below them.
-        let column = first.x + Kind::File.size().width;
-        let right = self
-            .cards
-            .chosen()
-            .filter_map(shown)
-            .fold(column, |right, rect| right.max(rect.x + rect.width));
-        self.cards.place(right, first.y, self.view);
-    }
-
     /// Advances everything by `dt` seconds. `still` ends every motion at once; `held` is a drag
     /// that is not over, during which the map does not count as settled.
     pub fn tick(&mut self, tree: &Tree, dt: f32, still: bool, held: bool) -> Tick {
+        self.sync(tree);
         self.time += dt;
         if self.cards.filled().is_none() {
             self.before_fill = None;
@@ -408,8 +338,16 @@ impl MapState {
                 *lit += (goal - *lit).clamp(-step, step);
             }
         }
-        self.light.0.step(dt);
-        self.light.1.step(dt);
+        if self.time >= self.ends {
+            self.end_effects();
+        }
+        let (near, slow) = LIGHT_ARRIVE;
+        for spring in [&mut self.light.0, &mut self.light.1] {
+            spring.step(dt);
+            if (spring.value - spring.target).abs() < near && spring.velocity.abs() < slow {
+                spring.snap();
+            }
+        }
         // Every part takes its step, whether or not another one moves.
         let moving = self.camera.tick(dt)
             | self.cards.tick(dt)
@@ -419,6 +357,15 @@ impl MapState {
         let settled = self.busy && !moving && !held;
         self.busy = moving || (self.busy && held);
         Tick { moving, settled }
+    }
+
+    /// Ends the pulse, the ring and the motion of nodes. Their ages are differences of rounded
+    /// times and can stay a hair short of the end, with no frame to come.
+    fn end_effects(&mut self) {
+        self.selected_at = f32::NEG_INFINITY;
+        for spot in &mut self.spots {
+            spot.entry = Entry::Slide { by: Vector::ZERO, alpha: 1.0 };
+        }
     }
 
     /// Where every node is seen now. One that has not started yet is `None`.
@@ -504,60 +451,6 @@ impl MapState {
         }
     }
 
-    /// Opens or closes a branch and keeps it in place meanwhile.
-    fn toggle(&mut self, node: &Node, fly: bool) -> MapEvent {
-        let key = node.key.clone();
-        self.follow = Some(Follow { hold: key.clone(), branch: key.clone(), fly });
-        if !node.open && node.branch == Branch::NotLoaded {
-            MapEvent::Load(key)
-        } else {
-            MapEvent::Toggle(key)
-        }
-    }
-
-    /// "Tải thêm" or "Thử lại".
-    fn ask_again(&mut self, tree: &Tree, node: &Node) -> Option<MapEvent> {
-        let (Key::More(branch) | Key::Failed(branch)) = &node.key else { return None };
-        // The helper itself goes away, so what stays put is the node before it.
-        let beside = tree.get(branch).and_then(|parent| {
-            let at = parent.children.iter().position(|&child| tree.nodes()[child].key == node.key)?;
-            Some(tree.nodes()[parent.children[at.checked_sub(1)?]].key.clone())
-        });
-        let hold = beside.unwrap_or_else(|| (**branch).clone());
-        self.follow = Some(Follow { hold, branch: (**branch).clone(), fly: false });
-        Some(MapEvent::Load(node.key.clone()))
-    }
-
-    /// Adds a file or all files of a commit to the choice, or drops them.
-    fn toggle_choice(&mut self, tree: &Tree, node: &Node) -> Option<MapEvent> {
-        let first = self.cards.all().next().is_none();
-        if node.kind == Kind::Commit {
-            let files = tree.files(&node.key);
-            if files.is_empty() {
-                if let Some(at) = self.awaited.iter().position(|key| *key == node.key) {
-                    self.awaited.remove(at);
-                    return None;
-                }
-                if !matches!(node.branch, Branch::NotLoaded | Branch::Loading) {
-                    return None;
-                }
-                self.awaited.push(node.key.clone());
-                return (node.branch == Branch::NotLoaded).then(|| self.toggle(node, false));
-            }
-            self.cards.toggle_all(&files);
-        } else {
-            self.cards.toggle(node.key.clone());
-        }
-        self.remember();
-        self.select(node.key.clone());
-        self.place_cards(tree);
-        if first {
-            self.follow = None;
-            self.fly_to_card(tree, &node.key);
-        }
-        None
-    }
-
     /// Flies to a node with its children, as far as they stay readable.
     fn fly_to_family(&mut self, tree: &Tree, key: &Key) {
         let Some(at) = tree.shown_or_ancestor(key) else { return };
@@ -595,63 +488,6 @@ impl MapState {
     fn look_at_filled(&mut self, id: CardId) {
         if let Some(card) = self.cards.get(id) {
             self.camera.fly_to(card.target().center(), self.middle(), 1.0);
-        }
-    }
-
-    /// Takes note of where the camera is heading and what is selected.
-    fn remember(&mut self) {
-        if self.view.width <= 0.0 {
-            return;
-        }
-        let mut end = self.camera;
-        end.jump();
-        let middle = end.to_world(self.middle());
-        let distance = |rect: &Rectangle| rect.center().distance(middle);
-        let near = self
-            .spots
-            .iter()
-            .zip(&self.layout)
-            .filter_map(|(spot, rect)| Some((spot, (*rect)?)))
-            .min_by(|(_, a), (_, b)| distance(a).total_cmp(&distance(b)))
-            .map(|(spot, rect)| Near {
-                key: spot.key.clone(),
-                at: rect.position(),
-                middle: middle - rect.position(),
-                scale: end.scale(),
-            });
-        let stop = Stop { camera: self.camera.state(), selected: self.selected.clone(), near };
-        if self.history.last().is_some_and(|last| self.is_here(last)) {
-            return;
-        }
-        if self.history.len() >= HISTORY {
-            self.history.remove(0);
-        }
-        self.history.push(stop);
-    }
-
-    fn is_here(&self, stop: &Stop) -> bool {
-        stop.camera == self.camera.state() && stop.selected == self.selected
-    }
-
-    fn back(&mut self, tree: &Tree) {
-        while let Some(stop) = self.history.pop() {
-            if self.is_here(&stop) {
-                continue;
-            }
-            self.follow = None;
-            let moved = stop.near.as_ref().and_then(|near| {
-                let now = self.layout[tree.shown_or_ancestor(&near.key)?]?.position();
-                (now != near.at).then_some((now + near.middle, near.scale))
-            });
-            match moved {
-                Some((world, scale)) => self.camera.fly_to(world, self.middle(), scale),
-                None => self.camera.restore(stop.camera),
-            }
-            match stop.selected.filter(|key| tree.find(key).is_some()) {
-                Some(key) => self.select(key),
-                None => self.selected = None,
-            }
-            return;
         }
     }
 
@@ -699,7 +535,9 @@ impl MapState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::explore::map::MapEvent;
     use crate::explore::sample::sample;
+    use crate::explore::tree::Branch;
 
     const VIEW: Size = Size::new(1000.0, 700.0);
 
@@ -834,6 +672,131 @@ mod tests {
         assert!(corner(&state).distance(before) < 0.05);
         rest(&mut state, &tree);
         assert!(corner(&state).distance(before) < 0.05);
+    }
+
+    #[test]
+    fn a_card_covers_the_map_although_the_tree_changes_on_the_way() {
+        // One change moves the card, the other leaves it where it is.
+        for moves in [true, false] {
+            let mut tree = sample(200).0;
+            let mut state = rested(&tree);
+            let file = keys(&tree, Kind::File).pop().unwrap();
+            state.click(&tree, &file, false);
+            rest(&mut state, &tree);
+            let id = state.cards.all().next().unwrap().id;
+            let from = state.cards.get(id).unwrap().target().position();
+            state.fill(id);
+            for _ in 0..4 {
+                state.tick(&tree, 0.016, false, false);
+            }
+            let before = tree.revision();
+            if moves {
+                tree.set_open(&keys(&tree, Kind::Repo)[0], false);
+            } else {
+                tree.set_branch(&file.commit().unwrap(), Branch::Loading);
+            }
+            assert_ne!(tree.revision(), before);
+            state.sync(&tree);
+            rest(&mut state, &tree);
+            let card = state.cards.get(id).unwrap().rect();
+            assert_eq!(card.position().distance(from) > 100.0, moves);
+            let corner = state.camera.to_screen(card.position());
+            assert!(corner.distance(Point::new(10.0, 10.0)) < 0.5, "{corner:?}");
+            assert!((state.scale() - 1.0).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn no_effect_outlives_the_motion_whenever_it_started() {
+        let tree = sample(200).0;
+        for still in [true, false] {
+            let mut state = rested(&tree);
+            // Many moments, as the sums of `f32` seconds round differently at each.
+            for (i, node) in tree.nodes().iter().enumerate() {
+                state.command(&tree, Command::Show(node.key.clone()));
+                let dt = 0.016 + i as f32 * 0.000_013;
+                if still {
+                    assert!(!state.tick(&tree, dt, true, false).moving);
+                } else {
+                    while state.tick(&tree, dt, false, false).moving {}
+                }
+                let age = state.selection_age();
+                assert!(age >= PULSE_SECS.max(RING_SECS), "still {still}, {i}: {age}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tree_changed_since_the_last_view_is_followed_first() {
+        type Call = dyn Fn(&mut MapState, &Tree, &Key);
+        let calls: [(&str, &Call); 7] = [
+            ("prune", &|state, tree, _| state.prune(tree)),
+            ("show", &|state, tree, key| state.command(tree, Command::Show(key.clone()))),
+            ("fit", &|state, tree, _| state.command(tree, Command::Fit)),
+            ("click", &|state, tree, key| drop(state.click(tree, key, false))),
+            ("walk", &|state, tree, _| state.walk(tree, Direction::Down)),
+            ("place", &|state, tree, _| state.place_cards(tree)),
+            ("tick", &|state, tree, _| {
+                state.tick(tree, 0.016, false, false);
+            }),
+        ];
+        for (name, call) in calls {
+            let (mut tree, details) = sample(200);
+            let mut state = rested(&tree);
+            let last = keys(&tree, Kind::File).pop().unwrap();
+            state.click(&tree, &last, false);
+            rest(&mut state, &tree);
+            let (repo, sha, detail) = &details[0];
+            let file = |i| {
+                let path = format!("next/{i}.rs");
+                std::sync::Arc::new(git_canvas_core::browse::FileDiff { path, ..(*detail.files[0]).clone() })
+            };
+            tree.add_files(repo, sha, &(0..12).map(file).collect::<Vec<_>>(), false);
+            call(&mut state, &tree, &last);
+            assert_eq!(state.layout().len(), tree.nodes().len(), "{name}");
+            assert_eq!(state.layout(), layout::layout(&tree), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_light_does_not_keep_the_map_awake() {
+        let tree = sample(200).0;
+        let mut state = rested(&tree);
+        let file = keys(&tree, Kind::File).pop().unwrap();
+        state.command(&tree, Command::Show(file));
+        let (mut frame, mut stood) = (0, 0);
+        let mut last = state.camera.to_screen(Point::ORIGIN);
+        while state.tick(&tree, 0.016, false, false).moving {
+            frame += 1;
+            let now = state.camera.to_screen(Point::ORIGIN);
+            if now != last {
+                stood = frame;
+            }
+            last = now;
+        }
+        assert!(stood > 20 && frame - stood <= 15, "camera until {stood}, frames until {frame}");
+    }
+
+    #[test]
+    fn choosing_a_commit_that_failed_loads_it_again_and_then_its_files() {
+        let (mut tree, details) = sample(200);
+        let (repo, sha, detail) = &details[0];
+        let commit = Key::Commit(repo.clone(), sha.clone());
+        tree.set_branch(&commit, Branch::NotLoaded);
+        tree.set_branch(&commit, Branch::Failed("mất mạng".into()));
+        for open in [true, false] {
+            let mut tree = tree.clone();
+            tree.set_open(&commit, open);
+            let mut state = rested(&tree);
+            let failed = Key::Failed(Box::new(commit.clone()));
+            assert_eq!(state.click(&tree, &commit, true), Some(MapEvent::Load(failed)));
+            tree.set_branch(&commit, Branch::Loading);
+            state.sync(&tree);
+            tree.set_detail(repo, sha, detail);
+            state.sync(&tree);
+            assert!(state.cards.chosen().count() > 0);
+            assert_eq!(state.cards.chosen().cloned().collect::<Vec<_>>(), tree.files(&commit));
+        }
     }
 
     #[test]

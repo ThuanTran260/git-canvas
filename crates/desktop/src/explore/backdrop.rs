@@ -1,6 +1,6 @@
 //! What lies under the map: a grid of dots that moves with it, and one soft light.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 use iced::advanced::graphics::core::Transformation;
 use iced::advanced::graphics::geometry::Renderer as _;
@@ -17,6 +17,8 @@ const SPACING: f32 = 28.0;
 const SPACING_RANGE: (f32, f32) = (16.0, 44.0);
 /// The dots are built at the nearest of these steps per octave of zoom and scaled from there.
 const STEPS: f32 = 4.0;
+/// `SPACING_RANGE` reaches this many steps below `SPACING`, and as many above it.
+const LOW_STEP: usize = 3;
 /// Side of a dot, screen px.
 const DOT_SIZE: f32 = 1.8;
 /// Radius of the light in world px, and the smallest on screen.
@@ -42,15 +44,22 @@ pub fn spacing(scale: f32) -> f32 {
 
 /// The parts of the background that are built once and only moved after that.
 pub struct Backdrop {
-    dots: canvas::Cache,
-    /// The spacing `dots` was built with.
-    built: Cell<f32>,
+    /// One grid for each step of the spacing, built when it is first seen.
+    dots: [canvas::Cache; 2 * LOW_STEP + 1],
     light: RefCell<Option<image::Handle>>,
+    /// How often `dots` was built.
+    #[cfg(test)]
+    builds: std::cell::Cell<usize>,
 }
 
 impl Backdrop {
     pub fn new() -> Self {
-        Self { dots: canvas::Cache::new(), built: Cell::new(0.0), light: RefCell::new(None) }
+        Self {
+            dots: std::array::from_fn(|_| canvas::Cache::new()),
+            light: RefCell::new(None),
+            #[cfg(test)]
+            builds: std::cell::Cell::new(0),
+        }
     }
 
     /// Draws the light around the world point `at`, under everything else.
@@ -71,15 +80,17 @@ impl Backdrop {
     /// Draws the dots over `bounds`.
     pub fn draw_dots(&self, renderer: &mut Renderer, camera: Camera, bounds: Rectangle) {
         let gap = spacing(camera.scale());
-        let step = ((gap / SPACING).log2() * STEPS).round() / STEPS;
-        let built = SPACING * step.exp2();
-        if self.built.replace(built) != built {
-            self.dots.clear();
-        }
+        let step = ((gap / SPACING).log2() * STEPS).round();
+        let built = SPACING * (step / STEPS).exp2();
+        let cache = &self.dots[((step + LOW_STEP as f32) as usize).min(self.dots.len() - 1)];
         let ratio = gap / built;
-        // One gap more than the map on each side, as the grid starts up to one gap outside.
-        let size = Size::new(bounds.width / ratio + 2.0 * built, bounds.height / ratio + 2.0 * built);
-        let dots = self.dots.draw(renderer, size, |frame| {
+        // Enough for the smallest ratio of a step, as another size would build the dots again;
+        // and one gap more on each side, as the grid starts up to one gap outside the map.
+        let least = (-0.5 / STEPS).exp2();
+        let size = Size::new(bounds.width / least + 2.0 * built, bounds.height / least + 2.0 * built);
+        let dots = cache.draw(renderer, size, |frame| {
+            #[cfg(test)]
+            self.builds.set(self.builds.get() + 1);
             let side = Size::new(DOT_SIZE, DOT_SIZE);
             let inset = Vector::new(DOT_SIZE / 2.0, DOT_SIZE / 2.0);
             for row in 0..=(size.height / built) as usize {
@@ -187,6 +198,34 @@ mod tests {
             }
             assert!(expected > 30, "{expected}");
         }
+    }
+
+    /// How often the dots are built while the map is drawn once at each of `scales`.
+    fn builds(scales: impl Iterator<Item = f32>) -> usize {
+        let mut renderer = theme::test_renderer(13.0);
+        let backdrop = Backdrop::new();
+        let bounds = Rectangle::with_size(Size::new(1900.0, 980.0));
+        for scale in scales {
+            let mut camera = Camera::new();
+            camera.zoom_to(scale, Point::new(700.0, 300.0));
+            camera.jump();
+            iced::advanced::Renderer::reset(&mut renderer, bounds);
+            backdrop.draw_dots(&mut renderer, camera, bounds);
+        }
+        backdrop.builds.get()
+    }
+
+    #[test]
+    fn zooming_builds_the_dots_once_per_step() {
+        // A step reaches an eighth of an octave to each side.
+        assert_eq!(builds((-11..=11).map(|i| (i as f32 / 96.0).exp2())), 1);
+        // From 100% to 25% in 121 frames. The dots go from 28 px to 16 px apart in 4 steps, then
+        // start again at 32 px, which is a fifth, and pass the same ones.
+        let whole = || (0..=120).map(|i| (i as f32 / -60.0).exp2());
+        assert_eq!(builds(whole()), 5);
+        assert_eq!(builds(whole().chain(whole())), 5, "a second zoom builds nothing");
+        // Every step there is.
+        assert_eq!(builds((0..=700).map(|i| 0.05 * (i as f32 / 100.0).exp2())), 2 * LOW_STEP + 1);
     }
 
     #[test]

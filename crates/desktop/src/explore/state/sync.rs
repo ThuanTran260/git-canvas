@@ -132,7 +132,7 @@ impl MapState {
     /// Renumbers the world by `shift` without a change on screen.
     fn camera_shift(&mut self, shift: Vector) {
         if shift != Vector::ZERO {
-            self.camera.pan(shift * -self.camera.scale());
+            self.camera.shift(shift);
             for (spring, by) in [(&mut self.light.0, shift.x), (&mut self.light.1, shift.y)] {
                 spring.value += by;
                 spring.target += by;
@@ -164,13 +164,17 @@ impl MapState {
                 .or_else(|| moved(&first.commit()?))
                 .or_else(|| moved(&Key::Repo(first.repo()?.clone())))
                 .unwrap_or(shift);
+            if by == Vector::ZERO && shift == Vector::ZERO {
+                continue;
+            }
             let to = card.target().position() + by;
-            if card.frame.is_filled() {
-                card.frame.jump_to(to);
-                self.camera.pan((shift - by) * self.camera.scale());
-            } else if by != Vector::ZERO || shift != Vector::ZERO {
-                card.frame.jump_to(card.rect().position() + shift);
-                card.frame.move_to(to);
+            // A filled card takes the camera along, so it neither moves on screen nor ends the
+            // flight to it.
+            let filled = card.frame.is_filled();
+            card.frame.jump_to(card.rect().position() + if filled { by } else { shift });
+            card.frame.move_to(to);
+            if filled {
+                self.camera.shift(by - shift);
             }
         }
     }

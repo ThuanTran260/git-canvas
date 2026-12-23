@@ -61,7 +61,7 @@ pub fn map<'a>(
     details: &'a dyn Details,
     still: bool,
 ) -> Element<'a, MapEvent> {
-    Element::new(MapView { tree, state, details, still, still_in_software: true })
+    Element::new(MapView { tree, state, details, still, still_in_software: true, now: None })
 }
 
 struct MapView<'a> {
@@ -72,6 +72,8 @@ struct MapView<'a> {
     /// The software renderer follows the reduced-motion rules; a test, which can only draw with
     /// it, turns this off to see the map in motion.
     still_in_software: bool,
+    /// When pointer events happen, as they do not say; `None` reads the clock, a test sets it.
+    now: Option<Instant>,
 }
 
 /// A press of the left button on the map.
@@ -155,6 +157,10 @@ impl MapView<'_> {
         self.still || (self.still_in_software && matches!(renderer, Renderer::Secondary(_)))
     }
 
+    fn now(&self) -> Instant {
+        self.now.unwrap_or_else(Instant::now)
+    }
+
     /// Does what a click on a node does and tells the app.
     fn click(&self, state: &mut MapState, key: &Key, add: bool, shell: &mut Shell<'_, MapEvent>) {
         if let Some(event) = state.click(self.tree, key, add) {
@@ -206,7 +212,7 @@ impl MapView<'_> {
                 let Some(press) = local.press.take() else { return false };
                 if let Some(drag) = press.drag {
                     if !still {
-                        state.camera.release(drag.speed(Instant::now()));
+                        state.camera.release(drag.speed(self.now()));
                     }
                 } else if let Some((key, on_box)) = press.on {
                     self.click(state, &key, on_box || local.modifiers.command(), shell);
@@ -229,11 +235,11 @@ impl MapView<'_> {
         if let Some(press) = &mut local.press {
             if press.drag.is_none() && press.from.distance(at) > DRAG_SLOP {
                 let mut drag = Drag::default();
-                drag.move_to(press.from, Instant::now());
+                drag.move_to(press.from, self.now());
                 press.drag = Some(drag);
             }
             if let Some(drag) = &mut press.drag {
-                let by = drag.move_to(at, Instant::now());
+                let by = drag.move_to(at, self.now());
                 state.pan(by);
                 shell.capture_event();
                 shell.request_redraw();
@@ -376,17 +382,31 @@ impl Widget<MapEvent, Theme, Renderer> for MapView<'_> {
             }
             // The release of a drag may never come to a window that lost the focus.
             Event::Window(window::Event::Unfocused) => {
-                local.press = None;
                 local.modifiers = keyboard::Modifiers::empty();
+                if local.press.take().is_some_and(|press| press.drag.is_some()) {
+                    // The next frame tells that the map has come to rest.
+                    shell.request_redraw();
+                }
                 return;
             }
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 local.modifiers = *modifiers;
                 return;
             }
-            Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+            Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, repeat, .. }) => {
                 let other = modifiers.control() || modifiers.alt() || modifiers.logo();
-                local.focused && !other && self.key(state, key, shell)
+                // Held down, these would open and close, or choose and drop, again and again.
+                let once = matches!(
+                    key,
+                    keyboard::Key::Named(Named::Enter | Named::Space | Named::Escape)
+                );
+                local.focused && !other && ((*repeat && once) || self.key(state, key, shell))
+            }
+            Event::Mouse(mouse::Event::CursorLeft) => {
+                if local.hover.take().is_some() {
+                    shell.request_redraw();
+                }
+                return;
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
                 let at = Point::new(position.x - bounds.x, position.y - bounds.y);
@@ -532,6 +552,7 @@ mod tests {
                 details: &Nothing,
                 still: self.still,
                 still_in_software: false,
+                now: Some(self.now),
             };
             let window = Size::new(self.view.width + OFFSET.x, self.view.height + OFFSET.y);
             let view = container(Element::new(view))
@@ -592,6 +613,10 @@ mod tests {
         }
 
         fn press(&mut self, key: keyboard::Key) -> Vec<MapEvent> {
+            self.press_or_hold(key, false)
+        }
+
+        fn press_or_hold(&mut self, key: keyboard::Key, repeat: bool) -> Vec<MapEvent> {
             let mut events = self.send(Event::Keyboard(keyboard::Event::KeyPressed {
                 key: key.clone(),
                 modified_key: key,
@@ -599,7 +624,7 @@ mod tests {
                 location: keyboard::Location::Standard,
                 modifiers: self.modifiers,
                 text: None,
-                repeat: false,
+                repeat,
             }));
             events.retain(|event| *event != MapEvent::Changed);
             events
@@ -971,6 +996,111 @@ mod tests {
                 assert!(glided.x.hypot(glided.y) < 0.05, "{glided:?}");
             } else {
                 assert!(glided.x > 1.0 && glided.y < -0.5, "{glided:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_drag_that_rested_before_its_release_does_not_glide() {
+        let mut map = Drive::new(sample(60).0);
+        let from = Point::new(400.0, 300.0);
+        map.mouse(mouse::Event::ButtonPressed(LEFT), from);
+        for step in 1..=5 {
+            map.frame();
+            map.move_to(from + Vector::new(20.0, 0.0) * step as f32);
+        }
+        map.frames(10);
+        let at = map.at(&Key::Root);
+        map.mouse(mouse::Event::ButtonReleased(LEFT), map.pointer);
+        map.rest();
+        assert!(map.at(&Key::Root).distance(at) < 0.05);
+    }
+
+    #[test]
+    fn a_drag_ends_with_the_focus_of_the_window_and_the_map_is_told_to_rest() {
+        let mut map = Drive::new(sample(60).0);
+        map.mouse(mouse::Event::ButtonPressed(LEFT), MIDDLE);
+        map.move_to(MIDDLE + Vector::new(50.0, 0.0));
+        map.rest();
+        map.send(Event::Window(window::Event::Unfocused));
+        assert!(map.asks);
+        assert_eq!(map.frame(), vec![MapEvent::Changed]);
+        assert!(!map.asks);
+        map.send(Event::Window(window::Event::Unfocused));
+        assert!(!map.asks);
+    }
+
+    #[test]
+    fn nothing_is_hovered_once_the_pointer_has_left_the_window() {
+        let mut map = Drive::new(sample(60).0);
+        let repo = map.first(Kind::Repo);
+        let at = map.look_at(&repo);
+        map.move_to(at);
+        map.frame();
+        let outside = Point::new(-20.0, 5.0);
+        map.mouse(mouse::Event::CursorLeft, outside);
+        assert!(map.asks);
+        map.frame();
+        map.mouse(mouse::Event::CursorLeft, outside);
+        assert!(!map.asks);
+        // Back on the same node its box has to appear again.
+        map.move_to(at);
+        assert!(map.asks);
+    }
+
+    #[test]
+    fn a_held_key_opens_and_chooses_once() {
+        use keyboard::key::Named;
+        let mut map = Drive::new(sample(60).0);
+        map.focus();
+        let (commit, files) = three_files(&map.tree);
+        map.state.borrow_mut().command(&map.tree, Command::Show(commit.clone()));
+        map.rest();
+        assert_eq!(map.named(Named::Enter), vec![MapEvent::Toggle(commit)]);
+        assert_eq!(map.press_or_hold(keyboard::Key::Named(Named::Enter), true), vec![]);
+        map.named(Named::Space);
+        map.press_or_hold(keyboard::Key::Named(Named::Space), true);
+        assert_eq!(map.chosen(), files);
+        // Escape undoes one thing per press.
+        map.named(Named::Escape);
+        map.press_or_hold(keyboard::Key::Named(Named::Escape), true);
+        assert!(map.chosen().is_empty() && map.selected().is_some());
+        // Zooming goes on while its key is held.
+        map.rest();
+        let start = map.scale();
+        map.press_or_hold(keyboard::Key::Character("+".into()), true);
+        map.rest();
+        assert!(map.scale() > start);
+    }
+
+    #[test]
+    fn a_closed_pull_request_opens_with_its_card_in_view() {
+        for (branch, late) in [
+            (Branch::NotLoaded, 0),
+            (Branch::NotLoaded, 6),
+            (Branch::Loaded, 0),
+            (Branch::Loaded, 6),
+        ] {
+            let tree = sample(200).0;
+            let holds = |node: &&crate::explore::tree::Node| {
+                node.kind == Kind::Pr && !node.children.is_empty()
+            };
+            let pull = tree.nodes().iter().find(holds).expect("one with comments").key.clone();
+            let mut map = Drive::new(closed(tree, &pull, branch));
+            let at = map.look_at(&pull);
+            let events = map.click(at);
+            assert_eq!(events.len(), 1);
+            map.frames(late);
+            map.answer(events);
+            map.rest();
+            let state = map.state.borrow();
+            let card = state.cards.all().next().expect("a card").rect();
+            let node = state.layout()[map.tree.find(&pull).unwrap()].unwrap();
+            for part in [node, card] {
+                let low = state.camera.to_screen(part.position());
+                let high = state.camera.to_screen(part.position() + Vector::new(part.width, part.height));
+                let seen = Rectangle::with_size(VIEW);
+                assert!(seen.contains(low) && seen.contains(high), "late {late}: {low:?} {high:?}");
             }
         }
     }
@@ -1393,10 +1523,60 @@ mod tests {
         assert_ne!(scene.hit(beyond).map(|hit| hit.node), Some(node));
     }
 
+    /// Prints what a frame costs on the CPU while zooming and panning, without rasterising.
+    #[test]
+    #[ignore = "a measurement; run it alone with --nocapture"]
+    fn cost_of_a_frame() {
+        for nodes in [600, 2000] {
+            let mut map = Drive::new(sample(nodes).0);
+            map.view = Size::new(1900.0, 980.0);
+            let middle = Point::new(950.0, 490.0);
+            map.state.borrow_mut().command(&map.tree, Command::Fit);
+            map.rest();
+            let (_, files) = three_files(&map.tree);
+            let node = map.tree.find(&files[0]).unwrap();
+            let centre = map.state.borrow().layout()[node].unwrap().center();
+            for (what, rounds) in [("zoom", 3), ("pan", 3)] {
+                for round in 0..rounds {
+                    let mut costs = Vec::new();
+                    for frame in 0..=40 {
+                        {
+                            let camera = &mut map.state.borrow_mut().camera;
+                            let out = if what == "zoom" { frame as f32 / -20.0 } else { -1.0 };
+                            camera.fly_to(centre, middle, out.exp2());
+                            camera.jump();
+                            if what == "pan" {
+                                camera.pan(Vector::new(frame as f32 * 7.0, frame as f32 * 5.0));
+                            }
+                        }
+                        let window = Size::new(map.view.width + OFFSET.x, map.view.height + OFFSET.y);
+                        iced::advanced::Renderer::reset(&mut map.renderer, Rectangle::with_size(window));
+                        map.now += Duration::from_millis(16);
+                        let event = Event::Window(window::Event::RedrawRequested(map.now));
+                        let start = Instant::now();
+                        map.with_ui(|ui, renderer, cursor| {
+                            let mut told = Vec::new();
+                            let _ = ui.update(&[event], cursor, renderer, &mut clipboard::Null, &mut told);
+                            let style = renderer::Style { text_color: theme::role::LABEL };
+                            ui.draw(renderer, &theme::dark_theme(), &style, cursor);
+                        });
+                        costs.push(start.elapsed().as_secs_f32() * 1000.0);
+                    }
+                    costs.sort_by(f32::total_cmp);
+                    println!(
+                        "{nodes} nodes, {what} {round}: p50 {:.1} p95 {:.1} max {:.1} ms",
+                        costs[20], costs[38], costs[40]
+                    );
+                }
+            }
+        }
+    }
+
     /// Writes pictures for the eye to the folder named by `EXPLORE_PNG_DIR`.
     #[test]
+    #[ignore = "checks nothing by itself; run it with EXPLORE_PNG_DIR set"]
     fn pictures_of_the_map() {
-        let Some(folder) = std::env::var_os("EXPLORE_PNG_DIR") else { return };
+        let folder = std::env::var_os("EXPLORE_PNG_DIR").expect("EXPLORE_PNG_DIR");
         let folder = std::path::PathBuf::from(folder);
         let mut map = Drive::new(sample(200).0);
         map.view = Size::new(1360.0, 860.0);
