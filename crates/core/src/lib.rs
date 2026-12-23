@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod autofill;
+pub mod browse;
 pub mod calendar;
 pub mod draft;
 pub mod gh_cli;

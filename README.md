@@ -16,6 +16,15 @@
 cargo run -p git-canvas-desktop
 ```
 
+## Khám phá
+
+Mục **Khám phá** trong thanh bên là một bản đồ phóng to, thu nhỏ được: GitHub > repo > ngày > commit > pull request, bình luận và file đã đổi. Mục này chỉ đọc, và cần đăng nhập bằng `gh` (nguồn Public và PAT chưa dùng được).
+
+- Bấm một node để mở nhánh; lăn chuột để phóng to tại con trỏ, kéo nền để di chuyển, "Vừa khung" để thấy mọi node đang mở.
+- Bấm một file để xem thay đổi trong thẻ ngay trên bản đồ. Giữ `Ctrl` hoặc bấm ô vuông để xem nhiều file, kể cả của commit khác; kéo tiêu đề một file ra ngoài để tách nó thành thẻ riêng (tối đa 3).
+- Phím khi bản đồ đang được chọn: mũi tên đi giữa các node, `Enter` mở hoặc đóng, `Space` chọn thêm file, `+` `-` `0` đổi mức zoom, `F` vừa khung, `Backspace` quay lại, `Esc` hoàn tác từng bước.
+- Dữ liệu chỉ nằm trong bộ nhớ, không ghi xuống đĩa, và bị xóa khi đổi tài khoản. "Làm mới" tải lại những nhánh đang mở.
+
 ## Kiểm tra
 
 ```bat

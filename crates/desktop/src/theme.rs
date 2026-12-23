@@ -140,6 +140,67 @@ pub mod role {
     ];
 }
 
+/// Colours of the "Khám phá" map and its cards.
+pub mod explore {
+    use iced::{color, Color};
+
+    // Each node kind as (fill, rim).
+    pub const KIND_ROOT: (Color, Color) = (color!(0x0071e3), color!(0x5fb0ff));
+    pub const KIND_REPO: (Color, Color) = (color!(0x2b4a92), color!(0x6f9bff));
+    pub const KIND_DAY: (Color, Color) = (color!(0x17506a), color!(0x37b4d3));
+    pub const KIND_COMMIT: (Color, Color) = (color!(0x22345f), color!(0x7088bd));
+    pub const KIND_PR: (Color, Color) = (color!(0x43367f), color!(0xa08bf0));
+    pub const KIND_COMMENT: (Color, Color) = (color!(0x5a4320), color!(0xffb340));
+    pub const KIND_FILE: (Color, Color) = (color!(0x17503f), color!(0x35d08f));
+    pub const KIND_HELPER: (Color, Color) = (color!(0x1c2a4e), color!(0x5a6b95));
+
+    pub const EDGE: Color = color!(0x8faff0, 0.40);
+    /// Edges from the root to the selection.
+    pub const PATH: Color = color!(0x8fc4ff);
+    pub const DOT: Color = color!(0xaac8ff, 0.30);
+    pub const LIGHT: Color = color!(0x5496ff, 0.38);
+    /// Behind the controls that float over the map.
+    pub const CHIP: Color = color!(0x0e1a46, 0.88);
+
+    pub const CARD: Color = color!(0x101d45);
+    pub const CARD_HEADER: Color = color!(0x1a2b5f);
+    pub const CARD_SECTION: Color = color!(0x152450);
+    pub const CARD_RIM: Color = color!(0xaac8ff, 0.38);
+
+    pub const ADDED: Color = color!(0x4fd67c);
+    pub const REMOVED: Color = color!(0xff7b72);
+    pub const HUNK: Color = color!(0x3c82ff);
+    /// Alpha of the line tint behind added, removed and hunk lines.
+    pub const TINT: f32 = 0.16;
+    /// Alpha of the tint behind a changed word.
+    pub const MARK_TINT: f32 = 0.35;
+
+    /// Line numbers and other quiet text on a card.
+    pub const FAINT: Color = color!(0x98a6ca);
+    /// Links, hunk headers and whatever is being pointed at.
+    pub const LINK: Color = color!(0x8fc4ff);
+    pub const BUTTON: Color = color!(0xffffff, 0.10);
+    pub const BUTTON_HOVER: Color = color!(0xffffff, 0.24);
+    pub const BUTTON_OFF: Color = color!(0xffffff, 0.04);
+    /// The empty side of a two-column row.
+    pub const NO_LINE: Color = color!(0xaac3ff, 0.06);
+    pub const DIVIDER: Color = color!(0xaac3ff, 0.35);
+    pub const DIVIDER_HANDLE: Color = color!(0xc9dcff);
+    pub const GRIP: Color = color!(0xc9dcff, 0.75);
+    pub const GRIP_HOVER: Color = color!(0x8fc4ff, 0.45);
+    /// The size label shown while a frame or divider is dragged.
+    pub const BADGE: Color = color!(0xffffff);
+    pub const BADGE_TEXT: Color = color!(0x11214f);
+    /// Under a card held by its header.
+    pub const HELD_SHADOW: Color = color!(0x02061a, 0.7);
+    /// The name that follows the pointer while a section header is dragged.
+    pub const GHOST: Color = color!(0x24397c);
+    pub const GHOST_SHADOW: Color = color!(0x02061a, 0.6);
+    /// Around the shared card while a pulled-out card is held over it.
+    pub const DROP_OUTLINE: Color = color!(0x8fc4ff);
+    pub const SCROLL_THUMB: Color = color!(0xaac3ff, 0.4);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextStyle {
     pub size: f32,

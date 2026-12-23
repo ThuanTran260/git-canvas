@@ -602,6 +602,8 @@ mod tests {
                 Err(GhRunError {
                     message: "unexpected gh call".to_string(),
                     not_found: false,
+                    status: None,
+                    kind: crate::gh_cli::GhFailure::Other,
                 })
             })
         }

@@ -15,6 +15,8 @@ use crate::widgets::selection_bar::{selection_list, Axis};
 use crate::widgets::wave_link::scroll_tracked;
 
 const APP_NAME: &str = "Contribution Filler";
+/// Label and rail tooltip of the Explore entry, which is not one of the steps.
+const EXPLORE_LABEL: &str = "Khám phá";
 const SIDE_PAD: f32 = 10.0;
 const GLYPH_SIZE: f32 = 18.0;
 const AVATAR_SIZE: f32 = 28.0;
@@ -45,6 +47,15 @@ pub struct StepRow {
     pub label: &'static str,
     pub glyph: StepGlyph,
     pub trailing: Option<String>,
+}
+
+/// The "Khám phá" entry, and what it shows under itself while it is open.
+pub struct ExploreEntry<'a, M> {
+    /// Explore is on screen: its row is marked and no step row is.
+    pub selected: bool,
+    pub on_select: M,
+    /// Stands under the row in the sidebar; the rail has no room for it.
+    pub below: Option<Element<'a, M>>,
 }
 
 pub fn ahead_pill_text(ahead_count: u32) -> Option<String> {
@@ -106,6 +117,7 @@ pub struct SidebarProps<'a, M> {
     pub on_toggle_drawer: fn(DrawerTab) -> M,
     pub on_select_step: fn(StepId) -> M,
     pub steps: [StepRow; 5],
+    pub explore: ExploreEntry<'a, M>,
 }
 
 impl<M> SidebarProps<'_, M> {
@@ -121,6 +133,13 @@ impl<M> SidebarProps<'_, M> {
     fn select(&self, step: StepId) -> Option<M> {
         self.interactive_chips
             .then(|| (self.on_select_step)(step))
+    }
+
+    fn select_explore(&self) -> Option<M>
+    where
+        M: Clone,
+    {
+        self.interactive_chips.then(|| self.explore.on_select.clone())
     }
 
     fn guide_progress(&self) -> String {
@@ -357,15 +376,20 @@ fn source_row<'a, M: Clone + 'a>(
         .into()
 }
 
+/// Whether `id` is the step on screen.
+fn step_marked<M>(p: &SidebarProps<'_, M>, id: StepId) -> bool {
+    !p.explore.selected && id == p.selected_step_id
+}
+
 /// Index of the step row the bar rests on.
 fn step_selection<M>(p: &SidebarProps<'_, M>) -> Option<usize> {
-    p.steps.iter().position(|step| step.id == p.selected_step_id)
+    p.steps.iter().position(|step| step_marked(p, step.id))
 }
 
 fn step_list<'a, M: Clone + 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
     let mut rows = Vec::new();
     for step in &p.steps {
-        let selected = step.id == p.selected_step_id;
+        let selected = step_marked(p, step.id);
         let (label_color, trailing_color) = match step.glyph {
             StepGlyph::Warning => (role::WARNING, role::WARNING),
             StepGlyph::Number(_) if !selected => (glass::ROW_DETAIL_LABEL, glass::ROW_DETAIL_LABEL),
@@ -391,6 +415,16 @@ fn step_list<'a, M: Clone + 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
         p.drawer_open(DrawerTab::Guide),
         p.toggle(DrawerTab::Guide),
     );
+    let explore = source_row(
+        container(icons::icon(IconKind::Explore, 14.0, role::SECONDARY_LABEL))
+            .center_x(Length::Fixed(GLYPH_SIZE))
+            .into(),
+        EXPLORE_LABEL,
+        role::LABEL,
+        None,
+        p.explore.selected,
+        p.select_explore(),
+    );
     column![
         selection_list(
             rows,
@@ -403,6 +437,14 @@ fn step_list<'a, M: Clone + 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
         selection_list(
             vec![guide],
             p.drawer_open(DrawerTab::Guide).then_some(0),
+            Axis::Vertical,
+            2.0,
+            p.reduced_motion,
+            glass::source_row_bar(),
+        ),
+        selection_list(
+            vec![explore],
+            p.explore.selected.then_some(0),
             Axis::Vertical,
             2.0,
             p.reduced_motion,
@@ -473,7 +515,8 @@ fn repo_card<'a, M: Clone + 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
         .into()
 }
 
-pub fn sidebar<'a, M: Clone + 'a>(p: SidebarProps<'a, M>) -> Element<'a, M> {
+pub fn sidebar<'a, M: Clone + 'a>(mut p: SidebarProps<'a, M>) -> Element<'a, M> {
+    let below = p.explore.below.take();
     let brand = row![
         icons::brand_icon(22.0),
         styled(APP_NAME, type_scale::HEADLINE, role::LABEL),
@@ -482,7 +525,11 @@ pub fn sidebar<'a, M: Clone + 'a>(p: SidebarProps<'a, M>) -> Element<'a, M> {
     .align_y(Alignment::Center)
     .padding([0.0, 4.0]);
     // Scrolls only on screens too short for the whole list; the repo card stays pinned.
-    let body = scrollable(column![account_row(&p), hairline(Length::Fill), step_list(&p)].spacing(12))
+    let mut list = column![account_row(&p), hairline(Length::Fill), step_list(&p)].spacing(12);
+    if let Some(below) = below {
+        list = list.push(below);
+    }
+    let body = scrollable(list)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(glass::scrollable_style);
@@ -557,7 +604,7 @@ pub fn icon_rail<'a, M: Clone + 'a>(p: SidebarProps<'a, M>) -> Element<'a, M> {
             rail_button(
                 glyph(step.glyph),
                 rail_step_tip(&p, step),
-                step.id == p.selected_step_id,
+                step_marked(&p, step.id),
                 p.select(step.id),
             )
         })
@@ -571,6 +618,15 @@ pub fn icon_rail<'a, M: Clone + 'a>(p: SidebarProps<'a, M>) -> Element<'a, M> {
             p.toggle(DrawerTab::Guide),
         )],
         p.drawer_open(DrawerTab::Guide).then_some(0),
+    ));
+    rail = rail.push(bar(
+        vec![rail_button(
+            icons::icon(IconKind::Explore, 14.0, role::SECONDARY_LABEL),
+            EXPLORE_LABEL.to_string(),
+            p.explore.selected,
+            p.select_explore(),
+        )],
+        p.explore.selected.then_some(0),
     ));
     rail = rail.push(space().height(Length::Fill));
     rail = rail.push(bar(
@@ -609,6 +665,7 @@ mod tests {
     enum Msg {
         Drawer(DrawerTab),
         Step(StepId),
+        Explore,
     }
 
     fn account(login: &str) -> GitHubAccountStatus {
@@ -673,6 +730,7 @@ mod tests {
             on_toggle_drawer: Msg::Drawer,
             on_select_step: Msg::Step,
             steps: rows(),
+            explore: ExploreEntry { selected: false, on_select: Msg::Explore, below: None },
         }
     }
 
@@ -879,6 +937,56 @@ mod tests {
         let (_, found) = texts(sidebar(with_account), SIDEBAR_SIZE);
         let name = bounds_of(&found, "@very-long-github-organization-contributor-handle-2026");
         assert!(name.x + name.width <= SIDEBAR_W, "{name:?}");
+    }
+
+    fn exploring<'a>(below: Option<Element<'a, Msg>>) -> SidebarProps<'a, Msg> {
+        SidebarProps {
+            explore: ExploreEntry { selected: true, on_select: Msg::Explore, below },
+            ..props("o/r", 0)
+        }
+    }
+
+    #[test]
+    fn explore_is_under_the_guide_and_opens_with_a_click() {
+        let (_, found) = texts(sidebar(props("o/r", 0)), SIDEBAR_SIZE);
+        let entry = bounds_of(&found, "Khám phá");
+        assert!(entry.y > bounds_of(&found, "Hướng dẫn").y);
+        let hits = overlay_harness::click_each(sidebar(props("o/r", 0)), SIDEBAR_SIZE, [entry.center()]);
+        assert_eq!(hits, vec![Msg::Explore]);
+    }
+
+    #[test]
+    fn while_exploring_no_step_row_is_marked() {
+        let p = exploring(None);
+        assert_eq!(step_selection(&p), None);
+        for step in &p.steps {
+            assert!(!step_marked(&p, step.id), "{step:?}");
+        }
+
+    }
+
+    #[test]
+    fn what_explore_brings_stands_below_its_row() {
+        let below = || Some(text("danh sách file").into());
+        let (_, found) = texts(sidebar(exploring(below())), SIDEBAR_SIZE);
+        assert!(bounds_of(&found, "danh sách file").y > bounds_of(&found, "Khám phá").y);
+        // The rail has no room for it.
+        let (_, found) = texts(icon_rail(exploring(below())), RAIL_SIZE);
+        assert!(found.iter().all(|(_, t)| t != "danh sách file"), "{found:?}");
+    }
+
+    #[test]
+    fn the_rail_has_explore_with_a_tooltip() {
+        let at = overlay_harness::grid(0..64, 0..836)
+            .into_iter()
+            .find(|&at| {
+                overlay_harness::click_each(icon_rail(props("o/r", 0)), RAIL_SIZE, [at]) == [Msg::Explore]
+            })
+            .expect("an explore button");
+        assert!(hover_raises_overlay(icon_rail(props("o/r", 0)), RAIL_SIZE, at));
+        let silent = SidebarProps { interactive_chips: false, ..props("o/r", 0) };
+        let everywhere = overlay_harness::grid(0..64, 0..836);
+        assert!(overlay_harness::click_each(icon_rail(silent), RAIL_SIZE, everywhere).is_empty());
     }
 
     #[test]

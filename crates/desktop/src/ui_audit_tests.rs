@@ -55,9 +55,9 @@ fn headless_renderer(font_size: f32) -> iced::Renderer {
 }
 
 #[derive(Debug, Default)]
-struct AuditOperation {
-    scrollables: Vec<(Rectangle, Rectangle)>,
-    texts: Vec<(Rectangle, String)>,
+pub(crate) struct AuditOperation {
+    pub(crate) scrollables: Vec<(Rectangle, Rectangle)>,
+    pub(crate) texts: Vec<(Rectangle, String)>,
 }
 
 impl Operation<()> for AuditOperation {
@@ -250,7 +250,7 @@ fn walk_layout_node(
     }
 }
 
-fn measure_and_audit<'a, M>(
+pub(crate) fn measure_and_audit<'a, M>(
     mut element: Element<'a, M>,
     size: Size,
     state_name: &str,
@@ -2217,11 +2217,21 @@ const MONO_DATA_SITES: &[(&str, &str, usize)] = &[
     ("views/target_repo_card.rs", "target_repo_card", 2),
 ];
 
+/// Explore files that draw code or paths, which may use the mono face anywhere.
+const MONO_CODE_FILES: &[&str] = &[
+    "explore/card_above.rs",
+    "explore/card_body.rs",
+    "explore/card_view.rs",
+    "explore/diff_text.rs",
+    "explore/scene.rs",
+    "explore/side.rs",
+];
+
 #[test]
 fn mono_font_only_in_data_sites() {
     let mut found: BTreeMap<(String, String), usize> = BTreeMap::new();
     for (name, source) in crate_sources() {
-        if name == "theme.rs" {
+        if name == "theme.rs" || MONO_CODE_FILES.contains(&name.as_str()) {
             continue;
         }
         let mut function = String::new();
@@ -2765,9 +2775,14 @@ fn busy_fetch_button_keeps_the_primary_fill() {
 
 #[test]
 fn fast_refresh_never_shows_loading_label() {
+    let mut waiting = synced_ready_app();
+    let _ = waiting.update(Message::SubmitFetch);
+    assert!(!view_has_text(&waiting, "Đang tải…"), "before the reply");
+
+    // Both updates read the real clock and laying out a view can take longer than the delay
+    // before loading shows, so nothing is laid out between the request and its reply.
     let mut app = synced_ready_app();
     let _ = app.update(Message::SubmitFetch);
-    assert!(!view_has_text(&app, "Đang tải…"), "before the reply");
     let _ = app.update(Message::SyncCompleted(Ok(sample_sync("octocat", &[]))));
 
     let start = app.fx_now;
