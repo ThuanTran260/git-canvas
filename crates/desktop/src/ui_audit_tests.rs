@@ -2039,7 +2039,7 @@ fn r5_tiny_skia_damage_and_frame_budget() {
     // 4. Single-cell HeatmapPaint FX benchmark (10 frames @ 16ms).
     let mut app_paint = configure_synced_app("ThuanTran260", &[], 1);
     let _ = app_paint.update(Message::SelectStep(StepId::Paint));
-    tick_frames(&mut app_paint, 45);
+    tick_frames(&mut app_paint, 80);
     assert!(
         !app_paint.needs_animation_frames(),
         "SelectStep transition must settle before paint_fx bench"

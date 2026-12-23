@@ -1,5 +1,5 @@
 use iced::advanced::layout::{self, Layout};
-use iced::advanced::widget::{Operation, Tree, Widget};
+use iced::advanced::widget::{tree, Operation, Tree, Widget};
 use iced::advanced::{mouse, overlay, renderer, Clipboard, Renderer as _, Shell};
 use iced::overlay::menu;
 use iced::widget::{
@@ -9,10 +9,12 @@ use iced::{
     Color, Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector,
 };
 
-use crate::anim::{AnimState, STAGE_MAX_BLOCKS};
+use crate::anim::AnimState;
 use crate::glass;
-use crate::motion;
+use crate::motion::{self, ARRIVE_MAX};
+use crate::stage::BlockPose;
 use crate::theme;
+use crate::widgets::veil;
 
 pub mod step_commits;
 pub mod step_paint;
@@ -20,82 +22,82 @@ pub mod step_push;
 pub mod step_repo;
 pub mod step_sync;
 
-/// Per-block entrance offsets and opacities for a step view, sampled from `AnimState`.
-/// Block 0 is the step title; each following top-level block takes the next index.
+/// Per-block poses of a step view, sampled from `AnimState`. Block 0 is the step title; each
+/// following top-level block takes the next index.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Stagger {
-    offsets: [f32; STAGE_MAX_BLOCKS],
-    alphas: [f32; STAGE_MAX_BLOCKS],
+    poses: [BlockPose; ARRIVE_MAX],
+    /// The content is the old step's: it takes no input.
+    leaving: bool,
 }
 
 impl Stagger {
     pub fn from_anim(anim: &AnimState) -> Self {
         Self {
-            offsets: std::array::from_fn(|block| anim.stage_block_offset_px(block)),
-            alphas: std::array::from_fn(|block| anim.stage_block_alpha(block)),
+            poses: std::array::from_fn(|block| anim.stage_block(block)),
+            leaving: anim.is_stage_leaving(),
         }
     }
 
     pub fn settled() -> Self {
-        Self {
-            offsets: [0.0; STAGE_MAX_BLOCKS],
-            alphas: [1.0; STAGE_MAX_BLOCKS],
-        }
+        Self { poses: [BlockPose::REST; ARRIVE_MAX], leaving: false }
     }
 
     fn slot(block: usize) -> usize {
-        block.min(STAGE_MAX_BLOCKS - 1)
+        block.min(ARRIVE_MAX - 1)
     }
 
+    /// Opacity of block `block`.
     pub fn alpha(&self, block: usize) -> f32 {
-        self.alphas[Self::slot(block)]
+        self.poses[Self::slot(block)].opacity
     }
 
-    /// Wraps `content` so it is drawn `offset` pixels right of (or left of, when negative) its
-    /// resting place, without changing its layout, while carrying its entrance opacity.
+    /// Wraps `content` so it is drawn at the block's pose, off its resting place and faded,
+    /// without changing its layout.
     pub fn block<'a, M: 'a>(
         &self,
         block: usize,
         content: impl Into<Element<'a, M>>,
     ) -> Element<'a, M> {
-        let slot = Self::slot(block);
-        Element::new(SlideX {
-            content: content.into(),
-            offset: self.offsets[slot],
-            alpha: self.alphas[slot].clamp(0.0, 1.0),
+        let pose = self.poses[Self::slot(block)];
+        Element::new(Posed {
+            content: veil::faded(content, pose.opacity),
+            pose,
+            inert: self.leaving,
         })
     }
 }
 
-/// Draws `content` shifted horizontally by `offset` pixels while keeping its layout in place,
-/// so a sliding block neither squeezes nor re-wraps. Input is mapped back through the same
-/// shift, so clicks land on what is drawn. The widget tree has the same shape at any offset.
-struct SlideX<'a, Message> {
+/// Draws `content` shifted by its pose while keeping its layout in place, so a moving block
+/// neither squeezes nor re-wraps. Input is mapped back through the same shift, so clicks land
+/// on what is drawn. The widget tree has the same shape at any pose.
+struct Posed<'a, Message> {
     content: Element<'a, Message>,
-    offset: f32,
-    alpha: f32,
+    pose: BlockPose,
+    /// Leaving content: it sees no input, only what happens to the window.
+    inert: bool,
 }
 
-impl<Message> SlideX<'_, Message> {
-    fn shift(&self) -> Vector {
-        Vector::new(self.offset, 0.0)
-    }
+/// The window `y` of the block's resting place when it last saw an event, for the calls that
+/// are not told how far the block is scrolled.
+#[derive(Default)]
+struct RestingY(f32);
 
-    /// The cursor in the content's unshifted coordinates.
-    fn content_cursor(&self, cursor: mouse::Cursor) -> mouse::Cursor {
-        cursor - self.shift()
-    }
-
-    /// The viewport in the content's unshifted coordinates.
-    fn content_viewport(&self, viewport: &Rectangle) -> Rectangle {
-        Rectangle {
-            x: viewport.x - self.offset,
-            ..*viewport
-        }
+impl<Message> Posed<'_, Message> {
+    fn shift(&self, resting_y: f32) -> Vector {
+        Vector::new(self.pose.x, self.pose.y.at(resting_y))
     }
 }
 
-impl<Message> Widget<Message, Theme, Renderer> for SlideX<'_, Message> {
+impl<Message> Widget<Message, Theme, Renderer> for Posed<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<RestingY>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(RestingY::default())
+    }
+
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
     }
@@ -138,31 +140,30 @@ impl<Message> Widget<Message, Theme, Renderer> for SlideX<'_, Message> {
         let Some(content_layout) = layout.children().next() else {
             return;
         };
-        let faded_style = renderer::Style {
-            text_color: style.text_color.scale_alpha(self.alpha),
-        };
-        if self.offset == 0.0 {
+        let shift = self.shift(motion::window_point(layout.position()).y);
+        let cursor = if self.inert { mouse::Cursor::Unavailable } else { cursor };
+        if shift == Vector::ZERO {
             self.content.as_widget().draw(
                 &tree.children[0],
                 renderer,
                 theme,
-                &faded_style,
+                style,
                 content_layout,
                 cursor,
                 viewport,
             );
             return;
         }
-        let cursor = self.content_cursor(cursor);
-        let viewport = self.content_viewport(viewport);
-        renderer.with_translation(self.shift(), |renderer| {
+        let cursor = cursor - shift;
+        let viewport = *viewport - shift;
+        renderer.with_translation(shift, |renderer| {
             // Drawn to the right is scrolled to the left.
-            motion::with_scroll(self.shift() * -1.0, || {
+            motion::with_scroll(shift * -1.0, || {
                 self.content.as_widget().draw(
                     &tree.children[0],
                     renderer,
                     theme,
-                    &faded_style,
+                    style,
                     content_layout,
                     cursor,
                     &viewport,
@@ -178,7 +179,8 @@ impl<Message> Widget<Message, Theme, Renderer> for SlideX<'_, Message> {
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        if let Some(content_layout) = layout.children().next() {
+        // Leaving content is not to be focused or scrolled.
+        if let Some(content_layout) = layout.children().next().filter(|_| !self.inert) {
             self.content
                 .as_widget_mut()
                 .operate(&mut tree.children[0], content_layout, renderer, operation);
@@ -196,10 +198,16 @@ impl<Message> Widget<Message, Theme, Renderer> for SlideX<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        let cursor = self.content_cursor(cursor);
-        let viewport = self.content_viewport(viewport);
+        let resting_y = motion::window_point(layout.position()).y;
+        tree.state.downcast_mut::<RestingY>().0 = resting_y;
+        if self.inert && !matches!(event, Event::Window(_)) {
+            return;
+        }
+        let shift = self.shift(resting_y);
+        let cursor = if self.inert { mouse::Cursor::Unavailable } else { cursor - shift };
+        let viewport = *viewport - shift;
         if let Some(content_layout) = layout.children().next() {
-            motion::with_scroll(self.shift() * -1.0, || {
+            motion::with_scroll(shift * -1.0, || {
                 self.content.as_widget_mut().update(
                     &mut tree.children[0],
                     event,
@@ -222,12 +230,14 @@ impl<Message> Widget<Message, Theme, Renderer> for SlideX<'_, Message> {
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
-        layout.children().next().map_or(mouse::Interaction::None, |content_layout| {
+        let shift = self.shift(tree.state.downcast_ref::<RestingY>().0);
+        let content_layout = layout.children().next().filter(|_| !self.inert);
+        content_layout.map_or(mouse::Interaction::None, |content_layout| {
             self.content.as_widget().mouse_interaction(
                 &tree.children[0],
                 content_layout,
-                self.content_cursor(cursor),
-                &self.content_viewport(viewport),
+                cursor - shift,
+                &(*viewport - shift),
                 renderer,
             )
         })
@@ -241,8 +251,8 @@ impl<Message> Widget<Message, Theme, Renderer> for SlideX<'_, Message> {
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
-        let content_layout = layout.children().next()?;
-        let shift = self.shift();
+        let content_layout = layout.children().next().filter(|_| !self.inert)?;
+        let shift = self.shift(tree.state.downcast_ref::<RestingY>().0);
         self.content.as_widget_mut().overlay(
             &mut tree.children[0],
             content_layout,
@@ -344,7 +354,7 @@ pub(crate) fn grouped_list<'a, Message: 'a>(
 mod tests {
     use super::*;
     use crate::views::guide_zone::overlay_harness;
-    use git_canvas_core::workflow::Direction;
+    use git_canvas_core::workflow::{Direction, StepId};
     use iced::widget::{button, column, row};
     use iced::Point;
 
@@ -355,12 +365,14 @@ mod tests {
 
     const SIZE: Size = Size::new(400.0, 200.0);
 
+    /// Every block drawn at `pose`, as the old content while `leaving`.
+    fn posed(pose: BlockPose, leaving: bool) -> Stagger {
+        Stagger { poses: [pose; ARRIVE_MAX], leaving }
+    }
+
     /// Every block shifted by `offset` pixels, fully opaque.
     fn shifted(offset: f32) -> Stagger {
-        Stagger {
-            offsets: [offset; STAGE_MAX_BLOCKS],
-            alphas: [1.0; STAGE_MAX_BLOCKS],
-        }
+        posed(BlockPose { x: offset, ..BlockPose::REST }, false)
     }
 
     /// A 100x40 button laid out at x = 50..150 inside a block shifted by `offset`.
@@ -451,37 +463,68 @@ mod tests {
         assert_eq!(stagger.alpha(0), 1.0);
     }
 
-    #[test]
-    fn stagger_blocks_past_the_last_slot_share_its_values() {
-        let mut anim = AnimState::default();
-        anim.start_stage_transition(Direction::Forward);
-        let stagger = Stagger::from_anim(&anim);
-        let last = STAGE_MAX_BLOCKS - 1;
-        assert_eq!(stagger.alpha(0), 0.0);
-        assert_eq!(stagger.alpha(last + 3), stagger.alpha(last));
-        assert_eq!(stagger.offsets[last], anim.stage_block_offset_px(last + 3));
-    }
-
-    #[test]
-    fn stagger_fade_advances_monotonically_with_ease_out_quint() {
+    /// The blocks just as they arrive after a click at y = 300.
+    fn rising() -> Stagger {
         use std::time::{Duration, Instant};
 
         let mut anim = AnimState::default();
+        anim.start_stage_transition(StepId::Sync, Direction::Forward, Some(300.0));
         let t0 = Instant::now();
-        anim.start_stage_transition(Direction::Forward);
         anim.tick(t0, false);
+        anim.tick(t0 + Duration::from_secs_f32(crate::stage::LEAVE_SECS), false);
+        Stagger::from_anim(&anim)
+    }
 
-        let mut prev_alpha = anim.stage_block_alpha(0);
-        for frame in 1..=16 {
-            anim.tick(t0 + Duration::from_millis(frame * 16), false);
-            let stagger = Stagger::from_anim(&anim);
-            let cur = stagger.alpha(0);
-            assert!(
-                cur >= prev_alpha,
-                "alpha regressed at frame {frame}: {cur} < {prev_alpha}"
-            );
-            prev_alpha = cur;
+    #[test]
+    fn a_click_on_an_arriving_block_works() {
+        // Block 0 lies at y = 0: it starts 24 px to the right and 18 px lower.
+        let view = || -> Element<'static, TestMsg> {
+            let target = button(space()).width(100).height(40).on_press(TestMsg::Hit);
+            row![space().width(50), rising().block(0, target)].into()
+        };
+        for at in [Point::new(170.0, 55.0), Point::new(76.0, 20.0)] {
+            let hit = overlay_harness::click_each(view(), SIZE, [at]);
+            assert_eq!(hit, vec![TestMsg::Hit], "{at:?}");
         }
-        assert!(prev_alpha > 0.95);
+        for at in [Point::new(60.0, 30.0), Point::new(100.0, 10.0)] {
+            let miss = overlay_harness::click_each(view(), SIZE, [at]);
+            assert!(miss.is_empty(), "{at:?}: {miss:?}");
+        }
+    }
+
+    #[test]
+    fn old_content_takes_no_click() {
+        let old = BlockPose { x: -12.0, opacity: 0.5, ..BlockPose::REST };
+        let view = |leaving| -> Element<'static, TestMsg> {
+            let target = button(space()).width(100).height(40).on_press(TestMsg::Hit);
+            posed(old, leaving).block(0, target)
+        };
+        let at = Point::new(40.0, 20.0);
+        assert_eq!(overlay_harness::click_each(view(false), SIZE, [at]), [TestMsg::Hit]);
+        assert_eq!(overlay_harness::click_each(view(true), SIZE, [at]), []);
+    }
+
+    #[test]
+    fn a_fading_block_is_veiled_where_it_is_drawn() {
+        use crate::widgets::{test_rig::Rig, veil};
+
+        let Some(mut rig) = Rig::on_gpu(SIZE.width, SIZE.height) else {
+            eprintln!("SKIPPED: no wgpu adapter on this machine");
+            return;
+        };
+        let mut veils_at = |ms, pose| {
+            let content = space().width(100).height(40);
+            let view: Element<'_, TestMsg> =
+                row![space().width(50), posed(pose, false).block(0, content)].into();
+            veil::take();
+            rig.frame(ms, view);
+            veil::take()
+        };
+        for (ms, offset) in [(0, 18.0), (16, -18.0), (32, 0.0)] {
+            let pose = BlockPose { x: offset, opacity: 0.25, ..BlockPose::REST };
+            let bounds = Rectangle::new(Point::new(50.0 + offset, 0.0), Size::new(100.0, 40.0));
+            assert_eq!(veils_at(ms, pose), [veil::Veil { bounds, alpha: 0.75 }], "offset {offset}");
+        }
+        assert_eq!(veils_at(48, BlockPose::REST), []);
     }
 }

@@ -21,6 +21,7 @@ mod icons;
 mod motion;
 mod pending;
 mod refresh;
+mod stage;
 mod theme;
 #[cfg(test)]
 mod ui_audit_tests;
