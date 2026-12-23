@@ -81,8 +81,16 @@ struct Live {
 }
 
 /// The line at the top of a view: its section, the line, and how far into the line's row the top
-/// is, as a share of the row. Without a line, the px into the section.
+/// is. Up to 1 that is a share of the row; past the last row of a section, where only the header
+/// is left to scroll, what is over 1 counts text rows, which do not stretch with the row.
+/// Without a line, the px into the section.
 type Anchor = (Key, Option<usize>, f32);
+
+/// The text rows from the top of a row of `height` text rows that `offset` of an anchor means.
+fn rows_down(height: usize, offset: f32) -> f32 {
+    let height = height as f32;
+    offset.min(1.0) * height + (offset - 1.0).max(0.0)
+}
 
 /// The layout of one card.
 #[derive(Debug, Default)]
@@ -145,9 +153,24 @@ impl CardBody {
 
     /// How many rows of code a card of `height` shows at once.
     pub fn visible_lines(&self, height: f32) -> usize {
-        let head = self.slots.first().map_or(0.0, |slot| slot.head);
-        let room = (Self::view_height(height) - head).max(0.0);
-        (room / self.row_height()).floor() as usize
+        self.lines_at(height, 0.0)
+    }
+
+    /// The same for a card scrolled to `scroll`: the rows that are there, under the headers
+    /// that take room.
+    pub(super) fn lines_at(&self, height: f32, scroll: f32) -> usize {
+        let view = Self::view_height(height);
+        let (slots, scroll) = self.shown(scroll);
+        let rows = |slot: &Slot| {
+            if slot.wrapped.is_none() {
+                return 0;
+            }
+            // What stays at the top covers the lines that scroll under it.
+            let from = (slot.top + slot.head - scroll).max(slot.head);
+            let to = (slot.bottom() - scroll).min(view);
+            ((to - from).max(0.0) / self.row_height() + 1e-3).floor() as usize
+        };
+        slots.iter().map(rows).sum()
     }
 
     /// Where the columns of a diff stand, from the left of the body: `(x, width)` of the left
@@ -196,10 +219,14 @@ impl CardBody {
         // A hair more, so that rounding cannot leave the row above at the top.
         let at = into / self.row_height() + 1e-3;
         let row = slot.wrapped.as_ref().and_then(|wrapped| {
-            let row = wrapped.rows().get(wrapped.visible(at, at + 1.0).start)?;
+            // Under the last row, while the section is pushed out, it is still the last.
+            let found = wrapped.rows().get(wrapped.visible(at, at + 1.0).start);
+            let row = found.or_else(|| wrapped.rows().last())?;
             let line = row.left.or(row.right)?;
-            let share = ((at - 1e-3 - row.top as f32) / row.height as f32).max(0.0);
-            (into >= 0.0).then_some((line, share))
+            let down = (at - 1e-3 - row.top as f32).max(0.0);
+            let height = row.height as f32;
+            let offset = (down / height).min(1.0) + (down - height).max(0.0);
+            (into >= 0.0).then_some((line, offset))
         });
         Some(match row {
             Some((line, share)) => (slot.key.clone(), Some(line), share),
@@ -213,7 +240,7 @@ impl CardBody {
         let into = match (line, &slot.wrapped) {
             (Some(line), Some(wrapped)) => {
                 let row = wrapped.rows().get(wrapped.row_of_line(*line))?;
-                (row.top as f32 + offset * row.height as f32) * self.row_height()
+                (row.top as f32 + rows_down(row.height, *offset)) * self.row_height()
             }
             // Folded, or no lines any more: the top of the section.
             (Some(_), None) => 0.0,
@@ -255,7 +282,7 @@ impl CardBody {
                 let mut window = Wrapped::window(text, columns, from, need);
                 // The part of the first line above the top is wrapped on top of what shows.
                 let above = window.rows().first().map_or(0.0, |first| {
-                    line.map_or(0.0, |_| offset * first.height as f32)
+                    line.map_or(0.0, |_| rows_down(first.height, offset))
                 });
                 if above > 0.0 && (window.height() as f32) < above + need {
                     window = Wrapped::window(text, columns, from, above + need);
@@ -267,7 +294,7 @@ impl CardBody {
                 scroll = match (line, &wrapped) {
                     (Some(_), Some(wrapped)) => {
                         let first = wrapped.rows().first().map_or(0, |first| first.height);
-                        offset * first as f32 * row
+                        rows_down(first, offset) * row
                     }
                     (Some(_), None) => 0.0,
                     (None, _) => offset,
@@ -293,7 +320,55 @@ impl CardBody {
                 break;
             }
         }
+        // The content ends inside the frame, so the lines above the anchor have to fill it.
+        if y - scroll < view - 0.5 {
+            return self.live_tail(card, wrapped_rows);
+        }
         Live { slots, scroll }
+    }
+
+    /// The layout of a frame that stands at the end of the content, wrapped from the end up
+    /// until it is full or the content starts.
+    fn live_tail(&self, card: &Card, wrapped_rows: &mut usize) -> Live {
+        let view = CardBody::view_height(card.target().height);
+        let row = self.row_height();
+        let mut slots: Vec<Slot> = Vec::new();
+        let mut total = 0.0;
+        for old in self.slots.iter().rev() {
+            let columns = self.columns_for(card, &old.source);
+            let wrapped = old.wrapped.is_some().then(|| {
+                let need = ((view - total).max(0.0) / row).ceil() + 2.0;
+                let tail = Wrapped::tail(&old.source.text, columns, need);
+                *wrapped_rows += tail.rows().len();
+                Arc::new(tail)
+            });
+            let body = match &wrapped {
+                Some(wrapped) => wrapped.height() as f32 * row,
+                None => old.body,
+            };
+            total += old.head + body;
+            slots.push(Slot {
+                key: old.key.clone(),
+                folded: old.folded,
+                source: Arc::clone(&old.source),
+                wrapped,
+                columns,
+                info: old.info.clone(),
+                top: 0.0,
+                head: old.head,
+                body,
+            });
+            if total >= view {
+                break;
+            }
+        }
+        slots.reverse();
+        let mut top = 0.0;
+        for slot in &mut slots {
+            slot.top = top;
+            top += slot.head + slot.body;
+        }
+        Live { slots, scroll: (total - view).max(0.0) }
     }
 }
 

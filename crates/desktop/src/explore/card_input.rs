@@ -342,8 +342,12 @@ impl Input<'_> {
             }
             Zone::Section(key) => {
                 let body = self.bodies.get(id);
-                let title = body.and_then(|body| body.slot(&key)).map(|slot| &slot.source.title);
-                let name = title.and_then(|title| title.rsplit('/').next()).unwrap_or_default();
+                // A path goes by its file name; a pull request or comment by its whole title.
+                let name = body.and_then(|body| body.slot(&key)).map_or("", |slot| {
+                    let title = slot.source.title.as_str();
+                    let file = title.rsplit('/').next().filter(|_| !slot.source.is_prose());
+                    file.unwrap_or(title)
+                });
                 let name = name.to_string();
                 (Held::Section { id, key, name, from: at, moved: false }, Outcome::Captured)
             }
@@ -390,8 +394,9 @@ impl Input<'_> {
         let text = if split {
             format!("{} / {}", card.split.round(), (100.0 - card.split).round())
         } else {
-            let height = card.target().height;
-            let lines = self.bodies.get(id).map_or(0, |body: &CardBody| body.visible_lines(height));
+            let (height, scroll) = (card.target().height, card.scroll);
+            let body = self.bodies.get(id);
+            let lines = body.map_or(0, |body: &CardBody| body.lines_at(height, scroll));
             format!("Thấy {lines} dòng")
         };
         self.drag.label = Some((id, text));

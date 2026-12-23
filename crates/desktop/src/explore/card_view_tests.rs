@@ -11,7 +11,7 @@ use iced::{Element, Event, Length, Theme};
 use super::*;
 use crate::explore::card_body::tests::{details_of, file, key, numbered, open, shared, VIEW};
 use crate::explore::card_above::draw_above;
-use crate::explore::card_body::{CardBodies, SectionText, HEAD, SEC};
+use crate::explore::card_body::{CardBodies, SectionText, HEAD, INFO, SEC};
 use crate::explore::card_zone::scrollbar;
 use crate::explore::key::Key;
 use crate::explore::card_input::{handle, CardDrag, Outcome};
@@ -27,6 +27,8 @@ struct State {
     camera: Camera,
     drag: CardDrag,
     texts: ShapedText,
+    /// What the map knows, for the sync after every change.
+    files: Vec<Arc<FileDiff>>,
 }
 
 /// The part of the map widget the cards need.
@@ -65,6 +67,11 @@ impl Widget<Outcome, Theme, Renderer> for Host<'_> {
             &mut state.drag,
         );
         if outcome != Outcome::Ignored {
+            // As the map does.
+            if matches!(outcome, Outcome::Changed | Outcome::Look(_)) {
+                let details = details_of(state.files.clone());
+                state.bodies.sync(&mut state.cards, &details);
+            }
             state.cards.snap();
             shell.request_redraw();
             shell.publish(outcome);
@@ -82,7 +89,7 @@ impl Widget<Outcome, Theme, Renderer> for Host<'_> {
         _: &Rectangle,
     ) {
         let state = self.0.borrow();
-        let State { cards, bodies, camera, drag, texts } = &*state;
+        let State { cards, bodies, camera, drag, texts, .. } = &*state;
         let bounds = layout.bounds();
         let under = cursor
             .position_from(bounds.position())
@@ -99,12 +106,12 @@ impl Widget<Outcome, Theme, Renderer> for Host<'_> {
 }
 
 fn state(files: Vec<Arc<FileDiff>>) -> RefCell<State> {
-    let (cards, bodies) = open(files);
+    let (cards, bodies) = open(files.clone());
     let mut camera = Camera::new();
     // The card stands at (650, 0); bring it into a smaller window.
     camera.pan(Vector::new(-630.0, 20.0));
     let (drag, texts) = (CardDrag::default(), ShapedText::new());
-    RefCell::new(State { cards, bodies, camera, drag, texts })
+    RefCell::new(State { cards, bodies, camera, drag, texts, files })
 }
 
 fn view(state: &RefCell<State>) -> Element<'_, Outcome> {
@@ -347,6 +354,12 @@ fn a_card_without_a_patch_counts_nothing_in_its_header() {
 #[test]
 fn a_file_that_scrolls_has_a_thumb() {
     let state = state(vec![file(0, &numbered("long", 200))]);
+    // To the middle, where the thumb lies on plain lines and not on the hunk line.
+    change(&state, &|state| {
+        let id = shared(&state.cards).id;
+        let half = state.bodies.get(id).expect("body").height / 2.0;
+        state.bodies.scroll_by(&mut state.cards, id, half);
+    });
     let shot = shot(&mut Rig::new(800.0, 600.0), &state);
     let thumb = {
         let state = state.borrow();
@@ -354,7 +367,63 @@ fn a_file_that_scrolls_has_a_thumb() {
         scrollbar(card, state.bodies.get(card.id).expect("body")).expect("a bar").thumb
     };
     let at = on(&state, thumb.center_x(), thumb.center_y());
-    assert!(!shows(&shot, at, explore::CARD));
+    let drawn = composite_over(explore::SCROLL_THUMB, explore::CARD);
+    assert!(shows(&shot, at, drawn), "{:?}", pixel(&shot, at));
+}
+
+/// A card pulled out 360 px wide, which holds a file of `path`; its pixels in the band from
+/// `top` to `top + height` under its corner.
+fn pulled_band(path: &str, top: f32, height: f32, width: u32) -> Vec<[u8; 3]> {
+    let state = state(vec![file(0, PATCH), file(1, &numbered("second", 30))]);
+    let mut moved = (*file(0, PATCH)).clone();
+    moved.path = path.to_string();
+    let moved = Arc::new(moved);
+    let mut card = None;
+    {
+        let state = &mut *state.borrow_mut();
+        let out = state.cards.pull_out(&key(0), Some(Point::new(650.0, 0.0))).expect("pull");
+        let to = Point::new(1010.0, 400.0);
+        let shown = Rectangle::new(Point::ORIGIN, Size::new(5000.0, 5000.0));
+        state.cards.drag_edge(out, Edge::Corner, to, shown);
+        state.bodies.sync(&mut state.cards, &|wanted| {
+            if *wanted == key(0) {
+                SectionText::Diff(Arc::clone(&moved))
+            } else {
+                SectionText::Loading
+            }
+        });
+        state.cards.snap();
+        card = card.or(state.cards.get(out).map(|card| card.rect()));
+    }
+    let shot = shot(&mut Rig::new(800.0, 600.0), &state);
+    let card = card.expect("the pulled-out card");
+    assert_eq!(card.width, 360.0);
+    let corner = state.borrow().camera.to_screen(card.position());
+    let mut pixels = Vec::new();
+    for y in 0..height as u32 {
+        // For the header, `width` stops left of the buttons.
+        for x in 2..width {
+            pixels.push(pixel(&shot, corner + Vector::new(x as f32, top + y as f32)));
+        }
+    }
+    pixels
+}
+
+#[test]
+fn a_pulled_out_header_shows_the_name_whole_or_not_at_all() {
+    let header = |name: &str| pulled_band(&format!("src/{name}"), 2.0, HEAD - 4.0, 90);
+    // Neither fits, so neither shows, and the counts stand where they stood.
+    assert_eq!(header("drawing_of_the_cards.rs"), header("painting_of_the_cards.rs"));
+    assert_ne!(header("a.rs"), header("b.rs"), "a name that fits is shown");
+}
+
+#[test]
+fn the_path_line_is_drawn_and_cut_at_its_start() {
+    let line = |path: &str| pulled_band(path, HEAD + 2.0, INFO - 4.0, 358);
+    let folder = "crates/desktop/src/explore/very/deeply/nested/and/long/folder";
+    assert_ne!(line(&format!("{folder}/drawing.rs")), line(&format!("{folder}/painted.rs")));
+    let end = "explore/very/deeply/nested/and/long/folder/name.rs";
+    assert_eq!(line(&format!("aaaaaaaa/{end}")), line(&format!("bbbbbbbb/{end}")));
 }
 
 #[test]
