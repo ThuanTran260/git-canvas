@@ -661,7 +661,7 @@ impl App {
             today,
             window_scale: 1.0,
             waves: WaveField::new(),
-            motion_background: true,
+            motion_background: false,
             software_gpu: false,
             window_focused: true,
             window_minimized: false,
@@ -3914,6 +3914,7 @@ pub mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    use crate::motion::Progress;
     use crate::refresh::RefreshStatus;
     use crate::views::steps::step_repo::unsafe_config_refusal;
 
@@ -3980,6 +3981,7 @@ pub mod tests {
     #[test]
     fn the_surface_asks_for_frames_only_while_something_moves() {
         let mut app = settled_boot_app();
+        let _ = app.update(Message::ToggleMotionBackground);
         // Drift on and the window focused: the surface wants frames, the app's own ticks do not.
         assert!(app.surface_needs_frames());
         assert!(!app.needs_animation_frames(), "drift is driven by the widget, not by messages");
@@ -4007,9 +4009,25 @@ pub mod tests {
     }
 
     #[test]
-    fn a_wave_keeps_the_surface_awake_only_while_it_lasts_with_or_without_a_tick() {
+    fn the_background_stands_still_by_default() {
+        let app = settled_boot_app();
+        assert!(!app.motion_background);
+        assert!(!app.drift_running());
+        assert!(!app.surface_needs_frames());
+    }
+
+    #[test]
+    fn the_drift_can_be_switched_on() {
         let mut app = settled_boot_app();
         let _ = app.update(Message::ToggleMotionBackground);
+        assert!(app.motion_background);
+        assert!(app.drift_running());
+        assert!(app.surface_needs_frames());
+    }
+
+    #[test]
+    fn a_wave_keeps_the_surface_awake_only_while_it_lasts_with_or_without_a_tick() {
+        let mut app = settled_boot_app();
         let _ = app.update(Message::WindowUnfocused);
         assert!(!app.surface_needs_frames());
         assert!(app.spawn_wave(Point::new(600.0, 400.0), 1.0));
@@ -4026,6 +4044,7 @@ pub mod tests {
     #[test]
     fn a_software_only_answer_stops_every_surface_frame_for_the_session() {
         let mut app = settled_boot_app();
+        let _ = app.update(Message::ToggleMotionBackground);
         assert!(app.spawn_wave(Point::new(600.0, 400.0), 1.0));
         let _ = app.update(Message::AdaptersProbed { software_only: true });
         assert!(app.waves.is_empty(), "the wave in flight is dropped");
@@ -4045,6 +4064,7 @@ pub mod tests {
     #[test]
     fn a_real_gpu_answer_changes_nothing() {
         let mut app = settled_boot_app();
+        let _ = app.update(Message::ToggleMotionBackground);
         assert!(app.spawn_wave(Point::new(600.0, 400.0), 1.0));
         let _ = app.update(Message::AdaptersProbed { software_only: false });
         assert!(!app.waves.is_empty());
@@ -4247,6 +4267,7 @@ pub mod tests {
     #[test]
     fn the_surface_input_follows_the_app_state() {
         let mut app = settled_boot_app();
+        let _ = app.update(Message::ToggleMotionBackground);
         let input = app.surface_input();
         assert!(input.awake && input.drift && input.pointer_light);
         let _ = app.update(Message::ToggleReducedMotion);
@@ -4430,7 +4451,7 @@ pub mod tests {
         assert_eq!(app.session.running_activity(), Some(ActivityKind::Preview));
         assert!(!app.heatmap_focus_active);
         assert_eq!(app.active_drawer, None);
-        assert_eq!(app.anim.drawer_target, 0.0);
+        assert_eq!(app.anim.drawer.target(), 0.0);
 
         // A preview that still matches the draft is not regenerated.
         let _ = app.update(Message::PreviewCompleted(Ok(sample_preview_with_commit())));
@@ -4540,7 +4561,7 @@ pub mod tests {
         let _ = app.update(Message::OpenAutoFillModal);
         assert!(app.needs_animation_frames());
         assert!(app.anim.modal_eased() < 1.0);
-        tick_frames(&mut app, 25);
+        tick_frames(&mut app, 45);
         assert_eq!(app.anim.modal_eased(), 1.0);
 
         let _ = app.update(Message::CloseAutoFillModal);
@@ -4548,7 +4569,7 @@ pub mod tests {
         assert!(app.anim.is_modal_visible(), "still drawn");
         assert!(app.autofill_leaving_preview.is_some(), "it leaves with its preview");
         assert!(app.needs_animation_frames());
-        tick_frames(&mut app, 25);
+        tick_frames(&mut app, 45);
         assert!(!app.anim.is_modal_visible());
         assert!(!app.needs_animation_frames());
     }
@@ -4711,13 +4732,13 @@ pub mod tests {
         let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
         assert_eq!(app.active_drawer, Some(DrawerTab::Guide));
         assert_eq!(app.last_drawer_tab, DrawerTab::Guide);
-        assert_eq!(app.anim.drawer_target, 1.0);
+        assert_eq!(app.anim.drawer.target(), 1.0);
 
         // Another tab while open switches content and slides it backward (toward Repo).
         let _ = app.update(Message::ToggleDrawer(DrawerTab::Repo));
         assert_eq!(app.active_drawer, Some(DrawerTab::Repo));
         assert_eq!(app.last_drawer_tab, DrawerTab::Repo);
-        assert_eq!(app.anim.drawer_target, 1.0);
+        assert_eq!(app.anim.drawer.target(), 1.0);
         assert!(app.anim.drawer_content_offset_px() < 0.0);
 
         let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
@@ -4727,12 +4748,12 @@ pub mod tests {
         let _ = app.update(Message::ToggleDrawer(DrawerTab::Guide));
         assert_eq!(app.active_drawer, None);
         assert_eq!(app.last_drawer_tab, DrawerTab::Guide);
-        assert_eq!(app.anim.drawer_target, 0.0);
+        assert_eq!(app.anim.drawer.target(), 0.0);
 
         let _ = app.update(Message::ToggleDrawer(DrawerTab::Repo));
         let _ = app.update(Message::CloseDrawer);
         assert_eq!(app.active_drawer, None);
-        assert_eq!(app.anim.drawer_target, 0.0);
+        assert_eq!(app.anim.drawer.target(), 0.0);
     }
 
     #[test]
@@ -4767,7 +4788,7 @@ pub mod tests {
 
     /// A double click on the dark area beside a closing layer: the second press lands where
     /// the workspace's heatmap is, while the layer is still drawn almost whole.
-    fn double_click_beside_a_layer(open: Message, close: Message, progress: fn(&mut App) -> &mut f32) {
+    fn double_click_beside_a_layer(open: Message, close: Message, layer: fn(&mut App) -> &mut Progress) {
         use crate::views::guide_zone::overlay_harness;
         use iced::mouse::Button::Left;
 
@@ -4785,7 +4806,7 @@ pub mod tests {
         // Without a fetched repo, auto-fill refuses to open over "only empty cells".
         app.only_empty_cells = false;
         let _ = app.update(open);
-        *progress(&mut app) = 1.0;
+        layer(&mut app).snap(); // all the way in
 
         let first = overlay_harness::click_each(app.view(), size, [cell]);
         assert_eq!(format!("{first:?}"), format!("[{close:?}]"));
@@ -4794,7 +4815,7 @@ pub mod tests {
         assert!(second.is_empty(), "swallowed by the closing layer: {second:?}");
 
         // Gone: the same point paints at once.
-        *progress(&mut app) = 0.0;
+        layer(&mut app).snap(); // all the way out
         let after = overlay_harness::press(app.view(), size, cell, Left);
         assert!(matches!(after[..], [Message::HeatmapPaint(..)]), "{after:?}");
     }
@@ -4804,7 +4825,7 @@ pub mod tests {
         double_click_beside_a_layer(
             Message::ToggleDrawer(DrawerTab::Guide),
             Message::CloseDrawer,
-            |app| &mut app.anim.drawer_progress,
+            |app| &mut app.anim.drawer,
         );
     }
 
@@ -4813,7 +4834,7 @@ pub mod tests {
         double_click_beside_a_layer(
             Message::OpenAutoFillModal,
             Message::CloseAutoFillModal,
-            |app| &mut app.anim.modal_progress,
+            |app| &mut app.anim.modal,
         );
     }
 
@@ -4864,18 +4885,18 @@ pub mod tests {
         // A closed drawer stays closed.
         let _ = app.update(Message::SelectDrawerTab(DrawerTab::Guide));
         assert_eq!(app.active_drawer, None);
-        assert_eq!(app.anim.drawer_target, 0.0);
+        assert_eq!(app.anim.drawer.target(), 0.0);
 
         let _ = app.update(Message::ToggleDrawer(DrawerTab::Repo));
         let _ = app.update(Message::SelectDrawerTab(DrawerTab::Repo));
         assert_eq!(app.active_drawer, Some(DrawerTab::Repo));
-        assert_eq!(app.anim.drawer_target, 1.0);
+        assert_eq!(app.anim.drawer.target(), 1.0);
         assert_eq!(app.anim.drawer_content_offset_px(), 0.0);
 
         let _ = app.update(Message::SelectDrawerTab(DrawerTab::Guide));
         assert_eq!(app.active_drawer, Some(DrawerTab::Guide));
         assert_eq!(app.last_drawer_tab, DrawerTab::Guide);
-        assert_eq!(app.anim.drawer_target, 1.0);
+        assert_eq!(app.anim.drawer.target(), 1.0);
         assert!(app.anim.drawer_content_offset_px() > 0.0);
     }
 
@@ -4889,7 +4910,7 @@ pub mod tests {
         assert!(!app.editing_origin);
         let _ = app.update(Message::FocusRepoStep(RepoFocusTarget::Origin));
         assert_eq!(app.active_drawer, None);
-        assert_eq!(app.anim.drawer_target, 0.0);
+        assert_eq!(app.anim.drawer.target(), 0.0);
         assert!(app.editing_origin);
         assert_eq!(app.session.selected_step_id, StepId::Repo);
         assert_eq!(
@@ -4904,7 +4925,7 @@ pub mod tests {
         assert!(app.action_hold.is_holding());
         let _ = app.update(Message::EscapePressed);
         assert_eq!(app.active_drawer, None);
-        assert_eq!(app.anim.drawer_target, 0.0);
+        assert_eq!(app.anim.drawer.target(), 0.0);
         assert!(!app.action_hold.is_holding());
     }
 
