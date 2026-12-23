@@ -9,6 +9,8 @@ use iced::widget::operation;
 use iced::Task;
 
 mod backdrop;
+#[cfg(feature = "explore-bench")]
+pub mod bench;
 mod camera;
 mod card_above;
 mod card_body;

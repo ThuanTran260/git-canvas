@@ -153,6 +153,11 @@ fn run_and_report_startup_error<E: std::fmt::Display>(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Before the single-instance guard and the services: the bench is not the app.
+    #[cfg(feature = "explore-bench")]
+    if let Some(args) = explore::bench::Args::parse(std::env::args().skip(1))? {
+        return Ok(explore::bench::run(args)?);
+    }
     run_and_report_startup_error(run, show_startup_error_dialog)
 }
 

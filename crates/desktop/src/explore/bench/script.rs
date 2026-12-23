@@ -1,0 +1,377 @@
+//! The script of a run and the frame times it leaves behind. Pure: the time is passed in.
+
+use std::time::{Duration, Instant};
+
+/// The parts of the script, in order. Only those of [`MEASURED`] are timed; the rest set the
+/// scene, and `Done` ends the run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Phase {
+    #[default]
+    Settle,
+    ZoomCold,
+    ZoomWarm,
+    Pan,
+    OpenCards,
+    CardZoom,
+    OpenFill,
+    CardScroll,
+    OpenFrame,
+    FrameDrag,
+    DividerDrag,
+    Rest,
+    Done,
+}
+
+/// Every phase with its seconds.
+const SCRIPT: [(Phase, f32); 12] = [
+    (Phase::Settle, 2.0),
+    (Phase::ZoomCold, 4.0),
+    (Phase::ZoomWarm, 4.0),
+    (Phase::Pan, 4.0),
+    (Phase::OpenCards, 1.0),
+    (Phase::CardZoom, 4.0),
+    (Phase::OpenFill, 1.0),
+    (Phase::CardScroll, 4.0),
+    (Phase::OpenFrame, 1.0),
+    (Phase::FrameDrag, 4.0),
+    (Phase::DividerDrag, 4.0),
+    (Phase::Rest, 4.0),
+];
+
+/// The phases that get a row, with their names in the file.
+const MEASURED: [(Phase, &str); 8] = [
+    (Phase::ZoomCold, "zoom_cold"),
+    (Phase::ZoomWarm, "zoom_warm"),
+    (Phase::Pan, "pan"),
+    (Phase::CardZoom, "card_zoom"),
+    (Phase::CardScroll, "card_scroll"),
+    (Phase::FrameDrag, "frame_drag"),
+    (Phase::DividerDrag, "divider_drag"),
+    (Phase::Rest, "rest"),
+];
+
+/// What the map asks for in the first seconds of the rest is its way to a standstill.
+pub const REST_GRACE_SECS: f32 = 1.5;
+
+/// Seconds of the whole script.
+#[cfg(test)]
+pub fn total_secs() -> f32 {
+    Phase::Done.start()
+}
+
+impl Phase {
+    /// Seconds into the script at which it begins.
+    pub fn start(self) -> f32 {
+        SCRIPT.iter().take_while(|(phase, _)| *phase != self).map(|(_, secs)| secs).sum()
+    }
+
+    pub fn secs(self) -> f32 {
+        SCRIPT.iter().find(|(phase, _)| *phase == self).map_or(0.0, |&(_, secs)| secs)
+    }
+
+    fn timed(self) -> bool {
+        self != Phase::Rest && MEASURED.iter().any(|(phase, _)| *phase == self)
+    }
+}
+
+/// The phase `t` seconds after the first frame.
+pub fn script(t: f32) -> Phase {
+    let mut end = 0.0;
+    for (phase, secs) in SCRIPT {
+        end += secs;
+        if t < end {
+            return phase;
+        }
+    }
+    Phase::Done
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Stats {
+    pub frames: usize,
+    pub p50_ms: f32,
+    pub p95_ms: f32,
+    pub max_ms: f32,
+    pub draw_p95_ms: f32,
+    /// How far what the phase drives went; a phase that did nothing shows 0.
+    pub moved: f32,
+}
+
+/// Nearest rank: the smallest of `sorted` that `percent` of them do not exceed; 0 when empty.
+fn percentile(sorted: &[f32], percent: usize) -> f32 {
+    let rank = (sorted.len() * percent).div_ceil(100);
+    rank.checked_sub(1).map_or(0.0, |at| sorted[at])
+}
+
+fn sorted(values: &[f32]) -> Vec<f32> {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    sorted
+}
+
+/// What every row of the file says about the run.
+#[derive(Debug, Clone, Copy)]
+pub struct Run {
+    pub backend: &'static str,
+    /// The window, logical px.
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Row {
+    pub phase: Phase,
+    pub unfocused: bool,
+    pub stats: Stats,
+}
+
+/// The file's first line.
+pub const HEADER: &str = "phase,backend,width,height,frames,p50_ms,p95_ms,max_ms,draw_p95_ms,moved";
+
+pub fn csv(run: &Run, rows: &[Row]) -> String {
+    let mut out = format!("{HEADER}\n");
+    for row in rows {
+        let name = MEASURED.iter().find(|(phase, _)| *phase == row.phase).map_or("", |m| m.1);
+        let mark = if row.unfocused { "!unfocused" } else { "" };
+        let Run { backend, width, height } = *run;
+        let Stats { frames, p50_ms, p95_ms, max_ms, draw_p95_ms, moved } = row.stats;
+        out += &format!(
+            "{name}{mark},{backend},{width:.0},{height:.0},{frames},{p50_ms:.2},{p95_ms:.2},\
+             {max_ms:.2},{draw_p95_ms:.2},{moved:.2}\n"
+        );
+    }
+    out
+}
+
+/// What a new frame asks of the driver.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Step {
+    pub phase: Phase,
+    /// The phase of the frame before, when this is the first of its own.
+    pub left: Option<Phase>,
+    /// Seconds into the phase, and since the frame before.
+    pub t: f32,
+    pub dt: f32,
+}
+
+/// What the frames of one phase left.
+#[derive(Debug, Default, Clone)]
+struct Tally {
+    intervals: Vec<f32>,
+    draws: Vec<f32>,
+    /// The least and the most of what was noted.
+    span: Option<(f32, f32)>,
+    unfocused: bool,
+}
+
+/// The run so far.
+#[derive(Debug, Default)]
+pub struct Bench {
+    /// The times of the first frame and of the last one.
+    start: Option<Instant>,
+    last: Option<Instant>,
+    pub phase: Phase,
+    /// In the order of `SCRIPT`.
+    tallies: [Tally; SCRIPT.len()],
+    focused: bool,
+    /// The focus was lost since the frame before.
+    lost: bool,
+    /// The frames the map itself asked for while at rest.
+    pub rest_requests: usize,
+}
+
+impl Bench {
+    /// A frame at `now`; `drew_ms` is what the frame before it took to draw. `None` when this
+    /// frame has been seen already.
+    pub fn frame(&mut self, now: Instant, drew_ms: f32) -> Option<Step> {
+        // iced hands a frame out again, with the same time, after a message was published in it.
+        if self.last == Some(now) {
+            return None;
+        }
+        let start = *self.start.get_or_insert(now);
+        let dt = self.last.map_or(0.0, |last| now.duration_since(last).as_secs_f32());
+        // The interval up to this frame is the work of the one before, and so is the drawing.
+        if let Some(last) = self.last {
+            if self.phase.timed() {
+                let tally = &mut self.tallies[self.phase as usize];
+                tally.intervals.push((now.duration_since(last).as_secs_f64() * 1000.0) as f32);
+                tally.draws.push(drew_ms);
+            }
+        }
+        let t = now.duration_since(start).as_secs_f32();
+        let (before, phase) = (self.phase, script(t));
+        if !self.focused || self.lost {
+            // Also every phase the script ran past while no frame came.
+            let ran = self.tallies.iter_mut().take(phase as usize + 1).skip(before as usize);
+            ran.for_each(|tally| tally.unfocused = true);
+        }
+        self.lost = false;
+        self.last = Some(now);
+        self.phase = phase;
+        let left = (before != phase).then_some(before);
+        Some(Step { phase, left, t: t - phase.start(), dt })
+    }
+
+    /// When the phase of the last frame is over.
+    pub fn ends(&self) -> Option<Instant> {
+        let secs = self.phase.start() + self.phase.secs();
+        Some(self.start? + Duration::from_secs_f32(secs))
+    }
+
+    /// The quantity the current phase drives, as it is now.
+    pub fn note(&mut self, value: Option<f32>) {
+        let Some(value) = value else { return };
+        if let Some(tally) = self.tallies.get_mut(self.phase as usize) {
+            let (low, high) = tally.span.unwrap_or((value, value));
+            tally.span = Some((low.min(value), high.max(value)));
+        }
+    }
+
+    /// The window gained or lost the focus.
+    pub fn focus(&mut self, focused: bool) {
+        self.focused = focused;
+        self.lost |= !focused;
+        if !focused {
+            if let Some(tally) = self.tallies.get_mut(self.phase as usize) {
+                tally.unfocused = true;
+            }
+        }
+    }
+
+    /// One row per measured phase.
+    pub fn rows(&self) -> Vec<Row> {
+        MEASURED
+            .iter()
+            .map(|&(phase, _)| {
+                let tally = &self.tallies[phase as usize];
+                let stats = if phase == Phase::Rest {
+                    Stats { frames: self.rest_requests, ..Stats::default() }
+                } else {
+                    let intervals = sorted(&tally.intervals);
+                    Stats {
+                        frames: intervals.len(),
+                        p50_ms: percentile(&intervals, 50),
+                        p95_ms: percentile(&intervals, 95),
+                        max_ms: percentile(&intervals, 100),
+                        draw_p95_ms: percentile(&sorted(&tally.draws), 95),
+                        moved: tally.span.map_or(0.0, |(low, high)| high - low),
+                    }
+                };
+                Row { phase, unfocused: tally.unfocused, stats }
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(start: Instant, ms: u64) -> Instant {
+        start + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn percentiles_on_known_data() {
+        let data: Vec<f32> = (1..=100).rev().map(|n| n as f32).collect();
+        let data = sorted(&data);
+        assert_eq!(
+            (percentile(&data, 50), percentile(&data, 95), percentile(&data, 100)),
+            (50.0, 95.0, 100.0)
+        );
+        assert_eq!(percentile(&[7.0], 95), 7.0);
+        assert_eq!(percentile(&[], 95), 0.0);
+    }
+
+    #[test]
+    fn the_script_visits_every_phase_in_order_and_stays_under_45_seconds() {
+        use Phase::*;
+        let mut seen: Vec<Phase> = Vec::new();
+        for tick in 0..5000 {
+            let phase = script(tick as f32 * 0.01);
+            if seen.last() != Some(&phase) {
+                seen.push(phase);
+            }
+        }
+        assert_eq!(
+            seen,
+            [
+                Settle, ZoomCold, ZoomWarm, Pan, OpenCards, CardZoom, OpenFill, CardScroll,
+                OpenFrame, FrameDrag, DividerDrag, Rest, Done
+            ]
+        );
+        // The window may stay open 45 s at most, and needs some of them to open.
+        assert!((34.0..=40.0).contains(&total_secs()), "{}", total_secs());
+    }
+
+    #[test]
+    fn the_csv_has_one_row_per_measured_phase() {
+        let mut bench = Bench::default();
+        bench.focus(true);
+        let start = Instant::now();
+        for tick in 0..3800 {
+            bench.frame(at(start, tick * 10), 1.0);
+            // How far the phase's quantity went; without a number nothing is noted.
+            bench.note(bench.phase.timed().then_some(if tick % 2 == 0 { 2.0 } else { 3.5 }));
+        }
+        bench.rest_requests = 2;
+        let run = Run { backend: "wgpu", width: 1360.0, height: 860.0 };
+        let text = csv(&run, &bench.rows());
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], HEADER);
+        let names: Vec<&str> = lines[1..].iter().map(|l| l.split(',').next().unwrap()).collect();
+        assert_eq!(
+            names,
+            [
+                "zoom_cold",
+                "zoom_warm",
+                "pan",
+                "card_zoom",
+                "card_scroll",
+                "frame_drag",
+                "divider_drag",
+                "rest"
+            ]
+        );
+        assert_eq!(lines[1], "zoom_cold,wgpu,1360,860,400,10.00,10.00,10.00,1.00,1.50");
+        // At rest only the frames the map asked for count, and nothing is timed.
+        assert_eq!(lines[8], "rest,wgpu,1360,860,2,0.00,0.00,0.00,0.00,0.00");
+    }
+
+    #[test]
+    fn an_interval_belongs_to_the_frame_before_it_and_a_replay_to_none() {
+        let mut bench = Bench::default();
+        bench.focus(true);
+        let start = Instant::now();
+        bench.frame(at(start, 0), 0.0);
+        bench.frame(at(start, 5990), 0.0);
+        let step = bench.frame(at(start, 6030), 2.0).expect("a new frame");
+        assert_eq!((step.phase, step.left), (Phase::ZoomWarm, Some(Phase::ZoomCold)));
+        assert!((step.t - 0.03).abs() < 1e-3 && (step.dt - 0.04).abs() < 1e-3, "{step:?}");
+        assert_eq!(bench.frame(at(start, 6030), 9.0), None);
+        let cold = bench.rows()[0].stats;
+        assert_eq!((cold.frames, cold.max_ms, cold.draw_p95_ms), (1, 40.0, 2.0));
+    }
+
+    #[test]
+    fn a_phase_without_the_focus_says_so() {
+        let mut bench = Bench::default();
+        let start = Instant::now();
+        // A window that never got the focus.
+        bench.frame(at(start, 0), 0.0);
+        bench.frame(at(start, 3000), 0.0);
+        bench.focus(true);
+        bench.frame(at(start, 7000), 0.0);
+        bench.frame(at(start, 11_000), 0.0);
+        // Lost and regained between two frames, while the script ran past the pan.
+        bench.focus(false);
+        bench.focus(true);
+        bench.frame(at(start, 19_500), 0.0);
+        bench.frame(at(start, 21_000), 0.0);
+        let marked: Vec<Phase> =
+            bench.rows().iter().filter(|row| row.unfocused).map(|row| row.phase).collect();
+        assert_eq!(marked, [Phase::ZoomCold, Phase::Pan, Phase::CardZoom]);
+        let run = Run { backend: "tiny-skia", width: 10.0, height: 10.0 };
+        assert!(csv(&run, &bench.rows()).contains("\nzoom_cold!unfocused,tiny-skia,10,10,"));
+    }
+}
