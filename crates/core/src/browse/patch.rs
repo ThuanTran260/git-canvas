@@ -5,22 +5,21 @@ use super::{Line, LineKind};
 /// The most characters of a line that are shown.
 pub const LINE_LIMIT: usize = 2_000;
 
-/// The lines of one file's patch. Anything outside a hunk is dropped.
+/// The lines of one file's patch. Anything outside a hunk is dropped. Lines under a header that
+/// cannot be read are kept without numbers, because a lost change would look like none.
 pub fn parse_patch(patch: &str) -> Vec<Line> {
     let mut lines = Vec::new();
-    // The next old and new line numbers, while inside a hunk.
-    let mut at: Option<(u32, u32)> = None;
+    // The next old and new line numbers, if known, while inside a hunk.
+    let mut at: Option<Option<(u32, u32)>> = None;
     for raw in patch.split_terminator('\n') {
         let raw = raw.strip_suffix('\r').unwrap_or(raw);
         // Code always has a prefix, so `@@` at the start is a header.
         if raw.starts_with("@@") {
-            at = hunk_start(raw);
-            if at.is_some() {
-                lines.push(line(LineKind::Hunk, None, None, raw));
-            }
+            at = Some(hunk_start(raw));
+            lines.push(line(LineKind::Hunk, None, None, raw));
             continue;
         }
-        let Some((old, new)) = at.as_mut() else { continue };
+        let Some(numbers) = at.as_mut() else { continue };
         let mut chars = raw.chars();
         // A context line may have lost its only space.
         let prefix = chars.next().unwrap_or(' ');
@@ -35,9 +34,12 @@ pub fn parse_patch(patch: &str) -> Vec<Line> {
             }
             _ => continue,
         };
-        lines.push(line(kind, in_old.then_some(*old), in_new.then_some(*new), code));
-        *old = old.saturating_add(u32::from(in_old));
-        *new = new.saturating_add(u32::from(in_new));
+        let (old, new) = numbers.unzip();
+        lines.push(line(kind, old.filter(|_| in_old), new.filter(|_| in_new), code));
+        if let Some((old, new)) = numbers {
+            *old = old.saturating_add(u32::from(in_old));
+            *new = new.saturating_add(u32::from(in_new));
+        }
     }
     lines
 }
@@ -219,8 +221,26 @@ mod tests {
     }
 
     #[test]
+    fn lines_under_an_unreadable_header_stay_without_numbers() {
+        for header in ["@@", "@@ @@", "@@ -x +1 @@", "@@ -1, +1 @@", "@@ -1 +99999999999 @@"] {
+            let lines = parse_patch(&format!("@@ -1 +1 @@\n a\n{header}\n-b\n+c\n d\n@@ -7 +8 @@\n e\n"));
+            assert_eq!(
+                rows(&lines)[2..],
+                [
+                    (Hunk, None, None, header),
+                    (Remove, None, None, "b"),
+                    (Add, None, None, "c"),
+                    (Context, None, None, "d"),
+                    (Hunk, None, None, "@@ -7 +8 @@"),
+                    (Context, Some(7), Some(8), "e"),
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn an_empty_or_damaged_patch_does_not_panic() {
-        for patch in ["", "\n", "garbage", "+a\n-b\n", "@@", "@@ @@\n+a", "@@ -x +1 @@\n+a", "@@ -1, +1 @@\n+a"] {
+        for patch in ["", "\n", "garbage", "+a\n-b\n"] {
             assert!(parse_patch(patch).is_empty(), "{patch:?}");
         }
         // Huge numbers do not overflow, and an unknown or empty line does not stop the hunk.

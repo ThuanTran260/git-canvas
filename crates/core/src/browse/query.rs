@@ -559,7 +559,8 @@ impl RawFile {
             },
             added: self.additions,
             removed: self.deletions,
-            lines: self.patch.as_deref().map(parse_patch),
+            // A patch without a readable line counts as missing, not as "no changes".
+            lines: self.patch.as_deref().map(parse_patch).filter(|lines| !lines.is_empty()),
             url: self.blob_url.unwrap_or_else(|| commit_url.to_string()),
         }
     }
@@ -1049,11 +1050,13 @@ mod tests {
             };
             let renamed = json!({ "filename": "new", "previous_filename": "old",
                 "status": "renamed", "additions": 0, "deletions": 0, "blob_url": null });
+            let unreadable = json!({ "filename": "u", "status": "modified", "additions": 1,
+                "deletions": 0, "blob_url": null, "patch": "+no header" });
             Ok(json!({
                 "html_url": "https://github.com/cli/cli/commit/x",
                 "parents": [{}],
                 "files": [file("a", "added"), file("m", "modified"), file("r", "removed"),
-                          file("c", "copied"), renamed],
+                          file("c", "copied"), renamed, unreadable],
             })
             .to_string())
         });
@@ -1069,7 +1072,8 @@ mod tests {
                 FileStatus::Modified,
                 FileStatus::Removed,
                 FileStatus::Other,
-                FileStatus::Renamed
+                FileStatus::Renamed,
+                FileStatus::Modified
             ]
         );
         let first = &detail.files[0];
@@ -1080,6 +1084,7 @@ mod tests {
         assert_eq!(renamed.old_path.as_deref(), Some("old"));
         assert_eq!(renamed.lines, None);
         assert_eq!(renamed.url, "https://github.com/cli/cli/commit/x");
+        assert_eq!(detail.files[5].lines, None, "an unreadable patch is a missing one");
     }
 
     #[tokio::test]
