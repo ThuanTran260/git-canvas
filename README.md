@@ -22,21 +22,23 @@
 
 Sync the graph of your account, then drag across it to paint days, with a brush for how many commits each day gets. **Auto-fill** does it for you: a natural random pattern, pixel text, or a continuous streak. By default only empty days are painted.
 
-![Painting days on the contribution graph](docs/images/paint.png)
+![Painting days on the contribution graph](docs/images/paint-en.png)
 
 ### Check first, then commit
 
 See every commit with its date, time and message before anything is written. Commits are created locally, in a repository you choose. Nothing reaches GitHub until you push, and you can undo the last batch as long as it has not been pushed.
 
-![Preview of the planned commits](docs/images/commit.png)
+![Preview of the planned commits](docs/images/commit-en.png)
 
 ### Explore your repositories
 
 A zoomable map from repository to day, commit, pull request, comment and changed file. Click a file to read its diff right on the map. The map is read-only.
 
-![Map of a repository with a file diff open](docs/images/explore.png)
+![Map of a repository with a file diff open](docs/images/explore-en.png)
 
-The app's interface is in Vietnamese.
+### English and Vietnamese
+
+The app follows your Windows language the first time it starts. Change it any time with the **VI | EN** switch in the sidebar.
 
 ## Install
 
@@ -59,7 +61,7 @@ cd git-canvas
 cargo run --release -p git-canvas-desktop
 ```
 
-If the app says it may not read your email addresses, run:
+If the app says it lacks permission to read your emails, run:
 
 ```bat
 gh auth refresh -h github.com -s read:user,user:email
@@ -67,16 +69,16 @@ gh auth refresh -h github.com -s read:user,user:email
 
 ## Usage
 
-1. **Đồng bộ GitHub** (Sync): load the graph of your account.
-2. **Repo đích** (Target repository): choose or create a separate repository, and set its author and remote.
-3. **Tô biểu đồ** (Paint): drag to paint, right-click to erase, or use Auto-fill.
-4. **Tạo commit** (Commit): check the list, then create the commits locally.
-5. **Push lên GitHub** (Push): send them to GitHub.
+1. **Sync GitHub**: load the graph of your account.
+2. **Target repo**: choose or create a separate repository, and set its author and remote.
+3. **Paint graph**: drag to paint, right-click to erase, or use Auto-fill.
+4. **Create commits**: check the list, then create the commits locally.
+5. **Push to GitHub**: send them to GitHub.
 
 <details>
 <summary><b>Explore: mouse and keyboard</b></summary>
 
-**Khám phá** (Explore) needs you to be signed in with `gh`; the Public and PAT sources do not work there yet.
+**Explore** needs you to be signed in with `gh`; the Public and PAT sources do not work there yet.
 
 | Input | Action |
 | --- | --- |
@@ -107,7 +109,7 @@ Map data stays in memory, is never written to disk, and is cleared when you swit
 
 ## Where your data is stored
 
-Settings (`.tool-config.json`) and the history used for undo (`.tool-history.json`) are in:
+Settings (`.tool-config.json`), the history used for undo (`.tool-history.json`) and your language choice (`.tool-language`) are in:
 
 - Portable, installed and other release builds: `%APPDATA%\com.thuantran.github-contribution-filler\`
 - Debug builds: `%APPDATA%\com.thuantran.github-contribution-filler-dev\`

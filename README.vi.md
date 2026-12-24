@@ -36,6 +36,10 @@ Một bản đồ phóng to, thu nhỏ được: từ repo đến ngày, commit,
 
 ![Bản đồ một repository với diff đang mở](docs/images/explore.png)
 
+### Tiếng Việt và tiếng Anh
+
+Lần đầu mở, app dùng theo ngôn ngữ của Windows. Bạn đổi lúc nào cũng được bằng nút **VI | EN** ở thanh bên.
+
 ## Cài đặt
 
 Hiện chưa có bản phát hành, nên bạn cần build từ source.
@@ -105,7 +109,7 @@ Dữ liệu bản đồ chỉ nằm trong bộ nhớ, không ghi xuống đĩa, 
 
 ## Dữ liệu được lưu ở đâu
 
-Cấu hình (`.tool-config.json`) và lịch sử dùng để hoàn tác (`.tool-history.json`) nằm trong:
+Cấu hình (`.tool-config.json`), lịch sử dùng để hoàn tác (`.tool-history.json`) và ngôn ngữ đã chọn (`.tool-language`) nằm trong:
 
 - Bản Portable, bản cài đặt và các bản release khác: `%APPDATA%\com.thuantran.github-contribution-filler\`
 - Bản debug: `%APPDATA%\com.thuantran.github-contribution-filler-dev\`

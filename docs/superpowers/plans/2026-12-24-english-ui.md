@@ -27,21 +27,21 @@ at the place of use. The desktop crate sets it from `.tool-language` or the Wind
 
 ### Task 1: Language module (`crates/core/src/lang.rs`)
 
-- [ ] Tests: `t!`/`tf!` follow `with_lang`; a saved word is read back; junk gives `None`; `vi-VN` is Vietnamese, `en-US` and nothing are English; `count` handles 1.
-- [ ] Implement `Lang { Vi, En }`, `current`, `set`, `with_lang`, `from_locale`, `load`, `save`, `count`, `t!`, `tf!`.
+- [x] Tests: `t!`/`tf!` follow `with_lang`; a saved word is read back; junk gives `None`; `vi-VN` is Vietnamese, `en-US` and nothing are English; `count` handles 1.
+- [x] Implement `Lang { Vi, En }`, `current`, `set`, `with_lang`, `from_locale`, `load`, `save`, `count`, `t!`, `tf!`.
 
 ### Task 2: Translate
 
-- [ ] Every Vietnamese literal outside tests goes through `t!` or `tf!`, in `core` and `desktop`.
-- [ ] A source test fails on a Vietnamese literal outside the macros.
+- [x] Every Vietnamese literal outside tests goes through `t!` or `tf!`, in `core` and `desktop`.
+- [x] A source test fails on a Vietnamese literal outside the macros.
 
 ### Task 3: Switch and startup
 
-- [ ] `main` sets the language before anything can show text.
-- [ ] `VI | EN` in the sidebar sends `Message::SetLanguage(Lang)`; the choice is saved.
-- [ ] Tests: the switch changes the visible text; every screen in English holds no Vietnamese letter; labels fit.
+- [x] `main` sets the language before anything can show text.
+- [x] `VI | EN` in the sidebar sends `Message::SetLanguage(Lang)`; the choice is saved.
+- [x] Tests: the switch changes the visible text; every screen in English holds no Vietnamese letter; labels fit.
 
 ### Task 4: Review and media
 
-- [ ] Workspace tests and clippy pass; a fresh reviewer checks the branch.
-- [ ] Record the English interface, edit both videos, update screenshots and READMEs.
+- [x] Workspace tests and clippy pass; a fresh reviewer checks the branch.
+- [x] Record the English interface, edit both videos, update screenshots and READMEs.
