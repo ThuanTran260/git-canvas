@@ -1230,7 +1230,7 @@ const PARTS: u64 = 4;
 
 /// Every [`PARTS`]th seed from `part` on. The last of each four has no real GPU.
 fn walk(part: u64) {
-    let steps = number("MOTION_WALK_STEPS", 100) as usize;
+    let steps = number("MOTION_WALK_STEPS", 120) as usize;
     let seeds = number("MOTION_WALK_SEEDS", 12);
     let mut reached = BTreeSet::new();
     for seed in (part..seeds).step_by(PARTS as usize) {
@@ -1242,7 +1242,7 @@ fn walk(part: u64) {
         reached.extend(walk.reached.iter().copied());
     }
     // The last part has no real GPU, and so no ticks. A shorter run may miss some.
-    if part != 3 && steps >= 100 && seeds >= 12 {
+    if part != 3 && steps >= 120 && seeds >= 12 {
         for what in [
             "ticks",
             "Explore over ticks",
