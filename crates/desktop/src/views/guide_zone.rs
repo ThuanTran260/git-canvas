@@ -546,7 +546,7 @@ fn shortcuts_card<'a, Message: 'a>() -> Element<'a, Message> {
 /// Opens the license texts of the app and of everything in it.
 fn licenses_line<'a, Message: Clone + 'a>(on_press: Message) -> Element<'a, Message> {
     pressable(
-        text(t!("Giấy phép", "Licenses")).size(11).color(role::SECONDARY_LABEL),
+        text(t!("Giấy phép ↗", "Licenses ↗")).size(11).color(role::SECONDARY_LABEL),
         ButtonKind::Row,
         Some(on_press),
     )
@@ -1239,7 +1239,7 @@ mod tests {
         // Tall enough to show the tab without scrolling.
         let size = Size::new(1000.0, 1400.0);
         let anim = anim_at(1.0);
-        for (lang, label) in [(Lang::Vi, "Giấy phép"), (Lang::En, "Licenses")] {
+        for (lang, label) in [(Lang::Vi, "Giấy phép ↗"), (Lang::En, "Licenses ↗")] {
             with_lang(lang, || {
                 let (_, texts) =
                     overlay_harness::layout_with_texts(drawer_over_under(&anim, DrawerTab::Guide), size);

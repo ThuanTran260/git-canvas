@@ -140,14 +140,35 @@ async fn write_json_atomic<T: Serialize>(file_path: &Path, data: &T) -> Result<(
     run_blocking(move || write_file_atomic(&file_path, &json)).await?
 }
 
+/// The step of an atomic write that failed.
+enum AtomicWriteError {
+    Folder(std::io::Error),
+    Temporary(std::io::Error),
+    Replace(std::io::Error),
+}
+
 pub(crate) fn write_file_atomic(file_path: &Path, json: &str) -> Result<(), String> {
+    write_atomic(file_path, json.as_bytes()).map_err(|failure| match failure {
+        AtomicWriteError::Folder(err) => tf!(
+            "Không thể tạo thư mục lưu trữ: {err}",
+            "Could not create the storage folder: {err}"
+        ),
+        AtomicWriteError::Temporary(err) => tf!(
+            "Không thể ghi tệp cấu hình tạm: {err}",
+            "Could not write the temporary settings file: {err}"
+        ),
+        AtomicWriteError::Replace(err) => tf!(
+            "Không thể lưu tệp cấu hình nguyên tử: {err}",
+            "Could not save the settings file: {err}"
+        ),
+    })
+}
+
+/// Writes a file beside the target and renames it over it, so the target is never half written.
+fn write_atomic(file_path: &Path, contents: &[u8]) -> Result<(), AtomicWriteError> {
     if let Some(parent) = file_path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| tf!(
-                    "Không thể tạo thư mục lưu trữ: {e}",
-                    "Could not create the storage folder: {e}"
-                ))?;
+            std::fs::create_dir_all(parent).map_err(AtomicWriteError::Folder)?;
         }
     }
 
@@ -164,7 +185,7 @@ pub(crate) fn write_file_atomic(file_path: &Path, json: &str) -> Result<(), Stri
 
     let write_res = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::create(&tmp_path)?;
-        file.write_all(json.as_bytes())?;
+        file.write_all(contents)?;
         file.flush()?;
         file.sync_all()?;
         Ok(())
@@ -172,38 +193,42 @@ pub(crate) fn write_file_atomic(file_path: &Path, json: &str) -> Result<(), Stri
 
     if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(tf!(
-            "Không thể ghi tệp cấu hình tạm: {err}",
-            "Could not write the temporary settings file: {err}"
-        ));
+        return Err(AtomicWriteError::Temporary(err));
     }
 
     const MAX_RENAME_RETRIES: usize = 3;
-    for attempt in 0..=MAX_RENAME_RETRIES {
+    let mut attempt = 0;
+    loop {
         match std::fs::rename(&tmp_path, file_path) {
             Ok(()) => return Ok(()),
             Err(err) if attempt < MAX_RENAME_RETRIES && is_transient_windows_lock_error(&err) => {
+                attempt += 1;
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(err) => {
                 let _ = std::fs::remove_file(&tmp_path);
-                return Err(tf!(
-                    "Không thể lưu tệp cấu hình nguyên tử: {err}",
-                    "Could not save the settings file: {err}"
-                ));
+                return Err(AtomicWriteError::Replace(err));
             }
         }
     }
-
-    let _ = std::fs::remove_file(&tmp_path);
-    Err(t!("Không thể lưu tệp cấu hình nguyên tử.", "Could not save the settings file.").to_string())
 }
 
-/// Writes the license texts as `licenses.txt` in the storage folder and returns its path.
+/// Writes the license texts as `licenses.txt` in the storage folder and returns its path. A file
+/// that cannot be written but holds exactly this text already will do.
 pub fn save_license_file(storage_dir: &Path, text: &str) -> Result<PathBuf, String> {
     let file = storage_dir.join("licenses.txt");
-    write_file_atomic(&file, text)?;
-    Ok(file)
+    match write_atomic(&file, text.as_bytes()) {
+        Err(failure) if !std::fs::read(&file).is_ok_and(|there| there == text.as_bytes()) => {
+            let (AtomicWriteError::Folder(err)
+            | AtomicWriteError::Temporary(err)
+            | AtomicWriteError::Replace(err)) = failure;
+            Err(tf!(
+                "Không thể ghi tệp giấy phép: {err}",
+                "Could not write the license file: {err}"
+            ))
+        }
+        _ => Ok(file),
+    }
 }
 
 fn normalize_repo_key(repo_path: &Path) -> String {

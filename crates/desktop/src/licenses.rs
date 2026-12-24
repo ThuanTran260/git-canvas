@@ -147,8 +147,66 @@ mod tests {
         let toasts = toasts(&app);
         assert_eq!(toasts.len(), 1, "{toasts:?}");
         assert_eq!(toasts[0].0, ToastKind::Error);
-        assert!(toasts[0].1.starts_with("Không thể mở giấy phép: "), "{toasts:?}");
+        let expected = "Không thể mở giấy phép: Không thể ghi tệp giấy phép: ";
+        assert!(toasts[0].1.starts_with(expected), "{toasts:?}");
         assert!(opened.lock().expect("opened").is_empty());
+    }
+
+    #[test]
+    fn a_write_that_fails_names_the_license_file_in_both_languages() {
+        for (lang, expected) in [
+            (Lang::Vi, "Không thể ghi tệp giấy phép: "),
+            (Lang::En, "Could not write the license file: "),
+        ] {
+            with_lang(lang, || {
+                let dir = tempfile::tempdir().expect("temp dir");
+                std::fs::create_dir(dir.path().join("licenses.txt")).expect("in the way");
+
+                // On this thread, where the language of the test holds.
+                let err = show(dir.path(), &|_| Ok(())).expect_err("cannot be written");
+
+                assert!(err.starts_with(expected), "{err}");
+                // It is not the settings that could not be saved.
+                assert!(!err.contains("cấu hình") && !err.contains("settings"), "{err}");
+            });
+        }
+    }
+
+    /// Makes `licenses.txt` read-only around a press, and writable again for the clean-up.
+    fn press_on_a_read_only_file(contents: &str) -> (Vec<(ToastKind, String)>, Vec<PathBuf>, PathBuf) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("licenses.txt");
+        std::fs::write(&file, contents).expect("write");
+        let mut permissions = std::fs::metadata(&file).expect("metadata").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions.clone()).expect("read-only");
+        let (mut app, opened) = app_in(dir.path(), None);
+
+        press(&mut app);
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&file, permissions).expect("writable");
+        assert_eq!(std::fs::read_to_string(&file).expect("read"), contents, "left as it was");
+        let opened = opened.lock().expect("opened").clone();
+        (toasts(&app), opened, file)
+    }
+
+    #[test]
+    fn a_read_only_file_that_holds_this_text_already_is_opened() {
+        let (toasts, opened, file) = press_on_a_read_only_file(TEXT);
+
+        assert_eq!(toasts, []);
+        assert_eq!(opened, [file]);
+    }
+
+    #[test]
+    fn a_read_only_file_with_another_text_is_an_error_and_is_not_opened() {
+        let (toasts, opened, _) = press_on_a_read_only_file("the text of an older version");
+
+        assert_eq!(toasts.len(), 1, "{toasts:?}");
+        assert_eq!(toasts[0].0, ToastKind::Error);
+        assert!(opened.is_empty());
     }
 
     #[test]
@@ -184,7 +242,8 @@ mod tests {
 
     #[test]
     fn on_the_smallest_window_the_line_scrolls_into_view_in_both_languages() {
-        for (lang, label) in [(Lang::Vi, "Giấy phép"), (Lang::En, "Licenses")] {
+        // The arrow says that it opens outside the app, as "Open on GitHub" does.
+        for (lang, label) in [(Lang::Vi, "Giấy phép ↗"), (Lang::En, "Licenses ↗")] {
             with_lang(lang, || {
                 let mut app = settled_boot_app();
                 let _ = app.update(Message::WindowResized(MIN_VIEWPORT));
