@@ -339,12 +339,45 @@ fn version_problem(packages: &[Package], table: &str, name: &str, version: &str)
     })
 }
 
+/// The `candidates` that are linked beside the version a table was made for: they have not been
+/// looked at. A version that replaced that one is told by `version_problem`.
+fn other_versions<'a>(
+    candidates: impl IntoIterator<Item = &'a Package>,
+    packages: &[Package],
+    table: &str,
+    rows: &[(&str, &str)],
+) -> Vec<String> {
+    candidates
+        .into_iter()
+        .filter_map(|package| {
+            let made_for: BTreeSet<&str> = rows
+                .iter()
+                .filter(|(name, _)| *name == package.name)
+                .map(|(_, version)| *version)
+                .collect();
+            let also_linked = packages
+                .iter()
+                .any(|p| p.name == package.name && made_for.contains(p.version.as_str()));
+            (also_linked && !made_for.contains(package.version.as_str())).then(|| {
+                format!(
+                    "{} {} cũng được link, còn bảng {table} chỉ được lập cho {}: xem lại bản đó rồi \
+                     sửa bảng.",
+                    package.name,
+                    package.version,
+                    made_for.into_iter().collect::<Vec<_>>().join(", ")
+                )
+            })
+        })
+        .collect()
+}
+
 fn check_fonts(packages: &[Package], fonts: &[Font]) -> Result<(), String> {
-    let problems: Vec<String> = fonts
+    let rows: Vec<(&str, &str)> = fonts.iter().filter_map(|font| font.from).collect();
+    let mut problems: Vec<String> = rows
         .iter()
-        .filter_map(|font| font.from)
         .filter_map(|(name, version)| version_problem(packages, "FONTS", name, version))
         .collect();
+    problems.extend(other_versions(packages, packages, "FONTS", &rows));
     if problems.is_empty() {
         Ok(())
     } else {
@@ -408,6 +441,8 @@ fn part_texts(packages: &[Package], parts: &[Part]) -> Result<Vec<(String, Vec<S
         }
         texts.users_of(text).push(format!("{name} {version}, part: {what} ({file})"));
     }
+    let rows: Vec<(&str, &str)> = parts.iter().map(|part| (part.package, part.version)).collect();
+    problems.extend(other_versions(packages, packages, "PARTS", &rows));
     if problems.is_empty() {
         Ok(texts.groups)
     } else {
@@ -633,6 +668,7 @@ fn group_texts<'a>(
     let mut groups = Texts::new();
     let mut used = BTreeSet::new();
     let mut missing = Vec::new();
+    let mut without_text = Vec::new();
     for package in packages {
         let mut texts = Vec::new();
         for file in license_files(package)? {
@@ -649,7 +685,9 @@ fn group_texts<'a>(
                     texts.push(read_text(&upstream_dir.join(upstream[row].2))?);
                 }
                 // A row for another version of it is reported below.
-                None if upstream.iter().any(|(name, ..)| *name == package.name) => {}
+                None if upstream.iter().any(|(name, ..)| *name == package.name) => {
+                    without_text.push(package);
+                }
                 None => missing.push(format!("{} {}", package.name, package.version)),
             }
         }
@@ -661,7 +699,9 @@ fn group_texts<'a>(
         }
     }
 
-    let mut problems = Vec::new();
+    let rows: Vec<(&str, &str)> =
+        upstream.iter().map(|(name, version, _)| (*name, *version)).collect();
+    let mut problems = other_versions(without_text, packages, "UPSTREAM", &rows);
     if !missing.is_empty() {
         problems.push(format!(
             "Không có văn bản giấy phép cho: {}. Thêm văn bản của dự án gốc vào {UPSTREAM_DIR}/ và một dòng vào bảng UPSTREAM.",
@@ -970,6 +1010,33 @@ mod tests {
         assert!(!text.contains("- git-canvas-core") && !text.contains("- xtask"));
         assert!(!text.contains('\r'), "LF line ends only");
         assert!(text.len() < 1_000_000, "{} bytes", text.len());
+    }
+
+    #[test]
+    fn a_second_version_of_a_crate_in_a_table_is_not_passed_over() {
+        let tmp = TempDir::new().expect("temp dir");
+        fs::write(tmp.path().join("project.txt"), "words").expect("write");
+        let first = folder(tmp.path(), "bare", &[("src/lib.rs", b"// Copyright A")]);
+        let mut second = first.clone();
+        second.version = "2.0.0".to_string();
+        let packages = [first, second];
+
+        let upstream = group_texts(&packages, &[("bare", "1.0.0", "project.txt")], tmp.path())
+            .expect_err("a crate without a text");
+        let parts = part_texts(&packages, &[whole("bare", "1.0.0", "src/lib.rs", "a part")])
+            .expect_err("a crate that was not looked at");
+        let font = Font {
+            name: "Icons",
+            license: "OFL-1.1",
+            source: "",
+            file: "icons.txt",
+            from: Some(("bare", "1.0.0")),
+        };
+        let fonts = check_fonts(&packages, &[font]).expect_err("glyphs that were not looked at");
+
+        for err in [upstream, parts, fonts] {
+            assert!(err.contains("bare") && err.contains("2.0.0") && err.contains("1.0.0"), "{err}");
+        }
     }
 
     #[test]
