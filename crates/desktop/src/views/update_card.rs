@@ -1386,7 +1386,7 @@ mod tests {
                     assert_eq!(first, ["Update(Later)"], "{at_once}");
                     // Milliseconds since the first click, and frames drawn before the second:
                     // the card may still be leaving, or be gone.
-                    for (gap, frames) in [(0, 0), (96, 6), (240, 45), (384, 0)] {
+                    for (gap, frames) in [(0, 0), (96, 6), (240, 45), (320, 0)] {
                         tick_frames(&mut app, frames);
                         for (point, _) in &wanted {
                             app.card_put_away_for_test(Duration::from_millis(gap));
