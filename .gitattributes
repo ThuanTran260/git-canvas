@@ -1,2 +1,5 @@
 # cmd.exe mis-parses batch files with LF line endings
 *.bat text eol=crlf
+
+# Bash on Linux cannot run a script with CRLF line endings
+*.sh text eol=lf

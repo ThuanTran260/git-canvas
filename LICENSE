@@ -1,0 +1,37 @@
+MIT-NC License
+(the MIT License with a non-commercial condition)
+
+Copyright (c) 2026 ThuanTran260
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to use,
+copy, modify, merge, publish, distribute, and sublicense the Software for
+Non-Commercial Purposes only, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+1. The above copyright notice, this permission notice and these conditions
+   shall be included in all copies or substantial portions of the Software,
+   and shall apply to every modified version of it.
+
+2. The Software, and any modified version of it, may not be sold and may not
+   be used for a Commercial Purpose. A "Commercial Purpose" is one primarily
+   intended for or directed toward commercial advantage or monetary
+   compensation. Every other purpose is a "Non-Commercial Purpose", including
+   personal use, study, teaching and research.
+
+3. Any use for a Commercial Purpose requires prior written permission from the
+   copyright holder.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+Third-party material in this repository is not covered by this license and
+stays under the license of its own authors. This includes vendor/ (iced_tiny_skia,
+MIT), the fonts in crates/desktop/assets/fonts/ and the skills in .agents/.

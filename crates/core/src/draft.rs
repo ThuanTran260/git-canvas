@@ -92,6 +92,8 @@ pub fn visible_plan_from(
     today: NaiveDate,
 ) -> Vec<CommitEntryInput> {
     let (range_start, range_end) = get_range_for_year(year, today);
+    // A calendar year runs on past today, and nothing is committed for a day that has not come.
+    let range_end = range_end.min(today.format("%Y-%m-%d").to_string());
     planned_entries_from(draft, locked_dates)
         .into_iter()
         .filter(|entry| {
@@ -484,6 +486,24 @@ mod tests {
                 count: 2,
             }]
         );
+    }
+
+    /// A day painted further east can still be tomorrow: it is kept, and planned on its day.
+    #[test]
+    fn visible_plan_from_ends_at_today() {
+        let draft = BTreeMap::from([
+            ("2026-03-02".to_string(), 1),
+            ("2026-03-03".to_string(), 2),
+            ("2026-03-04".to_string(), 3),
+        ]);
+        let days = |today| -> Vec<String> {
+            visible_plan_from(&draft, &BTreeSet::new(), YearOption::Specific(2026), today)
+                .into_iter()
+                .map(|entry| entry.date)
+                .collect()
+        };
+        assert_eq!(days(d(2026, 3, 3)), ["2026-03-02", "2026-03-03"]);
+        assert_eq!(days(d(2026, 3, 4)), ["2026-03-02", "2026-03-03", "2026-03-04"]);
     }
 
     #[test]

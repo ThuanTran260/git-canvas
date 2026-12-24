@@ -439,6 +439,7 @@ mod tests {
             on_toggle_drawer: |_| Msg::Other,
             on_select_step: |_| Msg::Other,
             on_set_language: |_| Msg::Other,
+            update: None,
             steps: StepId::all().map(row),
             handover: None,
             explore: ExploreEntry {

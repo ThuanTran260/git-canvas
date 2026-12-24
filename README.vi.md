@@ -79,7 +79,12 @@ Lần đầu mở, app dùng theo ngôn ngữ của Windows. Bạn đổi lúc n
 
 ## Cài đặt
 
-Hiện chưa có bản phát hành, nên bạn cần build từ source.
+Tải về từ [trang releases](https://github.com/ThuanTran260/git-canvas/releases):
+
+- `GitHub-Contribution-Filler-Setup-X.Y.Z.exe` cài app vào máy, và bản đã cài tự cập nhật được.
+- `GitHub-Contribution-Filler-Portable-X.Y.Z.exe` chạy luôn, không cần cài. Bản này không tự cập nhật.
+
+Các file không có chứng chỉ ký mã của Windows, nên SmartScreen có thể cảnh báo khi bạn mở. Nếu trang chưa có bản phát hành nào, hãy build từ source.
 
 **Để chạy app**
 
@@ -87,7 +92,9 @@ Hiện chưa có bản phát hành, nên bạn cần build từ source.
 - [Git for Windows](https://git-scm.com/download/win), gọi được `git` từ `PATH`
 - [GitHub CLI](https://cli.github.com/), đã đăng nhập bằng `gh auth login`
 
-**Để build cần thêm**
+### Build từ source
+
+**Cần thêm**
 
 - [Rust](https://rustup.rs/) với toolchain `stable-x86_64-pc-windows-msvc`
 - Visual Studio Build Tools với workload "Desktop development with C++"
@@ -136,8 +143,15 @@ Dữ liệu bản đồ chỉ nằm trong bộ nhớ, không ghi xuống đĩa, 
 
 </details>
 
+## Cập nhật
+
+Bản cài bằng file Setup tìm bản mới mỗi lần khởi động. Khi có, một thẻ hiện nội dung mới. Thẻ tự mở tối đa một lần mỗi ngày cho mỗi phiên bản. Nút **Cập nhật** tải về, cài và mở lại app, các ngày bạn đã tô vẫn còn. Nút **Để sau** đóng thẻ và giữ lại một nút ở thanh bên để mở lại.
+
+Để làm việc này, chỉ bản đã cài kết nối tới `api.github.com` và `github.com` (máy chủ này chuyển file tải về qua kho file của GitHub). Bản Portable và bản debug không gửi yêu cầu nào để cập nhật; muốn cập nhật bản Portable, bạn tải bản mới từ [trang releases](https://github.com/ThuanTran260/git-canvas/releases).
+
 ## Bảo mật
 
+- **Cập nhật có chữ ký.** Bộ cài tải về chỉ được chạy nếu nó được ký bằng khóa phát hành của project, đúng cho phiên bản được mời.
 - **Không mở cổng mạng.** Giao diện gọi thẳng thư viện lõi trong cùng một tiến trình: không server cục bộ, không WebView, không Node.js.
 - **Không có code `unsafe` trong các crate của app**, được ép bằng `#![forbid(unsafe_code)]`.
 - **Kiểm tra đường dẫn.** Đường dẫn tương đối, UNC, device path, tên Windows dành riêng và thư mục hệ thống đều bị từ chối làm repo đích.
@@ -151,6 +165,8 @@ Cấu hình (`.tool-config.json`), lịch sử dùng để hoàn tác (`.tool-hi
 - Bản Portable, bản cài đặt và các bản release khác: `%APPDATA%\com.thuantran.github-contribution-filler\`
 - Bản debug: `%APPDATA%\com.thuantran.github-contribution-filler-dev\`
 
+Bản đã cài còn lưu `.tool-update.json` ở đó: phiên bản đang cài, các ngày đã tô để khôi phục sau khi cập nhật, và lần gần nhất thẻ cập nhật được hiện. Bản Portable và bản release khác cũng đọc file này: các ngày đã tô còn trong đó sẽ hiện lại ở bản bạn đang mở, rồi bị xóa khỏi file.
+
 ## Phát triển
 
 Workspace gồm ba crate: `crates/core` (Git, GitHub và các quy tắc an toàn), `crates/desktop` (giao diện `iced`) và `crates/xtask` (đóng gói).
@@ -161,7 +177,7 @@ cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-[CI](.github/workflows/ci.yml) chạy test và clippy, cùng với `cargo audit`.
+[CI](.github/workflows/ci.yml) chạy test và clippy, cùng với `cargo audit`. Tag `vX.Y.Z` chạy [workflow phát hành](.github/workflows/release.yml), workflow này chỉ ký và đăng sau khi được duyệt: xem [cách phát hành](docs/releases/README.md).
 
 ### Đóng gói
 
@@ -171,6 +187,10 @@ Cần [NSIS 3](https://nsis.sourceforge.io/) (`makensis.exe`).
 cargo xtask dist-win
 ```
 
-Lệnh này tạo bản Portable và bản Setup trong `release/`, rồi in SHA-256 của từng file. `release/` chỉ được thay khi đóng gói thành công. Nếu báo file đang bị khóa, hãy đóng app rồi chạy lại. File `.exe` chưa được ký số, nên Windows SmartScreen có thể cảnh báo.
+Lệnh này tạo bản Portable và bản Setup trong `release/`, rồi in SHA-256 của từng file. `release/` chỉ được thay khi đóng gói thành công. Nếu báo file đang bị khóa, hãy đóng app rồi chạy lại. File `.exe` không có chứng chỉ ký mã của Windows, nên SmartScreen có thể cảnh báo.
 
 `start-app.bat` mở bản đầu tiên tìm được: Portable, bản đã cài, rồi `target\release`. Nếu chưa có bản nào, nó build và chạy từ source. File `.exe` có sẵn luôn được ưu tiên, kể cả khi source đã thay đổi.
+
+## Giấy phép
+
+[MIT-NC](LICENSE): giấy phép MIT kèm điều kiện phi thương mại. Bạn được dùng, sửa và chia sẻ project miễn phí. Không được bán hoặc dùng cho mục đích thương mại nếu chưa được chủ sở hữu đồng ý bằng văn bản. Các phần do tác giả khác làm vẫn theo giấy phép riêng của chúng.

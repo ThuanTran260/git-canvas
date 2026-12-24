@@ -13,7 +13,7 @@ use git_canvas_core::draft::{
     adjust_cell, auto_fill_changed_nothing, boot_fetch_request, contribution_lock_from, form_value,
     is_author_save_disabled, is_batch_pushed, is_large_batch_confirmed, is_origin_save_disabled,
     keep_for_repo, paint_cell, preview_input_key, startup_identity, validate_schedule,
-    visible_plan_from, ContributionLock,
+    visible_plan_from, BootFetchParams, ContributionLock,
 };
 use git_canvas_core::gh_cli::evaluate_email_match;
 use git_canvas_core::git::SAFE_BATCH_WARNING_THRESHOLD;
@@ -53,6 +53,8 @@ use crate::motion::{self, FrameClock, WaveField};
 use crate::pending::PendingPush;
 use crate::refresh::{level_changes, RefreshOutcome, RefreshVeil, TotalTween};
 use crate::theme::{self, radii, role};
+use crate::update::{self, Updates};
+use crate::update_host::{self, Host};
 use crate::views::autofill_modal::{
     autofill_modal_overlay, compute_autofill_preview_and_draft, default_modal_state,
     AutoFillModalProps, AutoFillModalState, AutoFillMode, AutoFillPlan,
@@ -87,6 +89,7 @@ use crate::views::steps::Stagger;
 use crate::views::steps::step_sync::{
     step_sync, sync_detail, sync_primary, StepSyncProps, YearChoice,
 };
+use crate::views::update_card::{self, update_card, Hold};
 use crate::widgets::heatmap::{
     find_cell_coords, heatmap_canvas, heatmap_fitted_height, FxView, HeatmapCaches, HeatmapCanvas,
     HeatmapVeil,
@@ -251,6 +254,8 @@ fn decode_and_downscale_avatar(bytes: &[u8]) -> Result<DecodedAvatar, String> {
 pub enum Message {
     /// "Khám phá" and everything in it.
     Explore(explore::Message),
+    /// The update of the installed app.
+    Update(update::Message),
     SelectStep(StepId),
     FocusRepoStep(RepoFocusTarget),
     ToggleReducedMotion,
@@ -486,6 +491,11 @@ pub struct App {
     pub last_drawer_tab: DrawerTab,
     pub toasts: ToastStack,
     pub explore: Explore,
+    pub updates: Updates,
+    /// The last press that put other buttons under the pointer, and when.
+    moved_buttons: Option<(update::Message, Instant)>,
+    /// When the update card was last closed with its own button.
+    card_put_away: Option<Instant>,
     /// The marks of finished steps, and the light from one to the next.
     pub handover: HandOver,
     /// New commits being ticked: step 4 is drawn from the preview they keep.
@@ -520,10 +530,29 @@ struct WaveLinks {
     stroke: Option<Instant>,
 }
 
+/// True if `then` is sent from where the button that sent `first` was, now that `first` has
+/// changed what stands there.
+fn comes_up_under(then: &Message, first: &update::Message) -> bool {
+    use update::Message as Press;
+    match first {
+        // "Hủy" and "Ẩn" come up where "Cập nhật" and "Thử lại" were.
+        Press::Start => matches!(then, Message::Update(Press::Cancel | Press::Later)),
+        Press::Cancel => matches!(then, Message::Update(Press::Start)),
+        // A refused installer brings up "Thử lại" and "Để sau" there.
+        Press::Install => matches!(then, Message::Update(Press::Start | Press::Later)),
+        // The sidebar's entry goes, and the language switch comes down to its place.
+        Press::Open => matches!(then, Message::SetLanguage(_)),
+        _ => false,
+    }
+}
+
 /// Whether a message is the person's own doing. Only these may take the place a widget noted,
 /// and only these can start a wave through `App::link_wave`. The focus and absorb messages
 /// come along with a press on something else, so they are not.
 fn from_the_person(message: &Message) -> bool {
+    if let Message::Update(message) = message {
+        return message.is_from_the_person();
+    }
     !matches!(
         message,
         Message::AnimationTick(_)
@@ -671,12 +700,27 @@ fn scrolling_panel_body(content: Element<'_, Message>) -> container::Container<'
 const DETAIL_SCROLL_ID: &str = "detail-scroll";
 
 impl App {
+    /// A build that looks for no update, as the tests and the measurement runs do.
+    #[cfg(any(test, feature = "explore-bench"))]
     pub fn boot(services: Arc<AppServices>) -> (Self, Task<Message>) {
+        Self::boot_with(services, None)
+    }
+
+    pub fn boot_with(services: Arc<AppServices>, host: Option<Host>) -> (Self, Task<Message>) {
         let today = chrono::Local::now().date_naive();
-        let year_option = YearOption::Specific(today.year());
+        // Painted days an update handed over are there before the first grid is built.
+        let note = update_host::read_note(services.storage.storage_dir(), today);
+        let running = update_host::running_version();
+        let updates = match host {
+            Some(host) => Updates::new(host, running, &note),
+            None => Updates::off().with_note(running, &note),
+        };
+        let only_empty_cells = note.draft.as_ref().is_none_or(|draft| draft.only_empty_cells);
+        let (year_option, draft_counts) = note.draft.map_or_else(
+            || (YearOption::Specific(today.year()), BTreeMap::new()),
+            |draft| (draft.year, draft.counts),
+        );
         let fetched_days = BTreeMap::new();
-        let draft_counts = BTreeMap::new();
-        let only_empty_cells = true;
         let heatmap_grid = build_calendar_grid(
             year_option,
             today,
@@ -794,6 +838,9 @@ impl App {
             last_drawer_tab: DrawerTab::Repo,
             toasts: ToastStack::default(),
             explore: Explore::new(),
+            updates,
+            moved_buttons: None,
+            card_put_away: None,
             handover: HandOver::default(),
             commit_ticks: None,
             mark_clock: FrameClock::default(),
@@ -969,6 +1016,15 @@ impl App {
             token,
             persist_username,
         )
+    }
+
+    /// The fetch made by itself once the account is known.
+    pub(crate) fn boot_fetch(&self, account: &GitHubAccountStatus) -> Option<BootFetchParams> {
+        let mut params =
+            boot_fetch_request(Some(account), self.user_interacted_sync, self.today.year())?;
+        // Painted days an update handed over may be of another year, which is the one on screen.
+        params.target_year = self.year_option;
+        Some(params)
     }
 
     /// Nothing covers the app, so a fetch may show its refresh motion.
@@ -1987,7 +2043,28 @@ impl App {
         Subscription::batch(subs)
     }
 
+    /// True for the second half of a double click that lands on a button the first half put
+    /// there, which is not what the person pressed. Remembers the first halves.
+    fn is_second_of_a_double_click(&mut self, message: &Message) -> bool {
+        let now = self.fx_now.max(Instant::now());
+        let stray = self.moved_buttons.as_ref().is_some_and(|(first, at)| {
+            now.saturating_duration_since(*at) < DOUBLE_CLICK && comes_up_under(message, first)
+        });
+        if let Message::Update(press) = message {
+            use update::Message as Press;
+            let moves = matches!(press, Press::Start | Press::Cancel | Press::Install | Press::Open);
+            if moves && !stray {
+                self.moved_buttons = Some((press.clone(), now));
+            }
+        }
+        stray
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        // The installer is started: nothing may begin before the app has closed.
+        if self.updates.is_leaving() || self.is_second_of_a_double_click(&message) {
+            return Task::none();
+        }
         let step = self.session.selected_step_id;
         let shown = self.shown_step();
         let drawer = self.active_drawer.is_some();
@@ -2015,6 +2092,12 @@ impl App {
             task = Task::batch([task, Explore::focus().map(Message::Explore)]);
         }
         self.anim.set_modal_open(self.autofill_modal.open);
+        // A covered card is gone at once, so that it never lies over what covers it.
+        let covered = self.update_card_covered();
+        self.anim.set_update_open(self.updates.card_open() && !covered);
+        if covered {
+            self.anim.update.snap();
+        }
         let exploring = self.explore.is_open();
         self.anim.set_exploring(exploring);
         if exploring && self.anim.explore_stage() >= STEPS_GONE {
@@ -2030,6 +2113,13 @@ impl App {
         if self.boot_screen_up() {
             let status = self.boot_status();
             self.boot_screen.say(status);
+        } else if let Some((words, check)) =
+            self.updates.app_shown(self.services.storage.storage_dir())
+        {
+            if let Some(words) = words {
+                self.toasts.push(ToastKind::Success, words, Instant::now());
+            }
+            task = Task::batch([task, check.map(Message::Update)]);
         }
         // The kept preview goes once step 4 has left the screen.
         if self.commit_ticks.as_ref().is_some_and(CommitTicks::is_over)
@@ -2087,6 +2177,34 @@ impl App {
 
     fn handle_message(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Update(message) => {
+                if message.is_from_the_person() {
+                    self.heatmap_focus_active = false;
+                }
+                match message {
+                    update::Message::Later => self.card_put_away = Some(Instant::now()),
+                    // The person brought the card back, to press it.
+                    update::Message::Open => self.card_put_away = None,
+                    _ => {}
+                }
+                let unseen = self.update_card_unseen();
+                let context = update::Context {
+                    storage_dir: self.services.storage.storage_dir(),
+                    busy: self.holds_the_update().is_some(),
+                    unseen,
+                    today: self.today,
+                    year: self.year_option,
+                    draft: &self.draft_counts,
+                    only_empty_cells: self.only_empty_cells,
+                };
+                let (task, effect) = self.updates.update(message, context);
+                let task = task.map(Message::Update);
+                if let Some(update::Effect::OpenUrl(url)) = effect {
+                    let open = Message::OpenExternalUrl(url.to_string());
+                    return Task::batch([task, Task::done(open)]);
+                }
+                return task;
+            }
             Message::Explore(message) => {
                 // An answer may come when another screen is up.
                 if !matches!(message, explore::Message::Reply(..)) {
@@ -2225,6 +2343,15 @@ impl App {
                         Instant::now(),
                     );
                 } else {
+                    self.updates.closing(&update::Context {
+                        storage_dir: self.services.storage.storage_dir(),
+                        busy: false,
+                        unseen: self.update_card_unseen(),
+                        today: self.today,
+                        year: self.year_option,
+                        draft: &self.draft_counts,
+                        only_empty_cells: self.only_empty_cells,
+                    });
                     return iced::window::close(id);
                 }
             }
@@ -2565,11 +2692,7 @@ impl App {
                 }
 
                 if !self.boot_fetch_dispatched && !self.sync_loading {
-                    if let Some(params) = boot_fetch_request(
-                        Some(&account),
-                        self.user_interacted_sync,
-                        self.today.year(),
-                    ) {
+                    if let Some(params) = self.boot_fetch(&account) {
                         self.boot_fetch_dispatched = true;
                         // Usually still under the splash, but a later account reload
                         // can also get here.
@@ -4158,6 +4281,51 @@ impl App {
         .into()
     }
 
+    /// The boot screen or the autofill window is up, or still on its way out: no update card.
+    fn update_card_covered(&self) -> bool {
+        self.boot_screen_up() || self.autofill_modal.open || self.anim.is_modal_visible()
+    }
+
+    /// What keeps the update from closing the app now, if anything: a repository operation, or
+    /// else an open folder window, under which nothing closes. The card is drawn and its messages
+    /// are answered by this one rule.
+    fn holds_the_update(&self) -> Option<Hold> {
+        if self.session.is_repo_busy() {
+            return Some(Hold::Repository);
+        }
+        self.folder_window_open.then_some(Hold::FolderWindow)
+    }
+
+    /// The person cannot have read the card: it is covered, or has not come in far enough. The
+    /// rules `view` draws it by.
+    fn update_card_unseen(&self) -> bool {
+        self.update_card_covered() || !update_card::is_seen(self.anim.update_eased())
+    }
+
+    /// The sidebar's way back to the update card: there while the card is closed and it has
+    /// something to say, a release or a failure.
+    fn update_entry(&self) -> Option<(String, Message)> {
+        if self.updates.card_open() {
+            return None;
+        }
+        let label = match (self.updates.offered(), self.updates.phase()) {
+            (Some(offer), update::Phase::Downloading { percent }) => {
+                let version = offer.version;
+                tf!("Đang tải {version} · {percent}%", "Downloading {version} · {percent}%")
+            }
+            (Some(offer), _) => {
+                let version = offer.version;
+                tf!("Có bản mới {version}", "Version {version} available")
+            }
+            // No release is known, only that an update failed: the card has the way out.
+            (None, update::Phase::Failed(_)) => {
+                t!("Chưa cập nhật được", "The update did not finish").to_string()
+            }
+            (None, _) => return None,
+        };
+        Some((label, Message::Update(update::Message::Open)))
+    }
+
     pub fn view(&self) -> Element<'_, Message> {
         motion::set_reduced_motion(self.anim.reduced_motion);
         motion::set_software_gpu(self.software_gpu);
@@ -4198,6 +4366,7 @@ impl App {
                 below,
             },
             on_set_language: Message::SetLanguage,
+            update: self.update_entry(),
         };
         let chosen = exploring.then(|| self.explore.chosen(Message::Explore)).flatten();
         let (steps_side, explore_side) = self.sides();
@@ -4287,6 +4456,18 @@ impl App {
         } else {
             root = root.push(absent());
         }
+        let card_open = self.updates.card_open();
+        let covered = self.update_card_covered();
+        let card = !covered && (card_open || self.anim.is_update_visible());
+        let held = self.holds_the_update();
+        let drawn = card.then(|| {
+            let progress = self.anim.update_eased();
+            update_card(&self.updates, held, progress, !card_open).map(Message::Update)
+        });
+        // For a moment after "Hide" and "Later" the card's place takes no press, also when the
+        // card has come back there by itself.
+        let shut = self.card_put_away.filter(|_| !covered);
+        root = root.push(update_card::keep_place(drawn, shut.map(|at| at + DOUBLE_CLICK)));
         // The wallpaper under it, and the blocked panels, are the shell's (`SurfaceInput`).
         if self.anim.is_boot_splash_visible() {
             root = root.push(boot::boot_screen(
@@ -4297,8 +4478,13 @@ impl App {
         } else {
             root = root.push(absent());
         }
-        // Always there: a toast that has left the stack still has to fade out.
-        root = root.push(toast_stack(&self.toasts, Message::DismissToast));
+        // Always there: a toast that has left the stack still has to fade out. The toasts stand
+        // at the card's edge of the window, and move aside when they would meet it.
+        let measured = card.then(|| update_card::measured(&self.updates, held)).flatten();
+        root = root.push(update_card::make_room(
+            toast_stack(&self.toasts, Message::DismissToast),
+            measured.map(|card| card.map(Message::Update)),
+        ));
         wave_scope(root, &self.waves)
     }
 }
@@ -4306,6 +4492,11 @@ impl App {
 #[cfg(test)]
 #[allow(dead_code)]
 impl App {
+    /// As if `ago` had passed since "Hide" or "Later" was pressed.
+    pub fn card_put_away_for_test(&mut self, ago: Duration) {
+        self.card_put_away = self.card_put_away.and(Instant::now().checked_sub(ago));
+    }
+
     pub fn apply_today_for_test(&mut self, today: NaiveDate) {
         self.apply_today(today);
     }
@@ -6608,6 +6799,15 @@ pub mod tests {
         app.preview = Some(sample_preview_with_commit());
         let _ = app.update(Message::ExecuteCommits);
         assert_eq!(app.session.running_activity(), None);
+    }
+
+    #[test]
+    fn only_what_the_person_did_in_the_update_counts_as_theirs() {
+        let theirs = |message| from_the_person(&Message::Update(message));
+        assert!(theirs(update::Message::Later));
+        assert!(theirs(update::Message::Start));
+        assert!(!theirs(update::Message::Percent(40)));
+        assert!(!theirs(update::Message::Checked(Ok(None))));
     }
 
     pub fn gh_account(login: Option<&str>) -> GitHubAccountStatus {
