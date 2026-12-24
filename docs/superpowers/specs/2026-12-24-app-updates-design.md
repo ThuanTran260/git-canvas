@@ -1,6 +1,6 @@
 # In-app updates for the installed build: design
 
-Status: waiting for the owner's approval.
+Approved by the owner on 2026-12-24.
 
 ## Intent
 
@@ -91,8 +91,9 @@ Reference: the mockup shown on 2026-12-24.
   running version equal to the one being installed means success, a lower one means the installation
   failed. An unreadable file is ignored and never stops the app from starting.
 - **Installer, `/S /UPDATE`:** waits up to 30 seconds for the mutex, writes the new exe beside the old
-  one, swaps them with retries, and restores the old exe if the swap fails. It then starts the app in
-  either case. Without `/UPDATE` it behaves as today.
+  one, swaps them with retries, and restores the old exe if the swap fails. It then
+  starts the app in either case. If the app still holds the mutex after 30 seconds, it changes and
+  starts nothing: the app is already open. Without `/UPDATE` it behaves as today.
 - **`xtask dist-win`:** unchanged local output. The release job copies the files to names without
   spaces, `GitHub-Contribution-Filler-Setup-X.Y.Z.exe` and `...-Portable-X.Y.Z.exe`, so the names the
   app looks for do not depend on how GitHub rewrites them.
@@ -107,6 +108,9 @@ Reference: the mockup shown on 2026-12-24.
    the Setup exe, verifies it with the public key in the source, creates a draft release with all
    files, then publishes it. Only this job can read the key and write releases.
 
+A pull request that changes the packaging runs the build and signs with a throwaway key, so a mistake
+in this workflow shows before a real tag.
+
 Notes come from `docs/releases/X.Y.Z.md`; a missing file or language part fails the build job.
 
 ## What the owner does once
@@ -114,6 +118,11 @@ Notes come from `docs/releases/X.Y.Z.md`; a missing file or language part fails 
 - Create the key pair with a password, and store the key and password as secrets of the `release`
   environment. Keep an offline copy: without the key, installed apps accept no more updates.
 - Set themself as required reviewer of that environment, and allow only `v*` tags in it.
+
+## Rehearsal
+
+A cargo feature that is never in a release lets the whole update run against a local server and a
+test key, with its own storage folder, mutex and registry key. Testing never touches the owner's data.
 
 ## Tests
 
