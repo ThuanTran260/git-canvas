@@ -41,6 +41,9 @@ foreach ($path in "HKCU:\$RegKey", "HKCU:\$UninstallKey", $StartMenu) {
         throw "Left over from an earlier run, remove it by hand first: $path"
     }
 }
+if (Get-Process -Name $Product -ErrorAction SilentlyContinue) {
+    throw "Still running from an earlier run, end it first: $Product"
+}
 
 function New-Stub([string]$Version) {
     $path = Join-Path $Root "stub$Version.exe"
@@ -121,9 +124,9 @@ function Lock-WhenWritten([string]$Path) {
     throw "never appeared: $Path"
 }
 
+# By name only: none was running before, and the temp folder can have a short and a long spelling.
 function Get-StubProcess {
-    @(Get-Process -Name $Product -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -and $_.Path.StartsWith($Root, [StringComparison]::OrdinalIgnoreCase) })
+    @(Get-Process -Name $Product -ErrorAction SilentlyContinue)
 }
 
 function Get-StartedText {
