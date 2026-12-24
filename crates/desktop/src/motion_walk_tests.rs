@@ -1278,9 +1278,13 @@ fn long_sessions_leave_the_app_still_and_fresh_4() {
 fn real_walk(seed: u64) {
     let mut walk = Walk::new(seed, Clock::Real);
     // Enough for eight turns mid-way, each situation twice.
-    walk.run(number("MOTION_WALK_STEPS", 64) as usize);
-    for what in MIDWAY {
-        assert!(walk.reached.contains(what), "seed {seed} never met: {what}");
+    let steps = number("MOTION_WALK_STEPS", 64) as usize;
+    walk.run(steps);
+    // The four turns come every eight steps: a shorter run has not had them all.
+    if steps >= 32 {
+        for what in MIDWAY {
+            assert!(walk.reached.contains(what), "seed {seed} never met: {what}");
+        }
     }
 }
 
