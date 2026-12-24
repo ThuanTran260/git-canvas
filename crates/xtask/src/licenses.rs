@@ -22,11 +22,10 @@ const TARGET: &str = "x86_64-pc-windows-msvc";
 
 /// Where the texts are kept that no package brings along.
 const UPSTREAM_DIR: &str = "packaging/licenses";
-const FONT_DIR: &str = "crates/desktop/assets/fonts";
 
-/// The crates whose package has no license file, and the file in `packaging/licenses/` with the
-/// text of their upstream project. Each was copied from that repository at the commit the package
-/// was made from (`.cargo_vcs_info.json`):
+/// The crates whose package has no license file: the crate, the version the text was copied for,
+/// and the file in `packaging/licenses/` with the text of its upstream project. Each was copied
+/// from that repository at the commit the package was made from (`.cargo_vcs_info.json`):
 /// - clipboard-win.txt: DoumanAsh/clipboard-win ed27008, `LICENSE`
 /// - gpu-alloc.txt: zakarumych/gpu-alloc 61020bd, `COPYING`, `license/MIT`, `license/APACHE`
 /// - gpu-descriptor.txt: zakarumych/gpu-descriptor bb28b4e, the same three files
@@ -37,45 +36,460 @@ const FONT_DIR: &str = "crates/desktop/assets/fonts";
 /// - rspirv.txt: gfx-rs/rspirv e91a5de, `LICENSE`
 /// - rust_debug.txt: nical/rust_debug 93f414c, `LICENSE`
 /// - single-instance.txt: WLBF/single-instance ffb5879, `LICENSE`
-/// - rust.txt, for the standard library: rust-lang/rust 1.100.1, `LICENSE-MIT`, `LICENSE-APACHE`
-const UPSTREAM: &[(&str, &str)] = &[
-    ("clipboard-win", "clipboard-win.txt"),
-    ("gpu-alloc", "gpu-alloc.txt"),
-    ("gpu-alloc-types", "gpu-alloc.txt"),
-    ("gpu-descriptor", "gpu-descriptor.txt"),
-    ("gpu-descriptor-types", "gpu-descriptor.txt"),
-    ("hexf-parse", "hexf.txt"),
-    ("iced_core", "iced.txt"),
-    ("iced_debug", "iced.txt"),
-    ("iced_futures", "iced.txt"),
-    ("iced_graphics", "iced.txt"),
-    ("iced_program", "iced.txt"),
-    ("iced_renderer", "iced.txt"),
-    ("iced_runtime", "iced.txt"),
-    ("iced_wgpu", "iced.txt"),
-    ("iced_widget", "iced.txt"),
-    ("iced_winit", "iced.txt"),
-    ("lyon", "lyon.txt"),
-    ("lyon_algorithms", "lyon.txt"),
-    ("lyon_geom", "lyon.txt"),
-    ("lyon_path", "lyon.txt"),
-    ("lyon_tessellation", "lyon.txt"),
-    ("profiling", "profiling.txt"),
-    ("single-instance", "single-instance.txt"),
-    ("spirv", "rspirv.txt"),
-    ("svg_fmt", "rust_debug.txt"),
+const UPSTREAM: &[(&str, &str, &str)] = &[
+    ("clipboard-win", "5.4.3", "clipboard-win.txt"),
+    ("gpu-alloc", "0.6.2", "gpu-alloc.txt"),
+    ("gpu-alloc-types", "0.3.1", "gpu-alloc.txt"),
+    ("gpu-descriptor", "0.3.2", "gpu-descriptor.txt"),
+    ("gpu-descriptor-types", "0.2.0", "gpu-descriptor.txt"),
+    ("hexf-parse", "0.2.1", "hexf.txt"),
+    ("iced_core", "0.14.0", "iced.txt"),
+    ("iced_debug", "0.14.0", "iced.txt"),
+    ("iced_futures", "0.14.0", "iced.txt"),
+    ("iced_graphics", "0.14.0", "iced.txt"),
+    ("iced_program", "0.14.0", "iced.txt"),
+    ("iced_renderer", "0.14.0", "iced.txt"),
+    ("iced_runtime", "0.14.0", "iced.txt"),
+    ("iced_wgpu", "0.14.0", "iced.txt"),
+    ("iced_widget", "0.14.2", "iced.txt"),
+    ("iced_winit", "0.14.1", "iced.txt"),
+    ("lyon", "1.0.19", "lyon.txt"),
+    ("lyon_algorithms", "1.0.22", "lyon.txt"),
+    ("lyon_geom", "1.0.20", "lyon.txt"),
+    ("lyon_path", "1.0.19", "lyon.txt"),
+    ("lyon_tessellation", "1.0.23", "lyon.txt"),
+    ("profiling", "1.0.18", "profiling.txt"),
+    ("single-instance", "0.3.3", "single-instance.txt"),
+    ("spirv", "0.3.0+sdk-1.3.268.0", "rspirv.txt"),
+    ("svg_fmt", "0.4.5", "rust_debug.txt"),
 ];
 
-/// Name, license, source and the file with the text, for what is not a crate.
-const FONTS: &[(&str, &str, &str, &str)] = &[
-    ("Inter 4.001, subset by this project", "OFL-1.1", "https://github.com/rsms/inter", "OFL-Inter.txt"),
+/// A font in the exe, with its text. It is not a crate.
+struct Font {
+    name: &'static str,
+    license: &'static str,
+    source: &'static str,
+    /// The text, from the root of the repository.
+    file: &'static str,
+    /// The crate that brings the font, and the version whose glyphs were looked at.
+    from: Option<(&'static str, &'static str)>,
+}
+
+const FONTS: &[Font] = &[
+    Font {
+        name: "Inter 4.001, subset by this project",
+        license: "OFL-1.1",
+        source: "https://github.com/rsms/inter",
+        file: "crates/desktop/assets/fonts/OFL-Inter.txt",
+        from: None,
+    },
+    Font {
+        name: "JetBrains Mono 2.305, subset by this project",
+        license: "OFL-1.1",
+        source: "https://github.com/JetBrains/JetBrainsMono",
+        file: "crates/desktop/assets/fonts/OFL-JetBrainsMono.txt",
+        from: None,
+    },
+    // Font Awesome 4.7.0 gives the link to the OFL and no file of its own: the copyright line is
+    // the one in its `fonts/fontawesome-webfont.svg`, the text under it the standard OFL 1.1.
+    Font {
+        name: "Iced-Icons, with icons from Font Awesome by Dave Gandy, by way of Fontello",
+        license: "OFL-1.1",
+        source: "https://github.com/FortAwesome/Font-Awesome",
+        file: "packaging/licenses/OFL-FontAwesome.txt",
+        from: Some(("iced_graphics", "0.14.0")),
+    },
+];
+
+/// The toolchain of `rust-toolchain.toml` that the two tables below were made for.
+const STD_CHANNEL: &str = "1.100.1";
+
+/// The text of the standard library itself: rust-lang/rust 1.100.1, `LICENSE-MIT`, `LICENSE-APACHE`.
+const STD_TEXT: &str = "rust.txt";
+
+/// What the standard library brings along for x86_64-pc-windows-msvc, and the file in
+/// `packaging/licenses/` with its texts. Which crates: `library/Cargo.lock` and the target
+/// conditions of the manifests at that tag. Their texts are from the tags of their versions,
+/// `compiler_builtins` and `Unicode-3.0` from rust-lang/rust at the tag of the toolchain.
+const STD_PARTS: &[(&str, &str)] = &[
     (
-        "JetBrains Mono 2.305, subset by this project",
-        "OFL-1.1",
-        "https://github.com/JetBrains/JetBrainsMono",
-        "OFL-JetBrainsMono.txt",
+        "hashbrown 0.17.1 (MIT OR Apache-2.0), https://github.com/rust-lang/hashbrown",
+        "std-hashbrown.txt",
+    ),
+    (
+        "rustc-demangle 0.1.28 (MIT OR Apache-2.0), https://github.com/rust-lang/rustc-demangle",
+        "std-rustc-demangle.txt",
+    ),
+    (
+        "cfg-if 1.0.4 (MIT OR Apache-2.0), https://github.com/rust-lang/cfg-if",
+        "std-cfg-if.txt",
+    ),
+    (
+        "compiler_builtins 0.1.160 with its libm (MIT AND Apache-2.0 WITH LLVM-exception AND \
+         (MIT OR Apache-2.0)), https://github.com/rust-lang/compiler-builtins",
+        "std-compiler-builtins.txt",
+    ),
+    (
+        "core::unicode, std::sync::mpmc and backtrace, https://github.com/rust-lang/rust",
+        "std-library.txt",
     ),
 ];
+
+/// A notice for code or data inside a crate that comes from somewhere else than the crate.
+struct Part {
+    package: &'static str,
+    version: &'static str,
+    /// The file in the package that holds the notice.
+    file: &'static str,
+    /// What the first and the last line of the notice contain. `None`: the whole file.
+    lines: Option<(&'static str, &'static str)>,
+    what: &'static str,
+}
+
+const fn whole(
+    package: &'static str,
+    version: &'static str,
+    file: &'static str,
+    what: &'static str,
+) -> Part {
+    Part { package, version, file, lines: None, what }
+}
+
+const fn excerpt_of(
+    package: &'static str,
+    version: &'static str,
+    file: &'static str,
+    (first, last): (&'static str, &'static str),
+    what: &'static str,
+) -> Part {
+    Part { package, version, file, lines: Some((first, last)), what }
+}
+
+/// The last line of the notice that the Rust project puts at the head of a file.
+const RUST_HEAD_END: &str = "except according to those terms.";
+/// The last line of the notice that Skia's code has at the head of a file.
+const SKIA_HEAD_END: &str = "found in the LICENSE file.";
+
+const ANDROID: &str = "The Android Open Source Project";
+const SKIA: &str = "drawing code from Skia (BSD-3-Clause, see the license of this crate)";
+const RUST_CODE: &str = "code from the Rust project (MIT OR Apache-2.0)";
+const SUN: &str = "functions from Sun's math library";
+
+/// Found by a look through the sources of the linked crates for notices of others than their
+/// authors. A new version of one of them asks for that look again.
+const PARTS: &[Part] = &[
+    excerpt_of("arrayvec", "0.7.9", "src/char.rs", ("Copyright 2012-2016", RUST_HEAD_END), RUST_CODE),
+    excerpt_of("chrono", "0.4.45", "src/time_delta.rs", ("Copyright 2012-2014", RUST_HEAD_END), RUST_CODE),
+    excerpt_of(
+        "chrono",
+        "0.4.45",
+        "src/offset/local/windows.rs",
+        ("Copyright 2012-2014", RUST_HEAD_END),
+        RUST_CODE,
+    ),
+    excerpt_of(
+        "chrono",
+        "0.4.45",
+        "src/format/parse.rs",
+        ("This is a part of Chrono", "See README.md and LICENSE.txt"),
+        "date and time parsing, in part by John Nagle (MIT OR Apache-2.0)",
+    ),
+    excerpt_of(
+        "cursor-icon",
+        "1.2.0",
+        "src/lib.rs",
+        ("This file contains a portion of the CSS", "END OF W3C SHORT NOTICE"),
+        "the cursor names, from the CSS specification of the W3C (W3C Software License)",
+    ),
+    excerpt_of("flate2", "1.1.11", "src/bufreader.rs", ("Copyright 2013", RUST_HEAD_END), RUST_CODE),
+    excerpt_of(
+        "futures-channel",
+        "0.3.34",
+        "src/mpsc/queue.rs",
+        ("Copyright (c) 2010-2011 Dmitry Vyukov", "policies, either expressed or implied, of Dmitry Vyukov."),
+        "the message queue, by Dmitry Vyukov (BSD-2-Clause)",
+    ),
+    whole("glam", "0.25.0", "ATTRIBUTION.md", "maths ported from DirectXMath, Realtime Math and GLM (MIT)"),
+    whole(
+        "harfrust",
+        "0.3.2",
+        "scripts/ms-use/COPYING",
+        "data of the shaping table for the Universal Shaping Engine, by Microsoft (MIT)",
+    ),
+    whole("iced_core", "0.14.0", "src/layout/DRUID_LICENSE", "the flex layout, from Druid (Apache-2.0)"),
+    excerpt_of(
+        "iced_core",
+        "0.14.0",
+        "src/layout/flex.rs",
+        ("This code is heavily inspired", "limitations under the License."),
+        "the flex layout, from Druid: its copyright line",
+    ),
+    excerpt_of(
+        "icu_provider",
+        "2.4.0",
+        "src/marker.rs",
+        ("This code is adapted from https://github.com/rust-lang/rustc-hash", RUST_HEAD_END),
+        "a hash function from rustc-hash (MIT OR Apache-2.0)",
+    ),
+    excerpt_of("libm", "0.2.16", "src/math/acos.rs", ("Copyright (C) 1993 by Sun", "is preserved."), SUN),
+    excerpt_of("libm", "0.2.16", "src/math/exp.rs", ("Copyright (C) 2004 by Sun", "is preserved."), SUN),
+    excerpt_of(
+        "libm",
+        "0.2.16",
+        "src/math/exp2.rs",
+        ("Copyright (c) 2005 David Schultz", "SUCH DAMAGE."),
+        "exp2, from FreeBSD (BSD-2-Clause)",
+    ),
+    excerpt_of(
+        "libm",
+        "0.2.16",
+        "src/math/cbrt.rs",
+        ("origin: core-math", "Ported to Rust"),
+        "cbrt, from CORE-MATH (MIT)",
+    ),
+    excerpt_of(
+        "minisign-verify",
+        "0.3.2",
+        "src/crypto/cryptoutil.rs",
+        ("Copyright 2012-2013", RUST_HEAD_END),
+        RUST_CODE,
+    ),
+    whole(
+        "regex-syntax",
+        "0.8.12",
+        "src/unicode_tables/LICENSE-UNICODE",
+        "the Unicode tables (Unicode data files license)",
+    ),
+    excerpt_of("socket2", "0.6.5", "src/lib.rs", ("Copyright 2015", RUST_HEAD_END), RUST_CODE),
+    excerpt_of("tiny-skia", "0.11.4", "src/alpha_runs.rs", (ANDROID, SKIA_HEAD_END), SKIA),
+    excerpt_of("tiny-skia", "0.11.4", "src/edge_clipper.rs", (ANDROID, SKIA_HEAD_END), SKIA),
+    excerpt_of("tiny-skia", "0.11.4", "src/scan/hairline_aa.rs", (ANDROID, SKIA_HEAD_END), SKIA),
+    excerpt_of("tiny-skia-path", "0.11.4", "src/floating_point.rs", (ANDROID, SKIA_HEAD_END), SKIA),
+    excerpt_of("tiny-skia-path", "0.11.4", "src/stroker.rs", (ANDROID, SKIA_HEAD_END), SKIA),
+    excerpt_of(
+        "unicode-bidi",
+        "0.3.18",
+        "src/utf16.rs",
+        ("Copyright 2023 The Mozilla Foundation", RUST_HEAD_END),
+        "UTF-16 text, by the Mozilla Foundation (MIT OR Apache-2.0)",
+    ),
+    excerpt_of("unicode-script", "0.5.9", "src/tables.rs", ("Copyright 2012-2018", RUST_HEAD_END), RUST_CODE),
+    excerpt_of(
+        "winit",
+        "0.30.13",
+        "src/keyboard.rs",
+        ("This file contains a substantial portion", "END OF W3C SHORT NOTICE"),
+        "the key names, from the UI Events specification of the W3C (W3C Software License)",
+    ),
+];
+
+/// A license-named file that is not printed: crate, version, path, and why its code or data is
+/// not in the exe.
+type LeftOut = (&'static str, &'static str, &'static str, &'static str);
+
+const LEFT_OUT: &[LeftOut] = &[
+    ("cosmic-text", "0.15.0", "fonts/FiraMono-LICENSE", "no font of this crate is in the exe"),
+    ("cosmic-text", "0.15.0", "fonts/Inter-LICENSE", "no font of this crate is in the exe"),
+    ("cosmic-text", "0.15.0", "fonts/NotoSans-LICENSE", "no font of this crate is in the exe"),
+    ("fontdb", "0.23.0", "tests/fonts/LICENSE.txt", "a font of its tests"),
+    ("tracing-core", "0.1.36", "src/spin/LICENSE", "only without the std feature, which is on"),
+    ("ttf-parser", "0.25.1", "tests/fonts/colr_1_LICENSE", "a font of its tests"),
+    ("winit", "0.30.13", "docs/res/ATTRIBUTION.md", "pictures of its documentation"),
+];
+
+/// Words that a license or a notice goes by, anywhere in a file name.
+const NOTICE_WORDS: &[&str] =
+    &["license", "licence", "copying", "copyright", "notice", "attribution"];
+
+/// The channel of the toolchain file has to be the one the tables of the standard library are for.
+fn check_toolchain(toml: &str) -> Result<(), String> {
+    let channel = toml.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("channel")?.trim_start().strip_prefix('=')?;
+        Some(value.trim().trim_matches('"'))
+    });
+    match channel {
+        Some(STD_CHANNEL) => Ok(()),
+        Some(other) => Err(format!(
+            "rust-toolchain.toml dùng Rust {other}, còn STD_TEXT và STD_PARTS được lập cho \
+             {STD_CHANNEL}. Xem lại thư viện chuẩn của bản mới (library/Cargo.lock và \
+             COPYRIGHT-library.html) rồi sửa các bảng và STD_CHANNEL."
+        )),
+        None => Err("Không đọc được channel trong rust-toolchain.toml.".to_string()),
+    }
+}
+
+/// What is wrong with a row of a table that was made for one version of a crate, if anything.
+fn version_problem(packages: &[Package], table: &str, name: &str, version: &str) -> Option<String> {
+    if packages.iter().any(|package| package.name == name && package.version == version) {
+        return None;
+    }
+    let linked: Vec<&str> = packages
+        .iter()
+        .filter(|package| package.name == name)
+        .map(|package| package.version.as_str())
+        .collect();
+    Some(if linked.is_empty() {
+        format!("Bảng {table} có dòng không crate nào dùng nữa, hãy xóa: {name} {version}.")
+    } else {
+        format!(
+            "{name} giờ là {}, còn bảng {table} được lập cho {version}: xem lại văn bản của dự án \
+             gốc rồi sửa bảng.",
+            linked.join(", ")
+        )
+    })
+}
+
+fn check_fonts(packages: &[Package], fonts: &[Font]) -> Result<(), String> {
+    let problems: Vec<String> = fonts
+        .iter()
+        .filter_map(|font| font.from)
+        .filter_map(|(name, version)| version_problem(packages, "FONTS", name, version))
+        .collect();
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join(" "))
+    }
+}
+
+/// Texts in the order they come in, each once: those that differ in white space only are one.
+struct Texts<T> {
+    groups: Vec<(String, Vec<T>)>,
+    place: BTreeMap<String, usize>,
+}
+
+impl<T> Texts<T> {
+    fn new() -> Self {
+        Self { groups: Vec::new(), place: BTreeMap::new() }
+    }
+
+    /// Those that have `text`.
+    fn users_of(&mut self, text: String) -> &mut Vec<T> {
+        let folded = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let at = *self.place.entry(folded).or_insert_with(|| {
+            self.groups.push((text, Vec::new()));
+            self.groups.len() - 1
+        });
+        &mut self.groups[at].1
+    }
+}
+
+/// The lines from the first one that contains `first` to the next one that contains `last`.
+fn excerpt(text: &str, first: &str, last: &str) -> Result<String, String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines
+        .iter()
+        .position(|line| line.contains(first))
+        .ok_or_else(|| format!("không có dòng nào chứa {first:?}"))?;
+    let length = lines[start..]
+        .iter()
+        .position(|line| line.contains(last))
+        .ok_or_else(|| format!("không có dòng nào sau đó chứa {last:?}"))?;
+    Ok(lines[start..=start + length].join("\n"))
+}
+
+/// The notices of the parts, each text once, with the crates and parts it is for.
+fn part_texts(packages: &[Package], parts: &[Part]) -> Result<Vec<(String, Vec<String>)>, String> {
+    let mut texts = Texts::new();
+    let mut problems = Vec::new();
+    for part in parts {
+        let Part { package: name, version, file, lines, what } = part;
+        let package = packages.iter().find(|p| p.name == *name && p.version == *version);
+        let Some(package) = package else {
+            problems.extend(version_problem(packages, "PARTS", name, version));
+            continue;
+        };
+        let mut text = read_text(&package.folder.join(file))?;
+        if let Some((first, last)) = lines {
+            match excerpt(&text, first, last) {
+                Ok(found) => text = found,
+                Err(why) => problems.push(format!("{name} {version}, {file}: {why}.")),
+            }
+        }
+        texts.users_of(text).push(format!("{name} {version}, part: {what} ({file})"));
+    }
+    if problems.is_empty() {
+        Ok(texts.groups)
+    } else {
+        Err(problems.join(" "))
+    }
+}
+
+/// Every file below `folder`, however deep.
+fn files_below(folder: &Path) -> Result<Vec<PathBuf>, String> {
+    let failed = |err| format!("Không thể đọc thư mục {}: {err}", folder.display());
+    let mut waiting = vec![folder.to_path_buf()];
+    let mut files = Vec::new();
+    while let Some(here) = waiting.pop() {
+        for entry in fs::read_dir(&here).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            // A link is not followed, so the walk ends.
+            if entry.file_type().map_err(failed)?.is_dir() {
+                waiting.push(entry.path());
+            } else {
+                files.push(entry.path());
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Every file named like a license or a notice, anywhere in a package, has to be printed with the
+/// crate or in a table: as a part of it, or with a reason to leave it out.
+fn check_notice_files(
+    packages: &[Package],
+    parts: &[Part],
+    left_out: &[LeftOut],
+) -> Result<(), String> {
+    let mut problems = Vec::new();
+    let mut strays = Vec::new();
+    for package in packages {
+        let taken = license_files(package)?;
+        for file in files_below(&package.folder)? {
+            let file_name = file.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+            // Code, such as `license.rs`, is not a notice.
+            if file_name.ends_with(".rs")
+                || !NOTICE_WORDS.iter().any(|word| file_name.contains(word))
+                || taken.contains(&file)
+            {
+                continue;
+            }
+            let path = file.strip_prefix(&package.folder).unwrap_or(&file);
+            let path = path.to_string_lossy().replace('\\', "/");
+            let this = |name: &str, version: &str, listed: &str| {
+                name == package.name && version == package.version && listed == path
+            };
+            if !parts.iter().any(|part| this(part.package, part.version, part.file))
+                && !left_out.iter().any(|(name, version, listed, _)| this(name, version, listed))
+            {
+                strays.push(format!("{} {}: {path}", package.name, package.version));
+            }
+        }
+    }
+    for (name, version, path, _) in left_out {
+        let package = packages.iter().find(|p| p.name == *name && p.version == *version);
+        match package {
+            None => problems.extend(version_problem(packages, "LEFT_OUT", name, version)),
+            Some(package) if !package.folder.join(path).is_file() => problems.push(format!(
+                "Bảng LEFT_OUT nêu {name} {version}: {path}, nhưng package không có tệp đó."
+            )),
+            Some(_) => {}
+        }
+    }
+    if !strays.is_empty() {
+        problems.push(format!(
+            "Có tệp giấy phép hoặc thông báo chưa được xét: {}. Thêm vào bảng PARTS để in ra, hoặc \
+             vào bảng LEFT_OUT kèm lý do.",
+            strays.join(", ")
+        ));
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join(" "))
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Package {
@@ -209,14 +623,14 @@ fn read_text(path: &Path) -> Result<String, String> {
 }
 
 /// Each distinct text with the crates that have it. Texts that differ in white space only are one.
-/// A crate without a text and an entry of `upstream` that no crate needs are errors.
+/// A crate without a text, and a row of `upstream` that no crate needs or that was made for another
+/// version, are errors.
 fn group_texts<'a>(
     packages: &'a [Package],
-    upstream: &[(&str, &str)],
+    upstream: &[(&str, &str, &str)],
     upstream_dir: &Path,
 ) -> Result<Vec<(String, Vec<&'a Package>)>, String> {
-    let mut groups: Vec<(String, Vec<&Package>)> = Vec::new();
-    let mut place = BTreeMap::new();
+    let mut groups = Texts::new();
     let mut used = BTreeSet::new();
     let mut missing = Vec::new();
     for package in packages {
@@ -226,29 +640,27 @@ fn group_texts<'a>(
         }
         texts.retain(|text| !text.is_empty());
         if texts.is_empty() {
-            match upstream.iter().find(|(name, _)| *name == package.name) {
-                Some((name, file)) => {
-                    used.insert(*name);
-                    texts.push(read_text(&upstream_dir.join(file))?);
+            let row = upstream
+                .iter()
+                .position(|(name, version, _)| *name == package.name && *version == package.version);
+            match row {
+                Some(row) => {
+                    used.insert(row);
+                    texts.push(read_text(&upstream_dir.join(upstream[row].2))?);
                 }
+                // A row for another version of it is reported below.
+                None if upstream.iter().any(|(name, ..)| *name == package.name) => {}
                 None => missing.push(format!("{} {}", package.name, package.version)),
             }
         }
         for text in texts {
-            let folded = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let at = *place.entry(folded).or_insert_with(|| {
-                groups.push((text, Vec::new()));
-                groups.len() - 1
-            });
-            let users = &mut groups[at].1;
+            let users: &mut Vec<&Package> = groups.users_of(text);
             if !users.last().is_some_and(|last| std::ptr::eq(*last, package)) {
                 users.push(package);
             }
         }
     }
 
-    let unused: Vec<&str> =
-        upstream.iter().map(|(name, _)| *name).filter(|name| !used.contains(name)).collect();
     let mut problems = Vec::new();
     if !missing.is_empty() {
         problems.push(format!(
@@ -256,14 +668,16 @@ fn group_texts<'a>(
             missing.join(", ")
         ));
     }
-    if !unused.is_empty() {
-        problems.push(format!(
-            "Bảng UPSTREAM có dòng không crate nào dùng nữa, hãy xóa: {}",
-            unused.join(", ")
-        ));
+    for (row, (name, version, _)) in upstream.iter().enumerate() {
+        if used.contains(&row) {
+            continue;
+        }
+        problems.push(version_problem(packages, "UPSTREAM", name, version).unwrap_or_else(|| {
+            format!("Bảng UPSTREAM có dòng không còn cần nữa, hãy xóa: {name} {version}.")
+        }));
     }
     if problems.is_empty() {
-        Ok(groups)
+        Ok(groups.groups)
     } else {
         Err(problems.join(" "))
     }
@@ -287,18 +701,24 @@ fn block(out: &mut String, owners: &[String], text: &str) {
 
 /// The whole file, the same bytes on every run and every machine.
 pub fn render(root: &Path) -> Result<String, String> {
+    check_toolchain(&read_text(&root.join("rust-toolchain.toml"))?)?;
     let packages = linked_packages(&cargo_metadata(root)?)?;
+    check_fonts(&packages, FONTS)?;
+    // Before the look for stray files: a new version is told as such.
+    let parts = part_texts(&packages, PARTS)?;
+    check_notice_files(&packages, PARTS, LEFT_OUT)?;
     let upstream_dir = root.join(UPSTREAM_DIR);
     let mut out = format!(
         "{TITLE}\n\n\
          GitHub Contribution Filler has a license of its own. It also holds the work of\n\
-         others, which stays under the licenses below.\n\n\
+         others, which stays under the licenses below.\n\
+         The list may name a few crates that Cargo resolves for other systems.\n\n\
          `cargo xtask licenses` makes this file; do not edit it by hand.\n"
     );
 
     heading(&mut out, "Fonts");
-    for (name, license, source, file) in FONTS {
-        let text = read_text(&root.join(FONT_DIR).join(file))?;
+    for Font { name, license, source, file, .. } in FONTS {
+        let text = read_text(&root.join(file))?;
         block(&mut out, &[format!("{name} ({license}), {source}")], &text);
     }
 
@@ -308,8 +728,11 @@ pub fn render(root: &Path) -> Result<String, String> {
         &["The Rust standard library, The Rust Project Contributors (MIT OR Apache-2.0), \
            https://github.com/rust-lang/rust"
             .to_string()],
-        &read_text(&upstream_dir.join("rust.txt"))?,
+        &read_text(&upstream_dir.join(STD_TEXT))?,
     );
+    for (owner, file) in STD_PARTS {
+        block(&mut out, &[owner.to_string()], &read_text(&upstream_dir.join(file))?);
+    }
 
     heading(&mut out, "Rust crates");
     out.push_str("\nA text below belongs to every crate listed above it.\n");
@@ -326,6 +749,12 @@ pub fn render(root: &Path) -> Result<String, String> {
                 format!("{name} {version} ({license}), {source}{changed}")
             })
             .collect();
+        block(&mut out, &owners, &text);
+    }
+
+    heading(&mut out, "Parts of crates that come from somewhere else");
+    out.push_str("\nEach text below names the crate it is part of and says what part it is.\n");
+    for (text, owners) in parts {
         block(&mut out, &owners, &text);
     }
     Ok(out)
@@ -488,7 +917,7 @@ mod tests {
         fs::write(tmp.path().join("project.txt"), "upstream words\r\n").expect("write");
         let packages = [folder(tmp.path(), "bare", &[("README.md", b"readme")])];
 
-        let groups = group_texts(&packages, &[("bare", "project.txt")], tmp.path()).expect("texts");
+        let groups = group_texts(&packages, &[("bare", "1.0.0", "project.txt")], tmp.path()).expect("texts");
 
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].0, "upstream words");
@@ -511,7 +940,7 @@ mod tests {
         fs::write(tmp.path().join("project.txt"), "words").expect("write");
         // One crate has gone, the other has begun to ship its own file.
         let packages = [folder(tmp.path(), "ships-now", &[("LICENSE", b"own")])];
-        let table = [("gone", "project.txt"), ("ships-now", "project.txt")];
+        let table = [("gone", "1.0.0", "project.txt"), ("ships-now", "1.0.0", "project.txt")];
 
         let err = group_texts(&packages, &table, tmp.path()).expect_err("unused");
 
@@ -541,6 +970,191 @@ mod tests {
         assert!(!text.contains("- git-canvas-core") && !text.contains("- xtask"));
         assert!(!text.contains('\r'), "LF line ends only");
         assert!(text.len() < 1_000_000, "{} bytes", text.len());
+    }
+
+    #[test]
+    fn a_text_of_an_upstream_project_is_for_one_version() {
+        let tmp = TempDir::new().expect("temp dir");
+        fs::write(tmp.path().join("project.txt"), "words").expect("write");
+        let packages = [folder(tmp.path(), "bare", &[])];
+
+        let err = group_texts(&packages, &[("bare", "0.9.0", "project.txt")], tmp.path())
+            .expect_err("another version");
+
+        assert!(err.contains("bare") && err.contains("1.0.0") && err.contains("0.9.0"), "{err}");
+    }
+
+    fn part(package: &'static str, file: &'static str, lines: Option<(&'static str, &'static str)>) -> Part {
+        Part { package, version: "1.0.0", file, lines, what: "the borrowed part" }
+    }
+
+    #[test]
+    fn a_part_is_printed_under_its_crate_with_what_it_is() {
+        let tmp = TempDir::new().expect("temp dir");
+        let source = b"code\r\n// Copyright A\r\n// terms\r\n// end of it\r\nmore code\r\n// Copyright A again\r\n";
+        let packages = [
+            folder(tmp.path(), "one", &[("src/unicode/LICENSE-DATA", b"data words\n")]),
+            folder(tmp.path(), "two", &[("src/queue.rs", source)]),
+        ];
+        let parts = [
+            part("one", "src/unicode/LICENSE-DATA", None),
+            part("two", "src/queue.rs", Some(("Copyright A", "end of it"))),
+        ];
+
+        let texts = part_texts(&packages, &parts).expect("parts");
+
+        assert_eq!(
+            texts,
+            [
+                (
+                    "data words".to_string(),
+                    vec!["one 1.0.0, part: the borrowed part (src/unicode/LICENSE-DATA)".to_string()]
+                ),
+                (
+                    "// Copyright A\n// terms\n// end of it".to_string(),
+                    vec!["two 1.0.0, part: the borrowed part (src/queue.rs)".to_string()]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_part_that_is_no_longer_as_the_table_says_is_an_error() {
+        let tmp = TempDir::new().expect("temp dir");
+        let packages = [folder(tmp.path(), "one", &[("src/a.rs", b"// Copyright A\n// end\n")])];
+        let refused = |part: Part| part_texts(&packages, &[part]).expect_err("refused");
+
+        let other_version = refused(Part { version: "0.9.0", ..part("one", "src/a.rs", None) });
+        assert!(other_version.contains("1.0.0") && other_version.contains("0.9.0"), "{other_version}");
+        assert!(refused(part("gone", "src/a.rs", None)).contains("gone"));
+        assert!(refused(part("one", "src/b.rs", None)).contains("b.rs"));
+        let no_first = refused(part("one", "src/a.rs", Some(("Copyright B", "end"))));
+        assert!(no_first.contains("Copyright B"), "{no_first}");
+        let no_last = refused(part("one", "src/a.rs", Some(("Copyright A", "the close"))));
+        assert!(no_last.contains("the close"), "{no_last}");
+    }
+
+    #[test]
+    fn a_license_named_file_that_is_neither_taken_nor_left_out_is_an_error_that_names_it() {
+        let tmp = TempDir::new().expect("temp dir");
+        let packages = [folder(
+            tmp.path(),
+            "one",
+            &[
+                ("LICENSE", b"own"),
+                ("src/data/LICENSE-DATA", b"data"),
+                ("src/deep/er/Third_Party_Notices.txt", b"notices"),
+                ("x/COPYING", b"copying"),
+                ("x/about-licence.md", b"licence"),
+                ("x/copyright", b"copyright"),
+                ("x/Attribution.md", b"attribution"),
+                ("src/license.rs", b"code"),
+                ("x/readme.md", b"readme"),
+            ],
+        )];
+
+        let err = check_notice_files(&packages, &[], &[]).expect_err("strays");
+
+        for named in [
+            "src/data/LICENSE-DATA",
+            "src/deep/er/Third_Party_Notices.txt",
+            "x/COPYING",
+            "x/about-licence.md",
+            "x/copyright",
+            "x/Attribution.md",
+        ] {
+            assert!(err.contains(&format!("one 1.0.0: {named}")), "{named}: {err}");
+        }
+        assert!(!err.contains("license.rs") && !err.contains("readme") && !err.contains(": LICENSE"), "{err}");
+    }
+
+    #[test]
+    fn a_file_that_a_table_names_is_not_a_stray_one() {
+        let tmp = TempDir::new().expect("temp dir");
+        let packages = [folder(
+            tmp.path(),
+            "one",
+            &[("src/LICENSE-DATA", b"data"), ("tests/LICENSE", b"test font")],
+        )];
+        let parts = [part("one", "src/LICENSE-DATA", None)];
+        let left_out = [("one", "1.0.0", "tests/LICENSE", "a font of its tests")];
+
+        check_notice_files(&packages, &parts, &left_out).expect("all of them named");
+    }
+
+    #[test]
+    fn a_left_out_entry_that_does_not_fit_any_more_is_an_error() {
+        let tmp = TempDir::new().expect("temp dir");
+        let packages = [folder(tmp.path(), "one", &[("tests/LICENSE", b"test font")])];
+        let refused = |entry: LeftOut| {
+            check_notice_files(&packages, &[], &[("one", "1.0.0", "tests/LICENSE", "tests"), entry])
+                .expect_err("refused")
+        };
+
+        assert!(refused(("gone", "1.0.0", "x/NOTICE", "why")).contains("gone"));
+        assert!(refused(("one", "1.0.0", "x/NOTICE", "why")).contains("x/NOTICE"));
+        let other_version = refused(("one", "0.9.0", "tests/LICENSE", "why"));
+        assert!(other_version.contains("0.9.0"), "{other_version}");
+    }
+
+    #[test]
+    fn a_font_of_a_crate_is_for_one_version() {
+        let tmp = TempDir::new().expect("temp dir");
+        let packages = [folder(tmp.path(), "toolkit", &[])];
+        let font = |from| {
+            [Font { name: "Icons", license: "OFL-1.1", source: "", file: "icons.txt", from }]
+        };
+
+        check_fonts(&packages, &font(None)).expect("no crate behind it");
+        check_fonts(&packages, &font(Some(("toolkit", "1.0.0")))).expect("that version");
+        let err = check_fonts(&packages, &font(Some(("toolkit", "0.9.0")))).expect_err("another");
+        assert!(err.contains("toolkit") && err.contains("0.9.0") && err.contains("1.0.0"), "{err}");
+    }
+
+    #[test]
+    fn another_toolchain_asks_for_a_new_look_at_the_standard_library() {
+        let toml = |channel: &str| format!("[toolchain]\nchannel = \"{channel}\"\nprofile = \"minimal\"\n");
+        let here = fs::read_to_string(workspace().join("rust-toolchain.toml")).expect("toolchain file");
+
+        check_toolchain(&here).expect("the toolchain of this repository");
+        let err = check_toolchain(&toml("9.9.9")).expect_err("another toolchain");
+        assert!(err.contains("9.9.9"), "{err}");
+        assert!(check_toolchain("[toolchain]\n").is_err(), "no channel");
+    }
+
+    #[test]
+    fn the_text_holds_the_notices_of_what_crates_and_the_standard_library_borrow() {
+        let text = render(&workspace()).expect("the licenses can be collected");
+
+        for expected in [
+            "The list may name a few crates that Cargo resolves for other systems.",
+            // The fonts iced brings.
+            "Iced-Icons, with icons from Font Awesome by Dave Gandy",
+            "Copyright Dave Gandy 2016. All rights reserved.",
+            // Parts inside crates.
+            "Copyright \u{a9} 1991-2018 Unicode, Inc.",
+            "Copyright (c) 2010-2011 Dmitry Vyukov. All rights reserved.",
+            "Copyright 2018 The xi-editor Authors, H\u{e9}ctor Ram\u{f3}n",
+            "iced_core 0.14.0, part:",
+            "Copyright (c) Microsoft Corporation.",
+            "Copyright (c) 2018 Nicholas Frechette",
+            "Copyright \u{a9} 2018 W3C",
+            "Copyright \u{a9} 2017 W3C",
+            "Copyright 2006 The Android Open Source Project",
+            "Copyright (c) 2005 David Schultz",
+            "Portions copyright (c) 2015, John Nagle.",
+            "Copyright 2023 The Mozilla Foundation.",
+            // What the standard library brings.
+            "- hashbrown 0.17.1 ",
+            "Copyright (c) 2016 Amanieu d'Antras",
+            "- rustc-demangle 0.1.28 ",
+            "- cfg-if 1.0.4 ",
+            "- compiler_builtins 0.1.160",
+            "Copyright \u{a9} 1991-2024 Unicode, Inc.",
+            "Copyright 2019 The Crossbeam Project Developers",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?}");
+        }
     }
 
     #[test]
