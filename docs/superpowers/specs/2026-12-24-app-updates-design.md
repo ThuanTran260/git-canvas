@@ -57,10 +57,12 @@ Reference: the mockup shown on 2026-12-24.
    card leaves the percentage in the sidebar button, which brings the card back.
 4. **Installing.** With the card in view the app closes, the installer runs without windows, and the
    app opens again. With the card hidden, or covered by the autofill window, the app does not close
-   by itself: the card waits with "Cài và mở lại" / "Install and restart".
+   by itself: the card waits with "Cài và mở lại" / "Install and restart". A minimised window counts
+   as in view: a download that ends then installs at once, as "Update" announced.
 5. **Done.** A success toast names the new version. Painted days are back.
-6. **Busy.** While `is_repo_busy()` is true, "Update" is disabled with the reason. If an operation
-   starts during the download, the card waits with "Install and restart" in the same way.
+6. **Busy.** While `is_repo_busy()` is true or the folder window is open, "Update" is disabled with
+   the reason. A download that ends while either holds leaves the card waiting with "Install and
+   restart", disabled with the reason until that is over.
 7. **Failed.** The reason, "Thử lại" / "Try again", and a link to the release page.
 
 ## Rules

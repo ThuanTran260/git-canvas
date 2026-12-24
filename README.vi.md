@@ -165,7 +165,7 @@ Cấu hình (`.tool-config.json`), lịch sử dùng để hoàn tác (`.tool-hi
 - Bản Portable, bản cài đặt và các bản release khác: `%APPDATA%\com.thuantran.github-contribution-filler\`
 - Bản debug: `%APPDATA%\com.thuantran.github-contribution-filler-dev\`
 
-Bản đã cài còn lưu `.tool-update.json` ở đó: phiên bản đang cài, các ngày đã tô để khôi phục sau khi cập nhật, và lần gần nhất thẻ cập nhật được hiện.
+Bản đã cài còn lưu `.tool-update.json` ở đó: phiên bản đang cài, các ngày đã tô để khôi phục sau khi cập nhật, và lần gần nhất thẻ cập nhật được hiện. Bản Portable và bản release khác cũng đọc file này: các ngày đã tô còn trong đó sẽ hiện lại ở bản bạn đang mở, rồi bị xóa khỏi file.
 
 ## Phát triển
 
