@@ -1221,6 +1221,8 @@ dependencies = [
  "open",
  "rfd",
  "single-instance",
+ "sys-locale",
+ "tempfile",
  "tiny-skia",
  "tokio",
  "unicode-segmentation",

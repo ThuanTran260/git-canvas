@@ -1,5 +1,6 @@
 //! Center hero: the year's headline, the year segmented control and the heatmap.
 
+use git_canvas_core::{lang, t, tf};
 use iced::widget::{column, container, pick_list, row, space, text};
 use iced::{Alignment, Border, Color, Element, Length, Theme};
 
@@ -61,13 +62,13 @@ pub fn year_segments(
     (shown.to_vec(), overflow.to_vec())
 }
 
-/// `1234567` as `1.234.567`, the Vietnamese digit grouping.
+/// `1234567` as `1.234.567` in Vietnamese and `1,234,567` in English.
 fn group_thousands(value: u64) -> String {
     let digits = value.to_string();
     let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, digit) in digits.chars().enumerate() {
         if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            grouped.push('.');
+            grouped.push(if lang::current() == lang::Lang::Vi { '.' } else { ',' });
         }
         grouped.push(digit);
     }
@@ -76,16 +77,19 @@ fn group_thousands(value: u64) -> String {
 
 fn headline_text(total: Option<u64>) -> String {
     let total = total.map_or_else(|| "—".to_string(), group_thousands);
-    format!("{total} contribution")
+    tf!("{total} contribution"; "{}", lang::plural(total, "contribution"))
 }
 
 /// Second headline line: the period shown and how many cells the draft paints.
 fn period_caption(selected: YearOption, year_label: &str, draft_cells: usize) -> String {
     let period = match selected {
-        YearOption::LastYear => "trong 12 tháng qua".to_string(),
-        YearOption::Specific(_) => format!("trong năm {year_label}"),
+        YearOption::LastYear => t!("trong 12 tháng qua", "in the last 12 months").to_string(),
+        YearOption::Specific(_) => tf!("trong năm {year_label}", "in {year_label}"),
     };
-    format!("{period} · {draft_cells} ô đang tô nháp")
+    tf!(
+        "{period} · {draft_cells} ô đang tô nháp";
+        "{period} · {} in draft", lang::plural(draft_cells, "day")
+    )
 }
 
 fn styled<'a>(content: impl text::IntoFragment<'a>, style: TextStyle) -> iced::widget::Text<'a> {
@@ -136,7 +140,7 @@ pub fn year_control<'a, Message: Clone + 'a>(
         items.push(if enabled {
             acted(
                 dropdown(overflow, hidden_selection, on_select)
-                    .placeholder("Khác")
+                    .placeholder(t!("Khác", "Other"))
                     .padding([3, 8])
                     .text_size(type_scale::CALLOUT.size)
                     .font(type_scale::CALLOUT.font)
@@ -150,7 +154,7 @@ pub fn year_control<'a, Message: Clone + 'a>(
             )
         } else {
             // A dropdown cannot be disabled; an inert segment stands in while busy.
-            let label = hidden_selection.map_or_else(|| "Khác".to_string(), |y| y.to_string());
+            let label = hidden_selection.map_or_else(|| t!("Khác", "Other").to_string(), |y| y.to_string());
             segment(label, hidden_selection.is_some()).into()
         });
     }
@@ -175,7 +179,7 @@ fn legend<'a, Message: 'a>() -> Element<'a, Message> {
     let caption = |label: &'a str| {
         styled(label, type_scale::CAPTION2).color(role::SECONDARY_LABEL)
     };
-    let mut legend = row![caption("Ít")].spacing(4).align_y(Alignment::Center);
+    let mut legend = row![caption(t!("Ít", "Less"))].spacing(4).align_y(Alignment::Center);
     for level in role::HEAT {
         legend = legend.push(
             container(space::Space::new().width(11).height(11)).style(move |_| container::Style {
@@ -192,7 +196,7 @@ fn legend<'a, Message: 'a>() -> Element<'a, Message> {
     }
     // As tall as the badges beside it: the panel, and so the rendered glass, keeps its
     // size when the first draft cell brings a badge in.
-    container(legend.push(caption("Nhiều"))).center_y(Length::Fixed(BADGE_H)).into()
+    container(legend.push(caption(t!("Nhiều", "More")))).center_y(Length::Fixed(BADGE_H)).into()
 }
 
 pub fn hero<'a, Message: Clone + 'a>(props: HeroProps<'a, Message>) -> Element<'a, Message> {

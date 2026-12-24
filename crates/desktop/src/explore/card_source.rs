@@ -1,5 +1,6 @@
 //! What a section shows, made safe to draw and ready to wrap.
 
+use git_canvas_core::t;
 use std::sync::Arc;
 
 use git_canvas_core::browse::patch::LINE_LIMIT;
@@ -79,7 +80,7 @@ impl Source {
         let name = match key {
             Key::File(_, _, path) => clean(path),
             Key::Pr(_, _, number) => format!("PR #{number}"),
-            Key::Comment(..) => "Bình luận".to_string(),
+            Key::Comment(..) => t!("Bình luận", "Comment").to_string(),
             _ => String::new(),
         };
         let (mut added, mut removed, mut old_path) = (0, 0, None);
@@ -129,11 +130,14 @@ impl Source {
             return None;
         }
         match &self.raw {
-            SectionText::Loading => Some("Đang tải…"),
+            SectionText::Loading => Some(t!("Đang tải…", "Loading…")),
             SectionText::Failed { message } => Some(message),
-            SectionText::Gone => Some("GitHub không còn nội dung này"),
-            SectionText::Prose { .. } => Some("Không có nội dung"),
-            _ => Some("GitHub không gửi nội dung thay đổi cho file này"),
+            SectionText::Gone => Some(t!("GitHub không còn nội dung này", "No longer on GitHub")),
+            SectionText::Prose { .. } => Some(t!("Không có nội dung", "Nothing here")),
+            _ => Some(t!(
+                "GitHub không gửi nội dung thay đổi cho file này",
+                "GitHub did not send the changes of this file"
+            )),
         }
     }
 
@@ -146,9 +150,9 @@ impl Source {
     pub fn link(&self) -> Option<&'static str> {
         self.note()?;
         if self.has_failed() {
-            return Some("Thử lại");
+            return Some(t!("Thử lại", "Try again"));
         }
-        self.url().map(|_| "Mở trên GitHub")
+        self.url().map(|_| t!("Mở trên GitHub", "Open on GitHub"))
     }
 
     pub fn can_copy(&self) -> bool {

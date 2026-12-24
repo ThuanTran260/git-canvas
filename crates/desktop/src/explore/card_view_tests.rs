@@ -571,3 +571,39 @@ fn render_the_cards_to_png() {
     });
     save("no-patch.png", &note, None);
 }
+
+/// The words are drawn on the canvas, where the audits of the widgets do not look.
+#[test]
+fn the_words_on_the_buttons_fit_them() {
+    use super::super::card_zone::{COLUMNS_WIDTH, COPY_WIDTH, SHRINK_WIDTH};
+    use git_canvas_core::lang::{with_lang, Lang};
+    use iced::advanced::text::{self, Paragraph as _};
+
+    crate::theme::register_bundled_fonts_for_test();
+    let wide = |content: &str| {
+        <iced::Renderer as text::Renderer>::Paragraph::with_text(text::Text {
+            content,
+            bounds: Size::INFINITE,
+            size: iced::Pixels(LABEL_PX),
+            line_height: text::LineHeight::default(),
+            font: UI_FONT,
+            align_x: text::Alignment::Left,
+            align_y: iced::alignment::Vertical::Top,
+            shaping: text::Shaping::Advanced,
+            wrapping: text::Wrapping::None,
+        })
+        .min_width()
+    };
+    for lang in [Lang::Vi, Lang::En] {
+        with_lang(lang, || {
+            for (word, room) in [
+                (columns_word(false), COLUMNS_WIDTH),
+                (columns_word(true), COLUMNS_WIDTH),
+                (copy_word(), COPY_WIDTH),
+                (shrink_word(), SHRINK_WIDTH),
+            ] {
+                assert!(wide(word) + 4.0 <= room, "{word:?} is {} px in {room}", wide(word));
+            }
+        });
+    }
+}

@@ -1,3 +1,4 @@
+use crate::{t, tf};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -68,7 +69,7 @@ async fn run_blocking<T: Send + 'static>(
 ) -> Result<T, String> {
     tokio::task::spawn_blocking(task)
         .await
-        .map_err(|e| format!("Tác vụ lưu trữ bị gián đoạn: {e}"))
+        .map_err(|e| tf!("Tác vụ lưu trữ bị gián đoạn: {e}", "A storage task was interrupted: {e}"))
 }
 
 /// Copies unparsable storage bytes to `<file>.corrupt-<unixSeconds>`. Content that is already
@@ -115,13 +116,16 @@ async fn load_json(
         let bytes = match std::fs::read(&file_path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(format!("Không thể đọc tệp lưu trữ: {err}")),
+            Err(err) => return Err(tf!("Không thể đọc tệp lưu trữ: {err}", "Could not read the storage file: {err}")),
         };
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(value) if has_expected_shape(&value) => Ok(Some(value)),
             _ => {
                 backup_corrupt_file(&file_path, &bytes)
-                    .map_err(|err| format!("Không thể sao lưu tệp lưu trữ bị hỏng: {err}"))?;
+                    .map_err(|err| tf!(
+                        "Không thể sao lưu tệp lưu trữ bị hỏng: {err}",
+                        "Could not back up the damaged storage file: {err}"
+                    ))?;
                 Ok(None)
             }
         }
@@ -131,7 +135,7 @@ async fn load_json(
 
 async fn write_json_atomic<T: Serialize>(file_path: &Path, data: &T) -> Result<(), String> {
     let json = serde_json::to_string_pretty(data)
-        .map_err(|e| format!("Không thể tuần tự hóa JSON: {e}"))?;
+        .map_err(|e| tf!("Không thể tuần tự hóa JSON: {e}", "Could not serialise the JSON: {e}"))?;
     let file_path = file_path.to_path_buf();
     run_blocking(move || write_file_atomic(&file_path, &json)).await?
 }
@@ -140,7 +144,10 @@ fn write_file_atomic(file_path: &Path, json: &str) -> Result<(), String> {
     if let Some(parent) = file_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Không thể tạo thư mục lưu trữ: {e}"))?;
+                .map_err(|e| tf!(
+                    "Không thể tạo thư mục lưu trữ: {e}",
+                    "Could not create the storage folder: {e}"
+                ))?;
         }
     }
 
@@ -165,7 +172,10 @@ fn write_file_atomic(file_path: &Path, json: &str) -> Result<(), String> {
 
     if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("Không thể ghi tệp cấu hình tạm: {err}"));
+        return Err(tf!(
+            "Không thể ghi tệp cấu hình tạm: {err}",
+            "Could not write the temporary settings file: {err}"
+        ));
     }
 
     const MAX_RENAME_RETRIES: usize = 3;
@@ -177,13 +187,16 @@ fn write_file_atomic(file_path: &Path, json: &str) -> Result<(), String> {
             }
             Err(err) => {
                 let _ = std::fs::remove_file(&tmp_path);
-                return Err(format!("Không thể lưu tệp cấu hình nguyên tử: {err}"));
+                return Err(tf!(
+                    "Không thể lưu tệp cấu hình nguyên tử: {err}",
+                    "Could not save the settings file: {err}"
+                ));
             }
         }
     }
 
     let _ = std::fs::remove_file(&tmp_path);
-    Err("Không thể lưu tệp cấu hình nguyên tử.".to_string())
+    Err(t!("Không thể lưu tệp cấu hình nguyên tử.", "Could not save the settings file.").to_string())
 }
 
 fn normalize_repo_key(repo_path: &Path) -> String {
@@ -218,6 +231,11 @@ impl StorageService {
             mutex: Arc::new(Mutex::new(())),
             repo_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// The folder of the settings file.
+    pub fn storage_dir(&self) -> &Path {
+        self.paths.config_file.parent().unwrap_or(Path::new("."))
     }
 
     pub fn paths(&self) -> &StoragePaths {
@@ -420,7 +438,10 @@ impl StorageService {
 
     pub async fn append_batch(&self, record: BatchRecord) -> Result<Vec<BatchRecord>, String> {
         if !is_safe_batch_record(&record) {
-            return Err("Bản ghi lịch sử batch không hợp lệ.".to_string());
+            return Err(t!(
+                "Bản ghi lịch sử batch không hợp lệ.",
+                "A record in the batch history is not valid."
+            ).to_string());
         }
         let _guard = self.mutex.lock().await;
         let mut history = self.read_history_strict().await?;

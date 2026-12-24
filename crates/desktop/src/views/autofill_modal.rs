@@ -1,3 +1,4 @@
+use git_canvas_core::{lang, t, tf};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -45,9 +46,9 @@ impl AutoFillMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::NaturalRandom => "Ngẫu nhiên tự nhiên",
-            Self::TextPixel => "Vẽ chữ / Pixel",
-            Self::Streak => "Chuỗi liên tục",
+            Self::NaturalRandom => t!("Ngẫu nhiên tự nhiên", "Natural random"),
+            Self::TextPixel => t!("Vẽ chữ / Pixel", "Text / Pixel"),
+            Self::Streak => t!("Chuỗi liên tục", "Streak"),
         }
     }
 }
@@ -148,31 +149,55 @@ fn parse_strict_ymd(raw: &str) -> Option<NaiveDate> {
 
 pub fn parse_autofill_form(state: &AutoFillModalState) -> Result<AutoFillConfig, String> {
     let from = parse_strict_ymd(&state.from_date)
-        .ok_or_else(|| "Ngày bắt đầu phải đúng định dạng YYYY-MM-DD.".to_string())?;
+        .ok_or_else(|| t!(
+            "Ngày bắt đầu phải đúng định dạng YYYY-MM-DD.",
+            "The start date must be in the form YYYY-MM-DD."
+        ).to_string())?;
     let to = parse_strict_ymd(&state.to_date)
-        .ok_or_else(|| "Ngày kết thúc phải đúng định dạng YYYY-MM-DD.".to_string())?;
+        .ok_or_else(|| t!(
+            "Ngày kết thúc phải đúng định dạng YYYY-MM-DD.",
+            "The end date must be in the form YYYY-MM-DD."
+        ).to_string())?;
     if from > to {
-        return Err("Ngày bắt đầu không được lớn hơn ngày kết thúc.".to_string());
+        return Err(t!(
+            "Ngày bắt đầu không được lớn hơn ngày kết thúc.",
+            "The start date cannot be after the end date."
+        ).to_string());
     }
 
     let min_commits = state
         .min_commits
         .trim()
         .parse::<u32>()
-        .map_err(|_| "Số commit tối thiểu phải là số nguyên dương.".to_string())?;
+        .map_err(|_| t!(
+            "Số commit tối thiểu phải là số nguyên dương.",
+            "The minimum number of commits must be a positive whole number."
+        ).to_string())?;
     let max_commits = state
         .max_commits
         .trim()
         .parse::<u32>()
-        .map_err(|_| "Số commit tối đa phải là số nguyên dương.".to_string())?;
+        .map_err(|_| t!(
+            "Số commit tối đa phải là số nguyên dương.",
+            "The maximum number of commits must be a positive whole number."
+        ).to_string())?;
     if min_commits == 0 || max_commits == 0 {
-        return Err("Số commit tối thiểu và tối đa phải >= 1.".to_string());
+        return Err(t!(
+            "Số commit tối thiểu và tối đa phải >= 1.",
+            "The minimum and maximum number of commits must be at least 1."
+        ).to_string());
     }
     if min_commits > 50 || max_commits > 50 {
-        return Err("Số commit mỗi ngày không được vượt quá 50.".to_string());
+        return Err(t!(
+            "Số commit mỗi ngày không được vượt quá 50.",
+            "A day cannot have more than 50 commits."
+        ).to_string());
     }
     if min_commits > max_commits {
-        return Err("Số commit tối thiểu không được lớn hơn tối đa.".to_string());
+        return Err(t!(
+            "Số commit tối thiểu không được lớn hơn tối đa.",
+            "The minimum number of commits cannot be above the maximum."
+        ).to_string());
     }
 
     let density_percent = state
@@ -181,7 +206,10 @@ pub fn parse_autofill_form(state: &AutoFillModalState) -> Result<AutoFillConfig,
         .parse::<u8>()
         .ok()
         .filter(|&d| d <= 100)
-        .ok_or_else(|| "Mật độ phải là số nguyên từ 0 đến 100%.".to_string())?;
+        .ok_or_else(|| t!(
+            "Mật độ phải là số nguyên từ 0 đến 100%.",
+            "The density must be a whole number from 0 to 100%."
+        ).to_string())?;
 
     Ok(AutoFillConfig {
         from_date: from.format("%Y-%m-%d").to_string(),
@@ -704,7 +732,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
     let header = row![
         row![
             icons::icon(IconKind::MagicWand, 16.0, role::PRIMARY),
-            text("Auto-fill biểu đồ đóng góp")
+            text(t!("Auto-fill biểu đồ đóng góp", "Auto-fill the contribution graph"))
                 .font(theme::UI_FONT_SEMIBOLD)
                 .size(15)
                 .color(role::LABEL),
@@ -752,11 +780,14 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
     let preview_card = container(
         column![
             row![
-                text("Xem trước mẫu tô (20 tuần mẫu)")
+                text(t!("Xem trước mẫu tô (20 tuần mẫu)", "Pattern preview (20 sample weeks)"))
                     .size(12)
                     .color(role::SECONDARY_LABEL),
                 space::horizontal(),
-                text(format!("Dự kiến: +{projected_added} commits"))
+                text(tf!(
+                    "Dự kiến: +{projected_added} commits";
+                    "Expected: +{}", lang::plural(projected_added, "commit")
+                ))
                     .font(theme::UI_FONT_MEDIUM)
                     .size(11)
                     .color(glass::accent_text()),
@@ -788,7 +819,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
     let left_card = container(
         column![
             row![
-                text("Mật độ phủ ô")
+                text(t!("Mật độ phủ ô", "Density"))
                     .font(theme::UI_FONT_MEDIUM)
                     .size(12)
                     .color(role::LABEL),
@@ -803,7 +834,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
                 .width(Length::Fill)
                 .style(theme::github_slider_style),
             row![
-                text("Cường độ:").size(12).color(role::SECONDARY_LABEL),
+                text(t!("Cường độ:", "Range:")).size(12).color(role::SECONDARY_LABEL),
                 field(
                     text_input("1", &props.state.min_commits)
                         .on_input(props.on_min_commits_change)
@@ -825,7 +856,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
                         .style(input_style),
                     true,
                 ),
-                text("commit/ô")
+                text(t!("commit/ô", "commits/day"))
                     .size(12)
                     .color(role::SECONDARY_LABEL)
                     .wrapping(text::Wrapping::None),
@@ -841,7 +872,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
 
     let right_card = container(
         column![
-            text("Khoảng ngày áp dụng")
+            text(t!("Khoảng ngày áp dụng", "Date range"))
                 .font(theme::UI_FONT_MEDIUM)
                 .size(12)
                 .color(role::LABEL),
@@ -870,7 +901,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
             ]
             .spacing(6)
             .align_y(Alignment::Center),
-            text(format!("Năm đang chọn: {}", props.year_label))
+            text(tf!("Năm đang chọn: {}", "Selected year: {}", props.year_label))
                 .size(12)
                 .color(role::SECONDARY_LABEL),
         ]
@@ -884,7 +915,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
 
     let only_empty_toggle = check(
         props.state.only_empty_cells,
-        "Chỉ tô ô trống (giữ nguyên commit cũ)",
+        t!("Chỉ tô ô trống (giữ nguyên commit cũ)", "Empty days only (keep existing commits)"),
         Some((props.on_toggle_only_empty_cells)(!props.state.only_empty_cells)),
     )
     .size(15.0)
@@ -892,7 +923,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
 
     let weekend_toggle = check(
         props.state.reduce_weekends,
-        "Giảm mật độ cuối tuần",
+        t!("Giảm mật độ cuối tuần", "Fewer on weekends"),
         Some((props.on_toggle_reduce_weekends)(!props.state.reduce_weekends)),
     )
     .size(15.0)
@@ -904,7 +935,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
 
     let cancel_btn = pressable(
         container(
-            text("Hủy")
+            text(t!("Hủy", "Cancel"))
                 .font(theme::UI_FONT_SEMIBOLD)
                 .size(12),
         )
@@ -919,7 +950,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
     let apply_btn = pressable(
         row![
             icons::icon(IconKind::Check, 14.0, Color::WHITE),
-            text("Áp dụng vào nháp")
+            text(t!("Áp dụng vào nháp", "Apply to draft"))
                 .font(theme::UI_FONT_SEMIBOLD)
                 .size(12),
         ]
@@ -933,7 +964,7 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
     .padding([0, 14]);
 
     let footer = row![
-        text("Chỉ lưu vào nháp, chưa tạo commit")
+        text(t!("Chỉ lưu vào nháp, chưa tạo commit", "Changes the draft only, creates no commits"))
             .size(12)
             .color(role::SECONDARY_LABEL),
         space::horizontal(),
@@ -948,7 +979,10 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
         body = body.push(
             field(
                 text_input(
-                    "Chữ hiển thị trên biểu đồ (A–Z, 0–9)",
+                    t!(
+                        "Chữ hiển thị trên biểu đồ (A–Z, 0–9)",
+                        "Text to draw on the graph (A–Z, 0–9)"
+                    ),
                     &props.state.pixel_text,
                 )
                 .on_input(props.on_pixel_text_change)

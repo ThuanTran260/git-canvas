@@ -1,3 +1,4 @@
+use crate::{t, tf};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -80,7 +81,7 @@ impl GhRunError {
     }
 
     fn not_installed() -> Self {
-        Self::local(GhFailure::NotFound, "GitHub CLI (gh) chưa được cài đặt.")
+        Self::local(GhFailure::NotFound, t!("GitHub CLI (gh) chưa được cài đặt.", "GitHub CLI (gh) is not installed."))
     }
 }
 
@@ -107,7 +108,10 @@ impl GhRunner for SystemGhRunner {
             {
                 return Err(GhRunError::local(
                     GhFailure::Other,
-                    "Không được phép gọi gh auth token.",
+                    t!(
+                        "Không được phép gọi gh auth token.",
+                        "Calling gh auth token is not allowed."
+                    ),
                 ));
             }
 
@@ -141,7 +145,7 @@ async fn run_capped(
         } else {
             GhRunError::local(
                 GhFailure::Other,
-                redact_secrets(&format!("Không thể khởi chạy gh: {e}")),
+                redact_secrets(&tf!("Không thể khởi chạy gh: {e}", "Could not start gh: {e}")),
             )
         }
     })?;
@@ -170,10 +174,10 @@ async fn run_capped(
             let _ = child.kill().await;
             return Err(GhRunError::local(
                 GhFailure::Timeout,
-                format!(
-                    "Lệnh gh vượt quá thời gian chờ ({} giây).",
-                    timeout.as_secs()
-                ),
+                tf!(
+                        "Lệnh gh vượt quá thời gian chờ ({} giây).",
+                        "gh timed out after {} seconds.", timeout.as_secs()
+                    ),
             ));
         }
     };
@@ -191,7 +195,7 @@ async fn run_capped(
         (false, false) => format!("{stderr_text}\n{stdout_text}"),
         (false, true) => stderr_text,
         (true, false) => stdout_text,
-        (true, true) => format!("Lệnh gh thoát với mã lỗi {:?}.", status.code()),
+        (true, true) => tf!("Lệnh gh thoát với mã lỗi {:?}.", "gh exited with code {:?}.", status.code()),
     };
     Err(GhRunError {
         message: redact_secrets(&combined),
@@ -208,7 +212,7 @@ async fn run_capped(
 fn read_failure(error: std::io::Error) -> GhRunError {
     GhRunError::local(
         GhFailure::Other,
-        redact_secrets(&format!("Lỗi khi thực thi gh: {error}")),
+        redact_secrets(&tf!("Lỗi khi thực thi gh: {error}", "gh failed: {error}")),
     )
 }
 
@@ -227,7 +231,10 @@ async fn read_stdout(
         if kept.len() + read > limit {
             return Err(GhRunError::local(
                 GhFailure::TooLarge,
-                format!("Dữ liệu quá lớn: gh trả về hơn {limit} byte."),
+                tf!(
+                    "Dữ liệu quá lớn: gh trả về hơn {limit} byte.",
+                    "Too much data: gh returned more than {limit} bytes."
+                ),
             ));
         }
         kept.extend_from_slice(&chunk[..read]);
@@ -293,7 +300,10 @@ fn build_unauthenticated_status(gh_installed: bool, error: String) -> GitHubAcco
 
 fn parse_verified_emails(emails_raw: &str) -> Result<Vec<String>, String> {
     let payload: serde_json::Value = serde_json::from_str(emails_raw)
-        .map_err(|e| format!("Không đọc được danh sách email GitHub CLI: {e}"))?;
+        .map_err(|e| tf!(
+            "Không đọc được danh sách email GitHub CLI: {e}",
+            "Could not read the email list from GitHub CLI: {e}"
+        ))?;
     let Some(entries) = payload.as_array() else {
         return Ok(Vec::new());
     };
@@ -358,7 +368,10 @@ impl GhService {
                 if err.not_found {
                     build_unauthenticated_status(
                         false,
-                        "GitHub CLI (gh) chưa được cài đặt.".to_string(),
+                        t!(
+                            "GitHub CLI (gh) chưa được cài đặt.",
+                            "GitHub CLI (gh) is not installed."
+                        ).to_string(),
                     )
                 } else {
                     build_unauthenticated_status(true, redact_secrets(&err.message))
@@ -367,7 +380,10 @@ impl GhService {
             Ok(user_raw) => match serde_json::from_str::<serde_json::Value>(&user_raw) {
                 Err(e) => build_unauthenticated_status(
                     true,
-                    redact_secrets(&format!("Không đọc được dữ liệu tài khoản GitHub CLI: {e}")),
+                    redact_secrets(&tf!(
+                        "Không đọc được dữ liệu tài khoản GitHub CLI: {e}",
+                        "Could not read the account data from GitHub CLI: {e}"
+                    )),
                 ),
                 Ok(user_payload) => {
                     let user_id = user_payload.get("id").and_then(|v| v.as_u64());
@@ -471,7 +487,10 @@ impl GhService {
             .map_err(|e| redact_secrets(&e.message))?;
 
         let parsed: serde_json::Value = serde_json::from_str(&stdout).map_err(|e| {
-            redact_secrets(&format!("Không đọc được danh sách repository từ GitHub CLI: {e}"))
+            redact_secrets(&tf!(
+                "Không đọc được danh sách repository từ GitHub CLI: {e}",
+                "Could not read the repository list from GitHub CLI: {e}"
+            ))
         })?;
 
         let repos: Vec<GitHubRepoSummary> = parsed
@@ -558,7 +577,10 @@ impl GhService {
             .map_err(|e| redact_secrets(&e.message))?;
 
         let payload: serde_json::Value = serde_json::from_str(&stdout).map_err(|e| {
-            redact_secrets(&format!("Không đọc được dữ liệu GraphQL từ GitHub CLI: {e}"))
+            redact_secrets(&tf!(
+                "Không đọc được dữ liệu GraphQL từ GitHub CLI: {e}",
+                "Could not read the GraphQL data from GitHub CLI: {e}"
+            ))
         })?;
 
         crate::github::build_contributions_from_graphql_payload(
@@ -581,10 +603,14 @@ pub fn evaluate_email_match(
 
     if normalized_author.is_empty() {
         let hint = match suggested_noreply.as_deref() {
-            Some(noreply) => format!(
-                "Chưa cấu hình git user.email. Nên áp dụng GitHub noreply email ({noreply}) để commit lên màu."
-            ),
-            None => "Chưa cấu hình git user.email trong repository.".to_string(),
+            Some(noreply) => tf!(
+                    "Chưa cấu hình git user.email. Nên áp dụng GitHub noreply email ({noreply}) để commit lên màu.",
+                    "git user.email is not set. Use your GitHub noreply email ({noreply}) so the commits count on your graph."
+                ),
+            None => t!(
+                "Chưa cấu hình git user.email trong repository.",
+                "git user.email is not set in this repository."
+            ).to_string(),
         };
         return EmailMatchEvaluation {
             status: EmailMatchStatus::Unknown,
@@ -599,7 +625,10 @@ pub fn evaluate_email_match(
             status: EmailMatchStatus::Unknown,
             matched_email: None,
             suggested_noreply,
-            hint: "Chưa đăng nhập GitHub CLI nên không thể đối chiếu email tác giả.".to_string(),
+            hint: t!(
+                "Chưa đăng nhập GitHub CLI nên không thể đối chiếu email tác giả.",
+                "Not signed in to GitHub CLI, so the author email cannot be checked."
+            ).to_string(),
         };
     }
 
@@ -612,9 +641,10 @@ pub fn evaluate_email_match(
             status: EmailMatchStatus::Matched,
             matched_email: Some(matched_verified.clone()),
             suggested_noreply,
-            hint: format!(
-                "Email tác giả ({matched_verified}) khớp với email đã xác minh trên GitHub."
-            ),
+            hint: tf!(
+                    "Email tác giả ({matched_verified}) khớp với email đã xác minh trên GitHub.",
+                    "The author email ({matched_verified}) matches a verified email on GitHub."
+                ),
         };
     }
 
@@ -624,19 +654,24 @@ pub fn evaluate_email_match(
                 status: EmailMatchStatus::NoreplyMatched,
                 matched_email: Some(noreply.clone()),
                 suggested_noreply,
-                hint: format!("Email tác giả khớp với GitHub noreply email ({noreply})."),
+                hint: tf!(
+                    "Email tác giả khớp với GitHub noreply email ({noreply}).",
+                    "The author email matches your GitHub noreply email ({noreply})."
+                ),
             };
         }
     }
 
     if !account.verified_emails.is_empty() {
         let hint = match suggested_noreply.as_deref() {
-            Some(noreply) => format!(
-                "Email tác giả ({trimmed_author}) chưa được xác minh trên tài khoản GitHub — commit sẽ không lên màu. Nên chuyển sang {noreply}."
-            ),
-            None => format!(
-                "Email tác giả ({trimmed_author}) không khớp với các email đã xác minh trên GitHub."
-            ),
+            Some(noreply) => tf!(
+                    "Email tác giả ({trimmed_author}) chưa được xác minh trên tài khoản GitHub — commit sẽ không lên màu. Nên chuyển sang {noreply}.",
+                    "The author email ({trimmed_author}) is not verified on your GitHub account, so the commits will not count on your graph. Switch to {noreply}."
+                ),
+            None => tf!(
+                    "Email tác giả ({trimmed_author}) không khớp với các email đã xác minh trên GitHub.",
+                    "The author email ({trimmed_author}) does not match any verified email on GitHub."
+                ),
         };
         return EmailMatchEvaluation {
             status: EmailMatchStatus::Mismatch,
@@ -653,9 +688,10 @@ pub fn evaluate_email_match(
         status: EmailMatchStatus::Unknown,
         matched_email: None,
         suggested_noreply: suggested_noreply.clone(),
-        hint: format!(
-            "Thiếu quyền đọc email GitHub CLI. Hãy chạy \"gh auth refresh -h github.com -s read:user,user:email\" hoặc áp dụng {fallback_target}."
-        ),
+        hint: tf!(
+                "Thiếu quyền đọc email GitHub CLI. Hãy chạy \"gh auth refresh -h github.com -s read:user,user:email\" hoặc áp dụng {fallback_target}.",
+                "GitHub CLI lacks permission to read your emails. Run \"gh auth refresh -h github.com -s read:user,user:email\" or use {fallback_target}."
+            ),
     }
 }
 

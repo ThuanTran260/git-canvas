@@ -1,3 +1,4 @@
+use git_canvas_core::{lang, t, tf};
 use git_canvas_core::models::CommitEntryInput;
 use iced::widget::{column, row, text};
 use iced::{Element, Length};
@@ -27,16 +28,19 @@ pub fn step_paint<'a, Message: Clone + 'a>(props: StepPaintProps<Message>) -> El
         blocks = blocks.push(stagger.block(
             1,
             grouped_list([
-                stat_row(props.planned_commit_total.to_string(), "commit nháp"),
-                stat_row(props.planned_day_count.to_string(), "số ngày được tô"),
-                stat_row(props.max_cell_count.to_string(), "ô đậm nhất"),
+                stat_row(props.planned_commit_total.to_string(), t!("commit nháp", "draft commits")),
+                stat_row(props.planned_day_count.to_string(), t!("số ngày được tô", "painted days")),
+                stat_row(props.max_cell_count.to_string(), t!("ô đậm nhất", "most on one day")),
             ]),
         ));
     }
 
     let unverified = props.lock_unverified.then(|| {
         Notice::new(
-            "Đang bật 'Chỉ tô ô trống' nhưng chưa có dữ liệu khớp cho tài khoản/năm đang chọn — hãy Fetch ở Bước 1 trước khi xem trước hoặc Auto-fill.",
+            t!(
+                "Đang bật 'Chỉ tô ô trống' nhưng chưa có dữ liệu khớp cho tài khoản/năm đang chọn — hãy Fetch ở Bước 1 trước khi xem trước hoặc Auto-fill.",
+                "'Empty days only' is on, but there is no matching data for this account and year — Fetch in Step 1 before previewing or using Auto-fill."
+            ),
             role::WARNING,
         )
     });
@@ -50,7 +54,10 @@ pub fn draft_list<'a, Message: 'a>(entries: Vec<CommitEntryInput>) -> Vec<Elemen
     let rows = day_rows(entries);
     vec![moving_list_or(rows, Look::Grouped, |alpha| {
         sub_card_faded(
-            text("Chưa có ô nháp nào — tô trên biểu đồ hoặc dùng Auto-fill.")
+            text(t!(
+                "Chưa có ô nháp nào — tô trên biểu đồ hoặc dùng Auto-fill.",
+                "The draft is empty — paint on the graph or use Auto-fill."
+            ))
                 .size(12)
                 .color(role::SECONDARY_LABEL.scale_alpha(alpha)),
             alpha,
@@ -74,7 +81,7 @@ fn day_rows(entries: Vec<CommitEntryInput>) -> Vec<Row> {
                     wrap: false,
                 },
                 Cell {
-                    text: format!("{} commit", entry.count),
+                    text: tf!("{} commit", entry.count; "{}", lang::plural(entry.count, "commit")),
                     font: theme::MONO_FONT,
                     size: 12.0,
                     color: role::SECONDARY_LABEL,

@@ -1,3 +1,4 @@
+use git_canvas_core::{lang, tf};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -198,16 +199,16 @@ pub fn grid_is_live(fx: Option<FxView<'_>>) -> bool {
 }
 
 pub fn format_cell_tooltip(cell: &CalendarCell) -> String {
-    let base = format!(
-        "{}: {} có sẵn + {} nháp = {} commit",
-        cell.date, cell.existing_count, cell.planned_count, cell.total_count
-    );
+    let base = tf!(
+            "{}: {} có sẵn + {} nháp = {} commit", cell.date, cell.existing_count, cell.planned_count, cell.total_count;
+            "{}: {} existing + {} draft = {}", cell.date, cell.existing_count, cell.planned_count, lang::plural(cell.total_count, "commit")
+        );
     if !cell.in_range {
-        format!("{base} (Ngoài phạm vi)")
+        tf!("{base} (Ngoài phạm vi)", "{base} (Out of range)")
     } else if cell.is_future {
-        format!("{base} (Tương lai)")
+        tf!("{base} (Tương lai)", "{base} (Future)")
     } else if cell.locked {
-        format!("{base} (Đã khóa)")
+        tf!("{base} (Đã khóa)", "{base} (Locked)")
     } else {
         base
     }

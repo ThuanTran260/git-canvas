@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 
+use git_canvas_core::{lang, tf};
 use iced::{Color, Point, Rectangle, Size};
 
 use super::super::card_body::{Slot, BOTTOM, GAP, HEAD, INFO, NOTE_ROW, PAD, RIM, SEC};
@@ -65,7 +66,7 @@ impl<'a> View<'a> {
             return Heading { y, height: HEAD, buttons, title, span: None, counts, right };
         };
         let title = if self.card.sections.len() > 1 {
-            Cow::Owned(format!("{} file", self.card.sections.len()))
+            Cow::Owned(tf!("{} file", self.card.sections.len(); "{}", lang::plural(self.card.sections.len(), "file")))
         } else if first.source.is_prose() {
             Cow::Borrowed(first.source.title.as_str())
         } else {

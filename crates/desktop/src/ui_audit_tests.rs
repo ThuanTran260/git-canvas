@@ -45,9 +45,9 @@ use crate::widgets::hold_button::{
 use crate::views::shell_stage;
 use crate::widgets::toast::ToastKind;
 
-const DEFAULT_VIEWPORT: Size = Size::new(1360.0, 900.0);
-const COMPACT_DEFAULT_VIEWPORT: Size = Size::new(1120.0, 740.0);
-const MIN_VIEWPORT: Size = Size::new(960.0, 680.0);
+pub(crate) const DEFAULT_VIEWPORT: Size = Size::new(1360.0, 900.0);
+pub(crate) const COMPACT_DEFAULT_VIEWPORT: Size = Size::new(1120.0, 740.0);
+pub(crate) const MIN_VIEWPORT: Size = Size::new(960.0, 680.0);
 const BOUNDS_EPSILON: f32 = 0.5;
 
 fn headless_renderer(font_size: f32) -> iced::Renderer {
@@ -390,7 +390,7 @@ fn configure_synced_app(
     app
 }
 
-fn build_audit_states() -> Vec<(&'static str, App)> {
+pub(crate) fn build_audit_states() -> Vec<(&'static str, App)> {
     let mut states = Vec::new();
 
     // 1. boot_step1 (the boot screen, with the app covered under it)
@@ -2144,7 +2144,7 @@ fn crate_sources() -> Vec<(String, String)> {
 }
 
 /// The source above the file's test module.
-fn without_tests(source: &str) -> &str {
+pub(crate) fn without_tests(source: &str) -> &str {
     let mut offset = 0;
     while let Some(found) = source[offset..].find("#[cfg(test)]\n") {
         let start = offset + found;

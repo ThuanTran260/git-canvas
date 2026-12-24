@@ -1,3 +1,4 @@
+use crate::{t, tf};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -123,13 +124,14 @@ async fn fetch_bounded_bytes(
         .send()
         .await
         .and_then(|resp| resp.error_for_status())
-        .map_err(|e| redact_secrets(&format!("Không thể tải avatar: {e}")))?;
+        .map_err(|e| redact_secrets(&tf!("Không thể tải avatar: {e}", "Could not load the avatar: {e}")))?;
 
     if let Some(len) = response.content_length() {
         if len > max_bytes as u64 {
-            return Err(format!(
-                "Kích thước avatar ({len} bytes) vượt quá giới hạn {max_bytes} bytes."
-            ));
+            return Err(tf!(
+                    "Kích thước avatar ({len} bytes) vượt quá giới hạn {max_bytes} bytes.",
+                    "The avatar ({len} bytes) is larger than the limit of {max_bytes} bytes."
+                ));
         }
     }
 
@@ -144,13 +146,14 @@ async fn fetch_bounded_bytes(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|e| redact_secrets(&format!("Không thể đọc dữ liệu avatar: {e}")))?
+        .map_err(|e| redact_secrets(&tf!("Không thể đọc dữ liệu avatar: {e}", "Could not read the avatar data: {e}")))?
     {
         let next_len = bytes.len().saturating_add(chunk.len());
         if next_len > max_bytes {
-            return Err(format!(
-                "Kích thước avatar vượt quá giới hạn {max_bytes} bytes."
-            ));
+            return Err(tf!(
+                    "Kích thước avatar vượt quá giới hạn {max_bytes} bytes.",
+                    "The avatar is larger than the limit of {max_bytes} bytes."
+                ));
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -165,7 +168,10 @@ pub async fn fetch_avatar_bytes(
     raw_url: &str,
 ) -> Result<Vec<u8>, String> {
     if !is_allowed_avatar_url(raw_url) {
-        return Err("URL avatar không hợp lệ hoặc không thuộc avatars.githubusercontent.com.".to_string());
+        return Err(t!(
+            "URL avatar không hợp lệ hoặc không thuộc avatars.githubusercontent.com.",
+            "The avatar URL is not valid or is not on avatars.githubusercontent.com."
+        ).to_string());
     }
     fetch_bounded_bytes(client, raw_url, MAX_AVATAR_BYTES).await
 }
@@ -191,7 +197,10 @@ async fn validate_path_blocking(storage: &StorageService, raw: String) -> Result
             .map(|p| p.to_string_lossy().into_owned())
     })
     .await
-    .map_err(|e| format!("Không thể kiểm tra đường dẫn repository: {e}"))?
+    .map_err(|e| tf!(
+        "Không thể kiểm tra đường dẫn repository: {e}",
+        "Could not check the repository path: {e}"
+    ))?
 }
 
 /// Validates a folder path chosen via a native file dialog against `SA-02` path guards.
@@ -209,7 +218,10 @@ pub fn validate_picked_folder_path(
     let Some(raw_str) = path_buf.to_str() else {
         return PickFolderResponse {
             path: None,
-            error: Some("Đường dẫn thư mục chứa ký tự không hợp lệ.".to_string()),
+            error: Some(t!(
+                "Đường dẫn thư mục chứa ký tự không hợp lệ.",
+                "The folder path contains invalid characters."
+            ).to_string()),
         };
     };
 
@@ -266,21 +278,19 @@ pub async fn commits_execute_service(
         .map_err(|e| redact_secrets(&e))?;
 
     if commits.is_empty() {
-        return Err("Danh sách commit trống.".to_string());
+        return Err(t!("Danh sách commit trống.", "The commit list is empty.").to_string());
     }
     if commits.len() > MAX_COMMITS_PER_BATCH {
-        return Err(format!(
-            "Số lượng commit ({}) vượt quá giới hạn tối đa {} commit mỗi đợt.",
-            commits.len(),
-            MAX_COMMITS_PER_BATCH
-        ));
+        return Err(tf!(
+                "Số lượng commit ({}) vượt quá giới hạn tối đa {} commit mỗi đợt.",
+                "Too many commits ({}): a batch can have at most {}.", commits.len(), MAX_COMMITS_PER_BATCH
+            ));
     }
     if commits.len() > SAFE_BATCH_WARNING_THRESHOLD && !confirm_large_batch {
-        return Err(format!(
-            "Số lượng commit ({}) vượt ngưỡng an toàn {}. Vui lòng xác nhận trước khi tạo.",
-            commits.len(),
-            SAFE_BATCH_WARNING_THRESHOLD
-        ));
+        return Err(tf!(
+                "Số lượng commit ({}) vượt ngưỡng an toàn {}. Vui lòng xác nhận trước khi tạo.",
+                "{} commits is above the safe limit of {}. Please confirm before creating them.", commits.len(), SAFE_BATCH_WARNING_THRESHOLD
+            ));
     }
 
     let (batch, status) =

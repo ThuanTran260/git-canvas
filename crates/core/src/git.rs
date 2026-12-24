@@ -1,3 +1,4 @@
+use crate::{t, tf};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -63,7 +64,9 @@ const GITFILE_REFUSAL_KEY: &str = "gitdir";
 /// They are refused under their own names, which are not config keys.
 const ALTERNATES_REFUSAL_KEYS: [&str; 2] =
     ["objects/info/alternates", "objects/info/http-alternates"];
-const UNREADABLE_CONFIG_REFUSAL_KEY: &str = "(không đọc được .git/config)";
+fn unreadable_config_refusal_key() -> &'static str {
+    t!("(không đọc được .git/config)", "(.git/config is unreadable)")
+}
 
 /// `--untracked-files` keeps config from hiding files from the dedicated-repo guard.
 /// `--ignore-submodules=dirty` stops git from running `status` inside a submodule, which would
@@ -109,20 +112,49 @@ fn push_args(refspec: &str) -> [&str; 5] {
     ["push", "--no-recurse-submodules", "-u", "origin", refspec]
 }
 
-const PUSH_TIMEOUT_MESSAGE: &str = "Push quá thời gian chờ (120 giây). Kiểm tra mạng hoặc đăng nhập Git Credential Manager rồi thử lại.";
-const PUSH_REFUSED_MESSAGE: &str = "Tool chỉ cho phép push repository trống chuyên dụng (không có file tracked, staged hay untracked). Phát hiện có file trong working tree nên đã từ chối push.";
-const EXECUTE_REFUSED_MESSAGE: &str = "Tool chỉ cho phép tạo commit trên repository chuyên dụng không có file nào được track; đã từ chối tạo commit.";
-const HISTORY_SCAN_LIMIT_NOTE: &str =
-    "(Giới hạn: chỉ kiểm tra file hiện tại, không quét lịch sử commit.)";
-const ALREADY_PUSHED_MESSAGE: &str =
-    "Đợt commit này đã được push lên remote; không thể hoàn tác.";
-const INIT_NOT_A_REPOSITORY_MESSAGE: &str = "Không thể khởi tạo Git repository tại thư mục này vì thư mục .git có sẵn không hợp lệ. Hãy sửa hoặc xóa thư mục .git, hoặc chọn thư mục khác.";
+fn push_timeout_message() -> &'static str {
+    t!(
+        "Push quá thời gian chờ (120 giây). Kiểm tra mạng hoặc đăng nhập Git Credential Manager rồi thử lại.",
+        "The push timed out (120 seconds). Check your network or sign in to Git Credential Manager, then try again."
+    )
+}
+fn push_refused_message() -> &'static str {
+    t!(
+        "Tool chỉ cho phép push repository trống chuyên dụng (không có file tracked, staged hay untracked). Phát hiện có file trong working tree nên đã từ chối push.",
+        "The app only pushes a dedicated, empty repository (no tracked, staged or untracked files). There are files in the working tree, so the push was refused."
+    )
+}
+fn execute_refused_message() -> &'static str {
+    t!(
+        "Tool chỉ cho phép tạo commit trên repository chuyên dụng không có file nào được track; đã từ chối tạo commit.",
+        "The app only creates commits in a dedicated repository with no tracked files, so it refused to create them."
+    )
+}
+fn history_scan_limit_note() -> &'static str {
+    t!(
+            "(Giới hạn: chỉ kiểm tra file hiện tại, không quét lịch sử commit.)",
+            "(Limitation: only current files are checked, not the commit history.)"
+        )
+}
+fn already_pushed_message() -> &'static str {
+    t!(
+            "Đợt commit này đã được push lên remote; không thể hoàn tác.",
+            "This batch of commits has already been pushed and cannot be undone."
+        )
+}
+fn init_not_a_repository_message() -> &'static str {
+    t!(
+        "Không thể khởi tạo Git repository tại thư mục này vì thư mục .git có sẵn không hợp lệ. Hãy sửa hoặc xóa thư mục .git, hoặc chọn thư mục khác.",
+        "A Git repository cannot be created here because the existing .git folder is not valid. Repair or delete the .git folder, or choose another folder."
+    )
+}
 
 /// User-facing refusal for a repository whose local Git config is outside the allowlist.
 pub fn unsafe_repo_config_message(key: &str) -> String {
-    let mut message = format!(
-        "Repository có cấu hình Git cục bộ không được hỗ trợ ({key}); tool từ chối chạy Git trên repo này để tránh thực thi lệnh từ cấu hình."
-    );
+    let mut message = tf!(
+            "Repository có cấu hình Git cục bộ không được hỗ trợ ({key}); tool từ chối chạy Git trên repo này để tránh thực thi lệnh từ cấu hình.",
+            "This repository has an unsupported local Git setting ({key}). The app will not run Git here, because the setting could run commands."
+        );
     // The repository chooses the key and the user may retype the command into a shell, so it is
     // only suggested for keys without shell syntax. `gitdir` and the alternates files name no
     // setting.
@@ -130,10 +162,10 @@ pub fn unsafe_repo_config_message(key: &str) -> String {
         && !ALTERNATES_REFUSAL_KEYS.contains(&key)
         && SHELL_SAFE_KEY_RE.is_match(key)
     {
-        let _ = write!(
-            message,
-            " Gỡ khóa bằng lệnh git config --local --unset-all {key} trong thư mục repo, hoặc chọn thư mục khác."
-        );
+        message.push_str(&tf!(
+            " Gỡ khóa bằng lệnh git config --local --unset-all {key} trong thư mục repo, hoặc chọn thư mục khác.",
+            " Remove it by running git config --local --unset-all {key} in the repository folder, or choose another folder."
+        ));
     }
     message
 }
@@ -178,7 +210,10 @@ fn configure_git_command(cmd: &mut tokio::process::Command) {
 
 fn resolve_git_binary() -> Result<PathBuf, String> {
     resolve_cli_binary("git", None).ok_or_else(|| {
-        "Không tìm thấy Git CLI (git.exe) trên hệ thống. Vui lòng cài đặt Git.".to_string()
+        t!(
+            "Không tìm thấy Git CLI (git.exe) trên hệ thống. Vui lòng cài đặt Git.",
+            "Git (git.exe) was not found on this computer. Please install Git."
+        ).to_string()
     })
 }
 
@@ -262,9 +297,7 @@ async fn wait_for_git_with_kill<K: std::future::Future<Output = ()>>(
 
     match tokio::time::timeout(timeout, &mut run).await {
         Ok((write_res, Ok(output))) => Ok((output, write_res)),
-        Ok((_, Err(e))) => Err(GitRunError::Failed(redact_secrets(&format!(
-            "Lỗi khi thực thi lệnh git: {e}"
-        )))),
+        Ok((_, Err(e))) => Err(GitRunError::Failed(redact_secrets(&tf!("Lỗi khi thực thi lệnh git: {e}", "git failed: {e}")))),
         Err(_) => {
             if let Some(pid) = pid {
                 kill(pid).await;
@@ -290,9 +323,7 @@ async fn spawn_git(
         cmd.env(key, value);
     }
     let child = cmd.spawn().map_err(|e| {
-        GitRunError::Failed(redact_secrets(&format!(
-            "Không thể khởi chạy lệnh git: {e}"
-        )))
+        GitRunError::Failed(redact_secrets(&tf!("Không thể khởi chạy lệnh git: {e}", "Could not start git: {e}")))
     })?;
     let (output, _) = wait_for_git(child, None, timeout).await?;
     Ok(output)
@@ -305,16 +336,19 @@ fn git_failure_message(output: &Output) -> String {
         (false, false) => format!("{stderr_text}\n{stdout_text}"),
         (false, true) => stderr_text,
         (true, false) => stdout_text,
-        (true, true) => format!("Lệnh git thoát với mã lỗi {:?}.", output.status.code()),
+        (true, true) => tf!(
+            "Lệnh git thoát với mã lỗi {:?}.",
+            "git exited with code {:?}.", output.status.code()
+        ),
     };
     redact_secrets(&combined)
 }
 
 fn git_timeout_message(timeout: Duration) -> String {
-    format!(
-        "Lệnh git vượt quá thời gian chờ ({} giây).",
-        timeout.as_secs()
-    )
+    tf!(
+            "Lệnh git vượt quá thời gian chờ ({} giây).",
+            "git timed out after {} seconds.", timeout.as_secs()
+        )
 }
 
 async fn run_git_with_timeout(
@@ -383,24 +417,36 @@ pub fn is_valid_calendar_date(date_str: &str) -> bool {
 /// traversal, control chars, whitespace, or leading `-` flags.
 pub fn validate_safe_remote_url(raw_url: &str) -> Result<String, String> {
     if raw_url.bytes().any(|b| b <= 0x1f || b == 0x7f) {
-        return Err("Remote URL chứa ký tự điều khiển không hợp lệ.".to_string());
+        return Err(t!(
+            "Remote URL chứa ký tự điều khiển không hợp lệ.",
+            "The remote URL contains invalid control characters."
+        ).to_string());
     }
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
-        return Err("Remote URL không được để trống (không hợp lệ).".to_string());
+        return Err(t!("Remote URL không được để trống (không hợp lệ).", "The remote URL cannot be empty.").to_string());
     }
     if trimmed.chars().any(char::is_whitespace) {
-        return Err("Remote URL không được chứa khoảng trắng (không hợp lệ).".to_string());
+        return Err(t!(
+            "Remote URL không được chứa khoảng trắng (không hợp lệ).",
+            "The remote URL cannot contain spaces."
+        ).to_string());
     }
     if trimmed.starts_with('-') {
-        return Err("Remote URL bắt đầu bằng \"-\" không an toàn.".to_string());
+        return Err(t!(
+            "Remote URL bắt đầu bằng \"-\" không an toàn.",
+            "A remote URL that starts with \"-\" is not safe."
+        ).to_string());
     }
     if trimmed.contains("..") {
-        return Err("Remote URL chứa \"..\" không hợp lệ.".to_string());
+        return Err(t!("Remote URL chứa \"..\" không hợp lệ.", "The remote URL cannot contain \"..\".").to_string());
     }
     if trimmed.starts_with("https://") && trimmed.contains('@') {
         return Err(
-            "Remote URL HTTPS không được nhúng thông tin xác thực (@) vì không an toàn."
+            t!(
+                "Remote URL HTTPS không được nhúng thông tin xác thực (@) vì không an toàn.",
+                "An HTTPS remote URL cannot contain credentials (@), because that is not safe."
+            )
                 .to_string(),
         );
     }
@@ -409,7 +455,10 @@ pub fn validate_safe_remote_url(raw_url: &str) -> Result<String, String> {
         .captures(trimmed)
         .or_else(|| SAFE_GITHUB_SSH_RE.captures(trimmed))
         .ok_or_else(|| {
-            "Remote URL phải là địa chỉ GitHub hợp lệ (https://github.com/owner/repo.git hoặc git@github.com:owner/repo.git)."
+            t!(
+                "Remote URL phải là địa chỉ GitHub hợp lệ (https://github.com/owner/repo.git hoặc git@github.com:owner/repo.git).",
+                "The remote URL must be a valid GitHub address (https://github.com/owner/repo.git or git@github.com:owner/repo.git)."
+            )
                 .to_string()
         })?;
 
@@ -418,7 +467,10 @@ pub fn validate_safe_remote_url(raw_url: &str) -> Result<String, String> {
     let repo_without_git = raw_repo.strip_suffix(".git").unwrap_or(raw_repo);
 
     if owner.is_empty() || owner == "." || repo_without_git.is_empty() || repo_without_git == "." {
-        return Err("Tên owner hoặc repository trong GitHub Remote URL không hợp lệ.".to_string());
+        return Err(t!(
+            "Tên owner hoặc repository trong GitHub Remote URL không hợp lệ.",
+            "The owner or repository name in the GitHub remote URL is not valid."
+        ).to_string());
     }
 
     Ok(trimmed.to_string())
@@ -569,14 +621,14 @@ pub fn validate_planned_commit(
     now_unix_seconds: i64,
 ) -> Result<PlannedCommit, String> {
     if !is_valid_calendar_date(&commit.date) {
-        return Err(format!("Ngày commit không hợp lệ: {}", commit.date));
+        return Err(tf!("Ngày commit không hợp lệ: {}", "Invalid commit date: {}", commit.date));
     }
 
     if commit.date.as_str() > today_str {
-        return Err(format!(
-            "Ngày commit ở tương lai không hợp lệ: {}",
-            commit.date
-        ));
+        return Err(tf!(
+                "Ngày commit ở tương lai không hợp lệ: {}",
+                "The commit date is in the future: {}", commit.date
+            ));
     }
 
     let tz_bytes = commit.tz_offset_no_colon.as_bytes();
@@ -584,27 +636,33 @@ pub fn validate_planned_commit(
         && matches!(tz_bytes[0], b'+' | b'-')
         && tz_bytes[1..].iter().all(u8::is_ascii_digit);
     if !valid_tz {
-        return Err("Múi giờ commit không hợp lệ.".to_string());
+        return Err(t!("Múi giờ commit không hợp lệ.", "Invalid commit time zone.").to_string());
     }
 
     let max_allowed_unix = now_unix_seconds.saturating_add(86_400);
     if commit.unix_seconds <= 0 || commit.unix_seconds > max_allowed_unix {
-        return Err("Timestamp unixSeconds của commit không hợp lệ.".to_string());
+        return Err(t!(
+            "Timestamp unixSeconds của commit không hợp lệ.",
+            "Invalid commit timestamp (unixSeconds)."
+        ).to_string());
     }
 
     let cleaned = CONTROL_NEWLINE_NUL_RE.replace_all(&commit.message, " ");
     let trimmed = cleaned.trim();
     if trimmed.is_empty() || trimmed.chars().count() > 200 {
-        return Err("Commit message phải có độ dài từ 1 đến 200 ký tự.".to_string());
+        return Err(t!(
+            "Commit message phải có độ dài từ 1 đến 200 ký tự.",
+            "A commit message must be 1 to 200 characters long."
+        ).to_string());
     }
 
     if date_at_offset(commit.unix_seconds, &commit.tz_offset_no_colon).as_deref()
         != Some(commit.date.as_str())
     {
-        return Err(format!(
-            "Timestamp unixSeconds của commit không hợp lệ: không khớp ngày {} theo múi giờ {}.",
-            commit.date, commit.tz_offset_no_colon
-        ));
+        return Err(tf!(
+                "Timestamp unixSeconds của commit không hợp lệ: không khớp ngày {} theo múi giờ {}.",
+                "Invalid commit timestamp (unixSeconds): it does not match {} in time zone {}.", commit.date, commit.tz_offset_no_colon
+            ));
     }
 
     Ok(PlannedCommit {
@@ -633,7 +691,10 @@ fn resolve_local_datetime(
     let naive = NaiveDate::from_ymd_opt(y, m, d)
         .and_then(|date| date.and_hms_opt(hh, mm, ss))
         .ok_or_else(|| {
-            format!("Ngày giờ không hợp lệ: {y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}")
+            tf!(
+                "Ngày giờ không hợp lệ: {y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}",
+                "Invalid date and time: {y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}"
+            )
         })?;
     let shifted = naive + chrono::TimeDelta::hours(1);
     let shifted_res = Local.from_local_datetime(&shifted);
@@ -641,7 +702,10 @@ fn resolve_local_datetime(
         .single()
         .or_else(|| shifted_res.earliest())
         .or_else(|| shifted_res.latest())
-        .ok_or_else(|| format!("Không thể phân giải thời gian cục bộ cho {y:04}-{m:02}-{d:02}"))
+        .ok_or_else(|| tf!(
+            "Không thể phân giải thời gian cục bộ cho {y:04}-{m:02}-{d:02}",
+            "Could not work out the local time for {y:04}-{m:02}-{d:02}"
+        ))
 }
 
 /// Builds a chronologically sorted batch of randomized local-time `PlannedCommit` entries.
@@ -653,10 +717,10 @@ pub fn build_commit_plan(
     today_str: &str,
 ) -> Result<Vec<PlannedCommit>, String> {
     if entries.len() > MAX_ENTRIES_PER_PLAN {
-        return Err(format!(
-            "Số lượng ngày ({}) vượt quá giới hạn tối đa {MAX_ENTRIES_PER_PLAN} ngày mỗi đợt.",
-            entries.len()
-        ));
+        return Err(tf!(
+                "Số lượng ngày ({}) vượt quá giới hạn tối đa {MAX_ENTRIES_PER_PLAN} ngày mỗi đợt.",
+                "Too many days ({}): a batch can have at most {MAX_ENTRIES_PER_PLAN}.", entries.len()
+            ));
     }
 
     let min_h = u32::from(start_hour.min(23));
@@ -677,13 +741,13 @@ pub fn build_commit_plan(
 
     for entry in entries {
         if !is_valid_calendar_date(&entry.date) {
-            return Err(format!("Ngày không hợp lệ: {}", entry.date));
+            return Err(tf!("Ngày không hợp lệ: {}", "Invalid date: {}", entry.date));
         }
         if entry.date.as_str() > today_str {
-            return Err(format!(
-                "Không thể tạo commit cho ngày trong tương lai: {}",
-                entry.date
-            ));
+            return Err(tf!(
+                    "Không thể tạo commit cho ngày trong tương lai: {}",
+                    "Cannot create commits for a future date: {}", entry.date
+                ));
         }
         if entry.count <= 0 {
             continue;
@@ -693,20 +757,21 @@ pub fn build_commit_plan(
         if count_usize > MAX_COMMITS_PER_BATCH
             || planned.len().saturating_add(count_usize) > MAX_COMMITS_PER_BATCH
         {
-            return Err(format!(
-                "Tổng số lượng commit vượt quá giới hạn tối đa {MAX_COMMITS_PER_BATCH} commit mỗi đợt."
-            ));
+            return Err(tf!(
+                    "Tổng số lượng commit vượt quá giới hạn tối đa {MAX_COMMITS_PER_BATCH} commit mỗi đợt.",
+                    "Too many commits: a batch can have at most {MAX_COMMITS_PER_BATCH}."
+                ));
         }
 
         let y = entry.date[0..4]
             .parse::<i32>()
-            .map_err(|_| format!("Ngày không hợp lệ: {}", entry.date))?;
+            .map_err(|_| tf!("Ngày không hợp lệ: {}", "Invalid date: {}", entry.date))?;
         let m = entry.date[5..7]
             .parse::<u32>()
-            .map_err(|_| format!("Ngày không hợp lệ: {}", entry.date))?;
+            .map_err(|_| tf!("Ngày không hợp lệ: {}", "Invalid date: {}", entry.date))?;
         let d = entry.date[8..10]
             .parse::<u32>()
-            .map_err(|_| format!("Ngày không hợp lệ: {}", entry.date))?;
+            .map_err(|_| tf!("Ngày không hợp lệ: {}", "Invalid date: {}", entry.date))?;
 
         let min_sec_of_day = min_h * 3600;
         let max_sec_of_day = max_h * 3600 + 3599;
@@ -805,10 +870,10 @@ fn ensure_status_queries_succeeded(failed_queries: &[&str]) -> Result<(), String
     if failed_queries.is_empty() {
         return Ok(());
     }
-    Err(format!(
-        "Không thể kiểm tra trạng thái repository (git {} thất bại). Đã từ chối thao tác để bảo vệ dữ liệu.",
-        failed_queries.join(", ")
-    ))
+    Err(tf!(
+            "Không thể kiểm tra trạng thái repository (git {} thất bại). Đã từ chối thao tác để bảo vệ dữ liệu.",
+            "Could not check the repository (git {} failed). The operation was refused to protect your data.", failed_queries.join(", ")
+        ))
 }
 
 /// Execute and push only touch a dedicated repository without tracked, staged or untracked files.
@@ -910,7 +975,7 @@ fn interpret_local_config(result: Result<Output, GitRunError>) -> Result<LocalCo
         Ok(LocalConfig::NotARepository)
     } else if message.contains("fatal: bad ") {
         Ok(LocalConfig::Refused(
-            UNREADABLE_CONFIG_REFUSAL_KEY.to_string(),
+            unreadable_config_refusal_key().to_string(),
         ))
     } else {
         Err(message)
@@ -1100,7 +1165,10 @@ pub async fn init_dedicated_repo(
     let _guard = storage.repo_lock().lock().await;
     tokio::fs::create_dir_all(&repo_path)
         .await
-        .map_err(|e| redact_secrets(&format!("Không thể tạo thư mục repository: {e}")))?;
+        .map_err(|e| redact_secrets(&tf!(
+            "Không thể tạo thư mục repository: {e}",
+            "Could not create the repository folder: {e}"
+        )))?;
 
     let current = get_repo_status(storage, &repo_str).await?;
     ensure_safe_local_config(&current)?;
@@ -1114,7 +1182,7 @@ pub async fn init_dedicated_repo(
     ensure_safe_local_config(&initialized)?;
     // `git init` also reports success on a `.git` it cannot repair, such as one with a bad HEAD.
     if !initialized.is_git_repo {
-        return Err(INIT_NOT_A_REPOSITORY_MESSAGE.to_string());
+        return Err(init_not_a_repository_message().to_string());
     }
     Ok(initialized)
 }
@@ -1133,13 +1201,16 @@ pub async fn update_local_author(
     let status = get_repo_status(storage, &repo_str).await?;
     ensure_safe_local_config(&status)?;
     if !status.is_git_repo {
-        return Err("Thư mục được chọn chưa phải là một Git repository.".to_string());
+        return Err(t!(
+            "Thư mục được chọn chưa phải là một Git repository.",
+            "The selected folder is not a Git repository yet."
+        ).to_string());
     }
 
     let safe_name = sanitize_git_identity(name);
     let safe_email = sanitize_git_identity(email);
     if safe_name.is_empty() || safe_email.is_empty() {
-        return Err("Tên và Email Git không được để trống.".to_string());
+        return Err(t!("Tên và Email Git không được để trống.", "The Git name and email cannot be empty.").to_string());
     }
 
     run_git(&["config", "--local", "user.name", &safe_name], &repo_path).await?;
@@ -1190,7 +1261,10 @@ pub async fn set_remote_origin(
     let status = get_repo_status(storage, &repo_str).await?;
     ensure_safe_local_config(&status)?;
     if !status.is_git_repo {
-        return Err("Thư mục được chọn chưa phải là một Git repository.".to_string());
+        return Err(t!(
+            "Thư mục được chọn chưa phải là một Git repository.",
+            "The selected folder is not a Git repository yet."
+        ).to_string());
     }
 
     let subcommand = if status.remote_url.is_some() {
@@ -1275,16 +1349,20 @@ async fn import_or_discard(
 ) -> Result<String, String> {
     let import_err = match run_fast_import(plan.repo_path, payload, timeout).await {
         Ok(stdout) if is_valid_git_sha(&stdout) => return Ok(stdout),
-        Ok(_) => "git fast-import không trả về SHA của commit mới.".to_string(),
+        Ok(_) => t!(
+            "git fast-import không trả về SHA của commit mới.",
+            "git fast-import did not return the SHA of the new commit."
+        ).to_string(),
         Err(message) => message,
     };
     match discard_failed_import(plan).await {
         Ok(()) => Err(import_err),
         Err(rollback_err) => {
             let branch = plan.branch_ref.trim_start_matches("refs/heads/");
-            Err(redact_secrets(&format!(
-                "Tạo commit thất bại và không thể tự rollback nhánh {branch}. Lỗi tạo commit: {import_err}. Lỗi rollback: {rollback_err}"
-            )))
+            Err(redact_secrets(&tf!(
+                    "Tạo commit thất bại và không thể tự rollback nhánh {branch}. Lỗi tạo commit: {import_err}. Lỗi rollback: {rollback_err}",
+                    "Creating the commits failed, and branch {branch} could not be rolled back. Commit error: {import_err}. Rollback error: {rollback_err}"
+                )))
         }
     }
 }
@@ -1355,12 +1433,15 @@ async fn run_fast_import(
 
     let child = cmd
         .spawn()
-        .map_err(|e| redact_secrets(&format!("Không thể khởi chạy git fast-import: {e}")))?;
+        .map_err(|e| redact_secrets(&tf!("Không thể khởi chạy git fast-import: {e}", "Could not start git fast-import: {e}")))?;
 
     let (output, write_res) = match wait_for_git(child, Some(payload), timeout).await {
         Ok(done) => done,
         Err(GitRunError::TimedOut) => {
-            return Err("git fast-import vượt quá thời gian chờ (30 giây).".to_string());
+            return Err(t!(
+                "git fast-import vượt quá thời gian chờ (30 giây).",
+                "git fast-import timed out (30 seconds)."
+            ).to_string());
         }
         Err(GitRunError::Failed(message)) => return Err(message),
     };
@@ -1372,11 +1453,14 @@ async fn run_fast_import(
     let stderr_text = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let msg = match write_res {
         _ if !stderr_text.is_empty() => stderr_text,
-        Err(e) => format!("Lỗi ghi dữ liệu vào git fast-import: {e}"),
-        Ok(()) => format!(
-            "git fast-import thoát với mã lỗi {:?}.",
-            output.status.code()
+        Err(e) => tf!(
+            "Lỗi ghi dữ liệu vào git fast-import: {e}",
+            "Could not write data to git fast-import: {e}"
         ),
+        Ok(()) => tf!(
+                "git fast-import thoát với mã lỗi {:?}.",
+                "git fast-import exited with code {:?}.", output.status.code()
+            ),
     };
     Err(redact_secrets(&msg))
 }
@@ -1392,13 +1476,13 @@ pub async fn execute_commit_plan(
     let repo_str = repo_path.to_string_lossy().into_owned();
 
     if commits.is_empty() {
-        return Err("Không có commit nào để tạo.".to_string());
+        return Err(t!("Không có commit nào để tạo.", "There are no commits to create.").to_string());
     }
     if commits.len() > MAX_COMMITS_PER_BATCH {
-        return Err(format!(
-            "Số lượng commit ({}) vượt quá giới hạn tối đa {MAX_COMMITS_PER_BATCH} commit mỗi đợt.",
-            commits.len()
-        ));
+        return Err(tf!(
+                "Số lượng commit ({}) vượt quá giới hạn tối đa {MAX_COMMITS_PER_BATCH} commit mỗi đợt.",
+                "Too many commits ({}): a batch can have at most {MAX_COMMITS_PER_BATCH}.", commits.len()
+            ));
     }
 
     let today_str = get_local_today_string();
@@ -1413,33 +1497,48 @@ pub async fn execute_commit_plan(
     let (status, failed_queries) = inspect_repo(storage, &repo_str).await?;
     ensure_safe_local_config(&status)?;
     if !status.is_git_repo {
-        return Err("Repository đích chưa được khởi tạo Git.".to_string());
+        return Err(t!(
+            "Repository đích chưa được khởi tạo Git.",
+            "The target repository has not been initialised with Git."
+        ).to_string());
     }
     ensure_status_queries_succeeded(&failed_queries)?;
     if status.is_detached_head || status.branch.is_none() {
         return Err(
-            "Repository đang ở trạng thái detached HEAD. Vui lòng checkout một nhánh trước."
+            t!(
+                "Repository đang ở trạng thái detached HEAD. Vui lòng checkout một nhánh trước.",
+                "The repository has a detached HEAD. Please check out a branch first."
+            )
                 .to_string(),
         );
     }
     let branch = status.branch.as_deref().unwrap_or("");
     if !is_valid_branch_name(branch) {
-        return Err("Tên nhánh Git hiện tại không hợp lệ hoặc chứa ký tự không an toàn.".to_string());
+        return Err(t!(
+            "Tên nhánh Git hiện tại không hợp lệ hoặc chứa ký tự không an toàn.",
+            "The current Git branch name is not valid or contains unsafe characters."
+        ).to_string());
     }
     if !is_dedicated_empty_repo(&status) {
-        return Err(EXECUTE_REFUSED_MESSAGE.to_string());
+        return Err(execute_refused_message().to_string());
     }
 
     let safe_name = sanitize_git_identity(&status.author_name);
     let safe_email = sanitize_git_identity(&status.author_email);
     if safe_name.is_empty() || safe_email.is_empty() {
-        return Err("Chưa cấu hình git user.name hoặc user.email cho repository.".to_string());
+        return Err(t!(
+            "Chưa cấu hình git user.name hoặc user.email cho repository.",
+            "git user.name or user.email is not set for this repository."
+        ).to_string());
     }
 
     let before_head_sha = status.head_sha.clone();
     if let Some(ref sha) = before_head_sha {
         if !is_valid_git_sha(sha) {
-            return Err("HEAD SHA hiện tại của repository không hợp lệ.".to_string());
+            return Err(t!(
+                "HEAD SHA hiện tại của repository không hợp lệ.",
+                "The repository's current HEAD SHA is not valid."
+            ).to_string());
         }
     }
 
@@ -1477,9 +1576,10 @@ pub async fn execute_commit_plan(
         .await;
         return Err(match rollback {
             Ok(()) => persist_err,
-            Err(rollback_err) => format!(
-                "{persist_err} Không thể tự hoàn tác các commit vừa tạo: {rollback_err}"
-            ),
+            Err(rollback_err) => tf!(
+                    "{persist_err} Không thể tự hoàn tác các commit vừa tạo: {rollback_err}",
+                    "{persist_err} The commits just created could not be undone automatically: {rollback_err}"
+                ),
         });
     }
     let next_status = get_repo_status(storage, &repo_str).await?;
@@ -1539,7 +1639,10 @@ pub async fn undo_last_batch(
         let (status, failed_queries) = inspect_repo(storage, &repo_str).await?;
         ensure_safe_local_config(&status)?;
         if !status.is_git_repo {
-            return Err("Thư mục hiện tại không phải là Git repository.".to_string());
+            return Err(t!(
+                "Thư mục hiện tại không phải là Git repository.",
+                "The current folder is not a Git repository."
+            ).to_string());
         }
         ensure_status_queries_succeeded(&failed_queries)?;
 
@@ -1547,25 +1650,33 @@ pub async fn undo_last_batch(
             .get_latest_batch_for_repo(&repo_path)
             .await
             .ok_or_else(|| {
-                "Không có đợt commit nào do tool tạo để hoàn tác cho repository này.".to_string()
+                t!(
+                    "Không có đợt commit nào do tool tạo để hoàn tác cho repository này.",
+                    "There is no batch of commits made by this app to undo in this repository."
+                ).to_string()
             })?;
 
         if !is_valid_branch_name(&latest.branch_name) || !is_valid_git_sha(&latest.after_head_sha) {
-            return Err("Dữ liệu lịch sử batch bị hỏng hoặc không hợp lệ.".to_string());
+            return Err(t!(
+                "Dữ liệu lịch sử batch bị hỏng hoặc không hợp lệ.",
+                "The batch history is damaged or not valid."
+            ).to_string());
         }
 
         if let Some(ref before) = latest.before_head_sha {
             if !is_valid_git_sha(before) {
-                return Err("Mã beforeHeadSha trong lịch sử batch không hợp lệ.".to_string());
+                return Err(t!(
+                    "Mã beforeHeadSha trong lịch sử batch không hợp lệ.",
+                    "The beforeHeadSha in the batch history is not valid."
+                ).to_string());
             }
         }
 
         if status.branch.as_deref() != Some(latest.branch_name.as_str()) {
-            return Err(format!(
-                "Nhánh hiện tại ({}) không khớp nhánh của đợt commit ({}).",
-                status.branch.as_deref().unwrap_or("detached"),
-                latest.branch_name
-            ));
+            return Err(tf!(
+                    "Nhánh hiện tại ({}) không khớp nhánh của đợt commit ({}).",
+                    "The current branch ({}) is not the branch of the batch ({}).", status.branch.as_deref().unwrap_or("detached"), latest.branch_name
+                ));
         }
 
         // HEAD already at the pre-batch state (e.g. an earlier undo could not update the
@@ -1573,12 +1684,15 @@ pub async fn undo_last_batch(
         if status.head_sha != latest.before_head_sha {
             if status.head_sha.as_deref() != Some(latest.after_head_sha.as_str()) {
                 return Err(
-                    "HEAD của repository đã thay đổi sau đợt commit gần nhất. Tool từ chối hoàn tác tự động để tránh mất dữ liệu ngoài ý muốn."
+                    t!(
+                        "HEAD của repository đã thay đổi sau đợt commit gần nhất. Tool từ chối hoàn tác tự động để tránh mất dữ liệu ngoài ý muốn.",
+                        "HEAD has moved since the last batch. The app will not undo it automatically, to avoid losing data."
+                    )
                         .to_string(),
                 );
             }
             if is_in_upstream(&repo_path, &latest.after_head_sha).await? {
-                return Err(ALREADY_PUSHED_MESSAGE.to_string());
+                return Err(already_pushed_message().to_string());
             }
             move_branch_ref(
                 &repo_path,
@@ -1633,31 +1747,45 @@ async fn push_with_timeout(
     // Layer 1: Valid initialized git repo with safe local config & non-detached safe branch
     ensure_safe_local_config(&status)?;
     if !status.is_git_repo {
-        return Err("Repository đích chưa được khởi tạo Git.".to_string());
+        return Err(t!(
+            "Repository đích chưa được khởi tạo Git.",
+            "The target repository has not been initialised with Git."
+        ).to_string());
     }
     ensure_status_queries_succeeded(&failed_queries)?;
     if status.is_detached_head || status.branch.is_none() {
         return Err(
-            "Repository đang ở trạng thái detached HEAD. Vui lòng checkout một nhánh trước khi push."
+            t!(
+                "Repository đang ở trạng thái detached HEAD. Vui lòng checkout một nhánh trước khi push.",
+                "The repository has a detached HEAD. Please check out a branch before pushing."
+            )
                 .to_string(),
         );
     }
     let branch = status.branch.as_deref().unwrap_or("");
     if !is_valid_branch_name(branch) {
-        return Err("Tên nhánh Git hiện tại không hợp lệ hoặc chứa ký tự không an toàn.".to_string());
+        return Err(t!(
+            "Tên nhánh Git hiện tại không hợp lệ hoặc chứa ký tự không an toàn.",
+            "The current Git branch name is not valid or contains unsafe characters."
+        ).to_string());
     }
 
     // Layer 2: Dedicated empty-tree check (zero tracked, staged, or untracked files)
     if !is_dedicated_empty_repo(&status) {
         return Err(format!(
-            "{PUSH_REFUSED_MESSAGE} {HISTORY_SCAN_LIMIT_NOTE}"
+            "{} {}",
+            push_refused_message(),
+            history_scan_limit_note()
         ));
     }
 
     // Layer 3: Configured & safe GitHub remote URL check
     if status.remote_url.is_none() {
         return Err(
-            "Repository chưa được cấu hình remote origin. Vui lòng gắn GitHub remote URL trước khi push."
+            t!(
+                "Repository chưa được cấu hình remote origin. Vui lòng gắn GitHub remote URL trước khi push.",
+                "The repository has no remote origin. Please add a GitHub remote URL before pushing."
+            )
                 .to_string(),
         );
     }
@@ -1672,7 +1800,10 @@ async fn push_with_timeout(
 
     // Layer 4: Non-empty commit history & non-force fast-forward-only push
     if status.total_commit_count == 0 {
-        return Err("Repository chưa có commit nào để push lên remote.".to_string());
+        return Err(t!(
+            "Repository chưa có commit nào để push lên remote.",
+            "The repository has no commits to push yet."
+        ).to_string());
     }
 
     let pushed_commit_count = if status.ahead_count > 0 {
@@ -1687,14 +1818,17 @@ async fn push_with_timeout(
     let args = push_args(&refspec);
     let output = match spawn_git(&args, &repo_path, push_timeout, push_env).await {
         Ok(output) => output,
-        Err(GitRunError::TimedOut) => return Err(PUSH_TIMEOUT_MESSAGE.to_string()),
+        Err(GitRunError::TimedOut) => return Err(push_timeout_message().to_string()),
         Err(GitRunError::Failed(message)) => return Err(message),
     };
     if !output.status.success() {
         let err_msg = git_failure_message(&output);
         if NON_FAST_FORWARD_RE.is_match(&err_msg) {
             return Err(
-                "Push bị từ chối vì remote đã có commit khác (non-fast-forward). Tool không sử dụng --force để bảo vệ lịch sử remote."
+                t!(
+                    "Push bị từ chối vì remote đã có commit khác (non-fast-forward). Tool không sử dụng --force để bảo vệ lịch sử remote.",
+                    "The push was rejected because the remote has other commits (non-fast-forward). The app never uses --force, to protect the remote history."
+                )
                     .to_string(),
             );
         }

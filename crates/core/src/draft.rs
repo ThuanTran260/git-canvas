@@ -1,3 +1,4 @@
+use crate::t;
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
@@ -305,10 +306,13 @@ pub fn validate_schedule(
     templates_text: &str,
 ) -> Result<ValidatedSchedule, String> {
     let (Some(start_hour), Some(end_hour)) = (parse_hour(start_text), parse_hour(end_text)) else {
-        return Err("Giờ phải là số nguyên từ 0 đến 23.".to_string());
+        return Err(t!("Giờ phải là số nguyên từ 0 đến 23.", "Hours must be whole numbers from 0 to 23.").to_string());
     };
     if end_hour < start_hour {
-        return Err("Giờ kết thúc không được nhỏ hơn giờ bắt đầu.".to_string());
+        return Err(t!(
+            "Giờ kết thúc không được nhỏ hơn giờ bắt đầu.",
+            "The end hour cannot be before the start hour."
+        ).to_string());
     }
     let message_templates: Vec<String> = templates_text
         .split(['\r', '\n'])
@@ -317,7 +321,10 @@ pub fn validate_schedule(
         .map(str::to_string)
         .collect();
     if message_templates.is_empty() {
-        return Err("Cần nhập ít nhất một mẫu commit message.".to_string());
+        return Err(t!(
+            "Cần nhập ít nhất một mẫu commit message.",
+            "Enter at least one commit message template."
+        ).to_string());
     }
     Ok(ValidatedSchedule {
         start_hour,

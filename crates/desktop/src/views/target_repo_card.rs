@@ -1,3 +1,4 @@
+use git_canvas_core::{lang, t, tf};
 use std::cell::Cell;
 
 use git_canvas_core::gh_cli::evaluate_email_match;
@@ -179,7 +180,7 @@ fn transfer_indicator<'a, Message: 'a>(
     let target_label = if has_remote {
         "GitHub"
     } else {
-        "Chưa có remote"
+        t!("Chưa có remote", "No remote")
     };
 
     let border_color = if glow > 0.05 {
@@ -257,16 +258,16 @@ fn transfer_indicator<'a, Message: 'a>(
 /// A refused repo reports no branch, so the refusal is named instead of a detached HEAD.
 fn branch_label(status: &RepoStatus) -> String {
     if status.unsafe_config_key.is_some() {
-        "Repo bị từ chối".to_string()
+        t!("Repo bị từ chối", "Repo refused").to_string()
     } else if status.is_detached_head {
-        "HEAD rời".to_string()
+        t!("HEAD rời", "Detached HEAD").to_string()
     } else {
         status
             .branch
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("HEAD rời")
+            .unwrap_or(t!("HEAD rời", "Detached HEAD"))
             .to_string()
     }
 }
@@ -275,7 +276,7 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
     props: TargetRepoCardProps<'a, 'b, Message>,
 ) -> Element<'a, Message> {
     let header_row = row![
-        text("Repo đích").size(11).color(role::SECONDARY_LABEL),
+        text(t!("Repo đích", "Target repo")).size(11).color(role::SECONDARY_LABEL),
         space::horizontal(),
     ]
     .align_y(Alignment::Center);
@@ -285,13 +286,16 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
         return container(
             column![
                 header_row,
-                text("Chưa chọn repo đích")
+                text(t!("Chưa chọn repo đích", "No target repo selected"))
                     .size(13)
                     .color(role::LABEL),
-                text("Chọn hoặc khởi tạo một git repository riêng để chứa commit đóng góp.")
+                text(t!(
+                    "Chọn hoặc khởi tạo một git repository riêng để chứa commit đóng góp.",
+                    "Choose or create a separate git repository to hold the contribution commits."
+                ))
                     .size(12)
                     .color(role::SECONDARY_LABEL),
-                pressable(text("Chọn ở Bước 2 →").size(12), ButtonKind::Primary, None)
+                pressable(text(t!("Chọn ở Bước 2 →", "Choose in Step 2 →")).size(12), ButtonKind::Primary, None)
                     .padding([6, 11])
                     .on_press(focus_repo_msg),
             ]
@@ -373,7 +377,7 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
         };
 
         let mut remote_actions = row![
-            pressable(text("Đổi").size(11), ButtonKind::Secondary, None)
+            pressable(text(t!("Đổi", "Change")).size(11), ButtonKind::Secondary, None)
                 .padding([4, 8])
                 .on_press((props.on_focus_repo)(RepoFocusTarget::Origin)),
         ]
@@ -382,7 +386,7 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
 
         if let Some(web_url) = safe_github_open_url(props.meta) {
             remote_actions = remote_actions.push(
-                pressable(text("Mở trên GitHub ↗").size(11), ButtonKind::Secondary, None)
+                pressable(text(t!("Mở trên GitHub ↗", "Open on GitHub ↗")).size(11), ButtonKind::Secondary, None)
                     .padding([4, 9])
                     .on_press((props.on_open_external_url)(web_url.to_string())),
             );
@@ -411,11 +415,11 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
         .into()
     } else {
         row![
-            text("Chưa gắn Origin")
+            text(t!("Chưa gắn Origin", "No origin"))
                 .size(12)
                 .color(role::WARNING)
                 .width(Length::Fill),
-            pressable(text("Gắn Origin").size(11), ButtonKind::Primary, None)
+            pressable(text(t!("Gắn Origin", "Set origin")).size(11), ButtonKind::Primary, None)
                 .padding([4, 9])
                 .on_press((props.on_focus_repo)(RepoFocusTarget::Origin)),
         ]
@@ -427,12 +431,12 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
     let commits_count = props.anim.commits_display();
     let ahead_count = props.anim.ahead_display();
     let counters_row = row![
-        text(format!("{commits_count} commit"))
+        text(tf!("{commits_count} commit"; "{}", lang::plural(commits_count, "commit")))
             .font(theme::UI_FONT)
             .size(12)
             .color(role::LABEL),
         space::horizontal(),
-        text(format!("↑ {ahead_count} chờ push"))
+        text(tf!("↑ {ahead_count} chờ push", "↑ {ahead_count} to push"))
             .font(theme::UI_FONT)
             .size(12)
             .color(if ahead_count > 0 {
@@ -447,16 +451,16 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
     let account_ref = props.account.unwrap_or(&fallback_account);
     let email_eval = evaluate_email_match(&status.author_email, account_ref);
     let (email_label, email_color) = match email_eval.status {
-        EmailMatchStatus::Matched => ("Email khớp", role::SUCCESS),
-        EmailMatchStatus::NoreplyMatched => ("Noreply khớp", role::SUCCESS),
-        EmailMatchStatus::Mismatch => ("Email lệch", role::WARNING),
-        EmailMatchStatus::Unknown => ("Chưa đối chiếu email", role::SECONDARY_LABEL),
+        EmailMatchStatus::Matched => (t!("Email khớp", "Email matches"), role::SUCCESS),
+        EmailMatchStatus::NoreplyMatched => (t!("Noreply khớp", "Noreply matches"), role::SUCCESS),
+        EmailMatchStatus::Mismatch => (t!("Email lệch", "Email mismatch"), role::WARNING),
+        EmailMatchStatus::Unknown => (t!("Chưa đối chiếu email", "Email not checked"), role::SECONDARY_LABEL),
     };
 
     let (clean_label, clean_color) = if status.is_working_tree_clean {
-        ("Repo rỗng / sạch", role::SUCCESS)
+        (t!("Repo rỗng / sạch", "Empty / clean repo"), role::SUCCESS)
     } else {
-        ("Working tree có thay đổi", role::WARNING)
+        (t!("Working tree có thay đổi", "Working tree has changes"), role::WARNING)
     };
 
     let pills_row = row![
@@ -491,7 +495,10 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
     if props.meta.visibility == RepoVisibility::Private {
         let reminder = container(
             text(
-                "Repo Private: nhớ bật \"Include private contributions\" trên trang cá nhân GitHub để các ô xanh hiển thị công khai.",
+                t!(
+                    "Repo Private: nhớ bật \"Include private contributions\" trên trang cá nhân GitHub để các ô xanh hiển thị công khai.",
+                    "Private repo: turn on \"Include private contributions\" on your GitHub profile so the green days are public."
+                ),
             )
             .size(11)
             .color(role::WARNING),

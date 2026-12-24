@@ -1,6 +1,7 @@
 //! What Explore puts on screen: the map with its controls, the panel without an account, and
 //! the chosen files for the sidebar.
 
+use git_canvas_core::t;
 use std::collections::HashMap;
 
 use git_canvas_core::browse::Ci;
@@ -158,17 +159,26 @@ impl Explore {
 fn gate<'a, M: Clone + 'a>(has_account: bool, on_sign_in: M) -> Element<'a, M> {
     let (title, why, action) = if has_account {
         (
-            "Khám phá cần nguồn GitHub CLI",
-            "Bản đồ repo chỉ đọc được qua tài khoản gh. Chế độ Public và PAT chưa dùng được ở đây. \
+            t!("Khám phá cần nguồn GitHub CLI", "Explore needs the GitHub CLI source"),
+            t!(
+                "Bản đồ repo chỉ đọc được qua tài khoản gh. Chế độ Public và PAT chưa dùng được ở đây. \
              Hãy chọn lại GitHub CLI ở bước Đồng bộ GitHub.",
-            "Chọn nguồn dữ liệu",
+                "The repo map is read through your gh account only. Public and PAT do not work here yet. Choose GitHub CLI again in the Sync GitHub step."
+            ),
+            t!("Chọn nguồn dữ liệu", "Choose the source"),
         )
     } else {
         (
-            "Khám phá cần đăng nhập GitHub CLI",
-            "Bản đồ repo, commit và pull request được đọc qua tài khoản gh của bạn. \
+            t!(
+                "Khám phá cần đăng nhập GitHub CLI",
+                "Explore needs you to sign in to GitHub CLI"
+            ),
+            t!(
+                "Bản đồ repo, commit và pull request được đọc qua tài khoản gh của bạn. \
              Hãy đăng nhập ở bước Đồng bộ GitHub rồi quay lại đây.",
-            "Mở bước đăng nhập",
+                "The map of repos, commits and pull requests is read through your gh account. Sign in at the Sync GitHub step, then come back."
+            ),
+            t!("Mở bước đăng nhập", "Open the sign-in step"),
         )
     };
     let words = column![

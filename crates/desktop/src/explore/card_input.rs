@@ -1,5 +1,6 @@
 //! What the pointer, the keys and the window do with the cards.
 
+use git_canvas_core::{lang, t, tf};
 use std::time::{Duration, Instant};
 
 use iced::keyboard::{self, Modifiers};
@@ -27,8 +28,15 @@ const SPLIT_CATCH: f32 = 1.5;
 /// Where a card dragged out of the shared one stands from the pointer.
 const DROP_GRAB: Vector = Vector { x: 60.0, y: 16.0 };
 
-const TOO_MANY: &str = "Tối đa 3 thẻ tách ra. File này vẫn ở trong thẻ chung.";
-const LAST_SECTION: &str = "Thẻ chung cần ít nhất một file.";
+fn too_many() -> &'static str {
+    t!(
+        "Tối đa 3 thẻ tách ra. File này vẫn ở trong thẻ chung.",
+        "Up to 3 separate cards. This file stays in the shared card."
+    )
+}
+fn last_section() -> &'static str {
+    t!("Thẻ chung cần ít nhất một file.", "The shared card needs at least one file.")
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
@@ -397,7 +405,7 @@ impl Input<'_> {
             let (height, scroll) = (card.target().height, card.scroll);
             let body = self.bodies.get(id);
             let lines = body.map_or(0, |body: &CardBody| body.lines_at(height, scroll));
-            format!("Thấy {lines} dòng")
+            tf!("Thấy {lines} dòng"; "{} shown", lang::plural(lines, "line"))
         };
         self.drag.label = Some((id, text));
     }
@@ -559,8 +567,8 @@ impl Input<'_> {
     fn pull_out(&mut self, key: &Key, at: Option<Point>) -> Outcome {
         match self.cards.pull_out(key, at) {
             Ok(id) => self.look(id),
-            Err(PullError::TooMany) => Outcome::Notice(TOO_MANY),
-            Err(PullError::LastSection) => Outcome::Notice(LAST_SECTION),
+            Err(PullError::TooMany) => Outcome::Notice(too_many()),
+            Err(PullError::LastSection) => Outcome::Notice(last_section()),
         }
     }
 

@@ -1,5 +1,6 @@
 //! The tree of repositories, days, commits and their items.
 
+use git_canvas_core::{lang, t, tf};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -11,7 +12,7 @@ use git_canvas_core::browse::{
 };
 use iced::Size;
 
-use super::failure::{Failure, RETRY};
+use super::failure::{retry, Failure};
 use super::key::{Key, Note};
 
 /// Days a first page of history opens by itself.
@@ -209,7 +210,7 @@ impl Tree {
         }
         self.nodes[at].children = days;
         if page.next.is_some() {
-            self.attach_more(at, "Tải thêm");
+            self.attach_more(at, t!("Tải thêm", "Load more"));
         }
         self.close_branch(at);
         self.finish();
@@ -222,10 +223,10 @@ impl Tree {
         self.nodes[at].children.clear();
         for pr in &detail.prs {
             let state = match pr.state {
-                PrState::Open => "đang mở",
-                PrState::Draft => "bản nháp",
-                PrState::Merged => "đã merge",
-                PrState::Closed => "đã đóng",
+                PrState::Open => t!("đang mở", "open"),
+                PrState::Draft => t!("bản nháp", "draft"),
+                PrState::Merged => t!("đã merge", "merged"),
+                PrState::Closed => t!("đã đóng", "closed"),
             };
             let key = Key::Pr(repo.clone(), sha.clone(), pr.number);
             let title = one_line(&format!("#{} {}", pr.number, pr.title));
@@ -234,24 +235,24 @@ impl Tree {
             self.attach(at, node);
         }
         if detail.gaps.contains(&Gap::MorePrs) {
-            self.attach_note(at, Note::MorePrs, "Chưa hiện hết PR", "Xem đủ trên GitHub");
+            self.attach_note(at, Note::MorePrs, t!("Chưa hiện hết PR", "More PRs not shown"), t!("Xem đủ trên GitHub", "See all on GitHub"));
         }
         for comment in &detail.comments {
             self.attach_comment(at, repo, sha, None, comment);
         }
         if detail.gaps.contains(&Gap::MoreComments) {
-            self.attach_note(at, Note::MoreComments, "Còn bình luận khác", "Xem đủ trên GitHub");
+            self.attach_note(at, Note::MoreComments, t!("Còn bình luận khác", "There are more comments"), t!("Xem đủ trên GitHub", "See all on GitHub"));
         }
         for gap in &detail.gaps {
             if let Gap::Extras(error) = gap {
-                self.attach_note(at, Note::Extras, RETRY, &Failure::short(error));
+                self.attach_note(at, Note::Extras, retry(), &Failure::short(error));
             }
         }
         for file in &detail.files {
             self.attach_file(at, repo, sha, file);
         }
         if detail.next_files.is_some() {
-            self.attach_more(at, "Tải thêm file");
+            self.attach_more(at, t!("Tải thêm file", "Load more files"));
         }
         self.close_branch(at);
         self.finish();
@@ -265,7 +266,7 @@ impl Tree {
             self.attach_file(at, repo, sha, file);
         }
         if more {
-            self.attach_more(at, "Tải thêm file");
+            self.attach_more(at, t!("Tải thêm file", "Load more files"));
         }
         self.close_branch(at);
         self.finish();
@@ -283,7 +284,7 @@ impl Tree {
             self.attach_comment(at, repo, sha, Some(*number), comment);
         }
         if page.next.is_some() {
-            self.attach_more(at, "Tải thêm bình luận");
+            self.attach_more(at, t!("Tải thêm bình luận", "Load more comments"));
         }
         self.close_branch(at);
         self.finish();
@@ -292,7 +293,7 @@ impl Tree {
     /// Says under a commit that GitHub serves no more of its files.
     pub fn add_file_limit(&mut self, repo: &RepoId, sha: &Sha) {
         let Some(at) = self.find(&Key::Commit(repo.clone(), sha.clone())) else { return };
-        self.attach_note(at, Note::FileLimit, "Tối đa 3.000 file", "GitHub không gửi thêm");
+        self.attach_note(at, Note::FileLimit, t!("Tối đa 3.000 file", "3,000 files at most"), t!("GitHub không gửi thêm", "GitHub sends no more"));
         self.finish();
     }
 
@@ -300,7 +301,7 @@ impl Tree {
     pub fn set_extras_loading(&mut self, commit: &Key, loading: bool) {
         let key = Key::Note(Box::new(commit.clone()), Note::Extras);
         let Some(at) = self.find(&key) else { return };
-        let title = if loading { "Đang tải…" } else { RETRY };
+        let title = if loading { t!("Đang tải…", "Loading…") } else { retry() };
         if self.nodes[at].title != title {
             self.nodes[at].title = title.into();
             self.revision += 1;
@@ -328,7 +329,7 @@ impl Tree {
             Branch::Loading if self.nodes[at].children.is_empty() => {
                 for i in 0..PENDING {
                     let key = Key::Pending(under.clone(), i);
-                    self.attach(at, Node::new(key, Kind::Helper, "Đang tải…", ""));
+                    self.attach(at, Node::new(key, Kind::Helper, t!("Đang tải…", "Loading…"), ""));
                 }
             }
             Branch::Failed(Failure { title, short, .. }) => {
@@ -477,10 +478,10 @@ impl Tree {
 
     fn attach_empty(&mut self, parent: usize) {
         let title = match self.nodes[parent].kind {
-            Kind::Root => "Chưa có repo",
-            Kind::Repo => "Chưa có commit",
-            Kind::Pr => "Chưa có bình luận",
-            _ => "Không có gì để xem",
+            Kind::Root => t!("Chưa có repo", "No repos yet"),
+            Kind::Repo => t!("Chưa có commit", "No commits yet"),
+            Kind::Pr => t!("Chưa có bình luận", "No comments yet"),
+            _ => t!("Không có gì để xem", "Nothing to see"),
         };
         let key = Key::Empty(Box::new(self.nodes[parent].key.clone()));
         self.attach(parent, Node::new(key, Kind::Helper, title, ""));
@@ -545,7 +546,7 @@ impl Tree {
             if self.nodes[at].kind == Kind::Day {
                 let children = self.nodes[at].children.iter();
                 let commits = children.filter(|&&c| self.nodes[c].kind == Kind::Commit).count();
-                self.nodes[at].detail = format!("{commits} commit");
+                self.nodes[at].detail = tf!("{commits} commit"; "{}", lang::plural(commits, "commit"));
             }
         }
     }

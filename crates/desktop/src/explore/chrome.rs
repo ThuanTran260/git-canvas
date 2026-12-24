@@ -1,5 +1,6 @@
 //! The breadcrumb and the zoom bar.
 
+use git_canvas_core::t;
 use iced::widget::{button, container, row, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
 use unicode_segmentation::UnicodeSegmentation;
@@ -80,7 +81,7 @@ fn short(name: &str, path: bool) -> String {
 
 /// "Làm mới", on a chip of its own.
 pub fn refresh_button<'a, M: Clone + 'a>(on_press: M) -> Element<'a, M> {
-    let button = chip_button("Làm mới".to_string(), role::LABEL, Some(on_press));
+    let button = chip_button(t!("Làm mới", "Refresh").to_string(), role::LABEL, Some(on_press));
     container(button).padding(2).style(chip_style).into()
 }
 
@@ -127,13 +128,13 @@ pub fn zoom_bar<'a, M: Clone + 'a>(
         role::TERTIARY_LABEL
     };
     let bar = row![
-        chip_button("Quay lại".to_string(), back, can_go_back.then_some(on.back)),
+        chip_button(t!("Quay lại", "Back").to_string(), back, can_go_back.then_some(on.back)),
         chip_button("−".to_string(), role::LABEL, Some(on.zoom_out)),
         // Room for "300%", so the buttons stay put while the number changes.
         container(label(format!("{percent}%"), type_scale::CAPTION, role::LABEL))
             .center_x(Length::Fixed(44.0)),
         chip_button("+".to_string(), role::LABEL, Some(on.zoom_in)),
-        chip_button("Vừa khung".to_string(), role::LABEL, Some(on.fit)),
+        chip_button(t!("Vừa khung", "Fit").to_string(), role::LABEL, Some(on.fit)),
     ]
     .spacing(2)
     .align_y(Alignment::Center);

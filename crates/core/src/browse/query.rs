@@ -1,5 +1,6 @@
 //! The GitHub queries of Explore, run through `gh`.
 
+use crate::{t, tf};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -95,7 +96,10 @@ impl GhService {
         }
         Err(BrowseError {
             kind: BrowseErrorKind::TooLarge,
-            message: "Có quá nhiều repository để tải hết.".into(),
+            message: t!(
+                "Có quá nhiều repository để tải hết.",
+                "There are too many repositories to load them all."
+            ).into(),
         })
     }
 
@@ -269,7 +273,7 @@ impl GhService {
             };
             return Err(self.browse_error(error, "graphql").await);
         }
-        reply.data.ok_or_else(|| unreadable("thiếu dữ liệu"))
+        reply.data.ok_or_else(|| unreadable(t!("thiếu dữ liệu", "data is missing")))
     }
 
     /// `resource` names the rate limit this call counts against.
@@ -284,12 +288,10 @@ impl GhService {
         };
         // serde's own message can quote the reply, so only its place is reported.
         serde_json::from_str(&stdout).map_err(|e| {
-            unreadable(&format!(
-                "lỗi {:?} ở dòng {}, cột {}",
-                e.classify(),
-                e.line(),
-                e.column()
-            ))
+            unreadable(&tf!(
+                    "lỗi {:?} ở dòng {}, cột {}",
+                    "{:?} error at line {}, column {}", e.classify(), e.line(), e.column()
+                ))
         })
     }
 
@@ -308,13 +310,13 @@ impl GhService {
         let (kind, message) = if error.kind == GhFailure::NotFound {
             (BrowseErrorKind::NotInstalled, error.message.clone())
         } else if error.kind == GhFailure::TooLarge {
-            (BrowseErrorKind::TooLarge, "Dữ liệu quá lớn".into())
+            (BrowseErrorKind::TooLarge, t!("Dữ liệu quá lớn", "Too much data").into())
         } else if error.kind == GhFailure::Timeout {
             (BrowseErrorKind::Timeout, error.message.clone())
         } else if status == Some(401) || lower.contains("gh auth login") {
             (
                 BrowseErrorKind::SignedOut,
-                "Chưa đăng nhập GitHub CLI.".into(),
+                t!("Chưa đăng nhập GitHub CLI.", "Not signed in to GitHub CLI.").into(),
             )
         } else if rate_limited {
             // A secondary limit does not show in `rate_limit`.
@@ -325,14 +327,17 @@ impl GhService {
             };
             (
                 BrowseErrorKind::RateLimited { reset },
-                "Đã vượt giới hạn yêu cầu của GitHub.".into(),
+                t!(
+                    "Đã vượt giới hạn yêu cầu của GitHub.",
+                    "GitHub's request limit has been reached."
+                ).into(),
             )
         } else if matches!(status, Some(404 | 422)) || lower.contains("could not resolve to") {
             return not_found();
         } else {
             (
                 BrowseErrorKind::Other,
-                format!("GitHub CLI báo lỗi: {said}"),
+                tf!("GitHub CLI báo lỗi: {said}", "GitHub CLI reported: {said}"),
             )
         };
         BrowseError {
@@ -352,14 +357,17 @@ impl GhService {
 fn not_found() -> BrowseError {
     BrowseError {
         kind: BrowseErrorKind::NotFound,
-        message: "Không tìm thấy trên GitHub.".into(),
+        message: t!("Không tìm thấy trên GitHub.", "Not found on GitHub.").into(),
     }
 }
 
 fn unreadable(why: &str) -> BrowseError {
     BrowseError {
         kind: BrowseErrorKind::Other,
-        message: format!("Không đọc được dữ liệu từ GitHub CLI: {why}"),
+        message: tf!(
+            "Không đọc được dữ liệu từ GitHub CLI: {why}",
+            "Could not read the data from GitHub CLI: {why}"
+        ),
     }
 }
 

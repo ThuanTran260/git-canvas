@@ -4,6 +4,7 @@
 //! frame that is still moving does not wrap its text again on every step. While an edge or the
 //! divider is held, only the lines the frame shows are wrapped, from the line that was at the top.
 
+use git_canvas_core::t;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -18,9 +19,13 @@ pub const HEAD: f32 = 38.0;
 /// Height of a section header.
 pub const SEC: f32 = 29.0;
 /// What stands before the old path of a renamed file.
-const RENAMED: &str = "Đổi tên từ ";
+fn renamed() -> &'static str {
+    t!("Đổi tên từ ", "Renamed from ")
+}
 /// Under the first section of each merge commit on a card.
-const MERGED: &str = "Commit merge: so với commit cha đầu tiên";
+fn merged() -> &'static str {
+    t!("Commit merge: so với commit cha đầu tiên", "Merge commit: compared with its first parent")
+}
 /// Height of a line that says where a file is, or was, or what it is compared with.
 pub const INFO: f32 = 18.0;
 /// Space under the body.
@@ -518,10 +523,10 @@ impl CardBodies {
             };
             let path = (!card.shared && matches!(section.key, Key::File(..)))
                 .then(|| ("", source.title.clone()));
-            let renamed = source.old_path.as_ref().map(|old| (RENAMED, old.clone()));
+            let renamed = source.old_path.as_ref().map(|old| (renamed(), old.clone()));
             let first = source.is_merged()
                 && section.key.commit().is_some_and(|commit| merges.insert(commit));
-            let merged = first.then(|| (MERGED, String::new()));
+            let merged = first.then(|| (merged(), String::new()));
             let info: Vec<_> = path.into_iter().chain(renamed).chain(merged).collect();
             let header = if card.shared { SEC } else { 0.0 };
             let head = header + info.len() as f32 * INFO;

@@ -1,6 +1,7 @@
 //! The text of pull requests and comments, for the cards. Private text: kept in memory only,
 //! never formatted or logged, and gone with the `Loader` of an account.
 
+use git_canvas_core::tf;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -235,7 +236,7 @@ impl Loader {
 }
 
 fn of(comment: &CommentEntry) -> Prose {
-    text(&format!("Bình luận của {}", comment.author), &comment.body, &comment.url)
+    text(&tf!("Bình luận của {}", "Comment by {}", comment.author), &comment.body, &comment.url)
 }
 
 /// An error can quote what `gh` printed, so it is made safe like the rest.

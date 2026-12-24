@@ -1,3 +1,4 @@
+use crate::{t, tf};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -144,7 +145,10 @@ pub fn build_contributions_from_graphql_payload(
         .and_then(|u| u.get("contributionsCollection"))
         .and_then(|c| c.get("contributionCalendar"))
         .and_then(|cal| cal.as_object())
-        .ok_or_else(|| format!("Không tìm thấy tài khoản GitHub \"{username}\"."))?;
+        .ok_or_else(|| tf!(
+            "Không tìm thấy tài khoản GitHub \"{username}\".",
+            "GitHub account \"{username}\" was not found."
+        ))?;
 
     let total_contributions = calendar
         .get("totalContributions")
@@ -254,9 +258,10 @@ pub fn parse_public_contributions_html(
     }
 
     if days.is_empty() {
-        return Err(format!(
-            "Không đọc được bảng contribution cho \"{username}\"."
-        ));
+        return Err(tf!(
+                "Không đọc được bảng contribution cho \"{username}\".",
+                "Could not read the contribution graph of \"{username}\"."
+            ));
     }
 
     let mut total_contributions = summed_count;
@@ -292,7 +297,7 @@ pub fn build_http_client() -> Result<reqwest::Client, String> {
         .pool_idle_timeout(Duration::from_secs(10))
         .user_agent("github-contribution-filler-local")
         .build()
-        .map_err(|e| redact_secrets(&format!("Không thể khởi tạo HTTP client: {e}")))
+        .map_err(|e| redact_secrets(&tf!("Không thể khởi tạo HTTP client: {e}", "Could not create the HTTP client: {e}")))
 }
 
 async fn fetch_via_graphql(
@@ -318,23 +323,29 @@ async fn fetch_via_graphql(
         .json(&body)
         .send()
         .await
-        .map_err(|e| format!("Không thể kết nối GitHub GraphQL: {e}"))?;
+        .map_err(|e| tf!("Không thể kết nối GitHub GraphQL: {e}", "Could not connect to GitHub GraphQL: {e}"))?;
 
     let status = response.status();
     if !status.is_success() {
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err("GitHub Token không hợp lệ hoặc đã hết hạn (401 Unauthorized).".to_string());
+            return Err(t!(
+                "GitHub Token không hợp lệ hoặc đã hết hạn (401 Unauthorized).",
+                "The GitHub token is not valid or has expired (401 Unauthorized)."
+            ).to_string());
         }
-        return Err(format!(
-            "GitHub GraphQL trả về lỗi HTTP {}.",
-            status.as_u16()
-        ));
+        return Err(tf!(
+                "GitHub GraphQL trả về lỗi HTTP {}.",
+                "GitHub GraphQL returned HTTP error {}.", status.as_u16()
+            ));
     }
 
     let payload: serde_json::Value = response
         .json()
         .await
-        .map_err(|e| format!("Không đọc được phản hồi JSON từ GitHub GraphQL: {e}"))?;
+        .map_err(|e| tf!(
+            "Không đọc được phản hồi JSON từ GitHub GraphQL: {e}",
+            "Could not read the JSON reply from GitHub GraphQL: {e}"
+        ))?;
 
     build_contributions_from_graphql_payload(&payload, username, year, ContributionsSource::Graphql)
 }
@@ -357,23 +368,29 @@ async fn fetch_via_public_html(
         .header("Accept", "text/html")
         .send()
         .await
-        .map_err(|e| format!("Không thể tải dữ liệu từ GitHub: {e}"))?;
+        .map_err(|e| tf!("Không thể tải dữ liệu từ GitHub: {e}", "Could not load data from GitHub: {e}"))?;
 
     let status = response.status();
     if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(format!("Không tìm thấy người dùng GitHub \"{username}\" (404)."));
+        return Err(tf!(
+            "Không tìm thấy người dùng GitHub \"{username}\" (404).",
+            "GitHub user \"{username}\" was not found (404)."
+        ));
     }
     if !status.is_success() {
-        return Err(format!(
-            "Không thể tải dữ liệu từ GitHub (HTTP {}).",
-            status.as_u16()
-        ));
+        return Err(tf!(
+                "Không thể tải dữ liệu từ GitHub (HTTP {}).",
+                "Could not load data from GitHub (HTTP {}).", status.as_u16()
+            ));
     }
 
     let html = response
         .text()
         .await
-        .map_err(|e| format!("Không đọc được nội dung HTML từ GitHub: {e}"))?;
+        .map_err(|e| tf!(
+            "Không đọc được nội dung HTML từ GitHub: {e}",
+            "Could not read the HTML from GitHub: {e}"
+        ))?;
 
     parse_public_contributions_html(&html, username, year)
 }
@@ -389,7 +406,7 @@ pub async fn fetch_contributions(
 ) -> Result<ContributionsResponse, String> {
     let username = username.trim();
     if !USERNAME_RE.is_match(username) {
-        return Err("GitHub username không hợp lệ.".to_string());
+        return Err(t!("GitHub username không hợp lệ.", "The GitHub username is not valid.").to_string());
     }
 
     let trimmed_year = year.trim();
@@ -399,7 +416,7 @@ pub async fn fetch_contributions(
         trimmed_year
     };
     if year != "last-year" && !YEAR_RE.is_match(year) {
-        return Err("Năm được chọn không hợp lệ.".to_string());
+        return Err(t!("Năm được chọn không hợp lệ.", "The selected year is not valid.").to_string());
     }
 
     let trimmed_token = token.map(str::trim).filter(|t| !t.is_empty());

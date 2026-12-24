@@ -1,3 +1,4 @@
+use git_canvas_core::t;
 use git_canvas_core::models::{GitHubAccountStatus, RepoStatus};
 use git_canvas_core::workflow::{RepoFocusTarget, StepId, TargetRepoMeta};
 use iced::advanced::layout::{self, Layout};
@@ -29,14 +30,16 @@ const STEP_BADGE_PX: f32 = 20.0;
 const KEYCAP_COLUMN_PX: f32 = 112.0;
 
 /// Heatmap interactions listed in the Guide tab: keycap label, then what it does.
-const SHORTCUTS: [(&str, &str); 6] = [
-    ("Chuột trái", "Tô nháp, kéo để tô liên tục"),
-    ("Chuột phải", "Xóa nháp của ô"),
-    ("Shift + cuộn", "Chỉnh số commit của ô"),
-    ("Ctrl + cuộn", "Đổi cỡ cọ"),
-    ("← ↑ → ↓", "Di chuyển giữa các ô"),
-    ("Space / Enter", "Tô ô đang chọn"),
-];
+fn shortcuts() -> [(&'static str, &'static str); 6] {
+    [
+        (t!("Chuột trái", "Left button"), t!("Tô nháp, kéo để tô liên tục", "Paint the draft, drag to keep painting")),
+        (t!("Chuột phải", "Right button"), t!("Xóa nháp của ô", "Clear the draft of a day")),
+        (t!("Shift + cuộn", "Shift + wheel"), t!("Chỉnh số commit của ô", "Change the commits of a day")),
+        (t!("Ctrl + cuộn", "Ctrl + wheel"), t!("Đổi cỡ cọ", "Change the brush")),
+        ("← ↑ → ↓", t!("Di chuyển giữa các ô", "Move between days")),
+        ("Space / Enter", t!("Tô ô đang chọn", "Paint the selected day")),
+    ]
+}
 
 /// Which drawer is open: the repo target card or the step guide. Shared by the sidebar rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,34 +59,64 @@ pub struct StepGuide {
 pub fn step_guide(step: StepId) -> StepGuide {
     match step {
         StepId::Sync => StepGuide {
-            step_label: "Hướng dẫn bước 1/5",
-            title: "Đồng bộ biểu đồ GitHub",
-            explanation: "Tải contribution graph hiện tại từ GitHub để khóa các ô đã có commit thật và tránh tô đè ngoài ý muốn. Bạn có thể dùng GitHub CLI, chế độ Public hoặc PAT chỉ giữ trong RAM.",
-            next_tip: "Tiếp theo: kiểm tra hoặc chọn repository đích ở Bước 2.",
+            step_label: t!("Hướng dẫn bước 1/5", "Guide, step 1/5"),
+            title: t!("Đồng bộ biểu đồ GitHub", "Sync the GitHub graph"),
+            explanation: t!(
+                "Tải contribution graph hiện tại từ GitHub để khóa các ô đã có commit thật và tránh tô đè ngoài ý muốn. Bạn có thể dùng GitHub CLI, chế độ Public hoặc PAT chỉ giữ trong RAM.",
+                "Load your current contribution graph from GitHub, so days that already have commits are locked and not painted over by accident. You can use GitHub CLI, Public mode, or a PAT that is kept in memory only."
+            ),
+            next_tip: t!(
+                "Tiếp theo: kiểm tra hoặc chọn repository đích ở Bước 2.",
+                "Next: check or choose the target repository in Step 2."
+            ),
         },
         StepId::Repo => StepGuide {
-            step_label: "Hướng dẫn bước 2/5",
-            title: "Chọn & kiểm tra Repo đích",
-            explanation: "Chọn một git repository riêng biệt chỉ dùng cho contribution để mọi thao tác tạo/hoàn tác commit luôn an toàn. Đối chiếu git user.email trùng với email GitHub để các ô xanh hiển thị đúng.",
-            next_tip: "Tiếp theo: tô trực tiếp trên biểu đồ hoặc dùng Auto-fill ở Bước 3.",
+            step_label: t!("Hướng dẫn bước 2/5", "Guide, step 2/5"),
+            title: t!("Chọn & kiểm tra Repo đích", "Choose & check the target repo"),
+            explanation: t!(
+                "Chọn một git repository riêng biệt chỉ dùng cho contribution để mọi thao tác tạo/hoàn tác commit luôn an toàn. Đối chiếu git user.email trùng với email GitHub để các ô xanh hiển thị đúng.",
+                "Choose a separate git repository used only for contributions, so creating and undoing commits is always safe. Make sure git user.email matches your GitHub email, so the days turn green."
+            ),
+            next_tip: t!(
+                "Tiếp theo: tô trực tiếp trên biểu đồ hoặc dùng Auto-fill ở Bước 3.",
+                "Next: paint on the graph or use Auto-fill in Step 3."
+            ),
         },
         StepId::Paint => StepGuide {
-            step_label: "Hướng dẫn bước 3/5",
-            title: "Tô heatmap & Auto-fill",
-            explanation: "Nhấp hoặc kéo chuột trái để tô số commit nháp theo mức cọ đang chọn, nhấp chuột phải để xóa ô. Khi focus vào bảng, bạn có thể dùng phím mũi tên và Space/Enter để chỉnh từng ngày.",
-            next_tip: "Tiếp theo: xem trước dry-run và tạo commit cục bộ ở Bước 4.",
+            step_label: t!("Hướng dẫn bước 3/5", "Guide, step 3/5"),
+            title: t!("Tô heatmap & Auto-fill", "Paint the graph & Auto-fill"),
+            explanation: t!(
+                "Nhấp hoặc kéo chuột trái để tô số commit nháp theo mức cọ đang chọn, nhấp chuột phải để xóa ô. Khi focus vào bảng, bạn có thể dùng phím mũi tên và Space/Enter để chỉnh từng ngày.",
+                "Click or drag with the left button to paint draft commits at the brush level, and right-click to clear a day. When the graph has focus, use the arrow keys and Space/Enter to change single days."
+            ),
+            next_tip: t!(
+                "Tiếp theo: xem trước dry-run và tạo commit cục bộ ở Bước 4.",
+                "Next: preview the dry run and create local commits in Step 4."
+            ),
         },
         StepId::Commits => StepGuide {
-            step_label: "Hướng dẫn bước 4/5",
-            title: "Tạo Commit cục bộ",
-            explanation: "Thiết lập khung giờ và mẫu message, sau đó chạy dry-run để kiểm tra tổng số commit trước khi ghi vào repo. Mỗi đợt commit đều lưu lịch sử để bạn có thể Undo an toàn nếu chưa push.",
-            next_tip: "Tiếp theo: kiểm tra số commit chờ push và đẩy lên GitHub ở Bước 5.",
+            step_label: t!("Hướng dẫn bước 4/5", "Guide, step 4/5"),
+            title: t!("Tạo Commit cục bộ", "Create local commits"),
+            explanation: t!(
+                "Thiết lập khung giờ và mẫu message, sau đó chạy dry-run để kiểm tra tổng số commit trước khi ghi vào repo. Mỗi đợt commit đều lưu lịch sử để bạn có thể Undo an toàn nếu chưa push.",
+                "Set the hours and message templates, then do a dry run to check the number of commits before they are written. Every batch is recorded, so you can safely undo it as long as it has not been pushed."
+            ),
+            next_tip: t!(
+                "Tiếp theo: kiểm tra số commit chờ push và đẩy lên GitHub ở Bước 5.",
+                "Next: check the waiting commits and push them to GitHub in Step 5."
+            ),
         },
         StepId::Push => StepGuide {
-            step_label: "Hướng dẫn bước 5/5",
-            title: "Push lên GitHub",
-            explanation: "Kiểm tra lại remote origin và số commit đang chờ ở tab Repo đích. Giữ nút xác nhận để push an toàn qua 4 lớp bảo vệ lên GitHub.",
-            next_tip: "Sau khi push xong, quay lại Bước 1 để làm mới và xem biểu đồ mới.",
+            step_label: t!("Hướng dẫn bước 5/5", "Guide, step 5/5"),
+            title: t!("Push lên GitHub", "Push to GitHub"),
+            explanation: t!(
+                "Kiểm tra lại remote origin và số commit đang chờ ở tab Repo đích. Giữ nút xác nhận để push an toàn qua 4 lớp bảo vệ lên GitHub.",
+                "Check the remote origin and the number of waiting commits in the Target repo tab. Hold the button to push to GitHub safely, behind 4 checks."
+            ),
+            next_tip: t!(
+                "Sau khi push xong, quay lại Bước 1 để làm mới và xem biểu đồ mới.",
+                "After the push, go back to Step 1 to refresh and see the new graph."
+            ),
         },
     }
 }
@@ -190,8 +223,8 @@ fn drawer_header<'a, Message: Clone + 'a>(
 ) -> Element<'a, Message> {
     let tabs = container(selection_list(
         vec![
-            drawer_tab_button("Repo đích", DrawerTab::Repo, props),
-            drawer_tab_button("Hướng dẫn", DrawerTab::Guide, props),
+            drawer_tab_button(t!("Repo đích", "Target repo"), DrawerTab::Repo, props),
+            drawer_tab_button(t!("Hướng dẫn", "Guide"), DrawerTab::Guide, props),
         ],
         tab_selection(props.active_tab),
         Axis::Horizontal,
@@ -214,7 +247,7 @@ fn drawer_header<'a, Message: Clone + 'a>(
     let close = pressable(
         row![
             icons::icon(IconKind::Close, 12.0, role::SECONDARY_LABEL),
-            text("Đóng").size(12),
+            text(t!("Đóng", "Close")).size(12),
         ]
         .spacing(5)
         .align_y(Alignment::Center),
@@ -326,11 +359,17 @@ fn guide_tab<'a, Message: Clone + 'a>(props: &DrawerOverlayProps<'a, Message>) -
         column![
             switch_row(
                 IconKind::MagicWand,
-                "Nền chuyển động",
+                t!("Nền chuyển động", "Moving background"),
                 if props.motion_background_available {
-                    "Cho kính trôi chậm; tắt để nền đứng yên"
+                    t!(
+                        "Cho kính trôi chậm; tắt để nền đứng yên",
+                        "Lets the glass drift slowly; off keeps it still"
+                    )
                 } else {
-                    "Cần card đồ họa; máy này dùng nền tĩnh"
+                    t!(
+                        "Cần card đồ họa; máy này dùng nền tĩnh",
+                        "Needs a graphics card; this PC uses a still one"
+                    )
                 },
                 props.motion_background && props.motion_background_available,
                 props
@@ -339,8 +378,11 @@ fn guide_tab<'a, Message: Clone + 'a>(props: &DrawerOverlayProps<'a, Message>) -
             ),
             switch_row(
                 IconKind::ReducedMotion,
-                "Giảm chuyển động",
-                "Tắt hiệu ứng trượt, mờ dần và đếm số",
+                t!("Giảm chuyển động", "Reduce motion"),
+                t!(
+                    "Tắt hiệu ứng trượt, mờ dần và đếm số",
+                    "Turns off slides, fades and counting numbers"
+                ),
                 props.anim.reduced_motion,
                 Some(props.on_toggle_reduced_motion.clone()),
             ),
@@ -471,11 +513,11 @@ fn keycap<'a, Message: 'a>(label: &'a str) -> Element<'a, Message> {
 }
 
 fn shortcuts_card<'a, Message: 'a>() -> Element<'a, Message> {
-    let mut list = column![text("Phím tắt trên biểu đồ")
+    let mut list = column![text(t!("Phím tắt trên biểu đồ", "Shortcuts on the graph"))
         .size(11)
         .color(role::SECONDARY_LABEL)]
     .spacing(8);
-    for (keys, action) in SHORTCUTS {
+    for (keys, action) in shortcuts() {
         list = list.push(
             row![
                 container(keycap(keys)).width(Length::Fixed(KEYCAP_COLUMN_PX)),
