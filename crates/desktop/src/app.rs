@@ -2187,8 +2187,7 @@ impl App {
                 let unseen = self.update_card_unseen();
                 let context = update::Context {
                     storage_dir: self.services.storage.storage_dir(),
-                    // Nothing closes the app under an open folder window.
-                    busy: self.session.is_repo_busy() || self.folder_window_open,
+                    busy: self.holds_the_update(),
                     unseen,
                     today: self.today,
                     year: self.year_option,
@@ -4284,6 +4283,13 @@ impl App {
         self.boot_screen_up() || self.autofill_modal.open || self.anim.is_modal_visible()
     }
 
+    /// The update may not close the app now: a repository operation runs, or a folder window is
+    /// open, under which nothing closes. The card is drawn and its messages are answered by this
+    /// one rule.
+    fn holds_the_update(&self) -> bool {
+        self.session.is_repo_busy() || self.folder_window_open
+    }
+
     /// The person cannot have read the card: it is covered, or has not come in far enough. The
     /// rules `view` draws it by.
     fn update_card_unseen(&self) -> bool {
@@ -4447,7 +4453,7 @@ impl App {
         let card_open = self.updates.card_open();
         let covered = self.update_card_covered();
         let card = !covered && (card_open || self.anim.is_update_visible());
-        let busy = self.session.is_repo_busy();
+        let busy = self.holds_the_update();
         let drawn = card.then(|| {
             let progress = self.anim.update_eased();
             update_card(&self.updates, busy, progress, !card_open).map(Message::Update)

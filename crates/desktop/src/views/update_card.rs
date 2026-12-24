@@ -940,9 +940,10 @@ mod tests {
         app_in, booting, hidden_download, host, lead, settle, Case, CASES, LONG_ERROR,
     };
     use super::*;
-    use crate::app::tests::tick_frames;
+    use crate::app::tests::{sample_config_and_status, tick_frames};
     use crate::app::{App, Message as AppMessage};
     use crate::explore;
+    use git_canvas_core::models::PickFolderResponse;
     use crate::views::guide_zone::DrawerTab;
     use crate::theme::register_bundled_fonts_for_test;
     use crate::ui_audit_tests::{DEFAULT_VIEWPORT, MIN_VIEWPORT};
@@ -1513,6 +1514,48 @@ mod tests {
             assert!(shows(&app, busy));
             app.session.activity_end(ActivityKind::Push, true);
             assert!(!shows(&app, busy));
+        });
+    }
+
+    /// Nothing closes the app under an open folder window, so "Update" and "Install and
+    /// restart" do nothing then: they must look it, and say why.
+    #[test]
+    fn an_open_folder_window_greys_what_a_press_would_not_do() {
+        with_lang(Lang::En, || {
+            for (case, label, message, reason) in [
+                (
+                    Case::Found,
+                    "Update",
+                    "Update(Start)",
+                    "A repository operation is running. You can update when it finishes.",
+                ),
+                (
+                    Case::Ready,
+                    "Install and restart",
+                    "Update(Install)",
+                    "A repository operation is running. You can install when it finishes.",
+                ),
+            ] {
+                let dir = tempfile::tempdir().expect("temp dir");
+                let mut app = app_in(dir.path(), case);
+                let repo = dir.path().join("repo").to_string_lossy().into_owned();
+                let loaded = Ok(sample_config_and_status(&repo, 0));
+                let _ = app.update(AppMessage::RepoConfigLoaded(loaded));
+                // The folder window's task is dropped: nothing opens.
+                let _ = app.update(AppMessage::PickRepoFolder);
+                tick_frames(&mut app, 45);
+                assert!(shows(&app, reason), "{case:?}: {:?}", view_words(&app));
+                let at = button(&app, label).center();
+                let heard = click_app(&mut app, DEFAULT_VIEWPORT, at);
+                assert_eq!(heard, [""; 0], "{case:?}");
+
+                let closed = PickFolderResponse { path: None, error: None };
+                let _ = app.update(AppMessage::FolderPicked(closed));
+                tick_frames(&mut app, 45);
+                assert!(!shows(&app, reason), "{case:?}");
+                let at = button(&app, label).center();
+                assert_eq!(click_app(&mut app, DEFAULT_VIEWPORT, at), [message], "{case:?}");
+            }
         });
     }
 
