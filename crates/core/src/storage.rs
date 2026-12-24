@@ -199,6 +199,13 @@ pub(crate) fn write_file_atomic(file_path: &Path, json: &str) -> Result<(), Stri
     Err(t!("Không thể lưu tệp cấu hình nguyên tử.", "Could not save the settings file.").to_string())
 }
 
+/// Writes the license texts as `licenses.txt` in the storage folder and returns its path.
+pub fn save_license_file(storage_dir: &Path, text: &str) -> Result<PathBuf, String> {
+    let file = storage_dir.join("licenses.txt");
+    write_file_atomic(&file, text)?;
+    Ok(file)
+}
+
 fn normalize_repo_key(repo_path: &Path) -> String {
     let resolved = std::fs::canonicalize(repo_path)
         .ok()
