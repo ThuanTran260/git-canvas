@@ -235,6 +235,37 @@ jobs:
           printf '%s\n' "$MINISIGN_PASSWORD" |
             bash packaging/sign-release.sh "$key" "assets/GitHub-Contribution-Filler-Setup-$VERSION.exe" "$VERSION"
 
+      - name: Check the signature against the latest release
+        # An installed app trusts only the keys that were built into it. Secrets changed before a
+        # release carries both public keys would give a release that every updated copy refuses.
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          # One line for each public release. A request that fails ends the step on this line:
+          # only an answer without any line means that there is no release.
+          releases="$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 \
+            --json tagName,isLatest --jq '.[] | "\(.isLatest) \(.tagName)"')"
+          if [ -z "$releases" ]; then
+            echo "No earlier release: there is no installed app to check against."
+            exit 0
+          fi
+          latest="$(sed -n 's/^true //p' <<< "$releases")"
+          [ -n "$latest" ] || fail "there are releases but none is marked latest: mark one on the Releases page, then re-run"
+
+          git fetch --quiet --no-tags --depth=1 origin "refs/tags/$latest"
+          listed="$(git ls-tree --name-only FETCH_HEAD -- packaging/update-keys.txt)"
+          if [ -z "$listed" ]; then
+            echo "$latest has no packaging/update-keys.txt: there is no earlier list to check against."
+            exit 0
+          fi
+          list="$RUNNER_TEMP/latest-release-keys.txt"
+          git cat-file blob FETCH_HEAD:packaging/update-keys.txt > "$list"
+          UPDATE_KEYS_FILE="$list" bash packaging/sign-release.sh --verify "assets/GitHub-Contribution-Filler-Setup-$VERSION.exe" "$VERSION" ||
+            fail "apps installed from $latest would refuse this release, so nothing is published. Put the secrets of its key back in the environment 'release' and re-run. A new key needs a release with both public keys first: docs/releases/README.md, part C"
+
       - name: Publish the release
         shell: bash
         env:

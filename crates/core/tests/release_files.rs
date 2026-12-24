@@ -11,17 +11,38 @@ fn repository_path(path: &str) -> PathBuf {
         .join(path)
 }
 
-#[test]
-fn the_workflow_publishes_the_name_the_app_asks_for() {
-    let workflow = fs::read_to_string(repository_path(".github/workflows/release.yml"))
-        .expect("read release.yml");
-    // The commands as the shell reads them: without comments, continued lines joined.
-    let commands = workflow
+/// release.yml as the shell reads its commands: without comments, continued lines joined.
+fn workflow_commands() -> String {
+    fs::read_to_string(repository_path(".github/workflows/release.yml"))
+        .expect("read release.yml")
         .lines()
         .filter(|line| !line.trim_start().starts_with('#'))
         .collect::<Vec<_>>()
         .join("\n")
-        .replace("\\\n", " ");
+        .replace("\\\n", " ")
+}
+
+#[test]
+fn the_workflow_checks_the_latest_releases_keys_before_publishing() {
+    let commands = workflow_commands();
+    let at = |command: &str| {
+        commands
+            .find(command)
+            .unwrap_or_else(|| panic!("release.yml lacks: {command}"))
+    };
+    // Installed apps trust the keys their release was built with, not the keys of this tag.
+    let list = at("git cat-file blob FETCH_HEAD:packaging/update-keys.txt > \"$list\"");
+    let verify = at("UPDATE_KEYS_FILE=\"$list\" bash packaging/sign-release.sh --verify ");
+    let publish = at("gh release create");
+    assert!(
+        list < verify && verify < publish,
+        "release.yml publishes before it checks the latest release's keys"
+    );
+}
+
+#[test]
+fn the_workflow_publishes_the_name_the_app_asks_for() {
+    let commands = workflow_commands();
     // Only the files of the release itself count: no pull request runs that step.
     let publish = commands
         .lines()
@@ -80,7 +101,12 @@ fn every_release_note_has_both_languages() {
             })
             .filter(|line| !line.is_empty())
             .collect();
-        let mut shown: Vec<&str> = notes.vi.iter().chain(&notes.en).map(String::as_str).collect();
+        let mut shown: Vec<&str> = notes
+            .vi
+            .iter()
+            .chain(&notes.en)
+            .map(String::as_str)
+            .collect();
         written.sort_unstable();
         shown.sort_unstable();
         assert_eq!(shown, written, "{name}: the app cuts or drops a line");
