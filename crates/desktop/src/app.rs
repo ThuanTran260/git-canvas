@@ -2178,13 +2178,12 @@ impl App {
                 if message.is_from_the_person() {
                     self.heatmap_focus_active = false;
                 }
-                // The rule `view` draws the card by.
-                let covered = self.update_card_covered();
+                let unseen = self.update_card_unseen();
                 let context = update::Context {
                     storage_dir: self.services.storage.storage_dir(),
                     // Nothing closes the app under an open folder window.
                     busy: self.session.is_repo_busy() || self.folder_window_open,
-                    covered,
+                    unseen,
                     today: self.today,
                     year: self.year_option,
                     draft: &self.draft_counts,
@@ -2339,7 +2338,7 @@ impl App {
                     self.updates.closing(&update::Context {
                         storage_dir: self.services.storage.storage_dir(),
                         busy: false,
-                        covered: self.update_card_covered(),
+                        unseen: self.update_card_unseen(),
                         today: self.today,
                         year: self.year_option,
                         draft: &self.draft_counts,
@@ -4277,6 +4276,12 @@ impl App {
     /// The boot screen or the autofill window is up, or still on its way out: no update card.
     fn update_card_covered(&self) -> bool {
         self.boot_screen_up() || self.autofill_modal.open || self.anim.is_modal_visible()
+    }
+
+    /// The person cannot have read the card: it is covered, or has not come in far enough. The
+    /// rules `view` draws it by.
+    fn update_card_unseen(&self) -> bool {
+        self.update_card_covered() || !update_card::is_seen(self.anim.update_eased())
     }
 
     /// The sidebar's way back to the update card: there while the card is closed and it has

@@ -25,7 +25,7 @@ pub enum Phase {
     Found,
     Downloading { percent: u8 },
     /// Downloaded and verified while the repository was busy, or while the card could not be
-    /// seen; "Install" starts it.
+    /// read; "Install" starts it.
     Ready,
     Failed(UpdateError),
 }
@@ -61,8 +61,8 @@ pub struct Context<'a> {
     pub storage_dir: &'a Path,
     /// A repository operation runs, so the app must not close.
     pub busy: bool,
-    /// Something is drawn over the card's place, so the person cannot read it.
-    pub covered: bool,
+    /// The person cannot read the card: something is over its place, or it has not come in yet.
+    pub unseen: bool,
     pub today: NaiveDate,
     /// The viewed year and the painted days, which are handed over to the next version.
     pub year: YearOption,
@@ -331,8 +331,8 @@ impl Updates {
             Ok(setup) => {
                 self.setup = Some(setup);
                 // The app never closes by itself unless the card that says so can be seen: a
-                // download put aside or covered ends by asking.
-                if !self.card_open || context.covered {
+                // download put aside, covered or not yet shown ends by asking.
+                if !self.card_open || context.unseen {
                     self.phase = Phase::Ready;
                     self.card_open = true;
                     return Task::none();
@@ -677,9 +677,11 @@ mod tests {
         drive(app, task)
     }
 
-    /// Offers 9.9.9 and downloads it from the server of the host.
+    /// Offers 9.9.9, lets the card come in and downloads it from the server of the host.
     fn download(app: &mut App) -> usize {
-        send(app, found()) + send(app, Message::Start)
+        let offered = send(app, found());
+        tick_frames(app, 45);
+        offered + send(app, Message::Start)
     }
 
     /// Downloaded while the repository was busy, which has ended since.
@@ -710,7 +712,7 @@ mod tests {
         Context {
             storage_dir: dir,
             busy: false,
-            covered: false,
+            unseen: false,
             today: day("2026-12-24"),
             year: YearOption::Specific(2026),
             draft,
@@ -1016,6 +1018,8 @@ mod tests {
         send(&mut app, Message::Checked(Ok(None)));
         assert_eq!(app.updates.phase(), &Phase::Failed(UpdateError::NotInstalled));
 
+        // The card has come in, so the download may end by closing the app.
+        tick_frames(&mut app, 45);
         assert_eq!(send(&mut app, Message::Start), 1, "found, downloaded and installed");
         assert_eq!(started.lock().expect("started").len(), 1);
         assert_eq!(seen.lock().expect("seen").first().map(String::as_str), Some("/feed"));
@@ -1175,6 +1179,71 @@ mod tests {
         let (host, started) = host(&serve(SETUP).0);
         let mut app = booted(dir.path(), host);
         let download = put_aside(&mut app);
+        tick_frames(&mut app, 45);
+        send(&mut app, Message::Open);
+        tick_frames(&mut app, 45);
+        assert_eq!(drive(&mut app, download), 1);
+        assert_eq!(started.lock().expect("started").len(), 1);
+    }
+
+    /// The download ends now, with the card not yet far enough in to be pressed.
+    fn ends_by_asking(app: &mut App, download: Task<AppMessage>, at: &str) {
+        assert!(app.anim.update_eased() < 0.9, "{at}: {}", app.anim.update_eased());
+        assert_eq!(drive(app, download), 0, "{at}: no exit");
+        let asked = (app.updates.phase(), app.updates.card_open());
+        assert_eq!(asked, (&Phase::Ready, true), "{at}");
+    }
+
+    /// A card that has not come in has not said that the app will close: the download ends by
+    /// asking.
+    #[test]
+    fn a_download_that_ends_before_the_card_can_be_pressed_never_closes_the_app() {
+        // The sidebar's entry is pressed: at once, 48 ms later and 128 ms later.
+        for frames in [None, Some(3), Some(8)] {
+            let dir = folder();
+            let (host, started) = host(&serve(SETUP).0);
+            let mut app = booted(dir.path(), host);
+            let download = put_aside(&mut app);
+            tick_frames(&mut app, 45);
+            send(&mut app, Message::Open);
+            if let Some(frames) = frames {
+                tick_frames(&mut app, frames);
+            }
+            ends_by_asking(&mut app, download, &format!("frames after the entry: {frames:?}"));
+            assert!(started.lock().expect("started").is_empty());
+        }
+
+        // The autofill window has just gone, and the card has not started to come in.
+        let dir = folder();
+        let (host, started) = host(&serve(SETUP).0);
+        let mut app = booted(dir.path(), host);
+        send(&mut app, found());
+        tick_frames(&mut app, 45);
+        let download = app.update(AppMessage::Update(Message::Start));
+        // The window stays shut on an unfetched year while only empty days are painted.
+        let _ = app.update(AppMessage::ToggleOnlyEmptyCells);
+        let _ = app.update(AppMessage::OpenAutoFillModal);
+        tick_frames(&mut app, 45);
+        let _ = app.update(AppMessage::CloseAutoFillModal);
+        for _ in 0..200 {
+            if !app.anim.is_modal_visible() {
+                break;
+            }
+            tick_frames(&mut app, 1);
+        }
+        assert!(!app.anim.is_modal_visible() && app.anim.update_eased() == 0.0);
+        ends_by_asking(&mut app, download, "the autofill window just gone");
+        assert!(started.lock().expect("started").is_empty());
+    }
+
+    /// Without motion the card is in view as soon as it is opened.
+    #[test]
+    fn without_motion_a_card_just_opened_installs_at_once() {
+        let dir = folder();
+        let (host, started) = host(&serve(SETUP).0);
+        let mut app = booted(dir.path(), host);
+        let _ = app.update(AppMessage::ToggleReducedMotion);
+        let download = put_aside(&mut app);
         send(&mut app, Message::Open);
         assert_eq!(drive(&mut app, download), 1);
         assert_eq!(started.lock().expect("started").len(), 1);
@@ -1209,6 +1278,7 @@ mod tests {
                 let (host, started) = host(&serve(SETUP).0);
                 let mut app = booted(dir.path(), host);
                 send(&mut app, found());
+                tick_frames(&mut app, 45);
                 let download = app.update(AppMessage::Update(Message::Start));
                 // The window stays shut on an unfetched year while only empty days are painted.
                 let _ = app.update(AppMessage::ToggleOnlyEmptyCells);
@@ -1268,6 +1338,7 @@ mod tests {
         let (host, started) = host(&url);
         let mut app = booted(dir.path(), host);
         send(&mut app, found());
+        tick_frames(&mut app, 45);
         send(&mut app, Message::Later);
         app.session.activity_start(ActivityKind::Push);
         assert_eq!(send(&mut app, Message::Start), 0);
@@ -1690,6 +1761,7 @@ mod tests {
 
         // Committed or cleared by now.
         app.draft_counts.clear();
+        tick_frames(&mut app, 45);
         assert_eq!(send(&mut app, Message::Start), 1);
         let note = load_note(dir.path());
         assert_eq!((note.installing, note.draft), (Some(version("9.9.9")), None));
@@ -1953,6 +2025,7 @@ mod tests {
         let draft = unseen_days(dir.path());
         let (_, painted) = paint(&mut app);
         let held = hold(&dir.path().join(NOTE_FILE), NO_READ_SHARE);
+        tick_frames(&mut app, 45);
 
         assert_eq!(send(&mut app, Message::Start), 0, "the app stays open");
         drop(held);

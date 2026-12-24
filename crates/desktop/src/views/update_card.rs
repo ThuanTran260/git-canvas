@@ -26,6 +26,12 @@ const TOAST_GAP: f32 = 8.0;
 /// A card this far in can be seen well enough to be pressed.
 const SEEN: f32 = 0.9;
 
+/// Whether a card `progress` of the way in can be seen: its buttons then work, and what it says
+/// has been said.
+pub fn is_seen(progress: f32) -> bool {
+    progress >= SEEN
+}
+
 /// The card in its place at the top right. `progress` is how far it is in (`0.0..=1.0`); a
 /// `closing` one is only seen. Around the card nothing is taken from what is under this layer.
 pub fn update_card<'a>(
@@ -38,7 +44,7 @@ pub fn update_card<'a>(
     let card = reveal(panel(body), progress, glass::toast_card_style);
     // Presses and wheel turns on the card stay on it. Before it can be seen and on its way out
     // they do nothing; a leaving card that is nearly gone lets them through.
-    let unseen = !closing && progress < SEEN;
+    let unseen = !closing && !is_seen(progress);
     let card = inert(opaque(card), closing || unseen, unseen || progress >= SWALLOWS_FROM);
     container(card)
         .align_right(Length::Fill)
@@ -806,7 +812,7 @@ mod tests {
             let context = Context {
                 storage_dir: dir,
                 busy,
-                covered: false,
+                unseen: false,
                 today: NaiveDate::from_ymd_opt(2026, 6, 15).expect("date"),
                 year: YearOption::Specific(2026),
                 draft: &draft,
@@ -1016,7 +1022,7 @@ mod tests {
             let context = Context {
                 storage_dir: dir.path(),
                 busy: false,
-                covered: false,
+                unseen: false,
                 today: NaiveDate::from_ymd_opt(2026, 6, 15).expect("date"),
                 year: YearOption::Specific(2026),
                 draft: &draft,
@@ -1532,7 +1538,7 @@ mod tests {
                 let context = Context {
                     storage_dir: dir.path(),
                     busy: false,
-                    covered: false,
+                    unseen: false,
                     today: NaiveDate::from_ymd_opt(2026, 6, 15).expect("date"),
                     year: YearOption::Specific(2026),
                     draft: &draft,
