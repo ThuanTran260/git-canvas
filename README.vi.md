@@ -14,7 +14,7 @@
 
 </div>
 
-<!-- demo-video -->
+[![Xem video giới thiệu 52 giây (giao diện tiếng Anh)](docs/images/demo-poster.png)](docs/videos/demo.mp4)
 
 ## Tính năng
 

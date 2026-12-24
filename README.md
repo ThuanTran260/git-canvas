@@ -14,7 +14,7 @@
 
 </div>
 
-<!-- demo-video -->
+[![Watch the 52-second demo video](docs/images/demo-poster.png)](docs/videos/demo.mp4)
 
 ## Features
 

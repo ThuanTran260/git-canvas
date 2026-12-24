@@ -52,4 +52,4 @@ only and hides email addresses. Work files stay in the git-ignored `.superpowers
 
 ### Task 5: Publish (owner)
 
-- [ ] The owner approves the video and attaches it on GitHub; the link goes into both READMEs.
+- [x] The owner approves the video; it is committed and linked from both READMEs.

@@ -15,8 +15,8 @@ short video and an English README.
 - **README.md** in English, with a full Vietnamese **README.vi.md**; each links to the other. Order:
   logo and one line, video, features with screenshots, install, usage, security; building and
   packaging last.
-- **Hosting:** the owner drops the MP4 into GitHub's editor and the link goes into both READMEs. The
-  MP4 is not committed. Screenshots are committed under `docs/images/`.
+- **Hosting:** the owner chose to commit the English MP4 as `docs/videos/demo.mp4`; both READMEs show a
+  poster that links to it. Screenshots are committed under `docs/images/`.
 
 ## Constraints
 
