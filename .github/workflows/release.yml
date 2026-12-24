@@ -58,7 +58,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
-      - name: Check the tag and the release notes
+      - name: Check the tag
         if: github.event_name == 'push'
         shell: bash
         env:
@@ -67,6 +67,12 @@ jobs:
           fail() { echo "::error::$1"; exit 1; }
           [ "$TAG" = "v$VERSION" ] || fail "tag $TAG does not match the version of the app, $VERSION"
           git merge-base --is-ancestor HEAD origin/main || fail "the tagged commit is not on main"
+
+      - name: Check the release notes
+        # On pull requests too: a real tag must not be the first run of these tools on the runner.
+        shell: bash
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
           notes="docs/releases/$VERSION.md"
           [ -f "$notes" ] || fail "$notes is missing"
           # Read the parts as the app does: from the heading to the next heading of level 1 or 2.
@@ -91,7 +97,8 @@ jobs:
           cd "$RUNNER_TEMP"
           curl --fail --silent --show-error --location --retry 3 --max-time 300 --output nsis.zip "$URL"
           echo "$SHA256  nsis.zip" | sha256sum --check
-          unzip -q nsis.zip
+          # The tar of Windows reads zip files. The unzip of Git for Windows comes and goes.
+          "$SYSTEMROOT/System32/tar.exe" -xf nsis.zip
           cygpath -w "$PWD/nsis-3.13" >> "$GITHUB_PATH"
 
       - name: Test the installer
