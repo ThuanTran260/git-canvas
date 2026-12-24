@@ -14,27 +14,64 @@
 
 </div>
 
-[![Watch the 52-second demo video](docs/images/demo-poster.png)](docs/videos/demo.mp4)
+<p align="center">
+  <a href="docs/videos/demo.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/images/en/hero.jpg"><source srcset="docs/images/en/hero.webp" type="image/webp"><img src="docs/images/en/hero.jpg" alt="Days are painted by hand on a contribution graph, then Auto-fill writes GIT across it" width="100%"></picture></a>
+</p>
+
+<p align="center"><a href="docs/videos/demo.mp4"><b>Watch the full video (52 s)</b></a></p>
 
 ## Features
 
+<table>
+<tr>
+<td width="50%" valign="middle">
+
 ### Paint your graph
 
-Sync the graph of your account, then drag across it to paint days, with a brush for how many commits each day gets. **Auto-fill** does it for you: a natural random pattern, pixel text, or a continuous streak. By default only empty days are painted.
+Sync the graph of your account, then drag across it to paint days, with a brush for how many commits each day gets. By default only empty days are painted.
 
-![Painting days on the contribution graph](docs/images/paint-en.png)
+</td>
+<td width="50%">
+  <a href="docs/images/en/paint.webp"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/images/en/paint.jpg"><source srcset="docs/images/en/paint.webp" type="image/webp"><img src="docs/images/en/paint.jpg" alt="Dragging across the contribution graph paints five days, and the draft counts them" width="100%"></picture></a>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
+
+### Let Auto-fill draw
+
+Choose a natural random pattern, pixel text or a continuous streak, and see it before it goes into your draft.
+
+</td>
+<td width="50%">
+  <a href="docs/images/en/auto-fill.webp"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/images/en/auto-fill.jpg"><source srcset="docs/images/en/auto-fill.webp" type="image/webp"><img src="docs/images/en/auto-fill.jpg" alt="GIT is typed into the Auto-fill dialog and appears on the contribution graph" width="100%"></picture></a>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
 
 ### Check first, then commit
 
-See every commit with its date, time and message before anything is written. Commits are created locally, in a repository you choose. Nothing reaches GitHub until you push, and you can undo the last batch as long as it has not been pushed.
+See the date, time and message of the planned commits before anything is written. Commits are created locally, in a repository you choose. Nothing reaches GitHub until you push, and you can undo the last batch as long as it has not been pushed.
 
-![Preview of the planned commits](docs/images/commit-en.png)
+</td>
+<td width="50%">
+  <a href="docs/images/en/commit.webp"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/images/en/commit.jpg"><source srcset="docs/images/en/commit.webp" type="image/webp"><img src="docs/images/en/commit.jpg" alt="A list of 120 planned commits, then the button that creates them, and the painted days turn green" width="100%"></picture></a>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
 
 ### Explore your repositories
 
-A zoomable map from repository to day, commit, pull request, comment and changed file. Click a file to read its diff right on the map. The map is read-only.
+Go from a repository to its days, commits, pull requests, comments and changed files on one zoomable map. Click a file to read its diff right there. The map is read-only.
 
-![Map of a repository with a file diff open](docs/images/explore-en.png)
+</td>
+<td width="50%">
+  <a href="docs/images/en/explore.webp"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/images/en/explore.jpg"><source srcset="docs/images/en/explore.webp" type="image/webp"><img src="docs/images/en/explore.jpg" alt="A map opens from a repository to a commit and its files, and the diff of one file is read in place" width="100%"></picture></a>
+</td>
+</tr>
+</table>
 
 ### English and Vietnamese
 
