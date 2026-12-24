@@ -173,9 +173,14 @@ written:
   ; 2. Over the old one. Windows refuses that while the exe runs or is held, and also while it is
   ; read-only.
   SetFileAttributes "$INSTDIR\${PRODUCT_NAME}.exe" NORMAL
+  ; $2 is 1 once the new exe is on the disk. It stays there, so from then on only the move is tried:
+  ; whoever opens the file later cannot stop the move through the flush.
+  StrCpy $2 0
   ${For} $R0 1 ${SWAP_STEPS}
-    !insertmacro FlushNewExe
-    StrCpy $2 $0
+    ${If} $2 = 0
+      !insertmacro FlushNewExe
+      StrCpy $2 $0
+    ${EndIf}
     ; Opened by hand in the meantime: nothing is changed.
     !insertmacro QueryAppRunning
     ${If} $0 = 1

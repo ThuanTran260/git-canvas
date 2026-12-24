@@ -1,4 +1,5 @@
-# Tests the silent update mode of installer.nsi (Setup.exe /S /UPDATE) with Windows PowerShell 5.1.
+# Tests the silent update mode of installer.nsi (Setup.exe /S /NCRC /UPDATE) with Windows PowerShell
+# 5.1.
 #
 # It builds stub programs and Setup exes under a product name, mutexes and registry keys of its own,
 # installs them into a new temp folder and removes everything it created.
@@ -30,6 +31,9 @@ $NewExe = Join-Path $Dir "$Product.new.exe"
 $OldExe = Join-Path $Dir "$Product.old.exe"
 $StartedFile = Join-Path $Dir 'started.txt'
 $ReleaseFile = Join-Path $Dir 'release.txt'
+# The command line the app starts a Setup with: /NCRC, so that NSIS never shows the window of its
+# own check.
+$AsApp = '/S /NCRC /UPDATE'
 
 $script:failed = 0
 $script:windowSeen = $false
@@ -79,13 +83,11 @@ public static class Stub$Version
 }
 
 # Setups differ in how long they keep trying; a step is a pause of 500 ms unless said otherwise.
-# CRCCheck is off: NSIS shows its "verifying installer" window, /S or not, when the check takes more
-# than a second, which would fail a case on a slow machine.
 function New-Setup([string]$Name, [string]$Version, [string]$Stub, [string[]]$Defines) {
     $setup = Join-Path $Root "$Name.exe"
     $log = & $MakeNsis /V2 "/DPRODUCT_NAME=$Product" "/DVERSION=$Version" "/DPORTABLE_SRC=$Stub" `
         "/DOUT_SETUP=$setup" "/DICON_FILE=$Icon" "/DAPP_MUTEX=$MutexName" "/DREG_KEY=$RegKey" `
-        "/DUNINSTALL_KEY=$UninstallKey" $Defines '/XCRCCheck off' $Script
+        "/DUNINSTALL_KEY=$UninstallKey" $Defines $Script
     if ($LASTEXITCODE -ne 0) { throw "makensis failed: $($log -join [Environment]::NewLine)" }
     $setup
 }
@@ -100,12 +102,16 @@ function Start-Program([string]$Path, [string]$Arguments) {
     $process
 }
 
-# The exit code, or 'timeout'. A silent installer must not show a window, so one is noted.
+# The exit code, or 'timeout'. A silent installer must not show a window, so one is noted. Without
+# /NCRC, NSIS shows its own "verifying installer" window, /S or not, when its check takes more than
+# a second; a slow machine must not fail a case for that one.
 function Wait-Program($Process) {
+    $checks = $Process.StartInfo.Arguments -notmatch '/NCRC'
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     while (-not $Process.WaitForExit(100)) {
         $Process.Refresh()
-        if (-not $Process.HasExited -and $Process.MainWindowHandle -ne [IntPtr]::Zero) {
+        if (-not $Process.HasExited -and $Process.MainWindowHandle -ne [IntPtr]::Zero -and
+            -not ($checks -and $Process.MainWindowTitle -like 'verifying installer*')) {
             $script:windowSeen = $true
         }
         if ($clock.Elapsed.TotalSeconds -gt 60) {
@@ -291,7 +297,7 @@ try {
     $Patient1 = New-Setup 'Patient1' '1' $Stub1 $patient
     $Patient2 = New-Setup 'Patient2' '2' $Stub2 $patient
     # One pause of 5 seconds, so that the app can close during the last one.
-    $LastLook = New-Setup 'LastLook' '2' $Stub2 '/DWAIT_STEPS=1', '/DSTEP_MS=5000', '/DSWAP_STEPS=1'
+    $LastLook = New-Setup 'LastLook' '2' $Stub2 '/DWAIT_STEPS=1', '/DSTEP_MS=5000', '/DSWAP_STEPS=4'
     # Gives the swap up after 3 seconds and then tries to start the app for half a minute.
     $LongStart = New-Setup 'LongStart' '2' $Stub2 '/DWAIT_STEPS=6', '/DSWAP_STEPS=6', '/DSTART_STEPS=60'
     $Big2 = New-Setup 'Big2' '2' $BigStub $quick
@@ -319,7 +325,7 @@ try {
 
     Test-Case 'an update replaces the exe, which is there all the time, and starts it' `
         "watched True, missing 0, exit 0, exe 2, DisplayVersion 2, started '2', leftovers none" {
-        $setup = Start-Program $Patient2 '/S /UPDATE'
+        $setup = Start-Program $Patient2 $AsApp
         $watched = Watch-Program $setup
         "$watched$(Get-State $setup.ExitCode '2')"
     }
@@ -348,7 +354,7 @@ try {
         "waited True, exit 0, exe 2, DisplayVersion 2, started '2', leftovers none" {
         $mutex = New-Mutex $MutexName
         try {
-            $setup = Start-Program $Patient2 '/S /UPDATE'
+            $setup = Start-Program $Patient2 $AsApp
             Start-Sleep -Milliseconds 1500
             $waited = -not $setup.HasExited
         } finally {
@@ -362,7 +368,7 @@ try {
         "exit 0, exe 2, DisplayVersion 2, started '2', leftovers none" {
         $mutex = New-Mutex $MutexName
         try {
-            $setup = Start-Program $LastLook '/S /UPDATE'
+            $setup = Start-Program $LastLook $AsApp
             # The installer has its own mutex just before it first asks for the one of the app.
             if (-not (Wait-Until { Test-Mutex "$MutexName.setup" })) { Write-Host '     no setup mutex' }
             Start-Sleep -Milliseconds 1000
@@ -377,7 +383,7 @@ try {
         "exit 3, exe 1, DisplayVersion 1, started '', leftovers none" {
         $mutex = New-Mutex $MutexName
         try {
-            $code = Invoke-Program $Setup2 '/S /UPDATE'
+            $code = Invoke-Program $Setup2 $AsApp
             Get-State $code ''
         } finally {
             $mutex.Dispose()
@@ -388,7 +394,7 @@ try {
         "update 3, exit 0, exe 1, DisplayVersion 1, started '', leftovers none" {
         $mutex = New-Mutex "$MutexName.setup"
         try {
-            $update = Invoke-Program $Setup2 '/S /UPDATE'
+            $update = Invoke-Program $Setup2 $AsApp
             $plain = Invoke-Program $Setup1 '/S'
         } finally {
             $mutex.Dispose()
@@ -406,9 +412,9 @@ try {
             Reset-Install
             $lock = Lock-File $Exe 'Read'
             try {
-                $first = Start-Program $Patient2 '/S /UPDATE'
+                $first = Start-Program $Patient2 $AsApp
                 if (-not (Wait-Until { Test-Path -LiteralPath $NewExe })) { throw 'no new exe' }
-                $second = Start-Program $Patient1 '/S /UPDATE'
+                $second = Start-Program $Patient1 $AsApp
                 # It ends at once; if it does not, both go on once the lock is gone.
                 [void]$second.WaitForExit(15000)
                 Start-Sleep -Milliseconds $offset
@@ -427,7 +433,7 @@ try {
         "exit 4, exe 1, DisplayVersion 1, started '1', leftovers none" {
         $lock = Lock-File $Exe 'Read'
         try {
-            $code = Invoke-Program $Setup2 '/S /UPDATE'
+            $code = Invoke-Program $Setup2 $AsApp
             $started = Get-Started '1'
         } finally {
             $lock.Dispose()
@@ -439,7 +445,7 @@ try {
         "exit 0, exe 2, DisplayVersion 2, started '2', leftovers none" {
         $old = Start-Program $Exe 'hold'
         try {
-            $setup = Start-Program $Patient2 '/S /UPDATE'
+            $setup = Start-Program $Patient2 $AsApp
             if (-not (Wait-Until { Test-Path -LiteralPath $NewExe })) { throw 'no new exe' }
             Start-Sleep -Milliseconds 1500
         } finally {
@@ -453,6 +459,7 @@ try {
     Test-Case 'a read-only exe is replaced too' `
         "exit 0, exe 2, DisplayVersion 2, started '2', leftovers none" {
         (Get-Item -LiteralPath $Exe).IsReadOnly = $true
+        # Without /NCRC, as somebody would type it.
         $code = Invoke-Program $Setup2 '/S /UPDATE'
         Get-State $code '2'
     }
@@ -462,7 +469,7 @@ try {
         [IO.File]::WriteAllText($NewExe, 'not a program')
         $lock = Lock-File $NewExe 'Read, Delete'
         try {
-            $setup = Start-Program $Patient2 '/S /UPDATE'
+            $setup = Start-Program $Patient2 $AsApp
             if (-not (Wait-Until { Test-Mutex "$MutexName.setup" })) { Write-Host '     no setup mutex' }
             Start-Sleep -Milliseconds 1500
         } finally {
@@ -479,7 +486,7 @@ try {
         [IO.File]::WriteAllText($NewExe, 'not a program')
         $lock = Lock-File $NewExe 'Read, Delete'
         try {
-            $code = Invoke-Program $Setup2 '/S /UPDATE'
+            $code = Invoke-Program $Setup2 $AsApp
             $started = Get-Started '1'
         } finally {
             $lock.Dispose()
@@ -494,7 +501,7 @@ try {
         $lock = Lock-File $NewExe 'ReadWrite, Delete'
         try {
             $lock.Lock(1MB, 64MB)
-            $code = Invoke-Program $Big2 '/S /UPDATE'
+            $code = Invoke-Program $Big2 $AsApp
             $written = (Get-Item -LiteralPath $NewExe -ErrorAction SilentlyContinue)
             if ($written) { Write-Host "     the new exe got to $($written.Length) bytes" }
             $started = Get-Started '1'
@@ -510,7 +517,7 @@ try {
         [IO.File]::WriteAllText($NewExe, 'not a program')
         $lock = Lock-File $NewExe 'ReadWrite'
         try {
-            $setup = Start-Program $Setup2 '/S /UPDATE'
+            $setup = Start-Program $Setup2 $AsApp
             $watched = Watch-Program $setup
             "$watched$(Get-State $setup.ExitCode '1')"
         } finally {
@@ -526,10 +533,33 @@ try {
         [void](& icacls $Dir /deny "*${user}:(OI)(IO)(WD)")
         if ($LASTEXITCODE -ne 0) { throw 'icacls could not deny' }
         try {
-            $code = Invoke-Program $Setup2 '/S /UPDATE'
+            $code = Invoke-Program $Setup2 $AsApp
             Get-State $code '1'
         } finally {
             [void](& icacls $Dir /remove:d "*$user" /T)
+        }
+    }
+
+    # The exe is held so that the move waits. Then somebody opens the new exe who shares reading and
+    # deleting only: it cannot be opened for writing again, but it can still be moved.
+    Test-Case 'a program that opens the new exe after the flush cannot stop the update' `
+        "exit 0, exe 2, DisplayVersion 2, started '2', leftovers none" {
+        $lock = Lock-File $Exe 'Read'
+        $late = $null
+        try {
+            $setup = Start-Program $Patient2 $AsApp
+            $length = (Get-Item -LiteralPath $Stub2).Length
+            $written = Wait-Until { (Get-Item -LiteralPath $NewExe).Length -eq $length }
+            if (-not $written) { throw 'no new exe' }
+            # The flush comes right after the write; nothing outside shows that it is done.
+            Start-Sleep -Milliseconds 2000
+            $late = Lock-File $NewExe 'Read, Delete'
+            $lock.Dispose()
+            $code = Wait-Program $setup
+            Get-State $code '2'
+        } finally {
+            $lock.Dispose()
+            if ($late) { $late.Dispose() }
         }
     }
 
@@ -538,7 +568,7 @@ try {
         $lock = Lock-File $Exe 'Read'
         $mutex = $null
         try {
-            $setup = Start-Program $Patient2 '/S /UPDATE'
+            $setup = Start-Program $Patient2 $AsApp
             if (-not (Wait-Until { Test-Path -LiteralPath $NewExe })) { throw 'no new exe' }
             $mutex = New-Mutex $MutexName
             Start-Sleep -Milliseconds 100
@@ -552,13 +582,14 @@ try {
     }
 
     # FileShare.None: the exe can neither be replaced nor run. The new exe is removed right before
-    # the first try to start, so its going is the sign to let the exe go.
+    # the first try to start, so its going is the sign to let the exe go. One is there before the
+    # installer starts: a slow look cannot miss the few seconds in which it would else exist.
     Test-Case 'starting the app is tried again' `
         "exit 4, exe 1, DisplayVersion 1, started '1', leftovers none" {
+        [IO.File]::WriteAllText($NewExe, 'not a program')
         $lock = Lock-File $Exe 'None'
         try {
-            $setup = Start-Program $LongStart '/S /UPDATE'
-            if (-not (Wait-Until { Test-Path -LiteralPath $NewExe })) { throw 'no new exe' }
+            $setup = Start-Program $LongStart $AsApp
             if (-not (Wait-Until { -not (Test-Path -LiteralPath $NewExe) })) { throw 'new exe stayed' }
             Start-Sleep -Milliseconds 1500
         } finally {
@@ -570,11 +601,11 @@ try {
 
     Test-Case 'starting again never opens a second copy' `
         "exit 4, exe 1, DisplayVersion 1, started '', leftovers none" {
+        [IO.File]::WriteAllText($NewExe, 'not a program')
         $lock = Lock-File $Exe 'None'
         $mutex = $null
         try {
-            $setup = Start-Program $LongStart '/S /UPDATE'
-            if (-not (Wait-Until { Test-Path -LiteralPath $NewExe })) { throw 'no new exe' }
+            $setup = Start-Program $LongStart $AsApp
             if (-not (Wait-Until { -not (Test-Path -LiteralPath $NewExe) })) { throw 'new exe stayed' }
             $mutex = New-Mutex $MutexName
             Start-Sleep -Milliseconds 100
@@ -593,7 +624,7 @@ try {
         [IO.File]::WriteAllText($NewExe, 'not a program')
         $lock = Lock-File $NewExe 'ReadWrite'
         try {
-            $setup = Start-Program $Patient2 '/S /UPDATE'
+            $setup = Start-Program $Patient2 $AsApp
             $length = (Get-Item -LiteralPath $Stub2).Length
             $written = Wait-Until { (Get-Item -LiteralPath $NewExe).Length -eq $length }
             Start-Sleep -Milliseconds 1000
@@ -608,7 +639,7 @@ try {
         }
         $first = "written $written, exe $version, started '$(Get-StartedText)'"
         Remove-Item -LiteralPath $StartedFile -ErrorAction SilentlyContinue
-        $code = Invoke-Program $Setup2 '/S /UPDATE'
+        $code = Invoke-Program $Setup2 $AsApp
         "$first, then $(Get-State $code '2')"
     }
 
