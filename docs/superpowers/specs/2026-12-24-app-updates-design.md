@@ -53,12 +53,14 @@ Reference: the mockup shown on 2026-12-24.
    "Để sau" / "Later" and "Cập nhật" / "Update". It stays until answered.
 2. **Later.** The card closes. A "Có bản mới 1.1.0" button stays at the bottom of the sidebar (a dot
    with a tooltip on the narrow rail) and opens the card again.
-3. **Downloading.** Progress and "Hủy" / "Cancel". The app stays usable.
-4. **Installing.** The app closes, the installer runs without windows, the app opens again.
+3. **Downloading.** Progress, "Hủy" / "Cancel" and "Ẩn" / "Hide". The app stays usable: a hidden
+   card leaves the percentage in the sidebar button, which brings the card back.
+4. **Installing.** With the card in view the app closes, the installer runs without windows, and the
+   app opens again. With the card hidden, or covered by the autofill window, the app does not close
+   by itself: the card waits with "Cài và mở lại" / "Install and restart".
 5. **Done.** A success toast names the new version. Painted days are back.
 6. **Busy.** While `is_repo_busy()` is true, "Update" is disabled with the reason. If an operation
-   starts during the download, the card waits with "Cài và mở lại" / "Install and restart" and the
-   app does not close by itself.
+   starts during the download, the card waits with "Install and restart" in the same way.
 7. **Failed.** The reason, "Thử lại" / "Try again", and a link to the release page.
 
 ## Rules
@@ -85,15 +87,20 @@ Reference: the mockup shown on 2026-12-24.
 - **Desktop:** update state and messages, the card, the sidebar button, detection of the installed
   build, the hand-over at exit and the check at the next start.
 - **Hand-over file `.tool-update.json`** in the storage folder: version being installed, painted days
-  and their year, day the card was last shown and for which version. Written atomically before the
-  installer starts; if that write fails, the update stops. At the next start the painted days are
-  restored through the same limits as painting, and removed from the file once they are loaded. A
+  with their year and the switch "Empty days only", day the card was last shown and for which
+  version. Written atomically before the installer starts; if that write fails, the update stops. At
+  the next start the painted days are restored through the same limits as painting, and removed from
+  the file once the window is on screen, so a version that never gets that far loses nothing. A
   running version equal to the one being installed means success, a lower one means the installation
-  failed. An unreadable file is ignored and never stops the app from starting.
-- **Installer, `/S /UPDATE`:** waits up to 30 seconds for the mutex, writes the new exe beside the old
-  one, swaps them with retries, and restores the old exe if the swap fails. It then
-  starts the app in either case. If the app still holds the mutex after 30 seconds, it changes and
-  starts nothing: the app is already open. Without `/UPDATE` it behaves as today.
+  failed. A file held by another program is tried again for well under a second; one that cannot be
+  understood is ignored. Neither stops the app from starting.
+- **Installer, `/S /NCRC /UPDATE`:** waits up to 30 seconds for the mutex, writes the new exe beside
+  the old one, flushes it to the disk, and puts it in place with one replacing move, tried again for
+  about 10 seconds. A whole exe is at the path all the time: the old one until the move, the new one
+  after it. It then starts the app in either case. If the app still holds the mutex after 30 seconds,
+  it changes and starts nothing: the app is already open. A second installer started meanwhile does
+  nothing. `/NCRC` leaves out NSIS's own checksum, which would show a window; the signature has
+  covered every byte. Without `/UPDATE` it behaves as today.
 - **`xtask dist-win`:** unchanged local output. The release job copies the files to names without
   spaces, `GitHub-Contribution-Filler-Setup-X.Y.Z.exe` and `...-Portable-X.Y.Z.exe`, so the names the
   app looks for do not depend on how GitHub rewrites them.
@@ -105,8 +112,9 @@ Reference: the mockup shown on 2026-12-24.
 1. **Build**, with no secrets: the tag equals the version of the desktop crate, the commit is on
    `main`, tests and clippy pass, then `dist-win` with NSIS installed at a pinned version and hash.
 2. **Sign and publish**, in the GitHub environment `release`, which needs the owner's approval: signs
-   the Setup exe, verifies it with the public key in the source, creates a draft release with all
-   files, then publishes it. Only this job can read the key and write releases.
+   the Setup exe, verifies it with the public key in the source and with the keys of the latest
+   public release, then publishes the release with all files in one command: `gh` keeps it a draft
+   until every file is uploaded. Only this job can read the key and write releases.
 
 A pull request that changes the packaging runs the build and signs with a throwaway key, so a mistake
 in this workflow shows before a real tag.
