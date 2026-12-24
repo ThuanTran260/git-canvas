@@ -16,6 +16,12 @@ Unicode True
 !ifndef ICON_FILE
   !error "ICON_FILE must be passed via /DICON_FILE=..."
 !endif
+!ifndef LICENSE_SRC
+  !error "LICENSE_SRC must be passed via /DLICENSE_SRC=..."
+!endif
+!ifndef THIRD_PARTY_SRC
+  !error "THIRD_PARTY_SRC must be passed via /DTHIRD_PARTY_SRC=..."
+!endif
 
 ; The installer test replaces these so that it cannot reach a real installation.
 !ifndef APP_MUTEX
@@ -230,6 +236,12 @@ FunctionEnd
 
 Section "Install" SecInstall
   SetOutPath "$INSTDIR"
+  ; The license texts, before the exe: none of them may hold an update up, so one that is held or
+  ; read-only is skipped.
+  SetOverwrite try
+  File "/oname=LICENSE.txt" "${LICENSE_SRC}"
+  File "/oname=THIRD-PARTY-LICENSES.txt" "${THIRD_PARTY_SRC}"
+  SetOverwrite on
   ${If} $UpdateMode = 1
     Call ReplaceExe
   ${Else}
@@ -264,6 +276,8 @@ Section "Uninstall"
   Delete "$INSTDIR\${PRODUCT_NAME}.exe"
   Delete "$INSTDIR\${PRODUCT_NAME}.new.exe"
   Delete "$INSTDIR\${PRODUCT_NAME}.old.exe"
+  Delete "$INSTDIR\LICENSE.txt"
+  Delete "$INSTDIR\THIRD-PARTY-LICENSES.txt"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
 

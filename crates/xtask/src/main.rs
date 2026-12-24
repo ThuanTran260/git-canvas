@@ -309,6 +309,45 @@ fn remove_stale_exe(exe: &Path) -> Result<(), String> {
     }
 }
 
+/// The run of NSIS that makes the Setup exe from the Portable one.
+fn nsis_command(
+    makensis: &OsStr,
+    workspace_root: &Path,
+    version: &str,
+    portable: &Path,
+    setup: &Path,
+) -> Command {
+    let mut command = Command::new(makensis);
+    command
+        .current_dir(workspace_root)
+        .arg("/V3")
+        .arg(format!("/DPRODUCT_NAME={PRODUCT_NAME}"))
+        .arg(format!("/DVERSION={version}"))
+        .arg(format!("/DPORTABLE_SRC={}", portable.display()))
+        .arg(format!("/DOUT_SETUP={}", setup.display()))
+        .arg(format!("/DICON_FILE={}", workspace_root.join("build").join("icon.ico").display()))
+        .arg(format!("/DLICENSE_SRC={}", workspace_root.join("LICENSE").display()))
+        .arg(format!("/DTHIRD_PARTY_SRC={}", workspace_root.join(licenses::OUTPUT).display()))
+        .arg(format!("/DREPO_ROOT={}", workspace_root.display()))
+        .arg(workspace_root.join("packaging").join("installer.nsi"));
+    command
+}
+
+/// No package goes out without the license texts compiled into the exe.
+fn verify_exe_holds_licenses(exe: &Path) -> Result<(), String> {
+    let bytes = fs::read(exe)
+        .map_err(|err| format!("Không thể đọc {} để tìm văn bản giấy phép: {err}", exe.display()))?;
+    let title = licenses::TITLE.as_bytes();
+    if bytes.windows(title.len()).any(|window| window == title) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} không chứa văn bản giấy phép (THIRD-PARTY-LICENSES.txt), nên không được phát hành.",
+            exe.display()
+        ))
+    }
+}
+
 /// Reads the literal `[package] version` of the desktop crate.
 fn desktop_version(workspace_root: &Path) -> Result<String, String> {
     let manifest = workspace_root
@@ -386,18 +425,10 @@ fn run_dist_win() -> Result<(), String> {
                 portable_dst.display()
             )
         })?;
+        verify_exe_holds_licenses(&portable_dst)?;
 
         let setup_dst = stage.join(setup_exe_name(&version));
-        let nsis_status = Command::new(&makensis)
-            .current_dir(&workspace_root)
-            .arg("/V3")
-            .arg(format!("/DPRODUCT_NAME={PRODUCT_NAME}"))
-            .arg(format!("/DVERSION={version}"))
-            .arg(format!("/DPORTABLE_SRC={}", portable_dst.display()))
-            .arg(format!("/DOUT_SETUP={}", setup_dst.display()))
-            .arg(format!("/DICON_FILE={}", icon_file.display()))
-            .arg(format!("/DREPO_ROOT={}", workspace_root.display()))
-            .arg(&nsi_script)
+        let nsis_status = nsis_command(makensis.as_os_str(), &workspace_root, &version, &portable_dst, &setup_dst)
             .status()
             .map_err(|err| format!("Không thể chạy makensis.exe: {err}"))?;
         if !nsis_status.success() {
@@ -718,6 +749,44 @@ mod tests {
         create_sized_file(&exe, 16);
         remove_stale_exe(&exe).expect("remove stale exe");
         assert!(!exe.exists());
+    }
+
+    #[test]
+    fn the_setup_is_built_with_the_license_texts() {
+        let root = Path::new(r"C:\workspace");
+        let command = nsis_command(
+            OsStr::new("makensis"),
+            root,
+            "1.2.3",
+            Path::new("portable.exe"),
+            Path::new("setup.exe"),
+        );
+        let args: Vec<String> =
+            command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        for expected in [
+            format!("/DLICENSE_SRC={}", root.join("LICENSE").display()),
+            format!("/DTHIRD_PARTY_SRC={}", root.join("THIRD-PARTY-LICENSES.txt").display()),
+        ] {
+            assert!(args.contains(&expected), "{expected} in {args:?}");
+        }
+        // NSIS reads its defines only before the script.
+        assert_eq!(args.last(), Some(&root.join("packaging").join("installer.nsi").display().to_string()));
+    }
+
+    #[test]
+    fn a_portable_exe_without_the_license_texts_is_refused() {
+        let tmp = TempDir::new().expect("temp dir");
+        let exe = tmp.path().join("portable.exe");
+        assert!(verify_exe_holds_licenses(&exe).is_err(), "no file");
+
+        // The title cut off, as other bytes could have it.
+        let title = licenses::TITLE.as_bytes();
+        fs::write(&exe, [b"MZ", &title[..title.len() - 1], b"\0\0"].concat()).expect("write");
+        let err = verify_exe_holds_licenses(&exe).expect_err("no license text");
+        assert!(err.contains("portable.exe"), "{err}");
+
+        fs::write(&exe, [b"MZ\0\0".as_slice(), title, b"\r\n"].concat()).expect("write");
+        verify_exe_holds_licenses(&exe).expect("holds the text");
     }
 
     #[test]
