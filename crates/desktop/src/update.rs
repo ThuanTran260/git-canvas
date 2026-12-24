@@ -24,7 +24,8 @@ pub enum Phase {
     Quiet,
     Found,
     Downloading { percent: u8 },
-    /// Downloaded and verified while the repository was busy; "Install" starts it.
+    /// Downloaded and verified while the repository was busy, or while the card was put aside;
+    /// "Install" starts it.
     Ready,
     Failed(UpdateError),
 }
@@ -330,6 +331,12 @@ impl Updates {
         match result {
             Ok(setup) => {
                 self.setup = Some(setup);
+                // A download put aside never closes the app: the card comes up to ask.
+                if !self.card_open {
+                    self.phase = Phase::Ready;
+                    self.card_open = true;
+                    return Task::none();
+                }
                 self.install(context)
             }
             Err(error) => {
@@ -435,7 +442,9 @@ mod tests {
     use iced::futures::StreamExt;
     use iced_runtime::Action;
 
-    use crate::app::tests::{app_with_ready_repo_and_draft, gh_account, sample_config_and_status};
+    use crate::app::tests::{
+        app_with_ready_repo_and_draft, gh_account, sample_config_and_status, tick_frames,
+    };
     use crate::app::{App, Message as AppMessage};
     use crate::update_host::{is_installed_copy, running_version, Host};
     use crate::widgets::toast::ToastKind;
@@ -833,6 +842,8 @@ mod tests {
         send(&mut app, Message::Percent(40));
         assert_eq!(app.updates.phase(), &Phase::Downloading { percent: 40 });
 
+        // Longer than a double click: "Cancel" then counts.
+        tick_frames(&mut app, 45);
         send(&mut app, Message::Cancel);
         assert_eq!(app.updates.phase(), &Phase::Found);
         assert!(app.updates.card_open());
@@ -1036,6 +1047,8 @@ mod tests {
         send(&mut app, Message::Checked(Err(UpdateError::Network)));
         let _ = app.update(AppMessage::Update(Message::Start));
         assert_eq!(app.updates.phase(), &Phase::Downloading { percent: 0 });
+        // Longer than a double click: "Cancel" then counts.
+        tick_frames(&mut app, 45);
         send(&mut app, Message::Cancel);
         assert_eq!(app.updates.phase(), &Phase::Failed(UpdateError::Network));
         assert!(app.updates.card_open());
@@ -1047,6 +1060,8 @@ mod tests {
         let (url, _) = serve(SETUP);
         let mut app = after_a_failed_installation(dir.path(), host(&url).0);
         send(&mut app, Message::Start);
+        // Longer than a double click: "Cancel" then counts.
+        tick_frames(&mut app, 45);
         send(&mut app, Message::Cancel);
         assert_eq!(app.updates.phase(), &Phase::Failed(UpdateError::NotInstalled));
         assert!(app.updates.card_open());
@@ -1110,6 +1125,56 @@ mod tests {
         ] {
             assert!(message.is_from_the_person(), "{message:?}");
         }
+    }
+
+    // ---- a download put aside --------------------------------------------------------
+
+    /// Offers, starts the download and hides the card before anything of it is heard.
+    fn put_aside(app: &mut App) -> Task<AppMessage> {
+        send(app, found());
+        let download = app.update(AppMessage::Update(Message::Start));
+        // Longer than a double click: "Hide" then counts.
+        tick_frames(app, 45);
+        send(app, Message::Later);
+        assert_eq!(app.updates.phase(), &Phase::Downloading { percent: 0 });
+        assert!(!app.updates.card_open());
+        download
+    }
+
+    #[test]
+    fn a_download_put_aside_never_closes_the_app() {
+        let dir = folder();
+        let (host, started) = host(&serve(SETUP).0);
+        let mut app = booted(dir.path(), host);
+        let download = put_aside(&mut app);
+        assert_eq!(drive(&mut app, download), 0, "no exit");
+        assert_eq!((app.updates.phase(), app.updates.card_open()), (&Phase::Ready, true));
+        assert!(started.lock().expect("started").is_empty());
+        // The person decides.
+        assert_eq!(send(&mut app, Message::Install), 1);
+        assert_eq!(started.lock().expect("started").len(), 1);
+    }
+
+    #[test]
+    fn a_download_brought_back_installs_at_once() {
+        let dir = folder();
+        let (host, started) = host(&serve(SETUP).0);
+        let mut app = booted(dir.path(), host);
+        let download = put_aside(&mut app);
+        send(&mut app, Message::Open);
+        assert_eq!(drive(&mut app, download), 1);
+        assert_eq!(started.lock().expect("started").len(), 1);
+    }
+
+    #[test]
+    fn a_download_put_aside_that_fails_opens_the_card() {
+        let dir = folder();
+        let (host, _) = host(&serve(SETUP).0);
+        let mut app = booted(dir.path(), host);
+        let _download = put_aside(&mut app);
+        send(&mut app, Message::Downloaded(Err(UpdateError::Stalled)));
+        let failed = Phase::Failed(UpdateError::Stalled);
+        assert_eq!((app.updates.phase(), app.updates.card_open()), (&failed, true));
     }
 
     // ---- installing ------------------------------------------------------------------

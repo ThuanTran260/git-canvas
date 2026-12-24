@@ -580,7 +580,7 @@ fn update_entry<'a, M: Clone + 'a>(label: String, on_press: Option<M>) -> Elemen
         .width(Length::Fill);
     pressable(label, ButtonKind::Secondary, on_press)
         .width(Length::Fill)
-        .padding([7, 10])
+        .padding([7, 8])
         .style(update_entry_style)
         .into()
 }
@@ -880,6 +880,22 @@ mod tests {
             explore: ExploreEntry { selected: false, on_select: Msg::Explore, below: None },
             on_set_language: Msg::Language,
             update: None,
+        }
+    }
+
+    #[test]
+    fn the_update_entry_holds_the_longest_words_on_one_line() {
+        for label in
+            ["Đang tải 100.200.300 · 100%", "Downloading 100.200.300 · 100%"]
+        {
+            let props = SidebarProps {
+                update: Some((label.to_string(), Msg::Update)),
+                ..props("o/r", 0)
+            };
+            let (_, found) = texts(sidebar(props), SIDEBAR_SIZE);
+            let entry = bounds_of(&found, label);
+            assert!(entry.height < 20.0, "one line: {entry:?}");
+            assert!(entry.x + entry.width <= SIDEBAR_SIZE.width - SIDE_PAD - 8.0, "{entry:?}");
         }
     }
 

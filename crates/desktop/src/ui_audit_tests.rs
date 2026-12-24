@@ -751,7 +751,7 @@ pub(crate) fn build_audit_states() -> Vec<(&'static str, App)> {
 
     // The update card in every state, and the sidebar entry that opens it again.
     {
-        use crate::views::update_card::test_support::{app_in, Case};
+        use crate::views::update_card::test_support::{app_in, hidden_download, Case};
         // The note of the run is read while the app is built, and nothing later needs the folder.
         let in_state = |case| {
             let dir = tempfile::tempdir().expect("temp dir");
@@ -773,6 +773,12 @@ pub(crate) fn build_audit_states() -> Vec<(&'static str, App)> {
         let _ = app.update(Message::Update(crate::update::Message::Later));
         tick_frames(&mut app, 45);
         states.push(("update_sidebar_entry", app));
+        let dir = tempfile::tempdir().expect("temp dir");
+        states.push(("update_hidden_download", hidden_download(dir.path(), 100)));
+        let mut app = in_state(Case::NotInstalled);
+        let _ = app.update(Message::Update(crate::update::Message::Later));
+        tick_frames(&mut app, 45);
+        states.push(("update_failed_entry", app));
     }
 
     states
@@ -882,7 +888,7 @@ fn public_mode_long_username_keeps_the_sync_label_on_one_line() {
 #[test]
 fn layout_bounds_pass_across_all_states_and_viewports() {
     let states = build_audit_states();
-    assert_eq!(states.len(), 32);
+    assert_eq!(states.len(), 34);
     // Each update state shows what it is named for.
     for (name, app) in &states {
         let wanted = match *name {
@@ -892,6 +898,8 @@ fn layout_bounds_pass_across_all_states_and_viewports() {
             "update_ready" | "update_ready_busy" => "Bản 9.9.9 đã tải xong",
             "update_failed" => "Chưa cập nhật được",
             "update_sidebar_entry" => "Có bản mới 9.9.9",
+            "update_hidden_download" => "Đang tải 100.200.300 · 100%",
+            "update_failed_entry" => "Chưa cập nhật được",
             _ => continue,
         };
         // The entry's words are in the sidebar, which the narrow window has no room for.

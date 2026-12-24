@@ -2,10 +2,17 @@
 //! what `update::Updates` says; what its buttons do is decided there.
 
 use git_canvas_core::{t, tf};
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::widget::{tree, Operation, Tree, Widget};
+use iced::advanced::{mouse, overlay, renderer, Clipboard, Shell};
 use iced::widget::{column, container, opaque, progress_bar, row, space, text};
-use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
+use iced::{
+    window, Alignment, Background, Border, Color, Element, Event, Length, Padding, Rectangle,
+    Renderer, Size, Theme, Vector,
+};
 
 use crate::glass;
+use crate::motion::{self, FrameClock, Spring, OPEN_STIFFNESS};
 use crate::theme::{radii, role, type_scale, TextStyle};
 use crate::update::{Message, Phase, Updates};
 use crate::widgets::overlay::{inert, reveal, SWALLOWS_FROM};
@@ -16,6 +23,8 @@ const WIDTH: f32 = 360.0;
 const EDGE_INSET: f32 = 20.0;
 /// Between the card and the toasts beside it.
 const TOAST_GAP: f32 = 8.0;
+/// A card this far in can be seen well enough to be pressed.
+const SEEN: f32 = 0.9;
 
 /// The card in its place at the top right. `progress` is how far it is in (`0.0..=1.0`); a
 /// `closing` one is only seen. Around the card nothing is taken from what is under this layer.
@@ -25,18 +34,12 @@ pub fn update_card<'a>(
     progress: f32,
     closing: bool,
 ) -> Element<'a, Message> {
-    // Nothing to say, unless this is the last card leaving.
-    if *updates.phase() == Phase::Quiet && !closing {
-        return nothing();
-    }
     let Some(body) = body(updates, busy) else { return nothing() };
-    let card = reveal(
-        container(body).width(WIDTH).padding([14, 16]),
-        progress,
-        glass::toast_card_style,
-    );
-    // Presses and wheel turns on the card stay on it, also while it leaves.
-    let card = inert(opaque(card), closing, progress >= SWALLOWS_FROM);
+    let card = reveal(panel(body), progress, glass::toast_card_style);
+    // Presses and wheel turns on the card stay on it. Before it can be seen and on its way out
+    // they do nothing; a leaving card that is nearly gone lets them through.
+    let unseen = !closing && progress < SEEN;
+    let card = inert(opaque(card), closing || unseen, unseen || progress >= SWALLOWS_FROM);
     container(card)
         .align_right(Length::Fill)
         .height(Length::Fill)
@@ -44,10 +47,195 @@ pub fn update_card<'a>(
         .into()
 }
 
-/// How far the toasts, which stand at the same edge, move aside while the card is drawn. They are
-/// out of the way by the time it is half in.
-pub fn room_beside(progress: f32) -> f32 {
-    (WIDTH + TOAST_GAP) * (2.0 * progress).min(1.0)
+/// The card as it is drawn, for [`make_room`] to measure.
+pub fn measured(updates: &Updates, busy: bool) -> Option<Element<'_, Message>> {
+    body(updates, busy).map(|body| panel(body).into())
+}
+
+/// The toasts stand at the same edge as the card. This is their layer, moved aside while they and
+/// the card would meet. `card` is [`measured`], `None` while no card is drawn; it is only laid
+/// out, so that its height is known here. The toasts glide, so they do not jump when the card
+/// comes or goes.
+pub fn make_room<'a, M: 'a>(
+    toasts: Element<'a, M>,
+    card: Option<Element<'a, M>>,
+) -> Element<'a, M> {
+    let card = card.unwrap_or_else(|| space::Space::new().into());
+    Element::new(Room { layers: [toasts, card] })
+}
+
+struct Room<'a, M> {
+    /// The toast layer, and the copy of the card.
+    layers: [Element<'a, M>; 2],
+}
+
+/// Where the toasts are on their way aside and back.
+struct Aside {
+    /// How far left of their own edge they stand.
+    by: Spring,
+    clock: FrameClock,
+    /// A toast rested there at the last layout.
+    shown: bool,
+}
+
+impl<M> Widget<M, Theme, Renderer> for Room<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Aside>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(Aside {
+            by: Spring::new(0.0, OPEN_STIFFNESS),
+            clock: FrameClock::default(),
+            shown: false,
+        })
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.layers.iter().map(Tree::new).collect()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&self.layers);
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let size = limits.max();
+        let [toasts, card] = &mut self.layers;
+        let whole = layout::Limits::new(Size::ZERO, size);
+        let card = card.as_widget_mut().layout(&mut tree.children[1], renderer, &whole);
+        let card = card.size().height;
+        let state = tree.state.downcast_mut::<Aside>();
+        let tree = &mut tree.children[0];
+        let mut lay = |by: f32| {
+            let narrower = Size::new((size.width - by).max(0.0), size.height);
+            let limits = layout::Limits::new(Size::ZERO, narrower);
+            toasts.as_widget_mut().layout(tree, renderer, &limits)
+        };
+        let mut node = lay(state.by.value);
+        // The first node of the toast layer is the list of the toasts at rest.
+        let list = node.children().first().map_or(Rectangle::default(), layout::Node::bounds);
+        let shown = list.height > 0.0;
+        let meet = card > 0.0 && shown && list.y < EDGE_INSET + card + TOAST_GAP;
+        state.by.set_target(if meet { WIDTH + TOAST_GAP } else { 0.0 });
+        // With no toast to be seen there is nothing to glide: the next one comes in its place.
+        if !std::mem::replace(&mut state.shown, shown) && !state.by.is_settled() {
+            state.by.snap();
+            node = lay(state.by.value);
+        }
+        layout::Node::with_children(size, vec![node])
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        if let Some(layout) = layout.children().next() {
+            let toasts = self.layers[0].as_widget_mut();
+            toasts.operate(&mut tree.children[0], layout, renderer, operation);
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        if let Some(layout) = layout.children().next() {
+            self.layers[0].as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+        let Event::Window(window::Event::RedrawRequested(now)) = event else { return };
+        let state = tree.state.downcast_mut::<Aside>();
+        let before = state.by.value;
+        if motion::reduced_motion() {
+            state.by.snap();
+        } else {
+            state.by.step(state.clock.dt(*now));
+        }
+        let moving = !state.by.is_settled();
+        state.clock.mark(*now, moving);
+        if state.by.value != before {
+            shell.invalidate_layout();
+        }
+        if moving {
+            shell.request_redraw();
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        if let Some(layout) = layout.children().next() {
+            let toasts = self.layers[0].as_widget();
+            toasts.draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        layout.children().next().map_or_else(mouse::Interaction::default, |layout| {
+            let toasts = self.layers[0].as_widget();
+            toasts.mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+        })
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, Theme, Renderer>> {
+        let layout = layout.children().next()?;
+        let toasts = self.layers[0].as_widget_mut();
+        toasts.overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
+}
+
+/// The card's own box around what it holds.
+fn panel<'a>(body: Element<'a, Message>) -> container::Container<'a, Message> {
+    container(body).width(WIDTH).padding([14, 16])
 }
 
 fn nothing<'a>() -> Element<'a, Message> {
@@ -105,14 +293,16 @@ fn body(updates: &Updates, busy: bool) -> Option<Element<'_, Message>> {
                     ),
                     notes: &[],
                     percent: Some(*percent),
-                    buttons: vec![cancel()],
+                    buttons: vec![
+                        action(t!("Ẩn", "Hide"), ButtonKind::Secondary, Some(Message::Later)),
+                        cancel(),
+                    ],
                 }
             }
             None => looking(),
         },
-        // Reached only by a card on its way out: the search it showed was cancelled, or found
-        // nothing.
-        Phase::Quiet => looking(),
+        // No path leads from an open card back to this.
+        Phase::Quiet => return None,
         Phase::Ready => {
             let version = updates.offered()?.version;
             let words = if busy {
@@ -143,7 +333,7 @@ fn body(updates: &Updates, busy: bool) -> Option<Element<'_, Message>> {
             }
         }
         Phase::Failed(error) => {
-            let error = error.text();
+            let error = sentence(&error.text());
             Card {
                 tone: role::DANGER,
                 title: t!("Chưa cập nhật được", "The update did not finish").to_string(),
@@ -166,6 +356,16 @@ fn body(updates: &Updates, busy: bool) -> Option<Element<'_, Message>> {
         }
     };
     Some(card.view())
+}
+
+/// `words` with a full stop, unless they end a sentence already; those of Windows do not.
+fn sentence(words: &str) -> String {
+    let words = words.trim_end();
+    if words.ends_with(['.', '!', '?', '…', '。']) {
+        words.to_string()
+    } else {
+        format!("{words}.")
+    }
 }
 
 /// An offer the repository is too busy to take is amber.
@@ -529,6 +729,26 @@ pub(crate) mod test_support {
         app
     }
 
+    /// The longest version number and percentage the sidebar entry is asked to hold.
+    pub const LONG_VERSION: &str = "100.200.300";
+
+    /// The app while a download of [`LONG_VERSION`] that was put aside is at `percent`.
+    pub fn hidden_download(dir: &Path, percent: u8) -> App {
+        let mut app = booting(dir, Case::Found);
+        pin_mid_year(&mut app);
+        settle(&mut app);
+        let version = Version::parse(LONG_VERSION).expect("version");
+        let offer = Offer { version, ..offer(notes()) };
+        let _ = app.update(AppMessage::Update(Message::Checked(Ok(Some(offer)))));
+        let _ = app.update(AppMessage::Update(Message::Start));
+        // Longer than a double click: "Hide" then counts.
+        tick_frames(&mut app, 45);
+        let _ = app.update(AppMessage::Update(Message::Later));
+        let _ = app.update(AppMessage::Update(Message::Percent(percent)));
+        tick_frames(&mut app, 45);
+        app
+    }
+
     pub fn lead(app: &mut App, case: Case) {
         case.drive(&mut |message, busy| {
             if busy {
@@ -560,17 +780,21 @@ mod tests {
     use iced::widget::{mouse_area, Stack};
     use iced::{mouse, Event, Point, Rectangle, Size};
 
-    use super::test_support::{app_in, booting, host, lead, settle, Case, CASES, LONG_ERROR};
+    use super::test_support::{
+        app_in, booting, hidden_download, host, lead, settle, Case, CASES, LONG_ERROR,
+    };
     use super::*;
     use crate::app::tests::tick_frames;
     use crate::app::{App, Message as AppMessage};
+    use crate::explore;
+    use crate::views::guide_zone::DrawerTab;
     use crate::theme::register_bundled_fonts_for_test;
     use crate::ui_audit_tests::{DEFAULT_VIEWPORT, MIN_VIEWPORT};
     use crate::update::{Context, Phase};
     use crate::update_host::running_version;
     use crate::views::guide_zone::overlay_harness;
-    use crate::widgets::test_rig::Rig;
-    use crate::widgets::toast::ToastKind;
+    use crate::widgets::test_rig::{distance, Rig, Shot};
+    use crate::widgets::toast::{toast_stack, ToastKind, ToastStack};
 
     const SIZE: Size = MIN_VIEWPORT;
 
@@ -677,6 +901,7 @@ mod tests {
                                 "42% · Tải xong, app sẽ đóng rồi tự mở lại.",
                                 "42% · The app will then close and open again.",
                             ),
+                            pick("Ẩn", "Hide"),
                             pick("Hủy", "Cancel"),
                         ],
                         Case::Looking => vec![
@@ -695,8 +920,9 @@ mod tests {
                             ),
                         ],
                         Case::ReadyBusy => vec![ready.clone(), pick(busy_ready.0, busy_ready.1)],
+                        // The words of Windows end without a full stop.
                         Case::Failed => {
-                            vec![failed.clone(), format!("{} {still}", error.text())]
+                            vec![failed.clone(), format!("{}. {still}", error.text())]
                         }
                         Case::NotInstalled => vec![
                             failed.clone(),
@@ -725,6 +951,7 @@ mod tests {
             for (case, label, message) in [
                 (Case::Found, "Later", "Later"),
                 (Case::Found, "Update", "Start"),
+                (Case::Downloading, "Hide", "Later"),
                 (Case::Downloading, "Cancel", "Cancel"),
                 (Case::Looking, "Cancel", "Cancel"),
                 (Case::Ready, "Later", "Later"),
@@ -811,6 +1038,11 @@ mod tests {
     }
 
     fn over_an_app<'a>(updates: &'a Updates) -> Element<'a, Under> {
+        over_an_app_at(updates, 1.0)
+    }
+
+    /// The card, `progress` of the way in, over an app that hears everything.
+    fn over_an_app_at<'a>(updates: &'a Updates, progress: f32) -> Element<'a, Under> {
         let app = mouse_area(space::Space::new().width(Length::Fill).height(Length::Fill))
             .on_press(Under::Press)
             .on_release(Under::Release)
@@ -822,7 +1054,7 @@ mod tests {
             .width(Length::Fill)
             .height(Length::Fill)
             .push(app)
-            .push(card(updates, false).map(|_| Under::Card))
+            .push(update_card(updates, false, progress, false).map(|_| Under::Card))
             .into()
     }
 
@@ -980,6 +1212,14 @@ mod tests {
             let mut app = app_in(other.path(), Case::NotInstalled);
             let _ = app.update(AppMessage::Update(Message::Later));
             assert!(!view_words(&app).iter().any(|word| word.contains("available")));
+            let failure = "The update did not finish";
+            let entry = view_texts(&app, DEFAULT_VIEWPORT)
+                .into_iter()
+                .find(|(_, text)| text == failure)
+                .expect("the way back to the failure");
+            assert!(entry.0.x < 300.0, "in the sidebar: {entry:?}");
+            click_app(&mut app, DEFAULT_VIEWPORT, entry.0.center());
+            assert!(app.updates.card_open(), "it opens the card again");
         });
     }
 
@@ -1022,6 +1262,428 @@ mod tests {
         });
     }
 
+    fn view_texts(app: &App, size: Size) -> Vec<(Rectangle, String)> {
+        register_bundled_fonts_for_test();
+        overlay_harness::layout_with_texts(app.view(), size).1
+    }
+
+    /// The box of the card's button that says `label`: its words and the padding around them.
+    fn button(app: &App, label: &str) -> Rectangle {
+        let left = DEFAULT_VIEWPORT.width - EDGE_INSET - WIDTH;
+        let (words, _) = view_texts(app, DEFAULT_VIEWPORT)
+            .into_iter()
+            .find(|(at, text)| text == label && at.x > left && at.y < 500.0)
+            .unwrap_or_else(|| panic!("no button {label:?}"));
+        Rectangle {
+            x: words.x - 14.0,
+            y: words.y - 7.0,
+            width: words.width + 28.0,
+            height: words.height + 14.0,
+        }
+    }
+
+    /// One click on the window, its messages handed to the app as the runtime would.
+    fn click_app(app: &mut App, size: Size, at: Point) -> Vec<String> {
+        register_bundled_fonts_for_test();
+        let messages = overlay_harness::click_each(app.view(), size, [at]);
+        let names = messages.iter().map(|message| format!("{message:?}")).collect();
+        for message in messages {
+            let _ = app.update(message);
+        }
+        names
+    }
+
+    fn state(app: &App) -> (Phase, bool) {
+        (app.updates.phase().clone(), app.updates.card_open())
+    }
+
+    /// A failed download whose words take few lines: "Try again" then stands where "Cancel"
+    /// comes up.
+    fn failed_briefly(dir: &Path) -> App {
+        let mut app = app_in(dir, Case::Found);
+        let _ = app.update(AppMessage::Update(Message::Start));
+        let failure = Message::Downloaded(Err(UpdateError::Network));
+        let _ = app.update(AppMessage::Update(failure));
+        tick_frames(&mut app, 45);
+        app
+    }
+
+    /// A download without notes on its way, the card all the way in.
+    fn downloading_without_notes(dir: &Path) -> App {
+        let mut app = app_in(dir, Case::FoundWithoutNotes);
+        let _ = app.update(AppMessage::Update(Message::Start));
+        tick_frames(&mut app, 45);
+        app
+    }
+
+    /// Clicks where `first` and then `second` stand, twice at once: only the first click counts.
+    fn double_click(name: &str, make: &dyn Fn(&Path) -> App, first: &str, second: &str) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut probe = make(dir.path());
+        let one = button(&probe, first);
+        click_app(&mut probe, DEFAULT_VIEWPORT, one.center());
+        let two = button(&probe, second);
+        let both = one.intersection(&two);
+        let at = both.unwrap_or_else(|| panic!("{name}: {one:?} and {two:?} apart")).center();
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut app = make(dir.path());
+        assert_eq!(click_app(&mut app, DEFAULT_VIEWPORT, at).len(), 1, "{name}");
+        let after = state(&app);
+        click_app(&mut app, DEFAULT_VIEWPORT, at);
+        assert_eq!(state(&app), after, "{name}: the second half of the double click acted");
+        // A click made a moment later is meant. The clock of the frames may have run ahead of
+        // the real one, so many frames pass.
+        tick_frames(&mut app, 200);
+        click_app(&mut app, DEFAULT_VIEWPORT, at);
+        assert_ne!(state(&app), after, "{name}: a later click did nothing");
+    }
+
+    #[test]
+    fn a_double_click_does_not_press_the_button_that_took_the_place() {
+        let failed = failed_briefly;
+        let found = |dir: &Path| app_in(dir, Case::FoundWithoutNotes);
+        let ready = |dir: &Path| app_in(dir, Case::Ready);
+        with_lang(Lang::En, || {
+            double_click("try again, cancel", &failed, "Try again", "Cancel");
+            double_click("try again, hide", &failed, "Try again", "Hide");
+            double_click("update, cancel", &found, "Update", "Cancel");
+            double_click("cancel, update", &downloading_without_notes, "Cancel", "Update");
+            double_click("install, try again", &ready, "Install and restart", "Try again");
+            double_click("install, later", &ready, "Install and restart", "Later");
+        });
+        // "Ẩn" reaches under "Cập nhật"; "Hide" ends before "Update" begins.
+        with_lang(Lang::Vi, || {
+            double_click("thử lại, hủy", &failed, "Thử lại", "Hủy");
+            double_click("thử lại, ẩn", &failed, "Thử lại", "Ẩn");
+            double_click("cập nhật, hủy", &found, "Cập nhật", "Hủy");
+            double_click("cập nhật, ẩn", &found, "Cập nhật", "Ẩn");
+            double_click("hủy, cập nhật", &downloading_without_notes, "Hủy", "Cập nhật");
+        });
+    }
+
+    #[test]
+    fn a_double_click_on_the_sidebar_entry_does_not_change_the_language() {
+        // The full sidebar, then the rail.
+        for size in [DEFAULT_VIEWPORT, MIN_VIEWPORT] {
+            with_lang(Lang::Vi, || {
+                let closed = |dir: &Path| {
+                    let mut app = app_in(dir, Case::Found);
+                    let _ = app.update(AppMessage::Update(Message::Later));
+                    tick_frames(&mut app, 45);
+                    app
+                };
+                // Where "EN" (the sidebar) or "VI" (the rail) stands once the entry has gone.
+                let dir = tempfile::tempdir().expect("temp dir");
+                let mut probe = closed(dir.path());
+                let _ = probe.update(AppMessage::Update(Message::Open));
+                let language = if size == MIN_VIEWPORT { "VI" } else { "EN" };
+                let at = view_texts(&probe, size)
+                    .into_iter()
+                    .find(|(at, text)| text == language && at.x < 300.0)
+                    .expect("the language switch")
+                    .0
+                    .center();
+
+                let dir = tempfile::tempdir().expect("temp dir");
+                let mut app = closed(dir.path());
+                let first = click_app(&mut app, size, at);
+                assert_eq!(first, ["Update(Open)"], "{size:?}");
+                let second = click_app(&mut app, size, at);
+                assert_eq!(second.len(), 1, "the switch moved under the pointer: {second:?}");
+                assert!(second[0].starts_with("SetLanguage"), "{second:?}");
+                assert_eq!(git_canvas_core::lang::current(), Lang::Vi, "{size:?}");
+                tick_frames(&mut app, 200);
+                let third = click_app(&mut app, size, at);
+                assert!(third[0].starts_with("SetLanguage"), "{third:?}");
+                if size == DEFAULT_VIEWPORT {
+                    assert_eq!(git_canvas_core::lang::current(), Lang::En);
+                } else {
+                    assert_ne!(git_canvas_core::lang::current(), Lang::Vi);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_download_put_aside_is_followed_in_the_sidebar() {
+        for (lang, at_42, at_100, title) in [
+            (
+                Lang::Vi,
+                "Đang tải 100.200.300 · 42%",
+                "Đang tải 100.200.300 · 100%",
+                "Đang tải bản 100.200.300",
+            ),
+            (
+                Lang::En,
+                "Downloading 100.200.300 · 42%",
+                "Downloading 100.200.300 · 100%",
+                "Downloading 100.200.300",
+            ),
+        ] {
+            with_lang(lang, || {
+                let dir = tempfile::tempdir().expect("temp dir");
+                let mut app = hidden_download(dir.path(), 42);
+                assert!(!app.updates.card_open() && !card_drawn(&app));
+                assert!(shows(&app, at_42), "{:?}", view_words(&app));
+                assert!(!app.needs_animation_frames());
+                let _ = app.update(AppMessage::Update(Message::Percent(100)));
+                assert!(shows(&app, at_100) && !shows(&app, at_42));
+                assert!(!app.needs_animation_frames(), "only the words change");
+
+                let (entry, _) = view_texts(&app, DEFAULT_VIEWPORT)
+                    .into_iter()
+                    .find(|(_, text)| text == at_100)
+                    .expect("entry");
+                assert!(entry.height < 20.0, "one line: {entry:?}");
+                click_app(&mut app, DEFAULT_VIEWPORT, entry.center());
+                tick_frames(&mut app, 45);
+                assert!(app.updates.card_open() && shows(&app, title));
+                assert!(!shows(&app, at_100), "the card says it now");
+            });
+        }
+    }
+
+    #[test]
+    fn a_card_takes_no_press_before_it_can_be_seen() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        register_bundled_fonts_for_test();
+        with_lang(Lang::En, || {
+            let updates = updates_in(dir.path(), Case::Found);
+            let at = texts(card(&updates, false))
+                .into_iter()
+                .find(|(_, text)| text == "Update")
+                .expect("Update")
+                .0
+                .center();
+            for progress in [0.0, 0.05, 0.3, 0.6, 0.89] {
+                let clicked =
+                    overlay_harness::click_each(over_an_app_at(&updates, progress), SIZE, [at]);
+                assert_eq!(clicked, [], "at {progress}");
+                for button in overlay_harness::BUTTONS {
+                    let view = over_an_app_at(&updates, progress);
+                    assert_eq!(overlay_harness::press(view, SIZE, at, button), [], "at {progress}");
+                }
+                let view = over_an_app_at(&updates, progress);
+                assert_eq!(overlay_harness::scroll(view, SIZE, at), [], "at {progress}");
+            }
+            let clicked = overlay_harness::click_each(over_an_app_at(&updates, 0.95), SIZE, [at]);
+            assert_eq!(clicked, [Under::Card]);
+        });
+    }
+
+    fn rgb(colour: Color) -> [u8; 3] {
+        [colour.r, colour.g, colour.b].map(|v| (v * 255.0).round() as u8)
+    }
+
+    #[test]
+    fn the_mark_says_how_things_stand() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        with_lang(Lang::En, || {
+            for (case, colour) in [
+                (Case::Found, role::PRIMARY),
+                (Case::FoundBusy, role::WARNING),
+                (Case::Downloading, role::PRIMARY),
+                (Case::Looking, role::PRIMARY),
+                (Case::Ready, role::PRIMARY),
+                (Case::ReadyBusy, role::WARNING),
+                (Case::Failed, role::DANGER),
+                (Case::NotInstalled, role::DANGER),
+            ] {
+                let updates = updates_in(dir.path(), case);
+                let title = texts(card(&updates, case.busy()))[0].0;
+                let shot = Rig::new(SIZE.width, SIZE.height).frame(0, card(&updates, case.busy()));
+                // The mark is 4 wide and 9 before the title.
+                let mark = shot.pixel((title.x - 11.0) as u32, title.center_y() as u32);
+                assert!(distance(mark, rgb(colour)) <= 8, "{case:?}: {mark:?}");
+            }
+        });
+    }
+
+    /// The most `PRIMARY` pixels in one row between the card's words and its buttons.
+    fn bar_length(updates: &Updates, last_button: &str) -> usize {
+        let found = texts(card(updates, false));
+        let words = found[1].0;
+        let buttons = found.iter().find(|(_, text)| text == last_button).expect("button").0;
+        let shot = Rig::new(SIZE.width, SIZE.height).frame(0, card(updates, false));
+        let left = (SIZE.width - EDGE_INSET - WIDTH + 16.0) as u32;
+        ((words.y + words.height) as u32..(buttons.y - 7.0) as u32)
+            .map(|y| {
+                (left..left + (WIDTH - 32.0) as u32)
+                    .filter(|&x| distance(shot.pixel(x, y), rgb(role::PRIMARY)) <= 8)
+                    .count()
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn the_bar_shows_how_far_the_download_is() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        with_lang(Lang::En, || {
+            let whole = WIDTH - 32.0;
+            let mut updates = updates_in(dir.path(), Case::Downloading);
+            for percent in [42, 80] {
+                let draft = BTreeMap::new();
+                let context = Context {
+                    storage_dir: dir.path(),
+                    busy: false,
+                    today: NaiveDate::from_ymd_opt(2026, 6, 15).expect("date"),
+                    year: YearOption::Specific(2026),
+                    draft: &draft,
+                };
+                let _ = updates.update(Message::Percent(percent), context);
+                let want = whole * f32::from(percent) / 100.0;
+                let length = bar_length(&updates, "Cancel") as f32;
+                assert!((length - want).abs() <= 6.0, "{percent}%: {length} of {whole}");
+            }
+            // No bar where there is nothing to measure.
+            for (case, button) in [(Case::Looking, "Cancel"), (Case::Found, "Update")] {
+                assert_eq!(bar_length(&updates_in(dir.path(), case), button), 0, "{case:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn the_sidebar_entry_is_there_in_explore_and_beside_an_open_drawer() {
+        with_lang(Lang::En, || {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let entry = "Version 9.9.9 available";
+            let mut app = app_in(dir.path(), Case::Found);
+            let _ = app.update(AppMessage::Update(Message::Later));
+            tick_frames(&mut app, 45);
+
+            let _ = app.update(AppMessage::ToggleDrawer(DrawerTab::Repo));
+            tick_frames(&mut app, 45);
+            assert!(app.active_drawer.is_some() && shows(&app, entry));
+            let _ = app.update(AppMessage::CloseDrawer);
+            tick_frames(&mut app, 45);
+
+            let _ = app.update(AppMessage::Explore(explore::Message::Enter));
+            tick_frames(&mut app, 90);
+            assert!(app.explore.is_open());
+            let (at, _) = view_texts(&app, DEFAULT_VIEWPORT)
+                .into_iter()
+                .find(|(_, text)| text == entry)
+                .expect("entry in Explore");
+            assert_eq!(click_app(&mut app, DEFAULT_VIEWPORT, at.center()), ["Update(Open)"]);
+            tick_frames(&mut app, 45);
+            assert!(card_drawn(&app) && shows(&app, "Version 9.9.9 is available"));
+        });
+    }
+
+    #[test]
+    fn a_click_beside_the_card_reaches_the_window_under_it() {
+        with_lang(Lang::En, || {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let mut app = app_in(dir.path(), Case::Found);
+            app.toasts.push(ToastKind::Error, "A message", Instant::now());
+            let found = view_texts(&app, DEFAULT_VIEWPORT);
+            let at = |word: &str| {
+                let found = found.iter().find(|(_, text)| text == word);
+                found.unwrap_or_else(|| panic!("no {word:?}")).0.center()
+            };
+            let (step, year) = (at("Target repo"), at("2025"));
+            let (_, list) = card_and_toasts(&app, DEFAULT_VIEWPORT);
+            let dismiss = Point::new(list.x + list.width - 24.0, list.center_y());
+            assert!(card_drawn(&app));
+            let clicked = click_app(&mut app, DEFAULT_VIEWPORT, step);
+            assert!(clicked.iter().any(|m| m.starts_with("SelectStep")), "{clicked:?}");
+            let clicked = click_app(&mut app, DEFAULT_VIEWPORT, year);
+            assert!(!clicked.is_empty(), "the year chip left of the card: {year:?}");
+            let clicked = click_app(&mut app, DEFAULT_VIEWPORT, dismiss);
+            assert!(clicked.iter().any(|m| m.starts_with("DismissToast")), "{clicked:?}");
+            assert!(app.updates.card_open(), "the card stays");
+        });
+    }
+
+    fn four_toasts() -> ToastStack {
+        let mut toasts = ToastStack::default();
+        for n in 0..4 {
+            let words = format!(
+                "Could not open the link {n}: https://github.com/a-long-organization-name/a-very-long-repository-path/issues/1234567890"
+            );
+            toasts.push(ToastKind::Error, words, Instant::now());
+        }
+        toasts
+    }
+
+    /// Where the leftmost drawn pixel of a frame is, when only the toasts are drawn; the right
+    /// edge while nothing is drawn yet.
+    fn toasts_left(shot: &Shot) -> u32 {
+        let backdrop = shot.pixel(0, 0);
+        (0..SIZE.width as u32)
+            .find(|&x| (0..SIZE.height as u32).any(|y| distance(shot.pixel(x, y), backdrop) > 12))
+            .unwrap_or(SIZE.width as u32)
+    }
+
+    #[test]
+    fn the_toasts_glide_aside_and_back_and_then_rest() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        register_bundled_fonts_for_test();
+        with_lang(Lang::En, || {
+            let updates = updates_in(dir.path(), Case::FoundWithLongNotes);
+            let toasts = four_toasts();
+            let view = |card: bool| -> Element<'_, Message> {
+                let card = card.then(|| measured(&updates, false)).flatten();
+                make_room(toast_stack(&toasts, |_| Message::Later), card)
+            };
+            let home = SIZE.width - 20.0 - 360.0;
+            let aside = home - WIDTH - 8.0;
+            let near = |left: u32, x: f32| (left as f32 - x).abs() <= 16.0;
+            for reduced in [false, true] {
+                crate::motion::set_reduced_motion(reduced);
+                let mut rig = Rig::new(SIZE.width, SIZE.height);
+                let mut ms = 0;
+                let mut frames = |rig: &mut Rig, card: bool, count: u32| {
+                    let mut lefts = Vec::new();
+                    let mut asks = false;
+                    for _ in 0..count {
+                        let shot = rig.frame(ms, view(card));
+                        ms += 16;
+                        asks = shot.asks;
+                        lefts.push(toasts_left(&shot));
+                    }
+                    (lefts, asks)
+                };
+                let (lefts, asks) = frames(&mut rig, false, 40);
+                assert!(near(lefts[39], home) && !asks, "{lefts:?}");
+                for (card, from, to) in [(true, home, aside), (false, aside, home)] {
+                    let (lefts, asks) = frames(&mut rig, card, 60);
+                    if reduced {
+                        assert!(near(lefts[0], to), "{card}: {lefts:?}");
+                    } else {
+                        assert!(near(lefts[0], from), "{card}: no jump: {lefts:?}");
+                        let way = |left: &u32| {
+                            (*left as f32 - from).abs() / (to - from).abs() > 0.2
+                                && (*left as f32 - to).abs() / (to - from).abs() > 0.2
+                        };
+                        assert!(lefts.iter().any(way), "{card}: it glides: {lefts:?}");
+                    }
+                    assert!(near(lefts[59], to) && !asks, "{card}: {lefts:?}");
+                }
+            }
+            crate::motion::set_reduced_motion(false);
+        });
+    }
+
+    #[test]
+    fn a_short_card_leaves_the_toasts_where_they_are() {
+        with_lang(Lang::En, || {
+            for case in [Case::Found, Case::Downloading, Case::Ready, Case::Failed] {
+                let dir = tempfile::tempdir().expect("temp dir");
+                let mut app = app_in(dir.path(), case);
+                app.toasts.push(ToastKind::Error, "A message", Instant::now());
+                app.toasts.push(ToastKind::Error, "Another message", Instant::now());
+                for size in [MIN_VIEWPORT, DEFAULT_VIEWPORT] {
+                    let (card, toasts) = card_and_toasts(&app, size);
+                    assert!(card.height > 50.0, "{card:?}");
+                    assert_eq!(toasts.x + toasts.width, size.width - 20.0, "{case:?} {size:?}");
+                }
+            }
+        });
+    }
+
     /// The card's box and the box of the toasts, in the window.
     fn card_and_toasts(app: &App, size: Size) -> (Rectangle, Rectangle) {
         register_bundled_fonts_for_test();
@@ -1054,7 +1716,7 @@ mod tests {
                 assert!(toasts.width > 300.0 && toasts.height > 100.0, "{toasts:?}");
                 assert!(toasts.x >= 0.0, "{toasts:?}");
                 assert!(
-                    toasts.x + toasts.width <= card.x,
+                    toasts.intersection(&card).is_none(),
                     "{toasts:?} covers {card:?} at {size:?}"
                 );
             }

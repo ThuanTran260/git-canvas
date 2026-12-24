@@ -38,7 +38,7 @@ use git_canvas_core::workflow::{
 use iced::widget::{
     column, container, image, operation, responsive, scrollable, text, text_editor, Stack, space,
 };
-use iced::{Element, Length, Padding, Point, Size, Subscription, Task};
+use iced::{Element, Length, Point, Size, Subscription, Task};
 
 use crate::anim::AnimState;
 use crate::cell_fx::{level_color, CellFx, CellKey, FxKind, PaintOrigin};
@@ -492,6 +492,8 @@ pub struct App {
     pub toasts: ToastStack,
     pub explore: Explore,
     pub updates: Updates,
+    /// The last press that put other buttons under the pointer, and when.
+    moved_buttons: Option<(update::Message, Instant)>,
     /// The marks of finished steps, and the light from one to the next.
     pub handover: HandOver,
     /// New commits being ticked: step 4 is drawn from the preview they keep.
@@ -524,6 +526,22 @@ struct WaveLinks {
     push: Option<Point>,
     /// When the last paint wave started.
     stroke: Option<Instant>,
+}
+
+/// True if `then` is sent from where the button that sent `first` was, now that `first` has
+/// changed what stands there.
+fn comes_up_under(then: &Message, first: &update::Message) -> bool {
+    use update::Message as Press;
+    match first {
+        // "Hủy" and "Ẩn" come up where "Cập nhật" and "Thử lại" were.
+        Press::Start => matches!(then, Message::Update(Press::Cancel | Press::Later)),
+        Press::Cancel => matches!(then, Message::Update(Press::Start)),
+        // A refused installer brings up "Thử lại" and "Để sau" there.
+        Press::Install => matches!(then, Message::Update(Press::Start | Press::Later)),
+        // The sidebar's entry goes, and the language switch comes down to its place.
+        Press::Open => matches!(then, Message::SetLanguage(_)),
+        _ => false,
+    }
 }
 
 /// Whether a message is the person's own doing. Only these may take the place a widget noted,
@@ -819,6 +837,7 @@ impl App {
             toasts: ToastStack::default(),
             explore: Explore::new(),
             updates,
+            moved_buttons: None,
             handover: HandOver::default(),
             commit_ticks: None,
             mark_clock: FrameClock::default(),
@@ -2021,9 +2040,26 @@ impl App {
         Subscription::batch(subs)
     }
 
+    /// True for the second half of a double click that lands on a button the first half put
+    /// there, which is not what the person pressed. Remembers the first halves.
+    fn is_second_of_a_double_click(&mut self, message: &Message) -> bool {
+        let now = self.fx_now.max(Instant::now());
+        let stray = self.moved_buttons.as_ref().is_some_and(|(first, at)| {
+            now.saturating_duration_since(*at) < DOUBLE_CLICK && comes_up_under(message, first)
+        });
+        if let Message::Update(press) = message {
+            use update::Message as Press;
+            let moves = matches!(press, Press::Start | Press::Cancel | Press::Install | Press::Open);
+            if moves && !stray {
+                self.moved_buttons = Some((press.clone(), now));
+            }
+        }
+        stray
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
         // The installer is started: nothing may begin before the app has closed.
-        if self.updates.is_leaving() {
+        if self.updates.is_leaving() || self.is_second_of_a_double_click(&message) {
             return Task::none();
         }
         let step = self.session.selected_step_id;
@@ -4234,12 +4270,27 @@ impl App {
         self.boot_screen_up() || self.autofill_modal.open || self.anim.is_modal_visible()
     }
 
-    /// The sidebar's way back to the update card: there while a release is known and the card is
-    /// closed.
+    /// The sidebar's way back to the update card: there while the card is closed and it has
+    /// something to say, a release or a failure.
     fn update_entry(&self) -> Option<(String, Message)> {
-        let offer = self.updates.offered().filter(|_| !self.updates.card_open())?;
-        let version = offer.version;
-        let label = tf!("Có bản mới {version}", "Version {version} available");
+        if self.updates.card_open() {
+            return None;
+        }
+        let label = match (self.updates.offered(), self.updates.phase()) {
+            (Some(offer), update::Phase::Downloading { percent }) => {
+                let version = offer.version;
+                tf!("Đang tải {version} · {percent}%", "Downloading {version} · {percent}%")
+            }
+            (Some(offer), _) => {
+                let version = offer.version;
+                tf!("Có bản mới {version}", "Version {version} available")
+            }
+            // No release is known, only that an update failed: the card has the way out.
+            (None, update::Phase::Failed(_)) => {
+                t!("Chưa cập nhật được", "The update did not finish").to_string()
+            }
+            (None, _) => return None,
+        };
         Some((label, Message::Update(update::Message::Open)))
     }
 
@@ -4375,13 +4426,9 @@ impl App {
         }
         let card_open = self.updates.card_open();
         let card = !self.update_card_covered() && (card_open || self.anim.is_update_visible());
+        let busy = self.session.is_repo_busy();
         if card {
-            let card = update_card(
-                &self.updates,
-                self.session.is_repo_busy(),
-                self.anim.update_eased(),
-                !card_open,
-            );
+            let card = update_card(&self.updates, busy, self.anim.update_eased(), !card_open);
             root = root.push(card.map(Message::Update));
         } else {
             root = root.push(absent());
@@ -4397,14 +4444,12 @@ impl App {
             root = root.push(absent());
         }
         // Always there: a toast that has left the stack still has to fade out. The toasts stand
-        // at the card's edge of the window, so they move aside while it is drawn.
-        let beside = if card { update_card::room_beside(self.anim.update_eased()) } else { 0.0 };
-        root = root.push(
-            container(toast_stack(&self.toasts, Message::DismissToast))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .padding(Padding::ZERO.right(beside)),
-        );
+        // at the card's edge of the window, and move aside when they would meet it.
+        let measured = card.then(|| update_card::measured(&self.updates, busy)).flatten();
+        root = root.push(update_card::make_room(
+            toast_stack(&self.toasts, Message::DismissToast),
+            measured.map(|card| card.map(Message::Update)),
+        ));
         wave_scope(root, &self.waves)
     }
 }
