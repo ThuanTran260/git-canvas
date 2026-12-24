@@ -1623,7 +1623,9 @@ fn export_round_snapshots_when_enabled() {
         let mut holding_state = HoldConfirmState::new(Duration::from_millis(900));
         let t0 = Instant::now();
         holding_state.start(t0);
-        assert!(!holding_state.advance(t0 + Duration::from_millis(495)));
+        for at in (45..=495).step_by(50) {
+            assert!(!holding_state.advance(t0 + Duration::from_millis(at)));
+        }
         let push_holding_btn = iced::widget::container(hold_confirm_button(
             HoldConfirmButton::new(
                 &holding_state,

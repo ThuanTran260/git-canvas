@@ -45,6 +45,7 @@ The owner likes how Explore moves and wants the older parts of the app brought i
 - **Order:** things that arrive together follow each other by 28 ms, at most 8 of them; the rest comes with the eighth.
 - **Leaving is quicker than arriving,** and what leaves takes no input from its first frame.
 - **Input at once:** what arrives takes clicks and keys from its first frame, at the place where it is drawn.
+- **Two exceptions, for safety [call]:** "Tạo N commit" comes up where "Xem trước" was pressed, so for 500 ms after that press it takes no click: the second half of a double click must not create commits. And a frame adds at most 100 ms to a hold, so a window that stood still cannot push, undo or clear by itself.
 - **Origin:** the point of the last action (`motion::note_action`). The app does not know a place for most keyboard actions (its buttons take no focus); then things arrive from the direction of travel only, or out of their own centre.
 - **Reduced motion:** every change is immediate, as in Explore. Every row of section 5 passes through this switch.
 - **Software renderer [call]:** rows 6, 7, 8, 12, 13, 14, the tick of row 10, and the block slide of today for row 3. Rows 1, 2, 4, 5, 9, 11 and the light of row 10 show their end state at once: they redraw large areas on the CPU.

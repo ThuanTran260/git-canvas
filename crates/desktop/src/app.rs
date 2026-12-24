@@ -159,6 +159,8 @@ struct YearEntry {
 const CLEAR_DRAFT_HOLD_DURATION: Duration = Duration::from_millis(900);
 const UNDO_HOLD_DURATION: Duration = Duration::from_millis(900);
 const ACTION_HOLD_DURATION: Duration = Duration::from_millis(1100);
+/// Two clicks within this time are a double click (the default of Windows).
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 const AVATAR_MAX_DIM: u32 = 36;
 const MAX_AVATAR_DECODE_DIM: u32 = 4096;
@@ -425,6 +427,8 @@ pub struct App {
     pub last_created_batch: Option<BatchRecord>,
     pub just_pushed: bool,
     pub last_push_summary: Option<PushRepoResponse>,
+    /// The last press of "Xem trước N commit →".
+    proceeded_at: Option<Instant>,
     /// The system's window to choose a folder is open; a second press opens no other.
     folder_window_open: bool,
     pub schedule_expanded: bool,
@@ -748,6 +752,7 @@ impl App {
             last_created_batch: None,
             just_pushed: false,
             last_push_summary: None,
+            proceeded_at: None,
             folder_window_open: false,
             schedule_expanded: false,
             schedule_start_draft: None,
@@ -3073,6 +3078,7 @@ impl App {
             }
             Message::ProceedToCommitsFromDraft => {
                 self.heatmap_focus_active = false;
+                self.proceeded_at = Some(self.fx_now.max(Instant::now()));
                 self.close_drawer();
                 let prev_step = self.session.selected_step_id;
                 self.session.select_step(StepId::Commits);
@@ -3130,6 +3136,15 @@ impl App {
                     return Task::none();
                 }
                 if self.current_lock().lock_unverified || !self.preview_matches_inputs() {
+                    return Task::none();
+                }
+                // "Tạo N commit" comes up under the pointer that pressed "Xem trước": the second
+                // half of a double click there is not a wish to create them.
+                let now = self.fx_now.max(Instant::now());
+                if self
+                    .proceeded_at
+                    .is_some_and(|at| now.saturating_duration_since(at) < DOUBLE_CLICK)
+                {
                     return Task::none();
                 }
                 let confirmed = self.is_large_batch_confirmed_now();
@@ -4261,6 +4276,23 @@ pub mod tests {
         t0 + Duration::from_millis(frames * 16)
     }
 
+    /// The frames of the `ms` after `from`, as a hold needs them (one jump would be a stall), up
+    /// to the one that ends the hold.
+    pub fn frames_for(app: &mut App, from: Instant, ms: u64) {
+        let holds = |app: &App| {
+            [&app.clear_draft_hold, &app.undo_hold, &app.action_hold].iter().any(|h| h.is_holding())
+        };
+        // Frames drawn before may have run ahead of the clock.
+        let from = from.max(app.fx_now);
+        for at in (50..=ms).step_by(50) {
+            let held = holds(app);
+            let _ = app.update(Message::AnimationTick(from + Duration::from_millis(at)));
+            if held && !holds(app) {
+                break;
+            }
+        }
+    }
+
     /// Pins "today" to 15 June of the current year, so dates a few days back stay
     /// inside the viewed year even when the suite runs on 1-3 January.
     pub fn pin_mid_year(app: &mut App) {
@@ -4553,7 +4585,7 @@ pub mod tests {
         assert!(app.waves.is_empty(), "let go early");
 
         act(&mut app, Message::ActionHoldStart);
-        let _ = app.update(Message::AnimationTick(Instant::now() + Duration::from_millis(1150)));
+        frames_for(&mut app, Instant::now(), 1150);
         assert_eq!(app.session.running_activity(), Some(ActivityKind::Push));
         assert_eq!(waves_of(&app), vec![(HERE, 0.15)]);
 
@@ -5450,7 +5482,7 @@ pub mod tests {
         let t0 = Instant::now();
         app.action_hold.start(t0);
         assert!(app.needs_animation_frames());
-        let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(1150)));
+        frames_for(&mut app, t0, 1150);
         assert!(!app.action_hold.is_holding());
         assert!(app.toasts.has_active());
         assert!(app.needs_toast_expiry_ticks() && !app.needs_animation_frames());
@@ -5861,8 +5893,9 @@ pub mod tests {
 
         let t0 = Instant::now();
         app.clear_draft_hold.start(t0);
-        assert!(!app.clear_draft_hold.advance(t0 + Duration::from_millis(500)));
-        let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(950)));
+        frames_for(&mut app, t0, 500);
+        assert!(app.clear_draft_hold.is_holding() && !app.draft_counts.is_empty());
+        frames_for(&mut app, t0, 950);
         assert!(app.draft_counts.is_empty());
         assert_eq!(app.heatmap_grid.total_planned, 0);
     }
@@ -6314,6 +6347,34 @@ pub mod tests {
         assert_eq!(app.session.running_activity(), Some(ActivityKind::Execute));
     }
 
+    /// Over the same place "Xem trước" turns into "Tạo N commit".
+    #[test]
+    fn a_double_click_on_the_dry_run_button_creates_no_commits() {
+        // The preview is there already, or it comes between the two clicks.
+        for ready in [true, false] {
+            let (mut app, _) = app_with_ready_repo_and_draft();
+            app.only_empty_cells = false;
+            if ready {
+                app.preview_request_key = Some(app.current_preview_input_key());
+                app.preview = Some(sample_preview_with_commit());
+            }
+            let _ = app.update(Message::ProceedToCommitsFromDraft);
+            if !ready {
+                let _ = app.update(Message::PreviewCompleted(Ok(sample_preview_with_commit())));
+            }
+            assert!(app.preview.is_some());
+
+            let _ = app.update(Message::ExecuteCommits);
+            assert_eq!(app.session.running_activity(), None, "preview ready before: {ready}");
+
+            // A click of its own, once a double click is over.
+            let later = Instant::now() + Duration::from_millis(510);
+            let _ = app.update(Message::AnimationTick(later));
+            let _ = app.update(Message::ExecuteCommits);
+            assert_eq!(app.session.running_activity(), Some(ActivityKind::Execute));
+        }
+    }
+
     #[test]
     fn execute_refused_while_lock_unverified() {
         let (mut app, _) = app_with_ready_repo_and_draft();
@@ -6419,7 +6480,7 @@ pub mod tests {
         // Control: the same state without a refusal starts the undo.
         let t0 = Instant::now();
         app.undo_hold.start(t0);
-        let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(3100)));
+        frames_for(&mut app, t0, 3100);
         assert_eq!(app.session.running_activity(), Some(ActivityKind::Undo));
         app.session.activity_end(ActivityKind::Undo, true);
 
@@ -6428,7 +6489,7 @@ pub mod tests {
         }
         let t1 = Instant::now();
         app.undo_hold.start(t1);
-        let _ = app.update(Message::AnimationTick(t1 + Duration::from_millis(3100)));
+        frames_for(&mut app, t1, 3100);
         assert_eq!(app.session.running_activity(), None);
     }
 
@@ -6559,13 +6620,13 @@ pub mod tests {
         // A hold that was already running when the status became unconfirmed must not push.
         let t0 = Instant::now();
         app.action_hold.start(t0);
-        let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(1150)));
+        frames_for(&mut app, t0, 1150);
         assert_eq!(app.session.running_activity(), None);
 
         app.status_unconfirmed = false;
         let t1 = Instant::now();
         app.action_hold.start(t1);
-        let _ = app.update(Message::AnimationTick(t1 + Duration::from_millis(1150)));
+        frames_for(&mut app, t1, 1150);
         assert_eq!(app.session.running_activity(), Some(ActivityKind::Push));
     }
 
@@ -6585,7 +6646,7 @@ pub mod tests {
 
         let _ = app.update(Message::ActionHoldStart);
         assert!(app.action_hold.is_holding());
-        let _ = app.update(Message::AnimationTick(Instant::now() + Duration::from_millis(1200)));
+        frames_for(&mut app, Instant::now(), 1200);
         assert_eq!(app.session.running_activity(), Some(ActivityKind::Push));
     }
 
@@ -6595,7 +6656,7 @@ pub mod tests {
         app.status_unconfirmed = true;
 
         let _ = app.update(Message::ActionHoldStart);
-        let _ = app.update(Message::AnimationTick(Instant::now() + Duration::from_millis(1200)));
+        frames_for(&mut app, Instant::now(), 1200);
         assert_eq!(app.session.running_activity(), None);
     }
 
@@ -7396,7 +7457,7 @@ pub mod tests {
 
         let t0 = Instant::now();
         app.clear_draft_hold.start(t0);
-        let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(950)));
+        frames_for(&mut app, t0, 950);
 
         assert!(!app.draft_counts.contains_key(&date));
         assert_eq!(app.draft_counts.get(&other_year).copied(), Some(3));
@@ -8457,7 +8518,7 @@ pub mod tests {
 
         let t0 = Instant::now();
         app.clear_draft_hold.start(t0);
-        let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(950)));
+        frames_for(&mut app, t0, 950);
 
         assert!(app.year_draft_is_empty());
         assert!(app.cell_fx.live_kinds().contains(&FxKind::ClearAll));
@@ -8471,7 +8532,7 @@ pub mod tests {
         app.rebuild_heatmap_grid();
         let t0 = Instant::now();
         app.clear_draft_hold.start(t0);
-        let _ = app.update(Message::AnimationTick(t0 + Duration::from_millis(950)));
+        frames_for(&mut app, t0, 950);
         let _ = app.update(Message::HeatmapPaint(days_ago(&app, 1), PaintOrigin::Press));
         let kinds = app.cell_fx.live_kinds();
         assert!(kinds.contains(&FxKind::Paint) && kinds.contains(&FxKind::ClearAll));

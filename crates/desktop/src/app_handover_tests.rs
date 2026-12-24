@@ -195,7 +195,7 @@ fn a_press_held_on_the_buttons_place_does_not_create_again() {
     reply(&mut app);
     let mut rig = action_row_under(&app, at);
     assert_eq!(on_action_row(&mut app, &mut rig, PRESS), ["ActionHoldStart"]);
-    let _ = app.update(Message::AnimationTick(Instant::now() + Duration::from_millis(1150)));
+    super::tests::frames_for(&mut app, Instant::now(), 1150);
     assert_eq!(app.session.running_activity(), Some(ActivityKind::Push));
     assert!(app.executing_counts.is_empty(), "no second batch");
 }
@@ -214,7 +214,7 @@ fn a_press_begun_before_the_reply_starts_nothing() {
         "{released:?}"
     );
     assert!(!app.action_hold.is_holding());
-    let _ = app.update(Message::AnimationTick(Instant::now() + Duration::from_millis(1150)));
+    super::tests::frames_for(&mut app, Instant::now(), 1150);
     assert_eq!(app.session.running_activity(), None);
     // The same place does take a press made now.
     assert_eq!(on_action_row(&mut app, &mut rig, PRESS), ["ActionHoldStart"]);
@@ -479,7 +479,7 @@ fn the_persons_actions_arm_their_step() {
     let _ = app.update(Message::SelectStep(StepId::Push));
     let _ = app.update(Message::ActionHoldStart);
     assert!(!app.handover.is_armed(StepId::Push), "not before the hold is through");
-    let _ = app.update(Message::AnimationTick(Instant::now() + Duration::from_millis(1150)));
+    super::tests::frames_for(&mut app, Instant::now(), 1150);
     assert_eq!(app.session.running_activity(), Some(ActivityKind::Push));
     assert!(app.handover.is_armed(StepId::Push));
 }

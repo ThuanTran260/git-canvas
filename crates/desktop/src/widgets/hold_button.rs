@@ -21,12 +21,18 @@ use crate::widgets::pressable::{dipped_bounds, mix_color, Dip, Lift};
 use crate::widgets::wave_link;
 use crate::theme::{role, radii, tokens, UI_FONT, UI_FONT_MEDIUM, UI_FONT_SEMIBOLD};
 
+/// The most one frame adds to a hold. After a stall the release may still be waiting in line, so
+/// the time in which nothing was drawn does not count.
+const LONGEST_HOLD_FRAME: Duration = Duration::from_millis(100);
+
 #[derive(Debug, Clone)]
 pub struct HoldConfirmState {
     pub pressing: bool,
     pub progress: f32,
     pub started_at: Option<Instant>,
     pub duration: Duration,
+    /// The frame that last moved the hold on.
+    seen_at: Option<Instant>,
 }
 
 impl HoldConfirmState {
@@ -36,6 +42,7 @@ impl HoldConfirmState {
             progress: 0.0,
             started_at: None,
             duration,
+            seen_at: None,
         }
     }
 
@@ -43,22 +50,29 @@ impl HoldConfirmState {
         self.pressing = true;
         self.progress = 0.0;
         self.started_at = Some(now);
+        self.seen_at = Some(now);
     }
 
     pub fn cancel(&mut self) {
         self.pressing = false;
         self.progress = 0.0;
         self.started_at = None;
+        self.seen_at = None;
     }
 
     pub fn advance(&mut self, now: Instant) -> bool {
         if !self.pressing {
             return false;
         }
-        let Some(started_at) = self.started_at else {
+        let Some(mut started_at) = self.started_at else {
             self.cancel();
             return false;
         };
+        let seen_at = self.seen_at.unwrap_or(started_at);
+        let frame = now.saturating_duration_since(seen_at);
+        started_at += frame.saturating_sub(LONGEST_HOLD_FRAME);
+        self.started_at = Some(started_at);
+        self.seen_at = Some(now.max(seen_at));
 
         let total_secs = self.duration.as_secs_f32();
         if total_secs <= 0.0 {
@@ -1143,6 +1157,11 @@ mod tests {
         }
     }
 
+    /// The frames of a hold after `t0`, from `from` to `to` ms; true when it completes in one.
+    fn frames(hold: &mut HoldConfirmState, t0: Instant, from: u64, to: u64) -> bool {
+        (from + 50..=to).step_by(50).any(|at| hold.advance(t0 + Duration::from_millis(at)))
+    }
+
     #[test]
     fn hold_confirm_advances_halfway_and_completes_once() {
         let t0 = Instant::now();
@@ -1153,7 +1172,7 @@ mod tests {
         assert!(hold.is_holding());
         assert_eq!(hold.progress, 0.0);
 
-        let completed_half = hold.advance(t0 + Duration::from_millis(500));
+        let completed_half = frames(&mut hold, t0, 0, 500);
         assert!(!completed_half);
         assert!(hold.is_holding());
         assert!(
@@ -1162,6 +1181,7 @@ mod tests {
             hold.progress
         );
 
+        assert!(!frames(&mut hold, t0, 500, 950));
         let completed_full = hold.advance(t0 + Duration::from_millis(1000));
         assert!(completed_full);
         assert!(!hold.is_holding());
@@ -1172,12 +1192,32 @@ mod tests {
     }
 
     #[test]
+    fn a_stall_does_not_complete_a_hold() {
+        let t0 = Instant::now();
+        let mut hold = HoldConfirmState::new(Duration::from_millis(1100));
+        hold.start(t0);
+        // Pressed, then nothing is drawn for five seconds: the release may still be waiting.
+        let mut now = t0 + Duration::from_millis(5000);
+        assert!(!hold.advance(now), "the stall completed the hold");
+        assert!(hold.progress < 0.1, "{}", hold.progress);
+
+        // Still held when the window is alive again: it completes from there.
+        let mut held = 0;
+        while !hold.advance(now) {
+            now += Duration::from_millis(16);
+            held += 16;
+            assert!(held < 2000, "never completed");
+        }
+        assert!((950..=1100).contains(&held), "{held} ms after the stall");
+    }
+
+    #[test]
     fn hold_confirm_cancel_resets_progress_and_prevents_firing() {
         let t0 = Instant::now();
         let mut hold = HoldConfirmState::new(Duration::from_millis(1000));
         hold.start(t0);
 
-        assert!(!hold.advance(t0 + Duration::from_millis(700)));
+        assert!(!frames(&mut hold, t0, 0, 700));
         assert!((hold.progress - 0.7).abs() < 0.01);
 
         hold.cancel();
@@ -1185,7 +1225,7 @@ mod tests {
         assert_eq!(hold.progress, 0.0);
         assert!(hold.started_at.is_none());
 
-        assert!(!hold.advance(t0 + Duration::from_millis(2000)));
+        assert!(!frames(&mut hold, t0, 700, 2000));
         assert!(!hold.is_holding());
         assert_eq!(hold.progress, 0.0);
     }
