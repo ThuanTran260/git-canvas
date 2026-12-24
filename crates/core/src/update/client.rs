@@ -42,7 +42,10 @@ struct Asset {
 }
 
 fn keys_in(text: &str) -> Vec<String> {
-    text.lines()
+    // A byte order mark would turn the first comment into a key.
+    text.strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .lines()
         .filter_map(|line| line.split('#').next())
         .map(str::trim)
         .filter(|key| !key.is_empty())
@@ -119,12 +122,13 @@ impl UpdateClient {
             .timeout(RELEASE_TIMEOUT)
             .send()
             .await
-            .map_err(failure)?;
+            // However a check fails, no download "stopped halfway".
+            .map_err(|_| UpdateError::Network)?;
         // The answer of a repository without a release.
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let response = response.error_for_status().map_err(failure)?;
+        let response = response.error_for_status().map_err(|_| UpdateError::Network)?;
         let body = read_body(response, MAX_RELEASE_BYTES, |_| {})
             .await
             .map_err(|_| UpdateError::Network)?;
@@ -209,11 +213,17 @@ mod tests {
         length: Option<usize>,
         /// Keeps the connection open and silent after the body.
         hang: bool,
+        /// Reads the request and then says nothing at all.
+        silent: bool,
     }
 
     fn ok(body: impl Into<Vec<u8>>) -> Reply {
         let body = body.into();
-        Reply { status: "200 OK", length: Some(body.len()), body, hang: false }
+        Reply { status: "200 OK", length: Some(body.len()), body, hang: false, silent: false }
+    }
+
+    fn silence() -> Reply {
+        Reply { silent: true, ..ok("") }
     }
 
     fn not_found() -> Reply {
@@ -236,6 +246,10 @@ mod tests {
         seen.lock().expect("seen").push(path.clone());
 
         let reply = route(&path);
+        if reply.silent {
+            std::thread::sleep(Duration::from_secs(5));
+            return;
+        }
         let length = reply.length.map(|n| format!("Content-Length: {n}\r\n")).unwrap_or_default();
         let head = format!("HTTP/1.1 {}\r\n{length}Connection: close\r\n\r\n", reply.status);
         // The client may hang up early; that is part of several tests.
@@ -351,6 +365,9 @@ mod tests {
     fn keys_are_the_lines_that_are_not_comments() {
         assert_eq!(keys_in("# owner's key\r\n\r\n  abc+/=  \r\ndef # old\n"), ["abc+/=", "def"]);
         assert!(keys_in("# only a comment\n").is_empty());
+        // An editor may put a byte order mark in front.
+        assert!(keys_in("\u{feff}# only a comment\r\n").is_empty());
+        assert_eq!(keys_in("\u{feff}abc\n"), ["abc"]);
     }
 
     #[tokio::test]
@@ -384,10 +401,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_login_page_is_no_release() {
+        // A good release behind 2 MiB of padding: only the size limit refuses it.
+        let padded = [vec![b' '; 2 * 1024 * 1024], full_release().body].concat();
         for reply in [
             ok("<html><body>Sign in to the hotel Wi-Fi</body></html>"),
             ok("{}"),
-            ok(vec![b' '; 2 * 1024 * 1024]),
+            ok(padded),
             Reply { status: "403 Forbidden", ..ok("rate limited") },
         ] {
             let (url, _) = serve(1, move |_| reply.clone());
@@ -467,6 +486,32 @@ mod tests {
             let started = Instant::now();
             assert_eq!(
                 download(setup, ok(SIGNATURE)).await.map(|_| ()),
+                Err(UpdateError::Stalled),
+                "{what}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(3), "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_is_given_up() {
+        let (url, seen) = serve(1, |_| silence());
+        let started = Instant::now();
+        // A check that fails is never "the download stopped": nothing was being downloaded.
+        assert_eq!(
+            client_for(&url, false).find(version("1.0.0")).await,
+            Err(UpdateError::Network)
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(seen.lock().expect("seen").len(), 1);
+
+        for (what, setup, signature) in [
+            ("at the signature", ok(SETUP), silence()),
+            ("at the setup", silence(), ok(SIGNATURE)),
+        ] {
+            let started = Instant::now();
+            assert_eq!(
+                download(setup, signature).await.map(|_| ()),
                 Err(UpdateError::Stalled),
                 "{what}"
             );

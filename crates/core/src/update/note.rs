@@ -1,10 +1,13 @@
 //! `.tool-update.json`: what one run of the app hands over to the next around an update.
 
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::path::Path;
+use std::time::Duration;
 
 use chrono::NaiveDate;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use serde_json::Value;
 
 use super::Version;
 use crate::calendar::{parse_date, YearOption};
@@ -13,6 +16,9 @@ use crate::storage::write_file_atomic;
 use crate::tf;
 
 const FILE_NAME: &str = ".tool-update.json";
+/// A virus scanner or a backup tool can hold the file for a moment.
+const MAX_READ_RETRIES: usize = 5;
+const READ_RETRY_WAIT: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UpdateNote {
@@ -30,54 +36,86 @@ pub struct SavedDraft {
     pub counts: BTreeMap<String, u32>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct StoredNote {
     installing: Option<String>,
     draft: Option<StoredDraft>,
     shown: Option<(String, String)>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct StoredDraft {
     year: String,
     counts: BTreeMap<String, u32>,
 }
 
-/// Never fails: a note that is missing or cannot be understood is an empty one.
+/// Never fails: a note that is missing, stays locked or cannot be understood is an empty one.
 pub fn load_note(storage_dir: &Path) -> UpdateNote {
-    std::fs::read(storage_dir.join(FILE_NAME))
-        .ok()
+    read_past_a_lock(&storage_dir.join(FILE_NAME))
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .and_then(note_from)
+        .and_then(|stored| note_from(&stored))
         .unwrap_or_default()
 }
 
-fn note_from(stored: StoredNote) -> Option<UpdateNote> {
-    let installing = match stored.installing {
-        Some(version) => Some(Version::parse(&version)?),
-        None => None,
+/// The bytes of `file`, trying again while something else holds it. A missing file answers at once.
+fn read_past_a_lock(file: &Path) -> Option<Vec<u8>> {
+    for _ in 0..MAX_READ_RETRIES {
+        match std::fs::read(file) {
+            Err(err) if is_locked(&err) => std::thread::sleep(READ_RETRY_WAIT),
+            result => return result.ok(),
+        }
+    }
+    std::fs::read(file).ok()
+}
+
+/// What `storage.rs` retries its rename on: access denied, sharing and lock violations.
+fn is_locked(err: &std::io::Error) -> bool {
+    matches!(err.kind(), ErrorKind::PermissionDenied | ErrorKind::WouldBlock)
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// Each field stands for itself: a bad `installing` or `shown` is left out alone. Only a draft
+/// whose year cannot be read makes the whole note unreadable.
+fn note_from(stored: &Value) -> Option<UpdateNote> {
+    let stored = stored.as_object()?;
+    let draft = match stored.get("draft") {
+        None | Some(Value::Null) => None,
+        Some(draft) => Some(draft_from(draft)?),
     };
-    let shown = match stored.shown {
-        Some((version, day)) => Some((Version::parse(&version)?, parse_date(&day)?)),
-        None => None,
-    };
-    let draft = match stored.draft {
-        Some(draft) => Some(SavedDraft {
-            year: year_from(&draft.year)?,
+    Some(UpdateNote {
+        installing: stored.get("installing").and_then(Value::as_str).and_then(Version::parse),
+        draft,
+        shown: stored.get("shown").and_then(shown_from),
+    })
+}
+
+fn shown_from(shown: &Value) -> Option<(Version, NaiveDate)> {
+    match shown.as_array()?.as_slice() {
+        [version, day] => Some((Version::parse(version.as_str()?)?, parse_date(day.as_str()?)?)),
+        _ => None,
+    }
+}
+
+/// `None` when the year cannot be read. A day that cannot be painted is left out on its own: the
+/// painted days are the person's work, so one damaged entry does not cost the others.
+fn draft_from(draft: &Value) -> Option<SavedDraft> {
+    let year = year_from(draft.get("year")?.as_str()?)?;
+    let counts = draft
+        .get("counts")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(day, count)| {
             // The same limits as painting: a real day and 1 to 50 commits.
-            counts: draft
-                .counts
-                .into_iter()
-                .filter(|(day, count)| {
-                    (1..=MAX_PLANNED_COUNT).contains(count)
-                        && parse_date(day)
-                            .is_some_and(|date| date.format("%Y-%m-%d").to_string() == *day)
-                })
-                .collect(),
-        }),
-        None => None,
-    };
-    Some(UpdateNote { installing, draft, shown })
+            let count = u32::try_from(count.as_u64()?)
+                .ok()
+                .filter(|count| (1..=MAX_PLANNED_COUNT).contains(count))?;
+            let real = parse_date(day)
+                .is_some_and(|date| date.format("%Y-%m-%d").to_string() == *day);
+            real.then(|| (day.clone(), count))
+        })
+        .collect();
+    Some(SavedDraft { year, counts })
 }
 
 /// The reverse of `YearOption::as_api_string`.
@@ -106,6 +144,7 @@ pub fn save_note(storage_dir: &Path, note: &UpdateNote) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn version(text: &str) -> Version {
         Version::parse(text).expect(text)
@@ -178,6 +217,77 @@ mod tests {
                 counts: BTreeMap::from([("2026-01-01".into(), 1), ("2026-01-04".into(), 50)]),
             })
         );
+    }
+
+    #[test]
+    fn a_bad_field_does_not_take_the_painted_days_with_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let draft = Some(SavedDraft {
+            year: YearOption::Specific(2026),
+            counts: BTreeMap::from([("2026-01-01".into(), 3)]),
+        });
+        let installing = Some(version("1.1.0"));
+        let shown = Some((version("1.1.0"), day("2026-12-24")));
+        let good = r#""draft":{"year":"2026","counts":{"2026-01-01":3}}"#;
+        for (fields, installing, shown) in [
+            (r#""installing":"next","shown":["1.1.0","2026-12-24"]"#, None, shown),
+            (r#""installing":"1.1.0","shown":["1.1.0","x"]"#, installing, None),
+            (r#""installing":"1.1.0","shown":["1.1.0"]"#, installing, None),
+            (r#""installing":5,"shown":"yesterday""#, None, None),
+        ] {
+            let json = format!("{{{good},{fields}}}");
+            std::fs::write(dir.path().join(".tool-update.json"), &json).expect("write");
+            let expected = UpdateNote { installing, draft: draft.clone(), shown };
+            assert_eq!(load_note(dir.path()), expected, "{json}");
+        }
+
+        // One damaged day does not cost the others.
+        std::fs::write(
+            dir.path().join(".tool-update.json"),
+            r#"{"draft":{"year":"2026","counts":{
+                "2026-01-01":3,"2026-01-02":-1,"2026-01-03":1.5,"2026-01-04":"2",
+                "2026-01-05":null,"2026-01-06":4294967297,"2026-01-07":[1]}}}"#,
+        )
+        .expect("write");
+        assert_eq!(load_note(dir.path()).draft, draft);
+    }
+
+    #[test]
+    fn a_missing_note_answers_at_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let started = std::time::Instant::now();
+        assert_eq!(load_note(dir.path()), UpdateNote::default());
+        assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    /// A virus scanner or a backup tool can hold the file just when the app starts.
+    #[cfg(windows)]
+    #[test]
+    fn a_note_locked_for_a_moment_is_still_read() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let note = UpdateNote { installing: Some(version("1.1.0")), ..UpdateNote::default() };
+        save_note(dir.path(), &note).expect("save");
+        let file = dir.path().join(".tool-update.json");
+        // No sharing: every other open fails while this handle lives.
+        let lock = || {
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).expect("lock")
+        };
+
+        let held = lock();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            drop(held);
+        });
+        assert_eq!(load_note(dir.path()), note);
+        release.join().expect("release");
+
+        // A lock that stays is given up on, soon.
+        let _held = lock();
+        let started = std::time::Instant::now();
+        assert_eq!(load_note(dir.path()), UpdateNote::default());
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

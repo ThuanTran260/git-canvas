@@ -9,6 +9,7 @@ pub use client::UpdateClient;
 pub use note::{load_note, save_note, SavedDraft, UpdateNote};
 pub use verified::VerifiedSetup;
 
+use crate::browse::patch::unsafe_to_draw;
 use crate::lang::{self, Lang};
 use crate::{t, tf};
 
@@ -104,7 +105,13 @@ fn notes_under(body: &str, heading: &str) -> Vec<String> {
 }
 
 fn note_line(line: &str) -> Option<String> {
-    let line: String = line.chars().filter(|c| !c.is_control()).collect();
+    // The text is not signed: a line separator becomes a space, and whatever else could break or
+    // reorder the screen goes.
+    let line: String = line
+        .chars()
+        .map(|c| if matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c })
+        .filter(|&c| !unsafe_to_draw(c))
+        .collect();
     let line = line.trim_start();
     let line = line
         .strip_prefix("- ")
@@ -343,6 +350,24 @@ mod tests {
                 "five".to_string(),
             ]
         );
+    }
+
+    /// U+2029 beside text of another direction crashes the text shaper, and the direction marks
+    /// show a line in another order than it was written.
+    #[test]
+    fn notes_cannot_break_or_reorder_the_shown_text() {
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        let marks = "\u{200e}\u{200f}\u{61c}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}";
+        let body = format!(
+            "## English\n- a\u{2029}\u{5d0}\n- b\u{2028}c\n- {marks}\n- \u{2029}\n- safe\u{202e}gpj.exe\n- {family}\n"
+        );
+        assert_eq!(
+            lines_in(&Notes::parse(&body), Lang::En),
+            ["a \u{5d0}", "b c", "safegpj.exe", family]
+        );
+        // What is taken out does not count towards the 120 characters.
+        let marked = format!("## English\n- {marks}{}\n", "y".repeat(120));
+        assert_eq!(lines_in(&Notes::parse(&marked), Lang::En), ["y".repeat(120)]);
     }
 
     #[test]
