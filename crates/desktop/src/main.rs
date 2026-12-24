@@ -32,6 +32,8 @@ mod pending;
 mod refresh;
 mod stage;
 mod theme;
+mod update;
+mod update_host;
 #[cfg(test)]
 mod lang_audit_tests;
 #[cfg(test)]
@@ -54,7 +56,7 @@ fn resolve_app_storage_dir() -> PathBuf {
     let base = dirs::data_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join("AppData").join("Roaming")))
         .unwrap_or_else(std::env::temp_dir)
-        .join(APP_IDENTIFIER);
+        .join(format!("{APP_IDENTIFIER}{}", update_host::NAME_SUFFIX));
     resolve_storage_dir(&base, cfg!(debug_assertions))
 }
 
@@ -80,7 +82,26 @@ fn load_window_icon() -> Option<iced::window::Icon> {
     iced::window::icon::from_rgba(rgba.into_raw(), w, h).ok()
 }
 
-struct SingleWorkerTokioExecutor(tokio::runtime::Runtime);
+/// How long leaving waits for blocking work that still runs, such as a read of what `gh` prints.
+/// Without a limit such a read holds the process, and an update waits only 30 s for the app.
+const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The runtime is there until the executor is dropped.
+struct SingleWorkerTokioExecutor(Option<tokio::runtime::Runtime>);
+
+impl SingleWorkerTokioExecutor {
+    fn runtime(&self) -> &tokio::runtime::Runtime {
+        self.0.as_ref().expect("the runtime lives as long as the executor")
+    }
+}
+
+impl Drop for SingleWorkerTokioExecutor {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_timeout(EXIT_WAIT);
+        }
+    }
+}
 
 impl iced::Executor for SingleWorkerTokioExecutor {
     fn new() -> Result<Self, std::io::Error> {
@@ -90,21 +111,21 @@ impl iced::Executor for SingleWorkerTokioExecutor {
             .thread_keep_alive(std::time::Duration::from_secs(5))
             .enable_all()
             .build()
-            .map(Self)
+            .map(|runtime| Self(Some(runtime)))
     }
 
     fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) {
-        drop(self.0.spawn(future));
+        drop(self.runtime().spawn(future));
     }
 
     fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
-        let _guard = self.0.enter();
+        let _guard = self.runtime().enter();
         f()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn block_on<T>(&self, future: impl std::future::Future<Output = T>) -> T {
-        self.0.block_on(future)
+        self.runtime().block_on(future)
     }
 }
 
@@ -194,8 +215,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn run(
     instance_guard: &mut Option<SingleInstance>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let instance = acquire_single_instance(SINGLE_INSTANCE_ID)
-        .map_err(std::io::Error::other)?;
+    let mutex = format!("{SINGLE_INSTANCE_ID}{}", update_host::NAME_SUFFIX);
+    let instance = acquire_single_instance(&mutex).map_err(std::io::Error::other)?;
     if !instance.is_single() {
         rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Info)
@@ -213,9 +234,10 @@ fn run(
     let services = build_app_services().map_err(std::io::Error::other)?;
 
     let window = app::window_plan(None);
+    let updates = update_host::detect();
     let builder = theme::BUNDLED_FONTS.into_iter().fold(
         iced::application(
-            move || app::App::boot(Arc::clone(&services)),
+            move || app::App::boot_with(Arc::clone(&services), updates.clone()),
             app::App::update,
             app::App::view,
         )
@@ -338,6 +360,28 @@ mod tests {
                 .expect("spawned future must deliver result"),
             99
         );
+    }
+
+    #[test]
+    fn leaving_does_not_wait_for_a_blocking_task_that_hangs() {
+        use iced::Executor as _;
+        let exec = SingleWorkerTokioExecutor::new().expect("executor init");
+        let (started, has_started) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        exec.enter(|| {
+            // Stands for a read of a pipe that nothing closes; it ends by itself after 20 s.
+            drop(tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = released.recv_timeout(std::time::Duration::from_secs(20));
+            }));
+        });
+        has_started.recv_timeout(std::time::Duration::from_secs(5)).expect("running");
+
+        let leaving = std::time::Instant::now();
+        drop(exec);
+        let waited = leaving.elapsed();
+        let _ = release.send(());
+        assert!(waited < std::time::Duration::from_secs(10), "{waited:?}");
     }
 
     #[test]

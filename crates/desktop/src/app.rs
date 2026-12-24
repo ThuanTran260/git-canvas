@@ -53,6 +53,8 @@ use crate::motion::{self, FrameClock, WaveField};
 use crate::pending::PendingPush;
 use crate::refresh::{level_changes, RefreshOutcome, RefreshVeil, TotalTween};
 use crate::theme::{self, radii, role};
+use crate::update::{self, Updates};
+use crate::update_host::{self, Host};
 use crate::views::autofill_modal::{
     autofill_modal_overlay, compute_autofill_preview_and_draft, default_modal_state,
     AutoFillModalProps, AutoFillModalState, AutoFillMode, AutoFillPlan,
@@ -251,6 +253,8 @@ fn decode_and_downscale_avatar(bytes: &[u8]) -> Result<DecodedAvatar, String> {
 pub enum Message {
     /// "Khám phá" and everything in it.
     Explore(explore::Message),
+    /// The update of the installed app.
+    Update(update::Message),
     SelectStep(StepId),
     FocusRepoStep(RepoFocusTarget),
     ToggleReducedMotion,
@@ -486,6 +490,7 @@ pub struct App {
     pub last_drawer_tab: DrawerTab,
     pub toasts: ToastStack,
     pub explore: Explore,
+    pub updates: Updates,
     /// The marks of finished steps, and the light from one to the next.
     pub handover: HandOver,
     /// New commits being ticked: step 4 is drawn from the preview they keep.
@@ -524,6 +529,9 @@ struct WaveLinks {
 /// and only these can start a wave through `App::link_wave`. The focus and absorb messages
 /// come along with a press on something else, so they are not.
 fn from_the_person(message: &Message) -> bool {
+    if let Message::Update(message) = message {
+        return message.is_from_the_person();
+    }
     !matches!(
         message,
         Message::AnimationTick(_)
@@ -671,11 +679,24 @@ fn scrolling_panel_body(content: Element<'_, Message>) -> container::Container<'
 const DETAIL_SCROLL_ID: &str = "detail-scroll";
 
 impl App {
+    /// A build that looks for no update, as the tests and the measurement runs do.
+    #[cfg(any(test, feature = "explore-bench"))]
     pub fn boot(services: Arc<AppServices>) -> (Self, Task<Message>) {
+        Self::boot_with(services, None)
+    }
+
+    pub fn boot_with(services: Arc<AppServices>, host: Option<Host>) -> (Self, Task<Message>) {
         let today = chrono::Local::now().date_naive();
-        let year_option = YearOption::Specific(today.year());
+        // Painted days an update handed over are there before the first grid is built.
+        let note = update_host::take_note(services.storage.storage_dir(), today);
+        let updates = host.map_or_else(Updates::off, |host| {
+            Updates::new(host, update_host::running_version(), &note)
+        });
+        let (year_option, draft_counts) = note.draft.map_or_else(
+            || (YearOption::Specific(today.year()), BTreeMap::new()),
+            |draft| (draft.year, draft.counts),
+        );
         let fetched_days = BTreeMap::new();
-        let draft_counts = BTreeMap::new();
         let only_empty_cells = true;
         let heatmap_grid = build_calendar_grid(
             year_option,
@@ -794,6 +815,7 @@ impl App {
             last_drawer_tab: DrawerTab::Repo,
             toasts: ToastStack::default(),
             explore: Explore::new(),
+            updates,
             handover: HandOver::default(),
             commit_ticks: None,
             mark_clock: FrameClock::default(),
@@ -1988,6 +2010,10 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        // The installer is started: nothing may begin before the app has closed.
+        if self.updates.is_leaving() {
+            return Task::none();
+        }
         let step = self.session.selected_step_id;
         let shown = self.shown_step();
         let drawer = self.active_drawer.is_some();
@@ -2030,6 +2056,11 @@ impl App {
         if self.boot_screen_up() {
             let status = self.boot_status();
             self.boot_screen.say(status);
+        } else if let Some((words, check)) = self.updates.app_shown() {
+            if let Some(words) = words {
+                self.toasts.push(ToastKind::Success, words, Instant::now());
+            }
+            task = Task::batch([task, check.map(Message::Update)]);
         }
         // The kept preview goes once step 4 has left the screen.
         if self.commit_ticks.as_ref().is_some_and(CommitTicks::is_over)
@@ -2087,6 +2118,25 @@ impl App {
 
     fn handle_message(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Update(message) => {
+                if message.is_from_the_person() {
+                    self.heatmap_focus_active = false;
+                }
+                let context = update::Context {
+                    storage_dir: self.services.storage.storage_dir(),
+                    busy: self.session.is_repo_busy(),
+                    today: self.today,
+                    year: self.year_option,
+                    draft: &self.draft_counts,
+                };
+                let (task, effect) = self.updates.update(message, context);
+                let task = task.map(Message::Update);
+                if let Some(update::Effect::OpenUrl(url)) = effect {
+                    let open = Message::OpenExternalUrl(url.to_string());
+                    return Task::batch([task, Task::done(open)]);
+                }
+                return task;
+            }
             Message::Explore(message) => {
                 // An answer may come when another screen is up.
                 if !matches!(message, explore::Message::Reply(..)) {

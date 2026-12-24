@@ -8,6 +8,8 @@ edition = "2021"
 [features]
 # The measurement run of the Explore map; never in a release.
 explore-bench = []
+# Updates from a server on this machine, with a test key and names of its own; never in a release.
+update-rehearsal = []
 
 [dependencies]
 git-canvas-core = { path = "../core" }
@@ -32,6 +34,8 @@ unicode-segmentation = "=1.13.3"
 
 [target.'cfg(windows)'.dependencies]
 wgpu = { version = "27", default-features = false, features = ["dx12"] }
+# Reads where the installer put the app.
+windows-registry = "=0.6.1"
 
 [target.'cfg(not(windows))'.dependencies]
 wgpu = { version = "27", default-features = false, features = ["vulkan"] }
