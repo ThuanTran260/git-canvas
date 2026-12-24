@@ -101,7 +101,7 @@ impl UpdateClient {
         https_only: bool,
     ) -> Result<Self, String> {
         let mut builder = reqwest::Client::builder()
-            .user_agent(concat!("github-contribution-filler/", env!("CARGO_PKG_VERSION")))
+            .user_agent("github-contribution-filler")
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(stall)
             .https_only(https_only);
@@ -230,7 +230,8 @@ mod tests {
         Reply { status: "404 Not Found", ..ok("") }
     }
 
-    fn answer(mut stream: TcpStream, route: &dyn Fn(&str) -> Reply, seen: &Mutex<Vec<String>>) {
+    /// `route` gets the head of the request: its first line and its headers.
+    fn answer(mut stream: TcpStream, route: &dyn Fn(&str) -> Reply) {
         stream.set_nonblocking(false).expect("blocking stream");
         stream.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
         let mut request = Vec::new();
@@ -241,11 +242,7 @@ mod tests {
                 Ok(read) => request.extend_from_slice(&buffer[..read]),
             }
         }
-        let request = String::from_utf8_lossy(&request);
-        let path = request.split_whitespace().nth(1).unwrap_or_default().to_string();
-        seen.lock().expect("seen").push(path.clone());
-
-        let reply = route(&path);
+        let reply = route(&String::from_utf8_lossy(&request));
         if reply.silent {
             std::thread::sleep(Duration::from_secs(5));
             return;
@@ -264,30 +261,41 @@ mod tests {
         }
     }
 
-    /// A local server for at most `requests` requests, gone after 10 s at the latest.
+    /// A local server for at most `requests` requests, gone after 10 s at the latest. `route` gets
+    /// the path; the second value lists the paths asked for.
     fn serve(
         requests: usize,
         route: impl Fn(&str) -> Reply + Send + 'static,
     ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let url = serve_heads(requests, move |head| {
+            let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+            log.lock().expect("seen").push(path.clone());
+            route(&path)
+        });
+        (url, seen)
+    }
+
+    /// As `serve`, with `route` getting the whole head of a request.
+    fn serve_heads(requests: usize, route: impl Fn(&str) -> Reply + Send + 'static) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         listener.set_nonblocking(true).expect("nonblocking");
         let url = format!("http://{}", listener.local_addr().expect("address"));
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let log = seen.clone();
         std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut served = 0;
             while served < requests && Instant::now() < deadline {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        answer(stream, &route, &log);
+                        answer(stream, &route);
                         served += 1;
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(5)),
                 }
             }
         });
-        (url, seen)
+        url
     }
 
     fn client_for(url: &str, https_only: bool) -> UpdateClient {
@@ -368,6 +376,28 @@ mod tests {
         // An editor may put a byte order mark in front.
         assert!(keys_in("\u{feff}# only a comment\r\n").is_empty());
         assert_eq!(keys_in("\u{feff}abc\n"), ["abc"]);
+    }
+
+    #[tokio::test]
+    async fn the_user_agent_names_the_app_and_no_version() {
+        let agents = Arc::new(Mutex::new(Vec::new()));
+        let log = agents.clone();
+        let url = serve_heads(2, move |head| {
+            let agent = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+                .map(|(_, value)| value.trim().to_string());
+            log.lock().expect("agents").push(agent);
+            not_found()
+        });
+        let client = client_for(&url, false);
+        // The check and the download. Neither says which version asks: the version this crate has is
+        // not the one of the app.
+        let _ = client.find(version("1.0.0")).await;
+        let _ = client.download(&offer(SETUP.len() as u64), |_| {}).await;
+        let expected = Some("github-contribution-filler".to_string());
+        assert_eq!(*agents.lock().expect("agents"), [expected.clone(), expected]);
     }
 
     #[tokio::test]
