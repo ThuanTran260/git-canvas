@@ -60,6 +60,8 @@ Thêm dòng đó vào `packaging/update-keys.txt`, rồi commit và merge vào `
 
 **Environment** là một nhóm cài đặt của repository, giữ **secrets** (giá trị mật mà workflow đọc được) và bắt workflow chờ duyệt.
 
+Trước hết, bật xác thực hai lớp cho tài khoản GitHub của bạn: ai vào được tài khoản thì gỡ được các chốt chặn dưới đây và dùng được secrets, nên hãy giữ nó kỹ như giữ khóa ký.
+
 Trên GitHub: **Settings → Environments → New environment**, đặt tên `release`, rồi:
 
 1. Bật **Required reviewers** và chọn chính bạn. Đừng bật **Prevent self-review**, nếu không bạn không duyệt được tag do mình đẩy.
@@ -70,6 +72,8 @@ Trên GitHub: **Settings → Environments → New environment**, đặt tên `re
 Bước 1 và 3 là chốt chặn: thiếu chúng, ai có quyền ghi vào repository đều lấy được bộ cài đã ký mà không cần bạn.
 
 Khóa thứ hai, không bắt buộc, là **tag ruleset**: **Settings → Rules → Rulesets → New ruleset → New tag ruleset**. Đặt **Enforcement status** là **Active**, thêm **Repository admin** (chính bạn) vào **Bypass list**, ở **Target tags** chọn **Include by pattern** và nhập `v*`, rồi bật **Restrict creations**, **Restrict updates** và **Restrict deletions**. Khi đó chỉ admin tạo, dời hay xóa được tag `v*`.
+
+Nên thêm một **branch ruleset** cho `main` (**New branch ruleset**, **Active**, **Repository admin** trong **Bypass list**, target **Include default branch**, bật **Restrict updates**, **Restrict deletions** và **Block force pushes**). Khi đó người chỉ có quyền ghi không đẩy hay merge được vào `main`.
 
 Sau đó thêm hai **environment secrets** (đừng dùng repository secrets, vì mọi workflow đọc được chúng):
 
@@ -123,16 +127,40 @@ Ví dụ phát hành 1.1.0.
    git merge-base --is-ancestor "v1.1.0" origin/main; $LASTEXITCODE
    ```
 
-   Chỉ duyệt khi đủ cả bốn:
+   Rồi xem bản này phát hành **cái gì**. **Lần phát hành đầu tiên** chưa có tag cũ để so, nên xem toàn bộ lịch sử, và xem riêng các commit đụng tới phần build và ký:
+
+   ```powershell
+   git show "v1.1.0:packaging/update-keys.txt"
+   Get-Content "$env:USERPROFILE\git-canvas-keys\minisign.pub" | Select-Object -Index 1
+   git --no-pager log --format="%h %ad %an %s" --date=short v1.1.0
+   git --no-pager log --stat --format="%h %ad %an %s" --date=short v1.1.0 -- packaging .github Cargo.lock
+   ```
+
+   **Từ lần thứ hai**, so với release công khai mới nhất (ví dụ đang phát hành 1.2.0):
+
+   ```powershell
+   $previous = gh release view --repo ThuanTran260/git-canvas --json tagName --jq .tagName
+   $previous
+   git show "v1.2.0:packaging/update-keys.txt"
+   Get-Content "$env:USERPROFILE\git-canvas-keys\minisign.pub" | Select-Object -Index 1
+   git --no-pager log --format="%h %ad %an %s" --date=short "$previous^{commit}..v1.2.0"
+   git --no-pager diff --text "$previous^{commit}" v1.2.0 -- packaging .github Cargo.lock
+   ```
+
+   Dòng `$previous` phải in đúng tag mà **bạn** phát hành lần trước. Nếu nó in tag khác, không in gì, hoặc một lệnh `git` báo lỗi thì đừng duyệt.
+
+   Chỉ duyệt khi đủ cả sáu:
 
    - Chỉ có **đúng một** lần chạy đang chờ cho tag đó. Có hai trở lên thì Reject tất cả.
    - Lần chạy đó có `workflowName` là `Release`, và `headBranch` đúng là tag bạn vừa tự đẩy (`v1.1.0`).
    - `headSha` của nó trùng với dòng `git rev-parse` in ra.
-   - Dòng cuối in `0`, tức commit nằm trên `main`.
+   - Dòng `git merge-base` cho ra `0`, tức commit nằm trên `main`.
+   - **Danh sách khóa** ở tag (`git show`) chỉ có khóa công khai của chính bạn, trùng với dòng lấy từ `minisign.pub`. Danh sách này chỉ được đổi khi bạn thay khóa theo mục C: bản N có thêm khóa trong `minisign-new.pub`, từ bản N+1 chỉ còn khóa đó. Ai thêm được một khóa vào đây thì về sau tự ký được bản cập nhật, không cần bạn.
+   - Bạn **biết mọi commit** trong danh sách, và mọi thay đổi trong `packaging`, `.github`, `Cargo.lock`. Tên tác giả và ngày của commit giả được: commit bạn không biết thì **Reject**, dù nó ghi tên bạn.
 
-   Mọi trường hợp khác, kể cả một lần chạy chờ duyệt mà bạn không tạo ra: mở `url` của nó và chọn **Reject**. Nếu đủ bốn điều, mở `url`, bấm **Review deployments**, chọn `release`, **Approve and deploy**.
+   Mọi trường hợp khác, kể cả một lần chạy chờ duyệt mà bạn không tạo ra: mở `url` của nó và chọn **Reject**. Nếu đủ sáu điều, mở `url`, bấm **Review deployments**, chọn `release`, **Approve and deploy**.
 
-   **Sau khi Reject một lần chạy bạn không hiểu vì sao có** (ví dụ tag đã bị dời sang commit khác): người đẩy nó có quyền ghi vào repository. Xem lại **Settings → Collaborators** và các token, đổi mật khẩu, bật xác thực hai lớp, và xem `main` có commit lạ không. Sau đó xem version của tag đó đã có release công khai chưa:
+   **Sau khi Reject một lần chạy bạn không hiểu vì sao có** (ví dụ tag đã bị dời sang commit khác, hoặc có commit hay khóa lạ): người đẩy nó có quyền ghi vào repository. Xem lại **Settings → Collaborators** và các token, đổi mật khẩu, bật xác thực hai lớp, và xem `main` có commit lạ không. Nếu có, revert nó qua pull request trước khi đặt lại tag. Sau đó xem version của tag đó đã có release công khai chưa:
 
    - **Chưa có**: xóa tag trên GitHub (`git push origin --delete v1.1.0`). Nếu đó là version bạn đang phát hành, chạy thêm `git tag -d v1.1.0` rồi làm lại bước 5.
    - **Đã có**: đừng xóa tag, vì GitHub có thể đưa release đó về bản nháp và app đã cài không còn thấy nó. Đẩy tag về lại commit cũ (`git push --force origin v1.1.0`, từ máy còn tag đúng), rồi Reject lần chạy mà việc đó tạo ra.
@@ -181,3 +209,15 @@ Ai còn ở bản cũ hơn N khi N+1 ra sẽ thấy lỗi chữ ký. Họ tải 
 - Phát hành **version cao hơn** (ví dụ 1.1.1). App không quay về bản cũ.
 - Đừng thay file trong release cũ và đừng dùng lại số version.
 - Nếu bản lỗi nguy hiểm, trong lúc chờ bản sửa: mở release đó, **Edit**, chọn **Set as a pre-release**, lưu. App ngừng mời cập nhật lên nó. Người đã cài vẫn cần bản sửa. Đừng thay khóa trong bản sửa đó: khi mọi release đều là pre-release, workflow không còn danh sách nào để kiểm tra và chỉ in cảnh báo.
+
+## E. Không được đổi sau release công khai đầu tiên
+
+**Bản cũ** đã cài là bên tìm, tải và chạy Setup của bản mới. Đổi một trong các thứ dưới đây thì bản cũ không còn thấy hay cài được bản mới, hoặc làm mất ngày đã tô, và thường không báo gì.
+
+- **Trên GitHub**: repository `ThuanTran260/git-canvas`; tag `vX.Y.Z`; hai file `GitHub-Contribution-Filler-Setup-X.Y.Z.exe` và `GitHub-Contribution-Filler-Setup-X.Y.Z.exe.minisig`.
+- **Chữ ký**: minisign Ed25519 dạng prehashed, comment `git-canvas setup X.Y.Z`; file Setup không quá 64 MB. Thay khóa chỉ theo mục C.
+- **Lệnh chạy Setup**: Setup mới phải hiểu `/S /NCRC /UPDATE`.
+- **Tên trên máy**: mutex `com.thuantran.github-contribution-filler.desktop`; registry key `HKCU\Software\GitHubContributionFiller` và value `InstallDir`; tên sản phẩm `GitHub Contribution Filler` (cũng là tên file exe); thư mục `%APPDATA%\com.thuantran.github-contribution-filler`.
+- **File `.tool-update.json`**: các trường `installing`, `draft` (`year`, `counts`, `only_empty_cells`) và `shown`. Được thêm trường mới, không đổi tên hay đổi nghĩa trường cũ.
+
+Test trong `crates/core/tests/release_files.rs` báo lỗi khi app và `installer.nsi` lệch nhau về mutex, registry hoặc `/UPDATE`. Đổi cả hai phía cùng lúc thì test không biết.
