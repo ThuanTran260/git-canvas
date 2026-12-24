@@ -100,6 +100,8 @@ Ví dụ phát hành 1.1.0.
    cargo update --workspace
    ```
 
+   Nếu có dependency thay đổi, chạy `cargo xtask licenses` rồi commit `THIRD-PARTY-LICENSES.txt`.
+
 2. Viết `docs/releases/1.1.0.md` với hai phần `## Tiếng Việt` và `## English`. App chỉ hiện 5 dòng đầu của mỗi phần, mỗi dòng tối đa 120 ký tự, dạng chữ thường (không link, không định dạng).
 3. Chạy test:
 
