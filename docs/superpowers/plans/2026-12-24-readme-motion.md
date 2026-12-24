@@ -28,15 +28,15 @@ the action. The READMEs show them in `<picture>` elements with a still JPEG insi
 
 **Files:** Create `docs/images/{en,vi}/{hero,paint,auto-fill,commit,explore}.{webp,jpg}`
 
-- [ ] Cut the five clips in both languages; each loops and holds its last picture for a moment.
-- [ ] Check size, dimensions and one frame per second of all ten.
+- [x] Cut the five clips in both languages; each loops and holds its last picture for a moment.
+- [x] Check size, dimensions and one frame per second of all ten.
 
 ### Task 2: READMEs
 
 **Files:** Modify `README.md`, `README.vi.md`; delete the six PNG screenshots and the poster
 
-- [ ] Hero animation, link to the video, four rows; the rest of the text unchanged.
-- [ ] Render both with GitHub's own Markdown API and look at them at desktop and phone width.
+- [x] Hero animation, link to the video, four rows; the rest of the text unchanged.
+- [x] Look at both on GitHub itself, at desktop and phone width.
 
 ### Task 3: Review and pull request
 
