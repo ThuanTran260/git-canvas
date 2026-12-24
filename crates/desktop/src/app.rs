@@ -2178,7 +2178,6 @@ impl App {
                 if message.is_from_the_person() {
                     self.heatmap_focus_active = false;
                 }
-                self.updates.painted_with(self.only_empty_cells);
                 // The rule `view` draws the card by.
                 let covered = self.update_card_covered();
                 let context = update::Context {
@@ -2189,6 +2188,7 @@ impl App {
                     today: self.today,
                     year: self.year_option,
                     draft: &self.draft_counts,
+                    only_empty_cells: self.only_empty_cells,
                 };
                 let (task, effect) = self.updates.update(message, context);
                 let task = task.map(Message::Update);
@@ -2336,9 +2336,15 @@ impl App {
                         Instant::now(),
                     );
                 } else {
-                    self.updates.painted_with(self.only_empty_cells);
-                    let storage_dir = self.services.storage.storage_dir();
-                    self.updates.closing(storage_dir, self.year_option, &self.draft_counts);
+                    self.updates.closing(&update::Context {
+                        storage_dir: self.services.storage.storage_dir(),
+                        busy: false,
+                        covered: self.update_card_covered(),
+                        today: self.today,
+                        year: self.year_option,
+                        draft: &self.draft_counts,
+                        only_empty_cells: self.only_empty_cells,
+                    });
                     return iced::window::close(id);
                 }
             }

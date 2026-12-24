@@ -810,6 +810,7 @@ mod tests {
                 today: NaiveDate::from_ymd_opt(2026, 6, 15).expect("date"),
                 year: YearOption::Specific(2026),
                 draft: &draft,
+                only_empty_cells: true,
             };
             let _ = updates.update(message, context);
         });
@@ -1019,6 +1020,7 @@ mod tests {
                 today: NaiveDate::from_ymd_opt(2026, 6, 15).expect("date"),
                 year: YearOption::Specific(2026),
                 draft: &draft,
+                only_empty_cells: true,
             };
             let _ = updates.update(Message::Cancel, context);
             let failed = Phase::Failed(UpdateError::NotInstalled);
@@ -1534,6 +1536,7 @@ mod tests {
                     today: NaiveDate::from_ymd_opt(2026, 6, 15).expect("date"),
                     year: YearOption::Specific(2026),
                     draft: &draft,
+                    only_empty_cells: true,
                 };
                 let _ = updates.update(Message::Percent(percent), context);
                 let want = whole * f32::from(percent) / 100.0;

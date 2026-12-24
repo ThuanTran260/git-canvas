@@ -96,7 +96,8 @@ fn client() -> Option<UpdateClient> {
 
 fn setup_command(setup: &Path) -> Command {
     let mut command = Command::new(setup);
-    command.args(["/S", "/UPDATE"]);
+    // /NCRC: NSIS's own check can show a window despite /S, and minisign has checked every byte.
+    command.args(["/S", "/NCRC", "/UPDATE"]);
     command
 }
 
@@ -110,12 +111,11 @@ pub fn read_note(storage_dir: &Path, today: NaiveDate) -> UpdateNote {
 }
 
 /// Takes the painted days and the version being installed out of the file, so that they are used
-/// once. When it cannot be saved it goes altogether: deleting works on a full disk too.
-pub fn take_days(storage_dir: &Path, shown: Option<(Version, NaiveDate)>) {
-    if save_note(storage_dir, &UpdateNote { shown, ..Default::default() }).is_err() {
-        // If this fails as well, what writes the note later leaves the days out.
-        let _ = remove_note(storage_dir);
-    }
+/// once. When it cannot be saved it goes altogether: deleting works on a full disk too. `false`
+/// when neither worked, and they are still in it.
+pub fn take_days(storage_dir: &Path, shown: Option<(Version, NaiveDate)>) -> bool {
+    save_note(storage_dir, &UpdateNote { shown, ..Default::default() }).is_ok()
+        || remove_note(storage_dir).is_ok()
 }
 
 /// Deletes the downloaded installer. `false` when it is there and stays, as while it runs.
@@ -126,16 +126,15 @@ pub fn remove_setup(storage_dir: &Path) -> bool {
     }
 }
 
-/// Writes the painted days back for an installer that waits for this app to close.
+/// Writes the painted days back for an installer that waits for this app to close. `false` when
+/// the file cannot be written.
 pub fn keep_for_installer(
     storage_dir: &Path,
     installing: Version,
     draft: Option<SavedDraft>,
     shown: Option<(Version, NaiveDate)>,
-) {
-    let note = UpdateNote { installing: Some(installing), draft, shown };
-    // Nothing more can be done for a file that cannot be written while the app closes.
-    let _ = save_note(storage_dir, &note);
+) -> bool {
+    save_note(storage_dir, &UpdateNote { installing: Some(installing), draft, shown }).is_ok()
 }
 
 /// The file says nothing about today. A year that has not come becomes this one, and days that
@@ -227,7 +226,7 @@ mod tests {
     fn the_installer_is_told_to_update_without_windows() {
         let command = setup_command(Path::new("update-setup.exe"));
         assert_eq!(command.get_program(), "update-setup.exe");
-        assert_eq!(command.get_args().collect::<Vec<_>>(), ["/S", "/UPDATE"]);
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["/S", "/NCRC", "/UPDATE"]);
     }
 
     #[test]

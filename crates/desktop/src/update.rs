@@ -56,7 +56,7 @@ pub enum Effect {
     OpenUrl(&'static str),
 }
 
-/// What an update message needs to know about the app, as it is right now.
+/// What the update needs to know about the app, as it is right now.
 pub struct Context<'a> {
     pub storage_dir: &'a Path,
     /// A repository operation runs, so the app must not close.
@@ -67,6 +67,8 @@ pub struct Context<'a> {
     /// The viewed year and the painted days, which are handed over to the next version.
     pub year: YearOption,
     pub draft: &'a BTreeMap<String, u32>,
+    /// The switch "Empty days only", which goes with the painted days.
+    pub only_empty_cells: bool,
 }
 
 pub struct Updates {
@@ -80,10 +82,10 @@ pub struct Updates {
     shown: Option<(Version, NaiveDate)>,
     /// The start of this run saw painted days or a version in the note, and so holds them.
     note_was_read: bool,
+    /// The days this run holds could not be taken out of the note.
+    days_left_in_file: bool,
     /// The version an installer started by another run waits to put here.
     installer: Option<Version>,
-    /// The switch "Empty days only", which goes with the painted days.
-    only_empty_cells: bool,
     /// This version was installed by an update, which is still to be said.
     updated: bool,
     /// The app has been on screen.
@@ -111,8 +113,8 @@ impl Updates {
             card_open: false,
             shown: None,
             note_was_read: false,
+            days_left_in_file: false,
             installer: None,
-            only_empty_cells: true,
             updated: false,
             started: false,
             checking: false,
@@ -175,7 +177,7 @@ impl Updates {
             return None;
         }
         if self.note_was_read {
-            update_host::take_days(storage_dir, self.shown);
+            self.days_left_in_file = !update_host::take_days(storage_dir, self.shown);
         }
         // The installer that opened the app has ended by now.
         update_host::remove_setup(storage_dir);
@@ -186,29 +188,24 @@ impl Updates {
         Some((words, self.check()))
     }
 
-    /// Told before a message that may hand the painted days over.
-    pub fn painted_with(&mut self, only_empty_cells: bool) {
-        self.only_empty_cells = only_empty_cells;
-    }
-
     /// The window closes. While an installer started by another run waits for that, the painted
-    /// days go back into the note, so that the new version has them.
-    pub fn closing(&self, storage_dir: &Path, year: YearOption, draft: &BTreeMap<String, u32>) {
-        let Some(installing) = self.installer else { return };
-        // Not taken yet, they are still in the file. An installer that has gone updates nothing.
-        if !self.started || update_host::remove_setup(storage_dir) {
+    /// days go back into the note, so that the new version has them. Days that could not be taken
+    /// out of the note before are taken out now, unless they have just been written over.
+    pub fn closing(&self, context: &Context<'_>) {
+        // Not taken yet, they are still in the file, as they should be.
+        if !self.started {
             return;
         }
-        let draft = self.painted(year, draft);
-        update_host::keep_for_installer(storage_dir, installing, draft, self.shown);
-    }
-
-    fn painted(&self, year: YearOption, draft: &BTreeMap<String, u32>) -> Option<SavedDraft> {
-        (!draft.is_empty()).then(|| SavedDraft {
-            year,
-            counts: draft.clone(),
-            only_empty_cells: self.only_empty_cells,
-        })
+        let storage_dir = context.storage_dir;
+        // An installer that has gone updates nothing.
+        let waiting = self.installer.filter(|_| !update_host::remove_setup(storage_dir));
+        let written = waiting.is_some_and(|installing| {
+            let draft = painted(context);
+            update_host::keep_for_installer(storage_dir, installing, draft, self.shown)
+        });
+        if !written && self.days_left_in_file {
+            update_host::take_days(storage_dir, self.shown);
+        }
     }
 
     pub fn update(
@@ -369,7 +366,7 @@ impl Updates {
         let (Some(host), Some(setup)) = (&self.host, &self.setup) else {
             return Task::none();
         };
-        let draft = self.painted(context.year, context.draft);
+        let draft = painted(context);
         let handed = update_host::hand_over(
             host,
             context.storage_dir,
@@ -397,6 +394,15 @@ impl Updates {
     }
 }
 
+/// The painted days as the next version gets them.
+fn painted(context: &Context<'_>) -> Option<SavedDraft> {
+    (!context.draft.is_empty()).then(|| SavedDraft {
+        year: context.year,
+        counts: context.draft.clone(),
+        only_empty_cells: context.only_empty_cells,
+    })
+}
+
 /// The percentages of a download and then its result.
 fn download(client: UpdateClient, offer: Offer) -> impl Stream<Item = Message> {
     iced::stream::channel(PERCENT_BUFFER, async move |sender| {
@@ -420,16 +426,18 @@ async fn report_download(client: UpdateClient, offer: Offer, mut sender: mpsc::S
 mod tests {
     use super::*;
 
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::future::Future;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
+    use std::pin::Pin;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use chrono::{Datelike, NaiveDate};
     use git_canvas_core::calendar::YearOption;
-    use git_canvas_core::gh_cli::GhService;
+    use git_canvas_core::gh_cli::{GhFailure, GhRunError, GhRunner, GhService};
     use git_canvas_core::github::build_http_client;
     use git_canvas_core::lang::{with_lang, Lang};
     use git_canvas_core::models::{
@@ -706,6 +714,7 @@ mod tests {
             today: day("2026-12-24"),
             year: YearOption::Specific(2026),
             draft,
+            only_empty_cells: true,
         }
     }
 
@@ -1389,6 +1398,28 @@ mod tests {
         assert_eq!(note.shown, Some((version("9.9.9"), app.today)));
     }
 
+    #[test]
+    fn the_switch_goes_with_the_days_as_the_context_says() {
+        for only_empty_cells in [true, false] {
+            let dir = folder();
+            let draft = BTreeMap::from([("2026-03-02".to_string(), 3)]);
+            let with_switch = || Context { only_empty_cells, ..context(dir.path(), &draft) };
+            let (url, _) = serve(SETUP);
+            let (host, _) = host(&url);
+            let mut updates = Updates::new(host, running_version(), &UpdateNote::default());
+            let _ = updates.update(found(), with_switch());
+            let (download, _) = updates.update(Message::Start, with_switch());
+            for action in actions(download) {
+                if let Action::Output(message) = action {
+                    let _ = updates.update(message, with_switch());
+                }
+            }
+            assert!(updates.is_leaving(), "installed");
+            let saved = load_note(dir.path()).draft.expect("handed over");
+            assert_eq!(saved.only_empty_cells, only_empty_cells);
+        }
+    }
+
     // ---- the next start ------------------------------------------------------------------
 
     #[test]
@@ -1727,6 +1758,172 @@ mod tests {
         paint(&mut app);
         close(&mut app);
         assert!(!dir.path().join(NOTE_FILE).exists());
+    }
+
+    /// What held the note when the app came up has let go by the time it closes: what was
+    /// cleared since must not come back.
+    #[cfg(windows)]
+    #[test]
+    fn days_that_could_not_be_taken_out_are_taken_out_when_the_app_closes() {
+        for with_host in [true, false] {
+            let dir = folder();
+            handed_over(dir.path(), "0.0.1");
+            let file = dir.path().join(NOTE_FILE);
+            let (url, _) = serve(SETUP);
+            let host = with_host.then(|| host(&url).0);
+            let held = hold(&file, READ_ONLY_SHARE);
+            let (mut app, _) = App::boot_with(services_in(dir.path()), host);
+            settle(&mut app);
+            drop(held);
+            assert!(load_note(dir.path()).draft.is_some(), "neither saved nor deleted");
+
+            app.draft_counts.clear();
+            close(&mut app);
+            let note = load_note(dir.path());
+            assert_eq!((note.installing, note.draft), (None, None), "host: {with_host}");
+        }
+    }
+
+    /// The same, while an installer waits for this app to close: the days are then written as
+    /// they are now, and that stays.
+    #[cfg(windows)]
+    #[test]
+    fn days_written_for_a_waiting_installer_are_not_taken_out_again() {
+        let dir = folder();
+        let mut draft = handed_over(dir.path(), "999.0.0");
+        let setup = dir.path().join(SETUP_FILE);
+        std::fs::write(&setup, "the waiting installer").expect("write");
+        let installer = hold(&setup, READ_ONLY_SHARE);
+        let held = hold(&dir.path().join(NOTE_FILE), READ_ONLY_SHARE);
+        let (mut app, _) = App::boot_with(services_in(dir.path()), None);
+        settle(&mut app);
+        drop(held);
+
+        let cleared = format!("{}-03-02", last_year());
+        app.draft_counts.remove(&cleared);
+        draft.counts.remove(&cleared);
+        close(&mut app);
+        let note = load_note(dir.path());
+        assert_eq!(note.installing, Some(version("999.0.0")));
+        assert_eq!(note.draft, Some(draft));
+        drop(installer);
+    }
+
+    /// Nor can they be written for it: the note goes, so that the old ones do not come back.
+    #[cfg(windows)]
+    #[test]
+    fn old_days_that_cannot_be_written_over_for_a_waiting_installer_are_deleted() {
+        let dir = folder();
+        handed_over(dir.path(), "999.0.0");
+        let setup = dir.path().join(SETUP_FILE);
+        std::fs::write(&setup, "the waiting installer").expect("write");
+        let installer = hold(&setup, READ_ONLY_SHARE);
+        let file = dir.path().join(NOTE_FILE);
+        let held = hold(&file, READ_ONLY_SHARE);
+        let (mut app, _) = App::boot_with(services_in(dir.path()), None);
+        settle(&mut app);
+        drop(held);
+        // Such a file is deleted, but not replaced.
+        let mut permissions = std::fs::metadata(&file).expect("note").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).expect("read only");
+
+        app.draft_counts.clear();
+        close(&mut app);
+        assert!(!file.exists(), "the days would come back: {:?}", load_note(dir.path()));
+        drop(installer);
+    }
+
+    // ---- a kept day that has not come ------------------------------------------------------
+
+    /// Asks the app for a preview and hands it the answer. The days of the preview, or why it
+    /// was refused.
+    fn preview(app: &mut App) -> Result<BTreeSet<String>, String> {
+        for action in actions(app.update(AppMessage::GeneratePreview)) {
+            let Action::Output(AppMessage::PreviewCompleted(answer)) = action else { continue };
+            let days = answer
+                .clone()
+                .map(|preview| preview.commits.into_iter().map(|commit| commit.date).collect());
+            let _ = app.update(AppMessage::PreviewCompleted(answer));
+            return days;
+        }
+        panic!("no preview was made");
+    }
+
+    fn set_of(days: &[&str]) -> BTreeSet<String> {
+        days.iter().map(|day| day.to_string()).collect()
+    }
+
+    /// The app at its start, with `days` handed over to it.
+    fn started_with(dir: &Path, year: i32, days: &[(&str, u32)]) -> App {
+        let draft = SavedDraft {
+            year: YearOption::Specific(year),
+            counts: days.iter().map(|&(day, count)| (day.to_string(), count)).collect(),
+            only_empty_cells: false,
+        };
+        save_note(dir, &UpdateNote { draft: Some(draft), ..Default::default() }).expect("save");
+        let (mut app, _) = App::boot_with(services_in(dir), None);
+        settle(&mut app);
+        app
+    }
+
+    /// Painted further east, a day can still be tomorrow here. It waits for that day.
+    #[test]
+    fn a_kept_day_of_tomorrow_is_planned_only_once_that_day_comes() {
+        // The real dates: a preview refuses a day after today.
+        let today = chrono::Local::now().date_naive();
+        let tomorrow = today.succ_opt().expect("tomorrow").to_string();
+        let today_text = today.to_string();
+        let dir = folder();
+        let mut app =
+            started_with(dir.path(), today.year(), &[(&today_text, 4), (&tomorrow, 6)]);
+        assert_eq!(app.draft_counts.len(), 2, "both are kept");
+        assert_eq!(app.heatmap_grid.total_planned, 4);
+        assert_eq!(preview(&mut app), Ok(set_of(&[&today_text])));
+
+        // Days that have passed by the real clock, so that the preview of the second one is made.
+        let dir = folder();
+        let mut app = started_with(dir.path(), 2025, &[("2025-06-14", 4), ("2025-06-15", 6)]);
+        app.apply_today_for_test(day("2025-06-14"));
+        assert_eq!(app.heatmap_grid.total_planned, 4);
+        assert_eq!(preview(&mut app), Ok(set_of(&["2025-06-14"])));
+        app.apply_today_for_test(day("2025-06-15"));
+        assert_eq!(app.heatmap_grid.total_planned, 10);
+        assert_eq!(preview(&mut app), Ok(set_of(&["2025-06-14", "2025-06-15"])));
+    }
+
+    // ---- what the start asks GitHub for ------------------------------------------------------
+
+    /// `gh` that only notes what it was asked, and runs nothing.
+    struct Asked(Seen);
+
+    impl GhRunner for Asked {
+        fn run<'a>(
+            &'a self,
+            args: &'a [String],
+        ) -> Pin<Box<dyn Future<Output = Result<String, GhRunError>> + Send + 'a>> {
+            self.0.lock().expect("asked").push(args.join(" "));
+            let (message, not_found, status) = ("not run".to_string(), false, None);
+            Box::pin(async move {
+                Err(GhRunError { message, not_found, status, kind: GhFailure::Other })
+            })
+        }
+    }
+
+    #[test]
+    fn the_app_asks_for_the_year_of_the_restored_days_at_start() {
+        let dir = folder();
+        handed_over(dir.path(), "999.0.0");
+        let asked: Seen = Arc::default();
+        let mut services = services_in(dir.path());
+        Arc::get_mut(&mut services).expect("not shared yet").gh =
+            GhService::with_runner(Arc::new(Asked(asked.clone())));
+        let (mut app, _) = App::boot_with(services, None);
+        actions(app.update(AppMessage::AccountStatusLoaded(gh_account(Some("octocat")))));
+
+        let asked = asked.lock().expect("asked").clone();
+        let first_day = format!("from={}-01-01", last_year());
+        assert!(asked.iter().any(|args| args.contains(&first_day)), "{asked:?}");
     }
 
     // ---- a note that stays locked --------------------------------------------------------
