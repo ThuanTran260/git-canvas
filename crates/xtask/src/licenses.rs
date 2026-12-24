@@ -139,8 +139,9 @@ const STD_PARTS: &[(&str, &str)] = &[
 struct Part {
     package: &'static str,
     version: &'static str,
-    /// The file in the package that holds the notice.
+    /// The file that holds the notice: in the package, or in `packaging/licenses/` when `kept`.
     file: &'static str,
+    kept: bool,
     /// What the first and the last line of the notice contain. `None`: the whole file.
     lines: Option<(&'static str, &'static str)>,
     what: &'static str,
@@ -152,7 +153,17 @@ const fn whole(
     file: &'static str,
     what: &'static str,
 ) -> Part {
-    Part { package, version, file, lines: None, what }
+    Part { package, version, file, kept: false, lines: None, what }
+}
+
+/// Code ported from another project: the package does not bring the notice of that one.
+const fn kept(
+    package: &'static str,
+    version: &'static str,
+    file: &'static str,
+    what: &'static str,
+) -> Part {
+    Part { package, version, file, kept: true, lines: None, what }
 }
 
 const fn excerpt_of(
@@ -162,7 +173,7 @@ const fn excerpt_of(
     (first, last): (&'static str, &'static str),
     what: &'static str,
 ) -> Part {
-    Part { package, version, file, lines: Some((first, last)), what }
+    Part { package, version, file, kept: false, lines: Some((first, last)), what }
 }
 
 /// The last line of the notice that the Rust project puts at the head of a file.
@@ -174,6 +185,19 @@ const ANDROID: &str = "The Android Open Source Project";
 const SKIA: &str = "drawing code from Skia (BSD-3-Clause, see the license of this crate)";
 const RUST_CODE: &str = "code from the Rust project (MIT OR Apache-2.0)";
 const SUN: &str = "functions from Sun's math library";
+
+const FREETYPE: &str = "code that skrifa holds, ported from FreeType (FreeType License), \
+                        https://github.com/freetype/freetype";
+
+// The kept texts of ported code, in `packaging/licenses/`:
+// - freetype.txt: freetype/freetype VER-2-13-2, `docs/FTL.TXT`, under the two sentences it asks for.
+//   skrifa cites commit 5761778 of FreeType 2.13.2, whose files say "Copyright (C) 1996-2023".
+// - zmij-cpp.txt: vitaut/zmij b32688a, `LICENSE`, the commit the README of the port names
+// - paperjs.txt: paperjs/paper.js 0deddeb, `LICENSE.txt`, the commit lyon_geom names
+// - cu2qu.txt: fonttools/fonttools 3b9a73f, the head of `Lib/fontTools/cu2qu/cu2qu.py`, the commit
+//   kurbo names; the text of Apache-2.0 is in the output with the crates that have it
+// - font-kit.txt: servo/font-kit v0.14.3, the head of `src/matching.rs` and `LICENSE-MIT`
+// - libwebp.txt: webmproject/libwebp e4f7a9f, `COPYING`, a commit image-webp names
 
 /// Found by a look through the sources of the linked crates for notices of others than their
 /// authors. A new version of one of them asks for that look again.
@@ -202,6 +226,12 @@ const PARTS: &[Part] = &[
         "the cursor names, from the CSS specification of the W3C (W3C Software License)",
     ),
     excerpt_of("flate2", "1.1.11", "src/bufreader.rs", ("Copyright 2013", RUST_HEAD_END), RUST_CODE),
+    kept(
+        "fontdb",
+        "0.23.0",
+        "font-kit.txt",
+        "the font matching, from font-kit (MIT OR Apache-2.0), https://github.com/servo/font-kit",
+    ),
     excerpt_of(
         "futures-channel",
         "0.3.34",
@@ -231,6 +261,19 @@ const PARTS: &[Part] = &[
         ("This code is adapted from https://github.com/rust-lang/rustc-hash", RUST_HEAD_END),
         "a hash function from rustc-hash (MIT OR Apache-2.0)",
     ),
+    kept(
+        "image-webp",
+        "0.2.4",
+        "libwebp.txt",
+        "code ported from libwebp (BSD-3-Clause), https://github.com/webmproject/libwebp",
+    ),
+    kept(
+        "kurbo",
+        "0.10.4",
+        "cu2qu.txt",
+        "curve functions ported from cu2qu of fontTools (Apache-2.0), \
+         https://github.com/fonttools/fonttools",
+    ),
     excerpt_of("libm", "0.2.16", "src/math/acos.rs", ("Copyright (C) 1993 by Sun", "is preserved."), SUN),
     excerpt_of("libm", "0.2.16", "src/math/exp.rs", ("Copyright (C) 2004 by Sun", "is preserved."), SUN),
     excerpt_of(
@@ -247,6 +290,12 @@ const PARTS: &[Part] = &[
         ("origin: core-math", "Ported to Rust"),
         "cbrt, from CORE-MATH (MIT)",
     ),
+    kept(
+        "lyon_geom",
+        "1.0.20",
+        "paperjs.txt",
+        "curve intersections ported from paper.js (MIT), https://github.com/paperjs/paper.js",
+    ),
     excerpt_of(
         "minisign-verify",
         "0.3.2",
@@ -260,6 +309,8 @@ const PARTS: &[Part] = &[
         "src/unicode_tables/LICENSE-UNICODE",
         "the Unicode tables (Unicode data files license)",
     ),
+    kept("skrifa", "0.37.0", "freetype.txt", FREETYPE),
+    kept("skrifa", "0.44.0", "freetype.txt", FREETYPE),
     excerpt_of("socket2", "0.6.5", "src/lib.rs", ("Copyright 2015", RUST_HEAD_END), RUST_CODE),
     excerpt_of("tiny-skia", "0.11.4", "src/alpha_runs.rs", (ANDROID, SKIA_HEAD_END), SKIA),
     excerpt_of("tiny-skia", "0.11.4", "src/edge_clipper.rs", (ANDROID, SKIA_HEAD_END), SKIA),
@@ -280,6 +331,12 @@ const PARTS: &[Part] = &[
         "src/keyboard.rs",
         ("This file contains a substantial portion", "END OF W3C SHORT NOTICE"),
         "the key names, from the UI Events specification of the W3C (W3C Software License)",
+    ),
+    kept(
+        "zmij",
+        "1.0.23",
+        "zmij-cpp.txt",
+        "a line-by-line port of the C++ zmij (MIT), https://github.com/vitaut/zmij",
     ),
 ];
 
@@ -422,24 +479,31 @@ fn excerpt(text: &str, first: &str, last: &str) -> Result<String, String> {
 }
 
 /// The notices of the parts, each text once, with the crates and parts it is for.
-fn part_texts(packages: &[Package], parts: &[Part]) -> Result<Vec<(String, Vec<String>)>, String> {
+fn part_texts(
+    packages: &[Package],
+    parts: &[Part],
+    kept_dir: &Path,
+) -> Result<Vec<(String, Vec<String>)>, String> {
     let mut texts = Texts::new();
     let mut problems = Vec::new();
     for part in parts {
-        let Part { package: name, version, file, lines, what } = part;
+        let Part { package: name, version, file, kept, lines, what } = part;
         let package = packages.iter().find(|p| p.name == *name && p.version == *version);
         let Some(package) = package else {
             problems.extend(version_problem(packages, "PARTS", name, version));
             continue;
         };
-        let mut text = read_text(&package.folder.join(file))?;
+        let folder = if *kept { kept_dir } else { package.folder.as_path() };
+        let mut text = read_text(&folder.join(file))?;
         if let Some((first, last)) = lines {
             match excerpt(&text, first, last) {
                 Ok(found) => text = found,
                 Err(why) => problems.push(format!("{name} {version}, {file}: {why}.")),
             }
         }
-        texts.users_of(text).push(format!("{name} {version}, part: {what} ({file})"));
+        // A kept text has no file in the package to point at.
+        let at = if *kept { String::new() } else { format!(" ({file})") };
+        texts.users_of(text).push(format!("{name} {version}, part: {what}{at}"));
     }
     let rows: Vec<(&str, &str)> = parts.iter().map(|part| (part.package, part.version)).collect();
     problems.extend(other_versions(packages, packages, "PARTS", &rows));
@@ -495,7 +559,7 @@ fn check_notice_files(
             let this = |name: &str, version: &str, listed: &str| {
                 name == package.name && version == package.version && listed == path
             };
-            if !parts.iter().any(|part| this(part.package, part.version, part.file))
+            if !parts.iter().any(|part| !part.kept && this(part.package, part.version, part.file))
                 && !left_out.iter().any(|(name, version, listed, _)| this(name, version, listed))
             {
                 strays.push(format!("{} {}: {path}", package.name, package.version));
@@ -745,7 +809,7 @@ pub fn render(root: &Path) -> Result<String, String> {
     let packages = linked_packages(&cargo_metadata(root)?)?;
     check_fonts(&packages, FONTS)?;
     // Before the look for stray files: a new version is told as such.
-    let parts = part_texts(&packages, PARTS)?;
+    let parts = part_texts(&packages, PARTS, &root.join(UPSTREAM_DIR))?;
     check_notice_files(&packages, PARTS, LEFT_OUT)?;
     let upstream_dir = root.join(UPSTREAM_DIR);
     let mut out = format!(
@@ -1023,7 +1087,7 @@ mod tests {
 
         let upstream = group_texts(&packages, &[("bare", "1.0.0", "project.txt")], tmp.path())
             .expect_err("a crate without a text");
-        let parts = part_texts(&packages, &[whole("bare", "1.0.0", "src/lib.rs", "a part")])
+        let parts = part_texts(&packages, &[whole("bare", "1.0.0", "src/lib.rs", "a part")], tmp.path())
             .expect_err("a crate that was not looked at");
         let font = Font {
             name: "Icons",
@@ -1052,7 +1116,7 @@ mod tests {
     }
 
     fn part(package: &'static str, file: &'static str, lines: Option<(&'static str, &'static str)>) -> Part {
-        Part { package, version: "1.0.0", file, lines, what: "the borrowed part" }
+        Part { package, version: "1.0.0", file, kept: false, lines, what: "the borrowed part" }
     }
 
     #[test]
@@ -1068,7 +1132,7 @@ mod tests {
             part("two", "src/queue.rs", Some(("Copyright A", "end of it"))),
         ];
 
-        let texts = part_texts(&packages, &parts).expect("parts");
+        let texts = part_texts(&packages, &parts, tmp.path()).expect("parts");
 
         assert_eq!(
             texts,
@@ -1086,10 +1150,35 @@ mod tests {
     }
 
     #[test]
+    fn a_part_can_take_its_text_from_the_kept_folder() {
+        let tmp = TempDir::new().expect("temp dir");
+        fs::write(tmp.path().join("origin.txt"), "Copyright B\r\nterms\r\n").expect("write");
+        let packages = [folder(tmp.path(), "port", &[("origin.txt", b"not this one")])];
+        let parts = [kept("port", "1.0.0", "origin.txt", "ported from elsewhere")];
+
+        let texts = part_texts(&packages, &parts, tmp.path()).expect("parts");
+
+        // The line names no file: there is none in the package to look at.
+        let owner = "port 1.0.0, part: ported from elsewhere".to_string();
+        assert_eq!(texts, [("Copyright B\nterms".to_string(), vec![owner])]);
+    }
+
+    #[test]
+    fn a_kept_text_does_not_cover_a_file_of_the_package() {
+        let tmp = TempDir::new().expect("temp dir");
+        let packages = [folder(tmp.path(), "port", &[("x/NOTICE", b"words")])];
+        let parts = [kept("port", "1.0.0", "x/NOTICE", "ported from elsewhere")];
+
+        let err = check_notice_files(&packages, &parts, &[]).expect_err("stray");
+
+        assert!(err.contains("port 1.0.0: x/NOTICE"), "{err}");
+    }
+
+    #[test]
     fn a_part_that_is_no_longer_as_the_table_says_is_an_error() {
         let tmp = TempDir::new().expect("temp dir");
         let packages = [folder(tmp.path(), "one", &[("src/a.rs", b"// Copyright A\n// end\n")])];
-        let refused = |part: Part| part_texts(&packages, &[part]).expect_err("refused");
+        let refused = |part: Part| part_texts(&packages, &[part], tmp.path()).expect_err("refused");
 
         let other_version = refused(Part { version: "0.9.0", ..part("one", "src/a.rs", None) });
         assert!(other_version.contains("1.0.0") && other_version.contains("0.9.0"), "{other_version}");
@@ -1219,6 +1308,17 @@ mod tests {
             "- compiler_builtins 0.1.160",
             "Copyright \u{a9} 1991-2024 Unicode, Inc.",
             "Copyright 2019 The Crossbeam Project Developers",
+            // Code that crates hold ported from another project.
+            "skrifa 0.37.0, part:",
+            "skrifa 0.44.0, part:",
+            "Portions of this software are copyright \u{a9} 1996-2023 The FreeType",
+            "The software is based in part of the work of the FreeType Team.",
+            "The FreeType Project LICENSE",
+            "Copyright (c) 2025 Victor Zverovich",
+            "Copyright (c) 2011 - 2016, Juerg Lehni & Jonathan Puckey",
+            "Copyright 2015 Google Inc. All Rights Reserved.",
+            "Copyright \u{a9} 2018 The Pathfinder Project Developers.",
+            "Copyright (c) 2010, Google Inc. All rights reserved.",
         ] {
             assert!(text.contains(expected), "missing {expected:?}");
         }
