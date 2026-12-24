@@ -187,7 +187,7 @@ written:
       !insertmacro FlushNewExe
       StrCpy $2 $0
     ${EndIf}
-    ; Opened by hand in the meantime: nothing is changed.
+    ; Opened by hand in the meantime: the exe is not changed.
     !insertmacro QueryAppRunning
     ${If} $0 = 1
       Delete "$INSTDIR\${PRODUCT_NAME}.new.exe"
