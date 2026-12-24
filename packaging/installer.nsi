@@ -28,13 +28,19 @@ Unicode True
 !ifndef UNINSTALL_KEY
   !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\GitHubContributionFiller"
 !endif
-; How long an update waits for the app to close, and how often it tries each step of the swap.
-; Both count pauses of 500 ms.
+; How long an update waits for the app to close, how often it tries each step of the swap and how
+; often it tries to open the app. A step is a pause of STEP_MS.
 !ifndef WAIT_STEPS
   !define WAIT_STEPS 60
 !endif
 !ifndef SWAP_STEPS
   !define SWAP_STEPS 20
+!endif
+!ifndef START_STEPS
+  !define START_STEPS 10
+!endif
+!ifndef STEP_MS
+  !define STEP_MS 500
 !endif
 
 Name "${PRODUCT_NAME}"
@@ -47,6 +53,7 @@ SetCompressor /SOLID lzma
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
+!include "WordFunc.nsh"
 
 !define MUI_ICON "${ICON_FILE}"
 !define MUI_UNICON "${ICON_FILE}"
@@ -85,6 +92,19 @@ Var UpdateMode
   ${EndIf}
 !macroend
 
+; One update at a time: a second Setup leaves everything to the first one, which opens the app.
+; The handle is never closed, so the mutex lives exactly as long as this process.
+Function ClaimUpdate
+  System::Call 'kernel32::CreateMutexW(p 0, i 0, w "${APP_MUTEX}.setup") p .r0 ?e'
+  Pop $1
+  ; 183 is ERROR_ALREADY_EXISTS.
+  ${If} $0 P= 0
+  ${OrIf} $1 = 183
+    SetErrorLevel 3
+    Quit
+  ${EndIf}
+FunctionEnd
+
 ; The app closes right after it starts the update, so give it time. Exit code 3 if it stays open:
 ; nothing is changed or started, the app is there.
 Function WaitForApp
@@ -94,23 +114,47 @@ Function WaitForApp
     ${If} $0 = 0
       Return
     ${EndIf}
-    Sleep 500
+    ${If} $R0 >= ${WAIT_STEPS}
+      SetErrorLevel 3
+      Quit
+    ${EndIf}
+    Sleep ${STEP_MS}
     IntOp $R0 $R0 + 1
-  ${LoopUntil} $R0 >= ${WAIT_STEPS}
-  SetErrorLevel 3
-  Quit
+  ${Loop}
 FunctionEnd
 
-; Opens the app again after an update, unless somebody already has.
+; Opens the app again after an update, unless somebody already has. Something may hold the new exe
+; for a moment, so a start that fails is tried again.
 Function StartApp
-  !insertmacro QueryAppRunning
-  ${If} $0 = 0
+  ${For} $R0 1 ${START_STEPS}
+    !insertmacro QueryAppRunning
+    ${If} $0 = 1
+      Return
+    ${EndIf}
+    ClearErrors
     Exec '"$INSTDIR\${PRODUCT_NAME}.exe"'
-  ${EndIf}
+    ${IfNot} ${Errors}
+      Return
+    ${EndIf}
+    Sleep ${STEP_MS}
+  ${Next}
 FunctionEnd
 
-; Swaps the exe by renaming, so that no half written file is ever at its path. A failure leaves or
-; puts back the old exe and aborts; .onInstFailed then sets exit code 4 and starts it.
+; Sets $0 to 1 once the contents of the new exe are on the disk, else to 0. MOVEFILE_WRITE_THROUGH
+; does not do this: Microsoft only promises a flush for a move done as copy and delete.
+!macro FlushNewExe
+  ; GENERIC_WRITE, shared for everything, OPEN_EXISTING
+  System::Call 'kernel32::CreateFileW(w "$INSTDIR\${PRODUCT_NAME}.new.exe", i 0x40000000, i 7, p 0, i 3, i 0, p 0) p .r1'
+  StrCpy $0 0
+  ${If} $1 P<> -1
+    System::Call 'kernel32::FlushFileBuffers(p r1) i .r0'
+    System::Call 'kernel32::CloseHandle(p r1)'
+  ${EndIf}
+!macroend
+
+; Writes the new exe beside the old one and moves it over in one step: a whole exe is at its path
+; at every moment, also when this process is killed. A failure aborts; .onInstFailed then sets
+; exit code 4 and starts the old one.
 Function ReplaceExe
   ; 1. The new exe, beside the old one.
   ${For} $R0 1 ${SWAP_STEPS}
@@ -121,74 +165,47 @@ Function ReplaceExe
     ${IfNot} ${Errors}
       Goto written
     ${EndIf}
-    Sleep 500
+    Sleep ${STEP_MS}
   ${Next}
   Abort
 written:
 
-  ; 2. The old exe out of the way. A running exe can be renamed too, so ask before every try
-  ; whether the app has been opened by hand: then nothing is changed.
-  ${If} ${FileExists} "$INSTDIR\${PRODUCT_NAME}.exe"
-    ${For} $R0 1 ${SWAP_STEPS}
-      !insertmacro QueryAppRunning
-      ${If} $0 = 1
-        Delete "$INSTDIR\${PRODUCT_NAME}.new.exe"
-        SetErrorLevel 3
-        Quit
-      ${EndIf}
-      Delete "$INSTDIR\${PRODUCT_NAME}.old.exe"
-      ClearErrors
-      Rename "$INSTDIR\${PRODUCT_NAME}.exe" "$INSTDIR\${PRODUCT_NAME}.old.exe"
-      ${IfNot} ${Errors}
-        Goto moved
-      ${EndIf}
-      Sleep 500
-    ${Next}
-    Abort
-  ${EndIf}
-moved:
-
-  ; 3. The new exe into its place. From here there is no exe to open by hand: go on or go back.
+  ; 2. Over the old one. Windows refuses that while the exe runs or is held, and also while it is
+  ; read-only.
+  SetFileAttributes "$INSTDIR\${PRODUCT_NAME}.exe" NORMAL
   ${For} $R0 1 ${SWAP_STEPS}
-    ClearErrors
-    Rename "$INSTDIR\${PRODUCT_NAME}.new.exe" "$INSTDIR\${PRODUCT_NAME}.exe"
-    ${IfNot} ${Errors}
-      Goto swapped
+    !insertmacro FlushNewExe
+    StrCpy $2 $0
+    ; Opened by hand in the meantime: nothing is changed.
+    !insertmacro QueryAppRunning
+    ${If} $0 = 1
+      Delete "$INSTDIR\${PRODUCT_NAME}.new.exe"
+      SetErrorLevel 3
+      Quit
     ${EndIf}
-    Sleep 500
-  ${Next}
-  ${For} $R0 1 ${SWAP_STEPS}
-    ClearErrors
-    Rename "$INSTDIR\${PRODUCT_NAME}.old.exe" "$INSTDIR\${PRODUCT_NAME}.exe"
-    ${IfNot} ${Errors}
-      Abort
+    ${If} $2 = 1
+      ; MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+      System::Call 'kernel32::MoveFileExW(w "$INSTDIR\${PRODUCT_NAME}.new.exe", w "$INSTDIR\${PRODUCT_NAME}.exe", i 9) i .r0'
+      ${If} $0 <> 0
+        Return
+      ${EndIf}
     ${EndIf}
-    Sleep 500
+    Sleep ${STEP_MS}
   ${Next}
-  ; Something holds it against renaming. Reading it is enough for a copy.
-  System::Call 'kernel32::CopyFileW(w "$INSTDIR\${PRODUCT_NAME}.old.exe", w "$INSTDIR\${PRODUCT_NAME}.exe", i 1)'
   Abort
-
-swapped:
-  ; The closed app may still be unloading its image. What stays is removed by the next update.
-  ${For} $R0 1 ${SWAP_STEPS}
-    Delete "$INSTDIR\${PRODUCT_NAME}.old.exe"
-    ${IfNot} ${FileExists} "$INSTDIR\${PRODUCT_NAME}.old.exe"
-      Return
-    ${EndIf}
-    Sleep 500
-  ${Next}
 FunctionEnd
 
 Function .onInit
   ${GetParameters} $0
   ClearErrors
-  ${GetOptions} $0 "/UPDATE" $1
+  ; The word /UPDATE as it stands, not /UPDATER or /update.
+  ${WordFindS} " $0 " " " "E//UPDATE" $1
   ${If} ${Errors}
     !insertmacro AbortIfAppRunning
   ${Else}
     StrCpy $UpdateMode 1
     SetSilent silent
+    Call ClaimUpdate
     Call WaitForApp
   ${EndIf}
 FunctionEnd
@@ -196,10 +213,7 @@ FunctionEnd
 ; Also reached when extracting fails half way, for example on a full disk.
 Function .onInstFailed
   ${If} $UpdateMode = 1
-    ; The new exe is only removed when there is another one to run.
-    ${If} ${FileExists} "$INSTDIR\${PRODUCT_NAME}.exe"
-      Delete "$INSTDIR\${PRODUCT_NAME}.new.exe"
-    ${EndIf}
+    Delete "$INSTDIR\${PRODUCT_NAME}.new.exe"
     SetErrorLevel 4
     Call StartApp
   ${EndIf}
