@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod licenses;
+
 use std::env;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -435,6 +437,7 @@ fn print_usage() {
     println!();
     println!("Commands:");
     println!("  dist-win    Build release Portable & NSIS Setup EXEs into release/");
+    println!("  licenses    Write THIRD-PARTY-LICENSES.txt from the dependencies of the app");
     println!("  --help, -h  Show this help message");
 }
 
@@ -449,6 +452,7 @@ where
             Ok(())
         }
         [cmd] if cmd == "dist-win" => run_dist_win(),
+        [cmd] if cmd == "licenses" => resolve_workspace_root().and_then(|root| licenses::write(&root)),
         [] => Err("Thiếu lệnh xtask. Dùng --help để xem hướng dẫn.".to_string()),
         _ => Err(format!(
             "Tham số không hợp lệ: {}. Dùng --help để xem hướng dẫn.",
