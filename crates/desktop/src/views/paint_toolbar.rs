@@ -141,7 +141,7 @@ pub fn resolve_next_action(input: NextActionInput) -> NextAction {
 pub fn next_action_label(action: &NextAction) -> String {
     match action {
         NextAction::PreviewDraft(count) => tf!("Xem trước {count} commit →"; "Preview {} →", lang::plural(*count, "commit")),
-        NextAction::ExecuteReady(count) => tf!("Tạo {count} commit (Local)"; "Create {} (local)", lang::plural(*count, "commit")),
+        NextAction::ExecuteReady(count) => tf!("Tạo {count} commit (Local)"; "Create {}", lang::plural(*count, "commit")),
         NextAction::ExecuteBlocked { blocker, .. } => match blocker {
             ExecuteBlocker::NeedLargeBatchConfirm { threshold, .. } => {
                 tf!("Xác nhận >{threshold} commit trước", "Confirm >{threshold} commits first")

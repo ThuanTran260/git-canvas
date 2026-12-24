@@ -621,7 +621,11 @@ mod tests {
         assert!(!app.sync_loading && app.sync_result.is_some());
         assert_eq!(app.anim.boot_splash_target, 0.0);
         assert!(
-            messages(&app).iter().any(|message| message.starts_with("Đã đồng bộ")),
+            messages(&app).iter().any(|message| {
+                let said = message.strip_prefix("Đã đồng bộ ").unwrap_or_default();
+                let count = said.trim_start_matches(|c: char| c.is_ascii_digit());
+                count.len() < said.len() && count.starts_with(" contributions cho @")
+            }),
             "{:?}",
             messages(&app)
         );

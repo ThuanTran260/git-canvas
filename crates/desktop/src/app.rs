@@ -2695,7 +2695,7 @@ impl App {
                             self.sync_username_input = resp.username.clone();
                         }
                         let msg = tf!(
-                                "Đã đồng bộ {} contributions cho @{}.",
+                                "Đã đồng bộ {} contributions cho @{}.", resp.total_contributions, resp.username;
                                 "Synced {} for @{}.", lang::plural(resp.total_contributions, "contribution"), resp.username
                             );
                         self.pending_push.reconcile(&resp.days);

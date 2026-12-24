@@ -341,7 +341,7 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
     let action_title = if ahead_count > 0 && !props.just_pushed {
         push_ready_line(ahead_count, branch_name)
     } else {
-        t!("Đẩy commit lên remote origin", "Pushes commits to the remote origin").to_string()
+        t!("Đẩy commit lên remote origin", "Push commits to the remote origin").to_string()
     };
     let title: Element<'a, Message> = text(action_title)
         .font(theme::UI_FONT_SEMIBOLD)

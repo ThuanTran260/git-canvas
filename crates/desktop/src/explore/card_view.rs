@@ -267,8 +267,7 @@ impl<'a> View<'a> {
     /// What a button says, and whether it can do nothing.
     fn button_label(&self, zone: &Zone) -> (&'static str, bool) {
         match zone {
-            Zone::Columns if self.card.two => (t!("Một cột", "One column"), false),
-            Zone::Columns => (t!("Hai cột", "Two columns"), false),
+            Zone::Columns => (columns_word(self.card.two), false),
             Zone::Prev => ("↑", !self.card.steps),
             Zone::Next => ("↓", !self.card.steps),
             Zone::Smaller => ("A−", self.body.text_px <= 10.0),
@@ -277,10 +276,10 @@ impl<'a> View<'a> {
             Zone::PullOut(_) => ("⧉", self.body.slots.len() < 2),
             Zone::Copy(key) => {
                 let slot = self.body.slot(key);
-                (t!("Chép", "Copy"), !slot.is_some_and(|slot| slot.source.can_copy()))
+                (copy_word(), !slot.is_some_and(|slot| slot.source.can_copy()))
             }
             Zone::Open(_) => ("↗", false),
-            Zone::Fill if self.card.frame.is_filled() => (t!("Thu lại", "Shrink"), false),
+            Zone::Fill if self.card.frame.is_filled() => (shrink_word(), false),
             Zone::Fill => ("⤢", false),
             _ => ("✕", false),
         }
@@ -592,6 +591,19 @@ impl<'a> View<'a> {
             self.write(renderer, label, UI_FONT_SEMIBOLD, TITLE_PX, at, Align::Middle, explore::BADGE_TEXT, clip);
         }
     }
+}
+
+/// The words on the buttons of a card; each has to fit the fixed width of its button.
+fn columns_word(two: bool) -> &'static str {
+    if two { t!("Một cột", "1 col") } else { t!("Hai cột", "2 cols") }
+}
+
+fn copy_word() -> &'static str {
+    t!("Chép", "Copy")
+}
+
+fn shrink_word() -> &'static str {
+    t!("Thu lại", "Shrink")
 }
 
 fn rectangle(x: f32, y: f32, width: f32, height: f32) -> Rectangle {

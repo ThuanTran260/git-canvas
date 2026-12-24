@@ -431,7 +431,7 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
         preview_col = preview_col.push(
             text(tf!(
                     "Nhấn 'Tạo {} commit (Local)' ở cột bên phải để ghi vào repo cục bộ, hoặc '← Sửa nháp' để chỉnh lại trên biểu đồ.", preview.total_commits;
-                    "Press 'Create {} (local)' on the right to write to the local repo, or '← Edit draft' to change it on the graph.", lang::plural(preview.total_commits, "commit")
+                    "Press 'Create {}' on the right to write to the local repo, or '← Edit draft' to change it on the graph.", lang::plural(preview.total_commits, "commit")
                 ))
             .size(11)
             .color(role::SECONDARY_LABEL),
@@ -657,7 +657,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                                 .wrapping(text::Wrapping::WordOrGlyph),
                                 text(tf!(
                                         "Tick ô bên dưới để mở khóa nút Tạo {} commits (Local) ở cuối cột này.",
-                                        "Tick the box below to unlock 'Create {} commits (local)' at the end of this column.", preview.total_commits
+                                        "Tick the box below to unlock 'Create {} commits' at the end of this column.", preview.total_commits
                                     ))
                                 .size(12)
                                 .color(role::LABEL)

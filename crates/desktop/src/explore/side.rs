@@ -144,7 +144,7 @@ fn file_row<'a, M: Clone + 'a>(file: &ChosenRow, on_show: fn(Key) -> M) -> Eleme
     let mut rest = row![].spacing(6).align_y(Alignment::Center);
     if file.pulled {
         rest = rest.push(
-            label(t!("đã tách", "separate"), type_scale::CAPTION2, role::LABEL).wrapping(text::Wrapping::None),
+            label(t!("đã tách", "own card"), type_scale::CAPTION2, role::LABEL).wrapping(text::Wrapping::None),
         );
     }
     rest = rest.push(counts(file.added.into(), file.removed.into()));

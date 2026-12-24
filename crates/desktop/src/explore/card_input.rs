@@ -405,7 +405,7 @@ impl Input<'_> {
             let (height, scroll) = (card.target().height, card.scroll);
             let body = self.bodies.get(id);
             let lines = body.map_or(0, |body: &CardBody| body.lines_at(height, scroll));
-            tf!("Thấy {lines} dòng"; "{} found", lang::plural(lines, "line"))
+            tf!("Thấy {lines} dòng"; "{} shown", lang::plural(lines, "line"))
         };
         self.drag.label = Some((id, text));
     }

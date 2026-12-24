@@ -64,10 +64,15 @@ fn right_aligned(buttons: Vec<(Zone, f32)>, width: f32, y: f32) -> Vec<(Zone, Re
     buttons.into_iter().map(place).collect()
 }
 
+/// How wide the buttons that say a word are.
+pub const COLUMNS_WIDTH: f32 = 58.0;
+pub const COPY_WIDTH: f32 = 36.0;
+pub const SHRINK_WIDTH: f32 = 56.0;
+
 /// The buttons of the card header, with where each is from the card's corner.
 pub fn header_buttons(card: &Card) -> Vec<(Zone, Rectangle)> {
-    let fill = if card.frame.is_filled() { 56.0 } else { 24.0 };
-    let mut buttons = vec![(Zone::Columns, 58.0)];
+    let fill = if card.frame.is_filled() { SHRINK_WIDTH } else { 24.0 };
+    let mut buttons = vec![(Zone::Columns, COLUMNS_WIDTH)];
     if card.shared {
         buttons.extend([(Zone::Prev, 22.0), (Zone::Next, 22.0)]);
     }
@@ -76,7 +81,7 @@ pub fn header_buttons(card: &Card) -> Vec<(Zone, Rectangle)> {
         buttons.push((Zone::PutBack, 22.0));
         if let Some(section) = card.sections.first() {
             let key = &section.key;
-            buttons.extend([(Zone::Copy(key.clone()), 36.0), (Zone::Open(key.clone()), 22.0)]);
+            buttons.extend([(Zone::Copy(key.clone()), COPY_WIDTH), (Zone::Open(key.clone()), 22.0)]);
         }
     }
     buttons.extend([(Zone::Fill, fill), (Zone::Close, 22.0)]);
@@ -87,7 +92,7 @@ pub fn header_buttons(card: &Card) -> Vec<(Zone, Rectangle)> {
 pub fn section_buttons(key: &Key, width: f32, top: f32) -> Vec<(Zone, Rectangle)> {
     let buttons = vec![
         (Zone::PullOut(key.clone()), 22.0),
-        (Zone::Copy(key.clone()), 36.0),
+        (Zone::Copy(key.clone()), COPY_WIDTH),
         (Zone::Open(key.clone()), 22.0),
         (Zone::Drop(key.clone()), 22.0),
     ];

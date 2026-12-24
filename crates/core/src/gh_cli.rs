@@ -690,7 +690,7 @@ pub fn evaluate_email_match(
         suggested_noreply: suggested_noreply.clone(),
         hint: tf!(
                 "Thiếu quyền đọc email GitHub CLI. Hãy chạy \"gh auth refresh -h github.com -s read:user,user:email\" hoặc áp dụng {fallback_target}.",
-                "GitHub CLI may not read your emails. Run \"gh auth refresh -h github.com -s read:user,user:email\" or use {fallback_target}."
+                "GitHub CLI lacks permission to read your emails. Run \"gh auth refresh -h github.com -s read:user,user:email\" or use {fallback_target}."
             ),
     }
 }

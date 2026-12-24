@@ -14,12 +14,13 @@ use iced::Size;
 
 use crate::app::tests::settled_boot_app;
 use crate::app::Message;
+use crate::theme::{UI_FONT, UI_FONT_SEMIBOLD};
 use crate::ui_audit_tests::{
     build_audit_states, measure_and_audit, without_tests, COMPACT_DEFAULT_VIEWPORT,
     DEFAULT_VIEWPORT, MIN_VIEWPORT,
 };
 use crate::views::inspector::ACTION_H;
-use crate::views::paint_toolbar::{draft_action_row, DraftActionProps, NextAction};
+use crate::views::paint_toolbar::{draft_action_row, DraftActionProps, ExecuteBlocker, NextAction};
 use crate::widgets::hold_button::HoldConfirmState;
 
 /// Letters Vietnamese has and English does not.
@@ -81,12 +82,16 @@ fn short_labels_do_not_wrap() {
 
 #[test]
 fn the_action_row_fits_in_english() {
+    let blocked = |blocker| NextAction::ExecuteBlocked { blocker, has_preview: true };
     let hold = HoldConfirmState::new(Duration::from_millis(900));
     with_lang(Lang::En, || {
         for (action, label) in [
             (NextAction::PreviewDraft(540), "Preview 540 commits →"),
             (NextAction::PreviewDraft(1), "Preview 1 commit →"),
-            (NextAction::ExecuteReady(540), "Create 540 commits (local)"),
+            (NextAction::ExecuteReady(540), "Create 540 commits"),
+            (blocked(ExecuteBlocker::NeedReloadStatus), "Reload the status first"),
+            (blocked(ExecuteBlocker::NeedRepoSetup), "Check the repo (Step 2)"),
+            (blocked(ExecuteBlocker::NeedSyncFetch), "Fetch the graph (Step 1)"),
             (NextAction::GoToPush(540), "Next: push 540 commits →"),
         ] {
             for width in [288.0, 268.0] {
@@ -111,6 +116,10 @@ fn the_action_row_fits_in_english() {
                 assert!(texts.iter().any(|(_, text)| text == label), "{label:?} in {texts:?}");
                 for (bounds, text) in &texts {
                     assert!(bounds.height < 20.0, "{width}: {text:?} wraps: {bounds:?}");
+                    if text == label {
+                        let wants = natural_width(text, bounds.height, UI_FONT_SEMIBOLD);
+                        assert!(wants <= bounds.width + 1.0, "{text:?} wants {wants}: {bounds:?}");
+                    }
                     assert!(bounds.x >= 0.0 && bounds.x + bounds.width <= width, "{text:?}: {bounds:?}");
                 }
                 for pair in texts.windows(2) {
@@ -119,6 +128,49 @@ fn the_action_row_fits_in_english() {
             }
         }
     });
+}
+
+/// The width `text` wants on one line. The size comes from the height of the line: iced's 1.3,
+/// or the 16 px line of the 11 px captions.
+fn natural_width(text: &str, height: f32, font: iced::Font) -> f32 {
+    use iced::advanced::text::{self as raw, Paragraph as _};
+    <iced::Renderer as raw::Renderer>::Paragraph::with_text(raw::Text {
+        content: text,
+        bounds: Size::INFINITE,
+        size: iced::Pixels(if height == 16.0 { 11.0 } else { height / 1.3 }),
+        line_height: raw::LineHeight::default(),
+        font,
+        align_x: raw::Alignment::Left,
+        align_y: iced::alignment::Vertical::Top,
+        shaping: raw::Shaping::Advanced,
+        wrapping: raw::Wrapping::None,
+    })
+    .min_width()
+}
+
+/// A label that may not wrap keeps the width it was given and is drawn past it, so its bounds
+/// look right. Its own width tells, here in the lightest weight the interface uses.
+#[test]
+fn no_label_is_wider_than_its_place() {
+    let wide = |lang| {
+        with_lang(lang, || {
+            let mut found = Vec::new();
+            for (name, app) in &build_audit_states() {
+                for size in [DEFAULT_VIEWPORT, MIN_VIEWPORT] {
+                    let (_, op, _) = measure_and_audit(app.view(), size, name);
+                    for (bounds, text) in op.texts {
+                        let wants = natural_width(&text, bounds.height, UI_FONT);
+                        if bounds.height < 24.0 && wants > bounds.width + 1.0 {
+                            found.push(format!("[{name} @ {}] {text:?} wants {wants}: {bounds:?}", size.width));
+                        }
+                    }
+                }
+            }
+            found
+        })
+    };
+    let (vi, en) = (wide(Lang::Vi), wide(Lang::En));
+    assert!(en.is_empty(), "Vietnamese:\n{}\nEnglish:\n{}", vi.join("\n"), en.join("\n"));
 }
 
 fn services_in(dir: &Path) -> Arc<AppServices> {

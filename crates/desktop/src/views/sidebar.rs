@@ -77,7 +77,7 @@ pub fn ahead_pill_text(ahead_count: u32) -> Option<String> {
 
 pub fn repo_chip_label(meta: &TargetRepoMeta, is_git_repo: bool) -> String {
     if !is_git_repo {
-        return t!("Chưa có repo", "No repos yet").to_string();
+        return t!("Chưa có repo", "No repo yet").to_string();
     }
     meta.display_remote
         .as_deref()
@@ -89,7 +89,7 @@ pub fn repo_chip_label(meta: &TargetRepoMeta, is_git_repo: bool) -> String {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         })
-        .unwrap_or(t!("Chưa có repo", "No repos yet"))
+        .unwrap_or(t!("Chưa có repo", "No repo yet"))
         .to_string()
 }
 
