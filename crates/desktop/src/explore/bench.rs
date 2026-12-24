@@ -227,6 +227,8 @@ fn sidebar_props<'a>(
         steps,
         handover: None,
         explore: ExploreEntry { selected: true, on_select: Message::Explore, below },
+        on_set_language: |_| Message::Explore,
+        update: None,
     }
 }
 
