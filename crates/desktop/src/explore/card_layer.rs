@@ -29,8 +29,14 @@ pub fn labels(state: &MapState, bounds: Rectangle) -> Vec<card_view::Label> {
 }
 
 /// Draws the cards in the map at `bounds`: the filled one over the others, and what the pointer
-/// drags over all. `pointer` is in px from the map's corner.
-pub fn draw(renderer: &mut Renderer, state: &MapState, bounds: Rectangle, pointer: Option<Point>) {
+/// drags over all. Nothing is drawn outside `clip`. `pointer` is in px from the map's corner.
+pub fn draw(
+    renderer: &mut Renderer,
+    state: &MapState,
+    bounds: Rectangle,
+    clip: Rectangle,
+    pointer: Option<Point>,
+) {
     let origin = Vector::new(bounds.x, bounds.y);
     let under = pointer.and_then(|at| state.card_at(at));
     for card in stacked(&state.cards, state.drag.lifted()) {
@@ -40,11 +46,11 @@ pub fn draw(renderer: &mut Renderer, state: &MapState, bounds: Rectangle, pointe
             camera: &state.camera,
             texts: &state.texts,
             origin,
-            clip: bounds,
+            clip,
             hover: zone,
             drag: &state.drag,
         };
         card_view::draw(renderer, card, body, look);
     }
-    draw_above(renderer, &state.drag, &state.texts, origin, bounds);
+    draw_above(renderer, &state.drag, &state.texts, origin, clip);
 }

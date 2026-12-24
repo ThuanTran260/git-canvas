@@ -110,13 +110,14 @@ pub fn activity_status_strip<'a, Message: Clone + 'a>(
     label: &'a str,
     spinner_phase: f32,
     reduced_motion: bool,
+    alpha: f32,
 ) -> Element<'a, Message> {
     container(
         row![
-            spinner_canvas(spinner_phase, reduced_motion, 14.0, 1.8, role::PRIMARY),
+            spinner_canvas(spinner_phase, reduced_motion, 14.0, 1.8, role::PRIMARY.scale_alpha(alpha)),
             text(label)
                 .size(12)
-                .color(role::LABEL)
+                .color(role::LABEL.scale_alpha(alpha))
                 .width(Length::Fill)
                 .wrapping(text::Wrapping::WordOrGlyph),
         ]
@@ -125,8 +126,8 @@ pub fn activity_status_strip<'a, Message: Clone + 'a>(
     )
     .padding([6, 12])
     .width(Length::Fill)
-    .style(|theme| {
-        let s = glass::banner_style(role::PRIMARY)(theme);
+    .style(move |theme| {
+        let s = glass::faded(glass::banner_style(role::PRIMARY)(theme), alpha);
         container::Style {
             border: Border {
                 radius: 8.0.into(),

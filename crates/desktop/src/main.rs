@@ -15,12 +15,20 @@ use single_instance::SingleInstance;
 mod anim;
 mod app;
 mod cell_fx;
+mod commit_ticks;
 mod explore;
+mod flight;
 mod glass;
+mod handover;
 mod icons;
 mod motion;
+#[cfg(feature = "explore-bench")]
+mod motion_bench;
+#[cfg(test)]
+mod motion_walk_tests;
 mod pending;
 mod refresh;
+mod stage;
 mod theme;
 #[cfg(test)]
 mod ui_audit_tests;
@@ -153,10 +161,14 @@ fn run_and_report_startup_error<E: std::fmt::Display>(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Before the single-instance guard and the services: the bench is not the app.
+    // Before the single-instance guard and the services: a bench is not the app.
     #[cfg(feature = "explore-bench")]
     if let Some(args) = explore::bench::Args::parse(std::env::args().skip(1))? {
         return Ok(explore::bench::run(args)?);
+    }
+    #[cfg(feature = "explore-bench")]
+    if let Some(args) = motion_bench::parse(std::env::args().skip(1))? {
+        return motion_bench::run(args);
     }
     run_and_report_startup_error(run, show_startup_error_dialog)
 }

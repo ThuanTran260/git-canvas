@@ -22,14 +22,14 @@ use super::{Explore, ViewProps};
 use crate::glass::glass_panel;
 use crate::theme;
 use crate::views::glass_gpu::SurfaceInput;
-use crate::views::shell::two_column;
+use crate::views::shell::{shell, ShellProps};
 use crate::views::sidebar::{
     sidebar, ExploreEntry, RepoChipTone, SidebarProps, StepGlyph, StepRow,
 };
 
 mod data;
-mod driver;
-mod script;
+pub(crate) mod driver;
+pub(crate) mod script;
 
 /// Logical px of the window `--size` may ask for.
 const DEFAULT_SIZE: (u16, u16) = (1360, 860);
@@ -39,7 +39,7 @@ const NODES: usize = 600;
 /// Lines of the long file the scroll and the drags work on, and of the other cards.
 const LONG_LINES: usize = 2000;
 const OTHER_LINES: usize = 80;
-const LOGIN: &str = "mau";
+pub(crate) const LOGIN: &str = "mau";
 const BACKEND_VAR: &str = "ICED_BACKEND";
 const SOFTWARE_BACKEND: &str = "tiny-skia";
 /// The window is closed by force this long after the start, whatever it is doing.
@@ -57,8 +57,16 @@ pub struct Args {
 impl Args {
     /// `None` when the command line does not ask for the bench.
     pub fn parse(args: impl Iterator<Item = String>) -> Result<Option<Args>, String> {
+        Self::parse_for("--explore-bench", args)
+    }
+
+    /// The same for a bench that `bench` asks for.
+    pub(crate) fn parse_for(
+        bench: &str,
+        args: impl Iterator<Item = String>,
+    ) -> Result<Option<Args>, String> {
         let args: Vec<String> = args.collect();
-        if !args.iter().any(|arg| arg == "--explore-bench") {
+        if !args.iter().any(|arg| arg == bench) {
             return Ok(None);
         }
         let mut parsed = Args { file: PathBuf::new(), size: DEFAULT_SIZE, software: false };
@@ -66,7 +74,7 @@ impl Args {
         while let Some(flag) = rest.next() {
             let mut value = || rest.next().ok_or(format!("{flag} needs a value"));
             match flag.as_str() {
-                "--explore-bench" => parsed.file = PathBuf::from(value()?),
+                _ if flag == bench => parsed.file = PathBuf::from(value()?),
                 "--software" => parsed.software = true,
                 "--size" => {
                     let text = value()?;
@@ -122,7 +130,7 @@ fn chosen(tree: &Tree) -> Vec<Key> {
 /// An Explore with `sample(NODES)` on the map and, for the files of [`chosen`], the text of
 /// `data::modified`. It has the look of an account but no way to one: the tickets of its loader
 /// are answered here and no request is ever run.
-fn sample_explore() -> Explore {
+pub(crate) fn sample_explore() -> Explore {
     let mut explore = Explore::new();
     explore.open = true;
     explore.login = Some(LOGIN.into());
@@ -156,8 +164,15 @@ fn sample_explore() -> Explore {
     explore
 }
 
+/// [`sample_explore`] not yet on screen: the app opens it.
+pub(crate) fn sample_explore_closed() -> Explore {
+    let mut explore = sample_explore();
+    explore.open = false;
+    explore
+}
+
 /// The made-up account the sidebar names.
-fn account() -> GitHubAccountStatus {
+pub(crate) fn account() -> GitHubAccountStatus {
     GitHubAccountStatus {
         gh_installed: true,
         authenticated: true,
@@ -210,6 +225,7 @@ fn sidebar_props<'a>(
         on_toggle_drawer: |_| Message::Explore,
         on_select_step: |_| Message::Explore,
         steps,
+        handover: None,
         explore: ExploreEntry { selected: true, on_select: Message::Explore, below },
     }
 }
@@ -261,16 +277,28 @@ impl Bench {
         // The glass moves behind the map as in the app, and stands still at rest.
         let drift = !self.software && !self.resting;
         let surface = SurfaceInput { awake: drift, drift, ..SurfaceInput::STILL };
-        two_column(glass_panel(side), glass_panel(map), 1.0, surface)
+        shell(ShellProps {
+            sidebar: glass_panel(side),
+            rail: iced::widget::space().into(),
+            steps: None,
+            map: Some(glass_panel(map)),
+            stage: 1.0,
+            exploring: true,
+            scale: 1.0,
+            surface,
+        })
     }
 }
 
-/// Runs the bench window until its script is over.
-pub fn run(args: Args) -> iced::Result {
+/// What every bench does before its window opens: the file is started, the process is given
+/// [`HARD_STOP`] to live, and for `--software` the exe is run again with tiny-skia asked for,
+/// this one ending with it.
+pub(crate) fn prepare(args: &Args) -> iced::Result {
     let failed = |err: std::io::Error| iced::Error::WindowCreationFailed(Box::new(err));
     // A path that cannot be written is found before the run, and a run that dies leaves only
     // the header.
     std::fs::write(&args.file, format!("{}\n", script::HEADER)).map_err(failed)?;
+    crate::views::glass_gpu::log_gpu_loss_beside(&args.file);
 
     // A window that hangs, or is minimised and gets no frames, is ended all the same.
     std::thread::spawn(|| {
@@ -291,7 +319,12 @@ pub fn run(args: Args) -> iced::Result {
             .map_err(failed)?;
         std::process::exit(status.code().unwrap_or(1));
     }
+    Ok(())
+}
 
+/// Runs the bench window until its script is over.
+pub fn run(args: Args) -> iced::Result {
+    prepare(&args)?;
     let size = Size::new(args.size.0.into(), args.size.1.into());
     let builder = theme::BUNDLED_FONTS.into_iter().fold(
         iced::application(

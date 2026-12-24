@@ -4,10 +4,30 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use iced::{Point, Size, Vector};
+use iced::{Point, Rectangle, Renderer, Size, Vector};
 
 /// Stiffness of the one spring that carries the selection bar (critically damped, no overshoot).
 pub const SELECTION_STIFFNESS: f32 = 380.0;
+/// Panels, blocks, rows, banners and counters.
+pub const GLIDE_STIFFNESS: f32 = 130.0;
+/// Zoom-like growth.
+pub const GROW_STIFFNESS: f32 = 170.0;
+/// The painted square on its way to the draft badge.
+pub const FLIGHT_STIFFNESS: f32 = 110.0;
+/// Switches and marks.
+pub const MARK_STIFFNESS: f32 = 420.0;
+/// The point of light from a finished step to the next.
+pub const LIGHT_STIFFNESS: f32 = 60.0;
+/// Opening and closing of the drawer, the modal and menus.
+pub const OPEN_STIFFNESS: f32 = 300.0;
+pub const CLOSE_STIFFNESS: f32 = 500.0;
+/// The furthest a block travels as it arrives or leaves, sideways and up or down, px.
+pub const ARRIVE_X: f32 = 24.0;
+pub const ARRIVE_Y: f32 = 18.0;
+/// How long after the one before it each thing that arrives together with others starts.
+pub const ARRIVE_STEP_SECS: f32 = 0.028;
+/// Things past this many start with the last of them.
+pub const ARRIVE_MAX: usize = 8;
 /// Seconds a wave lives; it reaches the farthest corner before this.
 pub const WAVE_SECS: f32 = 0.95;
 /// Width of the ring in px (the Gaussian scale in `WaveField::hit`).
@@ -30,6 +50,12 @@ const MAX_STEP_SECS: f32 = 60.0;
 /// A spring this close to its target (px) and this slow (px/s) counts as settled.
 const SETTLE_DISTANCE: f32 = 0.01;
 const SETTLE_SPEED: f32 = 0.1;
+/// The same for a share of a way (`Progress`), and per second.
+const SHARE_SETTLE_DISTANCE: f32 = 0.0005;
+const SHARE_SETTLE_SPEED: f32 = 0.01;
+/// `sqrt(stiffness) * seconds` after which a spring from rest is within
+/// `SHARE_SETTLE_DISTANCE` of the end of its way.
+const ARRIVAL_PHASE: f32 = 10.0;
 /// Selection-bar stretch: at most this many px at any speed, and the speed scale for it (px/s).
 const BAR_MAX_STRETCH: f32 = 10.0;
 const BAR_STRETCH_SPEED: f32 = 500.0;
@@ -52,8 +78,13 @@ impl Spring {
             value,
             velocity: 0.0,
             target: value,
-            stiffness: if stiffness.is_finite() { stiffness.max(1.0) } else { SELECTION_STIFFNESS },
+            stiffness: usable(stiffness),
         }
+    }
+
+    /// Changes how hard it pulls; value and velocity stay.
+    pub fn set_stiffness(&mut self, stiffness: f32) {
+        self.stiffness = usable(stiffness);
     }
 
     /// Aims at a new target; value and velocity stay as they are, so motion is never cut.
@@ -73,6 +104,14 @@ impl Spring {
     /// Advances by `dt` seconds with the exact critically damped solution. A `dt` that is not
     /// positive and finite is ignored; a very long one is capped, and the spring is then at rest.
     pub fn step(&mut self, dt: f32) {
+        self.advance(dt);
+        if self.is_settled() {
+            self.snap();
+        }
+    }
+
+    /// `step` without coming to rest: the caller decides what is close enough.
+    fn advance(&mut self, dt: f32) {
         if !(dt.is_finite() && dt > 0.0) {
             return;
         }
@@ -83,14 +122,83 @@ impl Spring {
         let decay = (-omega * dt).exp();
         self.value = self.target + (offset + carried * dt) * decay;
         self.velocity = (self.velocity - omega * carried * dt) * decay;
-        if self.is_settled() {
-            self.snap();
-        }
     }
 
     pub fn is_settled(&self) -> bool {
         (self.value - self.target).abs() < SETTLE_DISTANCE && self.velocity.abs() < SETTLE_SPEED
     }
+}
+
+fn usable(stiffness: f32) -> f32 {
+    if stiffness.is_finite() {
+        stiffness.max(1.0)
+    } else {
+        SELECTION_STIFFNESS
+    }
+}
+
+/// A spring over a share of a way, `0.0..=1.0`. Lands within 0.0005 of its target when slower
+/// than 0.01 per second.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Progress {
+    spring: Spring,
+}
+
+impl Progress {
+    /// At rest on `at`.
+    pub fn new(at: f32, stiffness: f32) -> Self {
+        Self { spring: Spring::new(at.clamp(0.0, 1.0), stiffness) }
+    }
+
+    /// Heads for `target` from where it is, at the speed it has.
+    pub fn aim(&mut self, target: f32) {
+        self.spring.set_target(target.clamp(0.0, 1.0));
+    }
+
+    pub fn aim_with(&mut self, target: f32, stiffness: f32) {
+        self.spring.set_stiffness(stiffness);
+        self.aim(target);
+    }
+
+    pub fn step(&mut self, dt: f32) {
+        self.spring.advance(dt);
+        if self.is_settled() {
+            self.snap();
+        }
+    }
+
+    pub fn snap(&mut self) {
+        self.spring.snap();
+    }
+
+    pub fn value(&self) -> f32 {
+        self.spring.value.clamp(0.0, 1.0)
+    }
+
+    pub fn target(&self) -> f32 {
+        self.spring.target
+    }
+
+    pub fn is_settled(&self) -> bool {
+        (self.spring.value - self.spring.target).abs() <= SHARE_SETTLE_DISTANCE
+            && self.spring.velocity.abs() < SHARE_SETTLE_SPEED
+    }
+}
+
+/// Share of the way of the `index`-th thing that arrives, `secs` after the first one started.
+pub fn arrived(secs: f32, index: usize, stiffness: f32) -> f32 {
+    let secs = secs - ARRIVE_STEP_SECS * index.min(ARRIVE_MAX - 1) as f32;
+    if secs > 0.0 {
+        let phase = usable(stiffness).sqrt() * secs;
+        1.0 - (1.0 + phase) * (-phase).exp()
+    } else {
+        0.0
+    }
+}
+
+/// Seconds after which all of `ARRIVE_MAX` things are within 0.0005 of their place.
+pub fn arrival_secs(stiffness: f32) -> f32 {
+    ARRIVE_STEP_SECS * (ARRIVE_MAX - 1) as f32 + ARRIVAL_PHASE / usable(stiffness).sqrt()
 }
 
 /// Seconds a control takes to fade from one look to the next.
@@ -109,6 +217,7 @@ impl Mix for f32 {
 
 thread_local! {
     static REDUCED_MOTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SOFTWARE_GPU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Tells the widgets of this thread (the one that builds and drives the view) whether motion is
@@ -120,6 +229,45 @@ pub fn set_reduced_motion(reduced: bool) {
 /// True when widgets must jump to their end state.
 pub fn reduced_motion() -> bool {
     REDUCED_MOTION.with(std::cell::Cell::get)
+}
+
+/// Tells the widgets of this thread that the GPU is a software one. Set with the view, like
+/// reduced motion.
+pub fn set_software_gpu(software: bool) {
+    SOFTWARE_GPU.with(|flag| flag.set(software));
+}
+
+/// True when widgets that redraw large areas as they move must show their end state.
+pub fn software_gpu() -> bool {
+    SOFTWARE_GPU.with(std::cell::Cell::get)
+}
+
+/// Whether `renderer` shows at once what would redraw large areas as it moves: it draws on the
+/// CPU.
+pub fn stands_still(renderer: &Renderer) -> bool {
+    matches!(renderer, Renderer::Secondary(_)) && !moving_in_software()
+}
+
+#[cfg(not(test))]
+fn moving_in_software() -> bool {
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    static MOVING_IN_SOFTWARE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn moving_in_software() -> bool {
+    MOVING_IN_SOFTWARE.with(std::cell::Cell::get)
+}
+
+/// Tests draw with tiny-skia: this lets the widgets of this thread act there as they do on the
+/// GPU.
+#[cfg(test)]
+pub fn set_moving_in_software(moving: bool) {
+    MOVING_IN_SOFTWARE.with(|flag| flag.set(moving));
 }
 
 /// What a widget shows while it blends towards a new look. A new target starts from what is
@@ -241,6 +389,9 @@ fn hit_of(waves: impl Iterator<Item = Wave>, at: Point) -> f32 {
 thread_local! {
     /// Where the person last acted, in window coordinates, until the app takes it.
     static ACTED_AT: std::cell::Cell<Option<Point>> = const { std::cell::Cell::new(None) };
+    /// Where each `Place` was last drawn.
+    static PLACES: std::cell::Cell<[Option<Rectangle>; 2]> =
+        const { std::cell::Cell::new([None; 2]) };
     /// How far the scrollables around the widget being driven are scrolled.
     static SCROLLED: std::cell::Cell<Vector> = const { std::cell::Cell::new(Vector::ZERO) };
     /// The waves of the frame being drawn.
@@ -271,6 +422,28 @@ pub fn with_scroll<T>(translation: Vector, inside: impl FnOnce() -> T) -> T {
 /// Where a point of a widget's layout is in the window.
 pub fn window_point(at: Point) -> Point {
     at - SCROLLED.with(std::cell::Cell::get)
+}
+
+/// A thing on screen that something else moves from or to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    DraftBadge,
+    /// The cell the person last painted.
+    PaintedCell,
+}
+
+/// A widget says where it draws `place`, in window coordinates.
+pub fn note_place(place: Place, bounds: Rectangle) {
+    PLACES.with(|cell| {
+        let mut places = cell.get();
+        places[place as usize] = Some(bounds);
+        cell.set(places);
+    });
+}
+
+/// Where `place` was last drawn.
+pub fn place(place: Place) -> Option<Rectangle> {
+    PLACES.with(|cell| cell.get()[place as usize])
 }
 
 /// Lets widgets read the waves of one frame as they draw; `None` ends it.
@@ -459,6 +632,16 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    #[test]
+    fn the_software_renderer_stands_still_unless_a_test_lets_it_move() {
+        let renderer = crate::theme::test_renderer(13.0);
+        assert!(stands_still(&renderer));
+        set_moving_in_software(true);
+        assert!(!stands_still(&renderer));
+        set_moving_in_software(false);
+        assert!(stands_still(&renderer));
+    }
+
     /// Steps a spring from rest over `dist` px at `hz` and returns (path, value after `secs`).
     fn run(dist: f32, hz: f32, secs: f32) -> (Vec<f32>, f32) {
         let mut s = Spring::new(0.0, SELECTION_STIFFNESS);
@@ -485,6 +668,122 @@ mod tests {
             }
         }
         last_outside + 1
+    }
+
+    #[test]
+    fn progress_lands_exactly_and_never_overshoots() {
+        let mut p = Progress::new(0.0, GLIDE_STIFFNESS);
+        p.aim(1.0);
+        let mut previous = 0.0;
+        for _ in 0..75 {
+            p.step(0.016);
+            assert!(p.value() >= previous && p.value() <= 1.0, "{previous} -> {}", p.value());
+            previous = p.value();
+        }
+        assert_eq!(p.value(), 1.0);
+        assert!(p.is_settled());
+    }
+
+    #[test]
+    fn progress_turned_round_keeps_place_and_speed() {
+        let mut p = Progress::new(0.0, GLIDE_STIFFNESS);
+        p.aim(1.0);
+        for _ in 0..25 {
+            p.step(0.004);
+        }
+        let before = p.value();
+        p.aim(0.0);
+        assert_eq!(p.value(), before, "aiming moves nothing");
+        p.step(0.004);
+        let after = p.value();
+        assert!(after > before, "the speed it had carries it on: {before} -> {after}");
+        let mut previous = after;
+        for _ in 0..500 {
+            p.step(0.004);
+            assert!((p.value() - previous).abs() < 0.03, "{previous} -> {}", p.value());
+            previous = p.value();
+        }
+        assert_eq!((p.value(), p.target()), (0.0, 0.0));
+        assert!(p.is_settled());
+    }
+
+    #[test]
+    fn progress_is_the_same_at_30_and_144_hz() {
+        let at = |hz: f32| {
+            let mut p = Progress::new(0.0, GLIDE_STIFFNESS);
+            p.aim(1.0);
+            let frames = (0.3 * hz).floor();
+            for _ in 0..frames as usize {
+                p.step(1.0 / hz);
+            }
+            p.step(0.3 - frames / hz);
+            p.value()
+        };
+        assert!((at(30.0) - at(144.0)).abs() < 0.001, "{} vs {}", at(30.0), at(144.0));
+    }
+
+    #[test]
+    fn progress_stays_between_its_ends_and_ignores_a_target_that_is_not_a_number() {
+        let mut p = Progress::new(0.0, GLIDE_STIFFNESS);
+        p.aim(1.0);
+        p.step(0.1);
+        p.aim_with(0.0, CLOSE_STIFFNESS);
+        p.step(0.05);
+        p.aim_with(1.0, GLIDE_STIFFNESS);
+        // Falling fast near zero and turned round: the spring dips, the share does not.
+        for _ in 0..200 {
+            p.step(0.004);
+            assert!((0.0..=1.0).contains(&p.value()), "{}", p.value());
+        }
+        p.aim(f32::NAN);
+        assert_eq!(p.target(), 1.0);
+        p.aim(7.0);
+        assert_eq!(p.target(), 1.0);
+        p.aim(0.0);
+        p.snap();
+        assert_eq!(p.value(), 0.0);
+        assert!(p.is_settled());
+    }
+
+    #[test]
+    fn a_new_stiffness_keeps_the_place_and_the_speed() {
+        let mut s = Spring::new(0.0, GLIDE_STIFFNESS);
+        s.set_target(100.0);
+        s.step(0.08);
+        let (value, velocity) = (s.value, s.velocity);
+        s.set_stiffness(CLOSE_STIFFNESS);
+        assert_eq!((s.value, s.velocity, s.target), (value, velocity, 100.0));
+        let mut soft = s;
+        soft.set_stiffness(GLIDE_STIFFNESS);
+        s.step(0.05);
+        soft.step(0.05);
+        assert!(s.value > soft.value, "the stiffer one is further: {} vs {}", s.value, soft.value);
+    }
+
+    #[test]
+    fn arrivals_follow_by_28_ms_and_the_ninth_comes_with_the_eighth() {
+        let k = GLIDE_STIFFNESS;
+        assert_eq!(arrived(ARRIVE_STEP_SECS, 1, k), 0.0);
+        assert_eq!(arrived(0.0, 0, k), 0.0);
+        for t in [0.05, 0.2, 0.4] {
+            assert_eq!(arrived(t, 8, k), arrived(t, 7, k));
+            assert!(arrived(t, 7, k) < arrived(t, 6, k) || t < 7.0 * ARRIVE_STEP_SECS);
+            assert!((arrived(t, 0, k) - arrived(t + ARRIVE_STEP_SECS, 1, k)).abs() < 1e-6);
+        }
+        // The same path as a `Progress` that starts from rest.
+        let mut p = Progress::new(0.0, k);
+        p.aim(1.0);
+        p.step(0.2);
+        assert!((arrived(0.2, 0, k) - p.value()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn every_arrival_is_in_place_after_arrival_secs() {
+        for k in [GLIDE_STIFFNESS, GROW_STIFFNESS, OPEN_STIFFNESS] {
+            let secs = arrival_secs(k);
+            assert!(1.0 - arrived(secs, ARRIVE_MAX - 1, k) <= 0.0005, "{k}: {secs}");
+            assert!(1.0 - arrived(secs - 0.03, ARRIVE_MAX - 1, k) > 0.0005, "{k}: too long");
+        }
     }
 
     #[test]
@@ -752,6 +1051,18 @@ mod tests {
         });
         assert_eq!(seen, Point::new(45.0, 200.0));
         assert_eq!(window_point(Point::new(1.0, 1.0)), Point::new(1.0, 1.0));
+    }
+
+    #[test]
+    fn each_place_keeps_where_it_was_last_drawn() {
+        let badge = Rectangle::new(Point::new(10.0, 20.0), Size::new(90.0, 18.0));
+        let cell = Rectangle::new(Point::new(300.0, 40.0), Size::new(12.0, 12.0));
+        note_place(Place::DraftBadge, cell);
+        note_place(Place::DraftBadge, badge);
+        note_place(Place::PaintedCell, cell);
+        assert_eq!(place(Place::DraftBadge), Some(badge));
+        assert_eq!(place(Place::PaintedCell), Some(cell), "reading takes nothing");
+        assert_eq!(place(Place::DraftBadge), Some(badge));
     }
 
     #[test]

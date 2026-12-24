@@ -8,6 +8,7 @@ pub mod inspector;
 pub mod loading;
 pub mod paint_toolbar;
 pub mod shell;
+pub mod shell_stage;
 pub mod sidebar;
 pub mod steps;
 pub mod target_repo_card;

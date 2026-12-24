@@ -5,6 +5,7 @@ use iced::widget::{column, container, row, scrollable, space, text};
 use iced::{Alignment, Element, Length, Padding};
 
 use crate::glass;
+use crate::widgets::veil;
 use crate::widgets::wave_link::scroll_tracked;
 use crate::theme::{role, space as layout, type_scale};
 
@@ -53,6 +54,7 @@ pub fn scrolling_body<'a, M: 'a>(
     bottom: f32,
     id: Option<&'static str>,
 ) -> iced::widget::Container<'a, M> {
+    // It takes all the room there is, also for a short list, whose blocks move in from below it.
     let mut scroll = scrollable(
         container(content)
             .padding(Padding {
@@ -62,6 +64,7 @@ pub fn scrolling_body<'a, M: 'a>(
             .width(Length::Fill),
     )
     .width(Length::Fill)
+    .height(Length::Fill)
     .style(glass::scrollable_style);
     if let Some(id) = id {
         scroll = scroll.id(id);
@@ -82,10 +85,12 @@ pub fn scrolling_body<'a, M: 'a>(
         .height(Length::Fill)
 }
 
-/// The inspector panel's content: `body` scrolls, `actions` does not.
+/// The inspector panel's content: `body` scrolls, `actions` does not. The title and help are
+/// seen at `header_opacity`.
 pub fn inspector<'a, M: 'a>(
     title: &str,
     help: &str,
+    header_opacity: f32,
     body: Element<'a, M>,
     actions: Element<'a, M>,
 ) -> Element<'a, M> {
@@ -103,12 +108,15 @@ pub fn inspector<'a, M: 'a>(
     .width(Length::Fill);
 
     column![
-        container(header).padding(Padding {
-            top: layout::PANEL_PAD,
-            right: layout::PANEL_PAD,
-            bottom: 0.0,
-            left: layout::PANEL_PAD,
-        }),
+        veil::faded(
+            container(header).padding(Padding {
+                top: layout::PANEL_PAD,
+                right: layout::PANEL_PAD,
+                bottom: 0.0,
+                left: layout::PANEL_PAD,
+            }),
+            header_opacity,
+        ),
         scrolling_body(body, 12.0, 8.0, None),
         container(space().width(Length::Fill).height(1))
             .width(Length::Fill)
@@ -146,6 +154,7 @@ mod tests {
         let view = inspector(
             "Title",
             "Help",
+            1.0,
             text("body").into(),
             action_row(secondary, slot(2)),
         );
@@ -205,14 +214,37 @@ mod tests {
     #[test]
     fn inspector_pins_the_actions_to_the_bottom_under_a_long_body() {
         let long_body = column((0..40).map(|_| slot(1)));
-        let view = inspector("Title", "Help", long_body.into(), slot(2));
+        let view = inspector("Title", "Help", 1.0, long_body.into(), slot(2));
         let size = Size::new(320.0, 600.0);
         let hits = overlay_harness::click_each(view, size, [iced::Point::new(160.0, 600.0 - 24.0)]);
         assert_eq!(hits, vec![2]);
 
         // Title and help lead, above anything clickable.
-        let view = inspector("Title", "Help", text("body").into(), slot(2));
+        let view = inspector("Title", "Help", 1.0, text("body").into(), slot(2));
         let hits = overlay_harness::click_each(view, size, [iced::Point::new(160.0, 20.0)]);
         assert!(hits.is_empty(), "got {hits:?}");
+    }
+
+    /// The title and help are veiled together, and only while they fade.
+    #[test]
+    fn the_header_fades() {
+        use crate::widgets::{test_rig::Rig, veil};
+
+        let Some(mut rig) = Rig::on_gpu(320.0, 600.0) else {
+            eprintln!("SKIPPED: no wgpu adapter on this machine");
+            return;
+        };
+        let mut veils_at = |ms, opacity| {
+            let view: Element<'_, u8> =
+                inspector("Title", "Help", opacity, space().into(), space().into());
+            veil::take();
+            rig.frame(ms, view);
+            veil::take()
+        };
+        let [veil] = veils_at(0, 0.25)[..] else { panic!("one veil") };
+        assert_eq!(veil.alpha, 0.75);
+        assert_eq!((veil.bounds.x, veil.bounds.y, veil.bounds.width), (0.0, 0.0, 320.0));
+        assert!(veil.bounds.height > layout::PANEL_PAD + 24.0, "both lines: {:?}", veil.bounds);
+        assert_eq!(veils_at(16, 1.0), []);
     }
 }

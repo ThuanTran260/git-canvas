@@ -554,12 +554,14 @@ impl Widget<MapEvent, Theme, Renderer> for MapView<'_> {
         _style: &renderer::Style,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
-        _viewport: &Rectangle,
+        viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
         if !has_room(bounds) {
             return;
         }
+        // Layers do not cut each other: each is told what can be seen of the map.
+        let Some(seen) = bounds.intersection(viewport) else { return };
         let state = self.state.borrow();
         state.texts.begin_frame();
         let pointer = cursor.position_in(bounds);
@@ -570,17 +572,17 @@ impl Widget<MapEvent, Theme, Renderer> for MapView<'_> {
         let origin = Vector::new(bounds.x, bounds.y);
         // Within one layer shapes are drawn over quads and pictures over shapes, so what lies
         // over something else is in a later layer.
-        renderer.with_layer(bounds, |renderer| {
+        renderer.with_layer(seen, |renderer| {
             state.backdrop.draw_light(renderer, state.camera, state.light(), bounds);
         });
-        renderer.with_layer(bounds, |renderer| {
+        renderer.with_layer(seen, |renderer| {
             state.backdrop.draw_dots(renderer, state.camera, bounds);
             scene.draw_edges(renderer, origin);
             scene.draw_links(renderer, origin);
         });
-        renderer.with_layer(bounds, |renderer| scene.draw_nodes(renderer, origin));
-        renderer.with_layer(bounds, |renderer| scene.draw_chips(renderer, origin));
-        card_layer::draw(renderer, &state, bounds, pointer);
+        renderer.with_layer(seen, |renderer| scene.draw_nodes(renderer, origin));
+        renderer.with_layer(seen, |renderer| scene.draw_chips(renderer, origin));
+        card_layer::draw(renderer, &state, bounds, seen, pointer);
     }
 }
 

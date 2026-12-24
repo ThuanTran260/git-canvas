@@ -6,17 +6,20 @@ use git_canvas_core::workflow::StepId;
 use iced::widget::{column, container, pick_list, row, text, text_input};
 use iced::{Alignment, Color, Element, Length, Theme};
 
+use crate::widgets::notice::{with_notice, Notice};
 use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::glass;
 use crate::refresh::RefreshStatus;
 use crate::theme::{self, role};
 use crate::widgets::wave_link::acted;
+use crate::widgets::dropdown::dropdown;
+use crate::widgets::field::field;
 use crate::views::inspector::ACTION_H;
 use crate::views::loading::spinner_canvas;
 use crate::views::split_wrap_row;
 use crate::widgets::selection_bar::{selection_list, Axis};
 use crate::views::steps::{
-    banner, input_style, pick_list_menu_style, pick_list_style,
+    input_style, pick_list_menu_style, pick_list_style, staggered_notice,
     status_pill, sub_card, Stagger,
 };
 
@@ -313,7 +316,7 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
     }
 
     let year_picker = acted(
-        pick_list(
+        dropdown(
             year_choices,
             Some(YearChoice {
                 option: props.year_option,
@@ -330,9 +333,14 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
     );
 
     let stagger = props.stagger;
-    let mut blocks: Vec<Element<'a, Message>> =
-        vec![source_bar, username_field.into(), year_picker];
+    let mut blocks: Vec<Element<'a, Message>> = vec![
+        stagger.block(0, source_bar),
+        stagger.block(1, field(username_field, !props.username_locked)),
+    ];
+    let mut account = column![stagger.block(2, year_picker)].spacing(10);
 
+    // The blocks below the fixed ones take the next free entrance slot.
+    let mut slot = 3;
     if props.auth_mode == AuthMode::Pat {
         let mut pat_field = text_input("ghp_...", props.pat_input)
             .secure(true)
@@ -351,37 +359,40 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
                 text("Personal Access Token (chỉ đọc contribution)")
                     .size(12)
                     .color(role::LABEL),
-                pat_field,
-                banner(
-                    "PAT chỉ giữ tạm trong RAM, tự xóa khi đổi chế độ hoặc hoàn tất tải dữ liệu và không bao giờ ghi ra đĩa.",
-                    role::WARNING,
+                with_notice(
+                    Some(field(pat_field, true)),
+                    Some(Notice::new(
+                        "PAT chỉ giữ tạm trong RAM, tự xóa khi đổi chế độ hoặc hoàn tất tải dữ liệu và không bao giờ ghi ra đĩa.",
+                        role::WARNING,
+                    )),
+                    8.0,
                 ),
             ]
             .spacing(8),
         );
-        blocks.push(pat_box);
+        account = account.push(stagger.block(slot, pat_box));
+        slot += 1;
     }
 
-    if let Some(err) = props.sync_error {
-        blocks.push(banner(err, role::DANGER));
-    }
+    blocks.push(staggered_notice(
+        stagger,
+        slot,
+        account.into(),
+        props.sync_error.map(|err| Notice::new(err, role::DANGER)),
+        10.0,
+    ));
+
+    slot += usize::from(props.sync_error.is_some());
 
     if props.matched_sync.is_some() {
-        blocks.push(
+        blocks.push(stagger.block(
+            slot,
             pressable(text("Tiếp sang Bước 2 →").size(12), ButtonKind::Secondary, None)
                 .padding([7, 12])
                 .width(Length::Fill)
-                .on_press((props.on_select_step)(StepId::Repo))
-                .into(),
-        );
+                .on_press((props.on_select_step)(StepId::Repo)),
+        ));
     }
 
-    column(
-        blocks
-            .into_iter()
-            .enumerate()
-            .map(|(block, content)| stagger.block(block, content)),
-    )
-    .spacing(10)
-    .into()
+    column(blocks).spacing(10).into()
 }

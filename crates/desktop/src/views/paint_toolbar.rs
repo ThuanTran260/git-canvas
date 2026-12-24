@@ -1,5 +1,5 @@
 use iced::widget::{
-    button, checkbox, column, container, mouse_area, opaque, row, slider, space, stack, text,
+    button, column, container, mouse_area, opaque, row, slider, space, stack, text,
 };
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{tree, Tree, Widget};
@@ -17,7 +17,7 @@ use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::motion::{self, Fade, FrameClock, FADE_SECS};
 use crate::theme::{self, role, type_scale};
-use crate::widgets::wave_link::acted;
+use crate::widgets::check::check;
 use crate::views::inspector::{action_row, ACTION_H};
 use crate::widgets::hold_button::{
     hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone,
@@ -503,18 +503,14 @@ pub fn brush_controls<'a, Message: Clone + 'a>(props: BrushProps<Message>) -> El
     .align_y(Alignment::Center)
     .style(glass::sub_card_style);
 
-    let toggle_msg = props.on_toggle_only_empty;
-    let only_empty_toggle = checkbox(props.only_empty_cells)
-        .label("Chỉ tô ô trống")
-        .size(15)
-        .text_size(12)
-        .font(theme::UI_FONT)
-        .style(theme::github_checkbox_style)
-        .on_toggle_maybe(if props.busy {
-            None
-        } else {
-            Some(move |_| toggle_msg.clone())
-        });
+    let only_empty_toggle = check(
+        props.only_empty_cells,
+        "Chỉ tô ô trống",
+        (!props.busy).then_some(props.on_toggle_only_empty),
+    )
+    .size(15.0)
+    .text_size(12.0)
+    .font(theme::UI_FONT);
 
     let mut autofill_btn = slot_button(slot_label("Auto-fill…"), ButtonKind::Secondary);
     if props.autofill_enabled {
@@ -541,7 +537,7 @@ pub fn brush_controls<'a, Message: Clone + 'a>(props: BrushProps<Message>) -> El
         controls = controls.push(caption(warning));
     }
     controls
-        .push(acted(only_empty_toggle, Border::default()))
+        .push(only_empty_toggle)
         .push(autofill_btn)
         .into()
 }
@@ -636,7 +632,7 @@ mod tests {
     use super::*;
     use crate::views::guide_zone::overlay_harness;
     use crate::views::inspector::{inspector, ACTION_SPACING, PRIMARY_W};
-    use crate::views::shell::INSPECTOR_MIN_W;
+    use crate::views::shell_stage::INSPECTOR_MIN_W;
     use iced::Size;
 
     #[derive(Debug, Clone, PartialEq)]
@@ -1198,6 +1194,7 @@ mod tests {
         let view = inspector(
             "Title",
             "Help",
+            1.0,
             space::Space::new().into(),
             row_for(&hold, NextAction::PreviewDraft(540)),
         );

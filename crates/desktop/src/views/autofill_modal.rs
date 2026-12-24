@@ -6,20 +6,22 @@ use git_canvas_core::autofill::AutoFillConfig;
 use git_canvas_core::calendar::{get_range_for_year, YearOption};
 use git_canvas_core::models::DayContribution;
 use iced::widget::{
-    canvas, center, checkbox, column, container, mouse_area, opaque, row, slider, space, text,
+    canvas, center, column, container, mouse_area, opaque, row, slider, space, text,
     text_input, Stack,
 };
 use iced::{
-    mouse, Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer,
+    mouse, Alignment, Background, Color, Element, Length, Point, Rectangle, Renderer,
     Size, Theme,
 };
 
 use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::theme::{self, role, radii};
-use crate::views::steps::{banner, input_style};
-use crate::widgets::overlay::{inert, reveal};
-use crate::widgets::wave_link::acted;
+use crate::views::steps::input_style;
+use crate::widgets::check::check;
+use crate::widgets::field::field;
+use crate::widgets::notice::{with_notice, Notice};
+use crate::widgets::overlay::{inert, reveal, SWALLOWS_FROM};
 use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::widgets::selection_bar::{selection_list, Axis};
 
@@ -802,21 +804,27 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
                 .style(theme::github_slider_style),
             row![
                 text("Cường độ:").size(12).color(role::SECONDARY_LABEL),
-                text_input("1", &props.state.min_commits)
-                    .on_input(props.on_min_commits_change)
-                    .padding([4, 6])
-                    .size(11)
-                    .font(theme::UI_FONT)
-                    .width(Length::Fixed(40.0))
-                    .style(input_style),
+                field(
+                    text_input("1", &props.state.min_commits)
+                        .on_input(props.on_min_commits_change)
+                        .padding([4, 6])
+                        .size(11)
+                        .font(theme::UI_FONT)
+                        .width(Length::Fixed(40.0))
+                        .style(input_style),
+                    true,
+                ),
                 text("–").size(12).color(role::SECONDARY_LABEL),
-                text_input("5", &props.state.max_commits)
-                    .on_input(props.on_max_commits_change)
-                    .padding([4, 6])
-                    .size(11)
-                    .font(theme::UI_FONT)
-                    .width(Length::Fixed(40.0))
-                    .style(input_style),
+                field(
+                    text_input("5", &props.state.max_commits)
+                        .on_input(props.on_max_commits_change)
+                        .padding([4, 6])
+                        .size(11)
+                        .font(theme::UI_FONT)
+                        .width(Length::Fixed(40.0))
+                        .style(input_style),
+                    true,
+                ),
                 text("commit/ô")
                     .size(12)
                     .color(role::SECONDARY_LABEL)
@@ -838,21 +846,27 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
                 .size(12)
                 .color(role::LABEL),
             row![
-                text_input("2026-01-01", &props.state.from_date)
-                    .on_input(props.on_from_date_change)
-                    .padding([5, 8])
-                    .size(11)
-                    .font(theme::MONO_FONT_MEDIUM)
-                    .width(Length::Fill)
-                    .style(input_style),
+                field(
+                    text_input("2026-01-01", &props.state.from_date)
+                        .on_input(props.on_from_date_change)
+                        .padding([5, 8])
+                        .size(11)
+                        .font(theme::MONO_FONT_MEDIUM)
+                        .width(Length::Fill)
+                        .style(input_style),
+                    true,
+                ),
                 text("→").size(12).color(role::SECONDARY_LABEL),
-                text_input("2026-12-31", &props.state.to_date)
-                    .on_input(props.on_to_date_change)
-                    .padding([5, 8])
-                    .size(11)
-                    .font(theme::MONO_FONT_MEDIUM)
-                    .width(Length::Fill)
-                    .style(input_style),
+                field(
+                    text_input("2026-12-31", &props.state.to_date)
+                        .on_input(props.on_to_date_change)
+                        .padding([5, 8])
+                        .size(11)
+                        .font(theme::MONO_FONT_MEDIUM)
+                        .width(Length::Fill)
+                        .style(input_style),
+                    true,
+                ),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -868,25 +882,21 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
 
     let cards_row = row![left_card, right_card].spacing(10).width(Length::Fill);
 
-    let only_empty_toggle = acted(
-        checkbox(props.state.only_empty_cells)
-            .label("Chỉ tô ô trống (giữ nguyên commit cũ)")
-            .size(15)
-            .text_size(12)
-            .style(theme::github_checkbox_style)
-            .on_toggle(props.on_toggle_only_empty_cells),
-        Border::default(),
-    );
+    let only_empty_toggle = check(
+        props.state.only_empty_cells,
+        "Chỉ tô ô trống (giữ nguyên commit cũ)",
+        Some((props.on_toggle_only_empty_cells)(!props.state.only_empty_cells)),
+    )
+    .size(15.0)
+    .text_size(12.0);
 
-    let weekend_toggle = acted(
-        checkbox(props.state.reduce_weekends)
-            .label("Giảm mật độ cuối tuần")
-            .size(15)
-            .text_size(12)
-            .style(theme::github_checkbox_style)
-            .on_toggle(props.on_toggle_reduce_weekends),
-        Border::default(),
-    );
+    let weekend_toggle = check(
+        props.state.reduce_weekends,
+        "Giảm mật độ cuối tuần",
+        Some((props.on_toggle_reduce_weekends)(!props.state.reduce_weekends)),
+    )
+    .size(15.0)
+    .text_size(12.0);
 
     let checkboxes_row = row![only_empty_toggle, space::horizontal(), weekend_toggle]
         .spacing(12)
@@ -936,21 +946,26 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
     let mut body = column![header, mode_tabs].spacing(12);
     if props.state.mode == AutoFillMode::TextPixel {
         body = body.push(
-            text_input(
-                "Chữ hiển thị trên biểu đồ (A–Z, 0–9)",
-                &props.state.pixel_text,
-            )
-            .on_input(props.on_pixel_text_change)
-            .padding([7, 10])
-            .size(12)
-            .font(theme::UI_FONT)
-            .style(input_style),
+            field(
+                text_input(
+                    "Chữ hiển thị trên biểu đồ (A–Z, 0–9)",
+                    &props.state.pixel_text,
+                )
+                .on_input(props.on_pixel_text_change)
+                .padding([7, 10])
+                .size(12)
+                .font(theme::UI_FONT)
+                .style(input_style),
+                true,
+            ),
         );
     }
-    body = body.push(preview_card).push(cards_row).push(checkboxes_row);
-    if let Some(err) = props.state.validation_error.as_deref() {
-        body = body.push(banner(err, role::DANGER));
-    }
+    let invalid = props.state.validation_error.as_deref();
+    body = body.push(preview_card).push(cards_row).push(with_notice(
+        Some(checkboxes_row.into()),
+        invalid.map(|err| Notice::new(err, role::DANGER)),
+        12.0,
+    ));
     body = body.push(footer);
 
     let modal_card = mouse_area(reveal(
@@ -973,8 +988,8 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
         );
 
     // No mouse button or wheel event may reach the workspace underneath. On its way out the
-    // modal does nothing with them either, but still swallows them.
-    inert(opaque(overlay), props.closing)
+    // modal does nothing with them either, but still swallows them until it is nearly gone.
+    inert(opaque(overlay), props.closing, progress >= SWALLOWS_FROM)
 }
 
 #[cfg(test)]
@@ -1013,27 +1028,31 @@ mod tests {
             .width(Length::Fill)
             .height(Length::Fill)
             .push(under)
-            .push(autofill_modal_overlay(AutoFillModalProps {
-                state,
-                busy: false,
-                year_label: "2026",
-                preview_plan: None,
-                on_close: TestMsg::Close,
-                on_absorb_click: TestMsg::Absorb,
-                on_select_mode: TestMsg::SelectMode,
-                on_pixel_text_change: |_| TestMsg::Input,
-                on_from_date_change: |_| TestMsg::Input,
-                on_to_date_change: |_| TestMsg::Input,
-                on_min_commits_change: |_| TestMsg::Input,
-                on_max_commits_change: |_| TestMsg::Input,
-                on_density_slider_change: TestMsg::DensitySlider,
-                on_toggle_only_empty_cells: TestMsg::ToggleOnlyEmpty,
-                on_toggle_reduce_weekends: TestMsg::ToggleWeekend,
-                on_apply: TestMsg::Apply,
-                progress,
-                closing,
-            }))
+            .push(modal_layer(state, progress, closing))
             .into()
+    }
+
+    fn modal_layer(state: &AutoFillModalState, progress: f32, closing: bool) -> Element<'_, TestMsg> {
+        autofill_modal_overlay(AutoFillModalProps {
+            state,
+            busy: false,
+            year_label: "2026",
+            preview_plan: None,
+            on_close: TestMsg::Close,
+            on_absorb_click: TestMsg::Absorb,
+            on_select_mode: TestMsg::SelectMode,
+            on_pixel_text_change: |_| TestMsg::Input,
+            on_from_date_change: |_| TestMsg::Input,
+            on_to_date_change: |_| TestMsg::Input,
+            on_min_commits_change: |_| TestMsg::Input,
+            on_max_commits_change: |_| TestMsg::Input,
+            on_density_slider_change: TestMsg::DensitySlider,
+            on_toggle_only_empty_cells: TestMsg::ToggleOnlyEmpty,
+            on_toggle_reduce_weekends: TestMsg::ToggleWeekend,
+            on_apply: TestMsg::Apply,
+            progress,
+            closing,
+        })
     }
 
     fn test_state() -> AutoFillModalState {
@@ -1063,6 +1082,58 @@ mod tests {
         let everywhere = overlay_harness::grid(220..780, 150..650);
         let messages = overlay_harness::click_each(modal_at(&state, 0.9, true), SIZE, everywhere);
         assert_eq!(messages, vec![]);
+    }
+
+    /// A modal on its way out with `left` of the way still to go, over one button that fills
+    /// the window.
+    fn closing_over_a_button(state: &AutoFillModalState, left: f32) -> Element<'_, TestMsg> {
+        let below = iced::widget::button(space::Space::new().width(Length::Fill).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .on_press(TestMsg::Under);
+        Stack::new()
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .push(mouse_area(below).on_release(TestMsg::Under).on_scroll(|_| TestMsg::Under))
+            .push(modal_layer(state, left, true))
+            .into()
+    }
+
+    #[test]
+    fn a_nearly_gone_modal_lets_clicks_through_but_keeps_what_it_swallowed() {
+        use crate::widgets::test_rig::Rig;
+        use iced::mouse::{Button, Event as Mouse, ScrollDelta};
+        use iced::Event;
+
+        let down = Event::Mouse(Mouse::ButtonPressed(Button::Left));
+        let up = Event::Mouse(Mouse::ButtonReleased(Button::Left));
+        let wheel = Event::Mouse(Mouse::WheelScrolled {
+            delta: ScrollDelta::Lines { x: 0.0, y: -1.0 },
+        });
+        let state = test_state();
+        for at in backdrop_and_card() {
+            let mut rig = Rig::new(SIZE.width, SIZE.height);
+            rig.point(at.x, at.y);
+            let click = [down.clone(), up.clone()];
+            let (held, _) = rig.send(closing_over_a_button(&state, 0.12), &click);
+            assert_eq!(held, vec![], "click at {at:?}, 0.12");
+            let (held, _) =
+                rig.send(closing_over_a_button(&state, 0.12), std::slice::from_ref(&wheel));
+            assert_eq!(held, vec![], "wheel at {at:?}, 0.12");
+
+            let (through, _) = rig.send(closing_over_a_button(&state, 0.08), &click);
+            assert_eq!(through, vec![TestMsg::Under], "click at {at:?}, 0.08");
+            let (through, _) =
+                rig.send(closing_over_a_button(&state, 0.08), std::slice::from_ref(&wheel));
+            assert_eq!(through, vec![TestMsg::Under], "wheel at {at:?}, 0.08");
+
+            let (held, _) =
+                rig.send(closing_over_a_button(&state, 0.12), std::slice::from_ref(&down));
+            assert_eq!(held, vec![]);
+            let (held, _) =
+                rig.send(closing_over_a_button(&state, 0.08), std::slice::from_ref(&up));
+            assert_eq!(held, vec![], "the release of a swallowed press, at {at:?}");
+        }
     }
 
     #[test]

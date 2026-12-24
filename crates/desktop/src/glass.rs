@@ -651,6 +651,18 @@ pub fn banner_style(accent: Color) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// `style` with its fill and border at `alpha`, for a surface that fades as one.
+pub fn faded(style: container::Style, alpha: f32) -> container::Style {
+    container::Style {
+        background: style.background.map(|fill| fill.scale_alpha(alpha)),
+        border: Border {
+            color: style.border.color.scale_alpha(alpha),
+            ..style.border
+        },
+        ..style
+    }
+}
+
 /// Tinted status pill.
 pub fn pill_style(accent: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {

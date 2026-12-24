@@ -42,7 +42,7 @@ use crate::widgets::heatmap::{
 use crate::widgets::hold_button::{
     hold_confirm_button, HoldConfirmButton, HoldConfirmState, HoldTone,
 };
-use crate::views::shell;
+use crate::views::shell_stage;
 use crate::widgets::toast::ToastKind;
 
 const DEFAULT_VIEWPORT: Size = Size::new(1360.0, 900.0);
@@ -840,7 +840,7 @@ fn public_mode_long_username_keeps_the_sync_label_on_one_line() {
     let in_sidebar = |text: &str| {
         op.texts
             .iter()
-            .find(|(bounds, t)| t == text && bounds.x < shell::SIDEBAR_W)
+            .find(|(bounds, t)| t == text && bounds.x < shell_stage::SIDEBAR_W)
             .map(|(bounds, _)| *bounds)
             .unwrap_or_else(|| panic!("sidebar is missing {text:?}"))
     };
@@ -848,7 +848,7 @@ fn public_mode_long_username_keeps_the_sync_label_on_one_line() {
     assert!(label.height < 20.0, "label wrapped: {label:?}");
     let name = in_sidebar(&format!("@{user}"));
     assert!(
-        name.x + name.width <= shell::SIDEBAR_W + 12.0,
+        name.x + name.width <= shell_stage::SIDEBAR_W + 12.0,
         "username leaves the sidebar: {name:?}"
     );
 }
@@ -886,12 +886,12 @@ fn layout_bounds_pass_across_all_states_and_viewports() {
             }
 
             if *name == "drawer_repo_long_names" && size == MIN_VIEWPORT {
-                // `root` (Stack: workspace, overlays) -> `Stack[shell, drawer]`
+                // `root` (Stack: workspace, overlays) -> `Stack[shell, flights, drawer]`
                 let content_stack = &_node.children()[0].children()[0];
                 let columns = &content_stack.children()[0];
                 let rail = columns.children()[0].bounds();
-                assert_eq!(rail.width, shell::RAIL_W, "long names must not widen the rail");
-                let drawer = content_stack.children()[1].bounds();
+                assert_eq!(rail.width, shell_stage::RAIL_W, "long names must not widen the rail");
+                let drawer = content_stack.children()[2].bounds();
                 assert_eq!(
                     (drawer.y, drawer.height),
                     (0.0, size.height),
@@ -1623,7 +1623,9 @@ fn export_round_snapshots_when_enabled() {
         let mut holding_state = HoldConfirmState::new(Duration::from_millis(900));
         let t0 = Instant::now();
         holding_state.start(t0);
-        assert!(!holding_state.advance(t0 + Duration::from_millis(495)));
+        for at in (45..=495).step_by(50) {
+            assert!(!holding_state.advance(t0 + Duration::from_millis(at)));
+        }
         let push_holding_btn = iced::widget::container(hold_confirm_button(
             HoldConfirmButton::new(
                 &holding_state,
@@ -2039,7 +2041,7 @@ fn r5_tiny_skia_damage_and_frame_budget() {
     // 4. Single-cell HeatmapPaint FX benchmark (10 frames @ 16ms).
     let mut app_paint = configure_synced_app("ThuanTran260", &[], 1);
     let _ = app_paint.update(Message::SelectStep(StepId::Paint));
-    tick_frames(&mut app_paint, 45);
+    tick_frames(&mut app_paint, 80);
     assert!(
         !app_paint.needs_animation_frames(),
         "SelectStep transition must settle before paint_fx bench"
@@ -2207,7 +2209,7 @@ const MONO_DATA_SITES: &[(&str, &str, usize)] = &[
     ("views/steps/step_commits.rs", "commits_detail", 7),
     ("views/steps/step_commits.rs", "step_commits", 3),
     // Planned dates and counts.
-    ("views/steps/step_paint.rs", "draft_list", 2),
+    ("views/steps/step_paint.rs", "day_rows", 2),
     ("views/steps/step_paint.rs", "stat_row", 1),
     // Path, HEAD, remote URL and commit counts.
     ("views/steps/step_repo.rs", "repo_detail", 7),
@@ -2504,7 +2506,8 @@ fn unstyled_scrollables(source: &str) -> Vec<usize> {
     for (at, _) in source.match_indices(CALL) {
         let before = &source[..at];
         let line_start = before.rfind('\n').map_or(0, |n| n + 1);
-        let is_call = !before.ends_with(|c: char| c.is_alphanumeric() || c == '_')
+        // After a dot it is what an operation does with one, not a widget.
+        let is_call = !before.ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.')
             && !before[line_start..].trim_start().starts_with("//")
             && !before.ends_with("fn ");
         if !is_call {
@@ -2537,7 +2540,8 @@ fn scrollable_audit_tells_styled_from_unstyled() {
     let bare = "let a = scrollable(container(\"(\")).width(Length::Fill);\nlet b = scrollable(x);";
     assert!(unstyled_scrollables(styled).is_empty());
     assert_eq!(unstyled_scrollables(bare), [1, 2]);
-    // Imports, declarations and comments are not calls.
+    // Imports, declarations, comments and methods are not calls.
+    assert!(unstyled_scrollables("operation.scrollable(id, bounds);").is_empty());
     assert!(unstyled_scrollables("use iced::widget::{row, scrollable};\nfn scrollable(a: u8) {}\n// scrollable(x)").is_empty());
 }
 

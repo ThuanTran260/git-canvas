@@ -923,6 +923,51 @@ fn a_file_shown_from_the_list_scrolls_into_view_on_its_card() {
     assert_eq!(state.bodies.get(id).unwrap().top_slot(card.scroll).unwrap().key, files[1]);
 }
 
+/// The shell grows a panel over the map, which is laid out once at its size in the end.
+#[test]
+fn a_map_seen_in_part_draws_that_part_and_nothing_outside() {
+    use iced::advanced::renderer::Headless as _;
+    let (map, _) = Drive::chose(2);
+    let view = MapView {
+        tree: &map.tree,
+        state: &map.state,
+        details: &map.known,
+        still: false,
+        awake: true,
+        still_in_software: false,
+        now: Some(map.now),
+    };
+    let mut view: Element<'_, MapEvent> = Element::new(view);
+    let mut renderer = theme::test_renderer(13.0);
+    let mut tree = WidgetTree::new(view.as_widget());
+    let limits = layout::Limits::new(Size::ZERO, VIEW);
+    let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let mut shot = |seen: &Rectangle| {
+        iced::advanced::Renderer::reset(&mut renderer, Rectangle::with_size(VIEW));
+        let style = renderer::Style { text_color: theme::role::LABEL };
+        let (theme, none) = (theme::dark_theme(), mouse::Cursor::Unavailable);
+        view.as_widget().draw(&tree, &mut renderer, &theme, &style, Layout::new(&node), none, seen);
+        let size = Size::new(VIEW.width as u32, VIEW.height as u32);
+        theme::skia(&mut renderer).screenshot(size, 1.0, iced::Color::BLACK)
+    };
+    let part = Rectangle::new(Point::new(0.0, 0.0), Size::new(520.0, 380.0));
+    let (whole, cut) = (shot(&Rectangle::with_size(VIEW)), shot(&part));
+    let (mut inside, mut outside) = (0, 0);
+    for (at, (whole, cut)) in whole.chunks(4).zip(cut.chunks(4)).enumerate() {
+        let (x, y) = (at % VIEW.width as usize, at / VIEW.width as usize);
+        if x < 520 && y < 380 {
+            let off = whole.iter().zip(cut).map(|(a, b)| a.abs_diff(*b)).max();
+            // Under a mask the edges of slanted lines are rounded another way.
+            assert!(off <= Some(8), "at {x}, {y}: {whole:?} {cut:?}");
+            inside += usize::from(cut[..3] != [0, 0, 0]);
+        } else {
+            assert_eq!(cut[..3], [0, 0, 0], "at {x}, {y}");
+            outside += usize::from(whole[..3] != [0, 0, 0]);
+        }
+    }
+    assert!(inside > 1000 && outside > 1000, "there was something to cut: {inside}, {outside}");
+}
+
 /// Writes pictures for the eye to the folder named by `EXPLORE_PNG_DIR`.
 #[test]
 #[ignore = "checks nothing by itself; run it with EXPLORE_PNG_DIR set"]

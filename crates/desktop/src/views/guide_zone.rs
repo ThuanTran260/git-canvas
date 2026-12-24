@@ -4,7 +4,7 @@ use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree, Widget};
 use iced::advanced::{mouse, overlay, renderer, Clipboard, Renderer as _, Shell};
 use iced::widget::{
-    button, column, container, mouse_area, opaque, row, scrollable, space, text, toggler,
+    button, column, container, mouse_area, opaque, row, scrollable, space, text,
 };
 use iced::{
     Alignment, Background, Border, Element, Event, Length, Padding, Rectangle, Renderer,
@@ -15,8 +15,9 @@ use crate::anim::AnimState;
 use crate::glass;
 use crate::icons::{self, IconKind};
 use crate::theme::{self, radii, role};
-use crate::widgets::overlay::inert;
-use crate::widgets::wave_link::{acted, scroll_tracked};
+use crate::widgets::overlay::{inert, SWALLOWS_FROM};
+use crate::widgets::switch::switch;
+use crate::widgets::wave_link::scroll_tracked;
 use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::widgets::selection_bar::{selection_list, Axis};
 use crate::views::target_repo_card::{target_repo_card, TargetRepoCardProps};
@@ -178,8 +179,9 @@ pub fn drawer_overlay<'a, Message: Clone + 'a>(
     );
 
     // On its way out it is still drawn and does nothing: clicks on it are swallowed, so the
-    // second press of a double click cannot land on the workspace.
-    Some(inert(blocking, props.anim.drawer_target == 0.0))
+    // second press of a double click cannot land on the workspace, until it is nearly gone.
+    let closing = props.anim.drawer.target() == 0.0;
+    Some(inert(blocking, closing, progress >= SWALLOWS_FROM))
 }
 
 /// Segmented `Repo đích` / `Hướng dẫn` tabs and the close button.
@@ -514,12 +516,7 @@ fn switch_row<'a, Message: Clone + 'a>(
         row![
             icons::icon(icon, 16.0, role::SECONDARY_LABEL),
             labels,
-            acted(
-                toggler(enabled)
-                    .size(18)
-                    .on_toggle_maybe(on_toggle.map(|message| move |_| message.clone())),
-                Border::default(),
-            ),
+            switch(enabled, on_toggle).size(18.0),
         ]
         .spacing(10)
         .align_y(Alignment::Center),
@@ -839,6 +836,7 @@ pub(crate) mod overlay_harness {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::motion::{Progress, OPEN_STIFFNESS};
     use iced::widget::Stack;
     use iced::{Element, Point, Size};
 
@@ -857,9 +855,10 @@ mod tests {
 
     /// A drawer opening toward fully open, frozen at `progress`.
     fn anim_at(progress: f32) -> AnimState {
+        let mut drawer = Progress::new(progress, OPEN_STIFFNESS);
+        drawer.aim(1.0);
         AnimState {
-            drawer_progress: progress,
-            drawer_target: 1.0,
+            drawer,
             ..AnimState::default()
         }
     }
@@ -898,6 +897,72 @@ mod tests {
             .push(under)
             .push(drawer)
             .into()
+    }
+
+    /// A drawer on its way out with `left` of the way still to go, over one button that fills
+    /// the window.
+    fn closing_over_a_button<'a>(anim: &'a AnimState) -> Element<'a, TestMsg> {
+        let below = iced::widget::button(space::Space::new().width(Length::Fill).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .on_press(TestMsg::Under);
+        Stack::new()
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .push(mouse_area(below).on_release(TestMsg::Under).on_scroll(|_| TestMsg::Under))
+            .push(drawer_overlay(props(anim, DrawerTab::Repo)).expect("still drawn"))
+            .into()
+    }
+
+    fn closing_at(left: f32) -> AnimState {
+        let mut drawer = Progress::new(left, OPEN_STIFFNESS);
+        drawer.aim(0.0);
+        AnimState {
+            drawer,
+            ..AnimState::default()
+        }
+    }
+
+    #[test]
+    fn a_nearly_gone_drawer_lets_clicks_through_but_keeps_what_it_swallowed() {
+        use crate::widgets::test_rig::Rig;
+        use iced::mouse::{Button, Event as Mouse, ScrollDelta};
+        use iced::{touch, Event};
+
+        let down = Event::Mouse(Mouse::ButtonPressed(Button::Left));
+        let up = Event::Mouse(Mouse::ButtonReleased(Button::Left));
+        let wheel = Event::Mouse(Mouse::WheelScrolled {
+            delta: ScrollDelta::Lines { x: 0.0, y: -1.0 },
+        });
+        let (much, little) = (closing_at(0.12), closing_at(0.08));
+        // The dimmed backdrop, and the sliver of the panel that is still on screen.
+        for x in [100.0, SIZE.width - 10.0] {
+            let mut rig = Rig::new(SIZE.width, SIZE.height);
+            rig.point(x, 400.0);
+            let click = [down.clone(), up.clone()];
+            let (held, _) = rig.send(closing_over_a_button(&much), &click);
+            assert_eq!(held, vec![], "click at {x}, 0.12");
+            let (held, _) = rig.send(closing_over_a_button(&much), std::slice::from_ref(&wheel));
+            assert_eq!(held, vec![], "wheel at {x}, 0.12");
+            let finger = touch::Finger(1);
+            let position = Point::new(x, 400.0);
+            let tap = [
+                Event::Touch(touch::Event::FingerPressed { id: finger, position }),
+                Event::Touch(touch::Event::FingerLifted { id: finger, position }),
+            ];
+            let (held, _) = rig.send(closing_over_a_button(&much), &tap);
+            assert_eq!(held, vec![], "tap at {x}, 0.12");
+
+            let (through, _) = rig.send(closing_over_a_button(&little), &click);
+            assert_eq!(through, vec![TestMsg::Under], "click at {x}, 0.08");
+            let (through, _) = rig.send(closing_over_a_button(&little), std::slice::from_ref(&wheel));
+            assert_eq!(through, vec![TestMsg::Under], "wheel at {x}, 0.08");
+
+            let (held, _) = rig.send(closing_over_a_button(&much), std::slice::from_ref(&down));
+            assert_eq!(held, vec![]);
+            let (held, _) = rig.send(closing_over_a_button(&little), std::slice::from_ref(&up));
+            assert_eq!(held, vec![], "the release of a swallowed press, at {x}");
+        }
     }
 
     #[test]
@@ -1076,9 +1141,10 @@ mod tests {
 
     #[test]
     fn a_closing_drawer_is_still_drawn_and_swallows_clicks() {
+        let mut drawer = Progress::new(0.9, OPEN_STIFFNESS);
+        drawer.aim(0.0);
         let anim = AnimState {
-            drawer_progress: 0.9,
-            drawer_target: 0.0,
+            drawer,
             ..AnimState::default()
         };
         assert!(drawer_overlay(props(&anim, DrawerTab::Repo)).is_some());

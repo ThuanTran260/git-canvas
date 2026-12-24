@@ -8,8 +8,9 @@
 //! no view rebuild. On the tiny-skia renderer none of this runs: the shell keeps the static
 //! image of `glass_scene.rs`.
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use std::{fs::OpenOptions, io::Write as _, path::Path};
+use std::{fs::OpenOptions, io::Write as _, path::Path, path::PathBuf};
 
 use iced::widget::shader::Viewport;
 use iced::{Point, Rectangle, Renderer, Size};
@@ -21,18 +22,22 @@ use crate::theme::radii;
 use crate::views::glass_scene::{
     GLASS_TINT, GLASS_TINT_AMOUNT, LENS_SHIFT, LENS_W, LIGHT, MAX_BODY_LUMINANCE, RIBBONS, SATURATION, SHADOW_ALPHA, SHADOW_BLUR, SHADOW_DROP, SKY_BOTTOM, SKY_TOP,
 };
+use crate::widgets::veil::{Veil, MAX_VEILS};
 
-/// Panels the shader draws; the shell has at most six.
+/// Panels the shader draws; the shell has at most four.
 pub const MAX_PANELS: usize = 8;
-/// `Uniforms` in the WGSL: three `vec4`s, then the panels, then the waves.
-const FLOATS: usize = 4 * (3 + MAX_PANELS + MAX_WAVES);
-pub const UNIFORM_BYTES: usize = FLOATS * 4;
-/// Float index of each block; must follow the struct in `glass.wgsl` (tested against it).
+/// Float index of each block of `Uniforms`; must follow the struct in `glass.wgsl` (tested
+/// against it). The blocks are `vec4`s; the two of opacities hold four of them in each.
 const A: usize = 0;
 const B: usize = 4;
 const POINTER: usize = 8;
 const PANELS: usize = 12;
 const WAVES: usize = PANELS + 4 * MAX_PANELS;
+const OPACITY: usize = WAVES + 4 * MAX_WAVES;
+const VEILS: usize = OPACITY + 4 * MAX_PANELS.div_ceil(4);
+const VEIL_ALPHA: usize = VEILS + 4 * MAX_VEILS;
+const FLOATS: usize = VEIL_ALPHA + 4 * MAX_VEILS.div_ceil(4);
+pub const UNIFORM_BYTES: usize = FLOATS * 4;
 
 /// Drift runs at this interval when nothing else moves: the ribbons creep a few px a second,
 /// so 30 Hz shows well under a pixel per step. Waves, springs and pointer light ask for every
@@ -158,6 +163,7 @@ impl Uniforms {
             floats[at..at + 4]
                 .copy_from_slice(&[wave.origin.x, wave.origin.y, wave.front, wave.amplitude]);
         }
+        floats[OPACITY..VEILS].fill(1.0);
         Self { floats }
     }
 
@@ -165,6 +171,32 @@ impl Uniforms {
     pub fn faded(mut self, opacity: f32) -> Self {
         self.floats[B + 3] = opacity.clamp(0.0, 1.0);
         self
+    }
+
+    /// How much each panel shows, in their order: its glass, rim and shadow together. A panel
+    /// without an entry shows in full. Where panels cross, later ones lie on top: one that
+    /// grows over others that fade comes last.
+    pub fn with_panel_opacity(mut self, opacity: &[f32]) -> Self {
+        for (slot, opacity) in opacity.iter().take(MAX_PANELS).enumerate() {
+            self.floats[OPACITY + slot] = opacity.clamp(0.0, 1.0);
+        }
+        self
+    }
+
+    /// The same surface, drawn at `veils` only; those beyond `MAX_VEILS` are left out.
+    fn with_veils(mut self, veils: &[Veil]) -> Self {
+        self.floats[POINTER + 3] = veils.len().min(MAX_VEILS) as f32;
+        for (slot, Veil { bounds, alpha }) in veils.iter().take(MAX_VEILS).enumerate() {
+            let at = VEILS + 4 * slot;
+            self.floats[at..at + 4]
+                .copy_from_slice(&[bounds.x, bounds.y, bounds.width, bounds.height]);
+            self.floats[VEIL_ALPHA + slot] = alpha.clamp(0.0, 1.0);
+        }
+        self
+    }
+
+    fn veil_count(&self) -> usize {
+        self.floats[POINTER + 3] as usize
     }
 
     /// The bytes of the block for a target of `physical` px at display `scale`.
@@ -185,12 +217,25 @@ impl Uniforms {
             let at = WAVES + 4 * slot;
             floats[at..at + 3].iter_mut().for_each(|v| *v *= scale);
         }
+        for slot in 0..self.veil_count() {
+            let at = VEILS + 4 * slot;
+            let [x, y, w, h] = [0, 1, 2, 3].map(|i| floats[at + i] * scale);
+            let [left, top] = [snapped(x), snapped(y)];
+            let size = [snapped(x + w) - left, snapped(y + h) - top];
+            floats[at..at + 4].copy_from_slice(&[left, top, size[0], size[1]]);
+        }
         let mut bytes = [0_u8; UNIFORM_BYTES];
         for (chunk, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(floats) {
             *chunk = value.to_le_bytes();
         }
         bytes
     }
+}
+
+/// The whole pixel that iced's quad shader puts an edge on (`quad/solid.wgsl` of iced_wgpu
+/// 0.14, its nudge included): a veil takes the pixels of what it covers.
+fn snapped(edge: f32) -> f32 {
+    (edge + 0.001).round()
 }
 
 /// Scales the bend profile `-x * exp(-sharp * x^2)` so that its steepest point is `WAVE_BEND`.
@@ -572,11 +617,38 @@ pub fn machine_has_only_software_adapters() -> bool {
 
 // ---- wgpu ------------------------------------------------------------------------------
 
+/// The passes of the glass in one frame, in the order they are drawn. iced prepares all of a
+/// frame's primitives before it draws the first, so each pass has uniforms of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pass {
+    /// Under the widgets.
+    Surface,
+    /// Over what fades.
+    Veils,
+    /// Over everything (the boot screen).
+    Cover,
+}
+
 #[derive(Debug)]
 struct GlassPrimitive {
     uniforms: Uniforms,
-    /// Drawn over the content, not under it: the two need uniforms of their own.
-    over: bool,
+    pass: Pass,
+}
+
+/// A bench's own folder for that log; unset in the app.
+static BENCH_LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Where the loss of the GPU is logged: the app's own folder, unless a bench has another.
+fn gpu_log_dir() -> PathBuf {
+    BENCH_LOG_DIR.get().cloned().unwrap_or_else(crate::resolve_app_storage_dir)
+}
+
+/// Keeps that log beside `file`, a bench's result: a bench writes nothing in the app's folder.
+#[cfg(any(test, feature = "explore-bench"))]
+pub fn log_gpu_loss_beside(file: &Path) {
+    let dir = file.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    // Set once, before the window and its GPU.
+    let _ = BENCH_LOG_DIR.set(dir.to_path_buf());
 }
 
 /// Appends `report`, with the time, to `gpu-lost.log` in `dir`. Best effort: it runs as
@@ -589,13 +661,16 @@ fn log_gpu_loss(dir: &Path, report: &str) {
         .and_then(|mut file| writeln!(file, "{} {report}", chrono::Local::now().to_rfc3339()));
 }
 
-struct GlassPipeline {
-    pipeline: wgpu::RenderPipeline,
+/// The uniforms of one pass.
+struct Slot {
     uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-    /// Those of the layer over the content.
-    over_uniform: wgpu::Buffer,
-    over_bind_group: wgpu::BindGroup,
+}
+
+struct GlassPipeline {
+    pipeline: wgpu::RenderPipeline,
+    /// By `Pass`.
+    slots: [Slot; 3],
     srgb: bool,
 }
 
@@ -606,7 +681,7 @@ impl Pipeline for GlassPipeline {
         device.set_device_lost_callback(|reason, message| {
             let report = format!("the GPU device was lost ({reason:?}): {message}");
             eprintln!("{report}");
-            log_gpu_loss(&crate::resolve_app_storage_dir(), &report);
+            log_gpu_loss(&gpu_log_dir(), &report);
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("liquid glass"),
@@ -616,7 +691,7 @@ impl Pipeline for GlassPipeline {
             label: Some("liquid glass layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -640,10 +715,8 @@ impl Pipeline for GlassPipeline {
                     resource: uniform.as_entire_binding(),
                 }],
             });
-            (uniform, bind_group)
+            Slot { uniform, bind_group }
         };
-        let (uniform, bind_group) = slot();
-        let (over_uniform, over_bind_group) = slot();
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("liquid glass pipeline layout"),
             bind_group_layouts: &[&layout],
@@ -677,10 +750,7 @@ impl Pipeline for GlassPipeline {
         });
         Self {
             pipeline,
-            uniform,
-            bind_group,
-            over_uniform,
-            over_bind_group,
+            slots: [slot(), slot(), slot()],
             // The shader works in sRGB values; an sRGB target converts them again itself.
             srgb: format.is_srgb(),
         }
@@ -704,15 +774,16 @@ impl Primitive for GlassPrimitive {
             Size::new(size.width as f32, size.height as f32),
             pipeline.srgb,
         );
-        let uniform = if self.over { &pipeline.over_uniform } else { &pipeline.uniform };
-        queue.write_buffer(uniform, 0, &bytes);
+        queue.write_buffer(&pipeline.slots[self.pass as usize].uniform, 0, &bytes);
     }
 
     fn draw(&self, pipeline: &GlassPipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
         pass.set_pipeline(&pipeline.pipeline);
-        let bind_group = if self.over { &pipeline.over_bind_group } else { &pipeline.bind_group };
-        pass.set_bind_group(0, bind_group, &[]);
-        pass.draw(0..3, 0..1);
+        pass.set_bind_group(0, &pipeline.slots[self.pass as usize].bind_group, &[]);
+        match self.pass {
+            Pass::Surface | Pass::Cover => pass.draw(0..3, 0..1),
+            Pass::Veils => pass.draw(0..6, 0..self.uniforms.veil_count() as u32),
+        }
         true
     }
 }
@@ -720,7 +791,22 @@ impl Primitive for GlassPrimitive {
 /// Draws the surface over `bounds`, under the widgets or (`over`) on top of them. The caller
 /// puts it in a layer of its own and calls this on the wgpu renderer only.
 pub fn draw(renderer: &mut Renderer, bounds: Rectangle, uniforms: Uniforms, over: bool) {
-    renderer.draw_primitive(bounds, GlassPrimitive { uniforms, over });
+    submit(renderer, bounds, uniforms, if over { Pass::Cover } else { Pass::Surface });
+}
+
+/// Lays the surface of `uniforms` once more over what is drawn, only at `veils` and each at its
+/// own opacity: one pass for all of them, and none when there are none. `uniforms` are those
+/// the surface of this frame was drawn with. The layer and the renderer are as for [`draw`].
+pub fn draw_veils(renderer: &mut Renderer, bounds: Rectangle, uniforms: Uniforms, veils: &[Veil]) {
+    if !veils.is_empty() {
+        submit(renderer, bounds, uniforms.with_veils(veils), Pass::Veils);
+    }
+}
+
+fn submit(renderer: &mut Renderer, bounds: Rectangle, uniforms: Uniforms, pass: Pass) {
+    #[cfg(test)]
+    tests::SUBMITTED.with_borrow_mut(|passes| passes.push(pass));
+    renderer.draw_primitive(bounds, GlassPrimitive { uniforms, pass });
 }
 
 #[cfg(test)]
@@ -732,6 +818,21 @@ pub(crate) mod tests {
     use crate::theme::role;
 
     pub(crate) mod render;
+
+    thread_local! {
+        /// The passes handed to the renderer by this thread since the last look.
+        pub(crate) static SUBMITTED: std::cell::RefCell<Vec<Pass>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The only test that sets the folder, which stays set for the whole run.
+    #[test]
+    fn a_bench_keeps_its_gpu_log_out_of_the_apps_folder() {
+        assert_eq!(gpu_log_dir(), crate::resolve_app_storage_dir(), "a normal start");
+        let out = std::env::temp_dir().join("gcf-bench-out").join("gpu.csv");
+        log_gpu_loss_beside(&out);
+        assert_eq!(gpu_log_dir(), out.parent().unwrap());
+    }
 
     #[test]
     fn a_lost_gpu_is_appended_to_a_log_and_a_failed_write_is_given_up() {
@@ -797,9 +898,12 @@ pub(crate) mod tests {
                 ("pointer".to_string(), POINTER * 4),
                 ("panels".to_string(), PANELS * 4),
                 ("waves".to_string(), WAVES * 4),
+                ("opacity".to_string(), OPACITY * 4),
+                ("veils".to_string(), VEILS * 4),
+                ("veil_alpha".to_string(), VEIL_ALPHA * 4),
             ]
         );
-        // Array lengths: 8 panels and 6 waves of one vec4 each.
+        // Array lengths: 8 panels, 6 waves and 24 veils of one vec4 each, four opacities to one.
         let length = |name: &str| {
             let member = members.iter().find(|m| m.name.as_deref() == Some(name)).expect(name);
             match &module.types[member.ty].inner {
@@ -808,6 +912,8 @@ pub(crate) mod tests {
             }
         };
         assert_eq!((length("panels"), length("waves")), (MAX_PANELS, MAX_WAVES));
+        assert_eq!(length("opacity"), MAX_PANELS.div_ceil(4));
+        assert_eq!((length("veils"), length("veil_alpha")), (MAX_VEILS, MAX_VEILS.div_ceil(4)));
     }
 
     fn float(bytes: &[u8; UNIFORM_BYTES], index: usize) -> f32 {
@@ -837,6 +943,39 @@ pub(crate) mod tests {
         let capped = Uniforms::new(&frame, &more).to_bytes(1.0, Size::new(1.0, 1.0), false);
         assert_eq!(float(&capped, B), MAX_PANELS as f32);
         assert_eq!(float(&capped, B + 1), 0.0);
+    }
+
+    #[test]
+    fn the_block_carries_panel_opacities_and_veils() {
+        let bytes_of = |uniforms: Uniforms| uniforms.to_bytes(1.5, Size::new(2040.0, 1290.0), false);
+        let panels = [Rectangle::new(Point::ORIGIN, Size::new(10.0, 10.0)); 3];
+        let plain = Uniforms::new(&SurfaceFrame::default(), &panels);
+
+        let opacities = |bytes: &[u8; UNIFORM_BYTES]| [0, 1, 2, 3, 4, 5, 6, 7].map(|i| float(bytes, OPACITY + i));
+        assert_eq!(opacities(&bytes_of(plain)), [1.0; MAX_PANELS], "in full by default");
+        let some = bytes_of(plain.with_panel_opacity(&[0.25, 1.5]));
+        assert_eq!(opacities(&some), [0.25, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+        let too_many = bytes_of(plain.with_panel_opacity(&[-1.0; 20]));
+        assert_eq!(opacities(&too_many), [0.0; MAX_PANELS]);
+
+        assert_eq!(float(&bytes_of(plain), POINTER + 3), 0.0, "no veil: the whole window");
+        let veil = |i: usize| Veil {
+            bounds: Rectangle::new(Point::new(10.0 * i as f32, 20.0), Size::new(30.0, 40.0)),
+            alpha: i as f32 / 100.0,
+        };
+        let veils: Vec<Veil> = (0..MAX_VEILS + 3).map(veil).collect();
+        // Edges go to whole pixels as iced's do: a half one goes up.
+        let half = Veil { bounds: Rectangle::new(Point::new(1.0, 3.0), Size::new(2.0, 4.0)), alpha: 1.0 };
+        let snapped = bytes_of(plain.with_veils(&[half]));
+        assert_eq!([0, 1, 2, 3].map(|i| float(&snapped, VEILS + i)), [2.0, 5.0, 3.0, 6.0]);
+        let bytes = bytes_of(plain.with_veils(&veils[..2]));
+        let at = |i| float(&bytes, i);
+        assert_eq!(at(POINTER + 3), 2.0);
+        assert_eq!([4, 5, 6, 7].map(|i| at(VEILS + i)), [15.0, 30.0, 45.0, 60.0], "in physical px");
+        assert_eq!([0, 1, 2].map(|i| at(VEIL_ALPHA + i)), [0.0, 0.01, 0.0]);
+        let capped = bytes_of(plain.with_veils(&veils));
+        assert_eq!(float(&capped, POINTER + 3), MAX_VEILS as f32);
+        assert_eq!(float(&capped, VEIL_ALPHA + MAX_VEILS - 1), 0.23);
     }
 
     #[test]

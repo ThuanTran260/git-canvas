@@ -2,8 +2,10 @@ use git_canvas_core::draft::is_batch_pushed;
 use git_canvas_core::models::{PushRepoResponse, RepoStatus};
 use git_canvas_core::workflow::StepId;
 use iced::widget::{column, container, row, space, text};
-use iced::{Alignment, Element, Length, Theme};
+use iced::{Alignment, Color, Element, Length, Theme};
 
+use crate::widgets::check_mark::check_mark_over;
+use crate::widgets::notice::with_strip;
 use crate::widgets::pressable::{pressable, ButtonKind};
 use crate::glass;
 use crate::icons::{self, IconKind};
@@ -202,18 +204,20 @@ pub struct StepPushProps<'a, Message> {
     pub stagger: Stagger,
 }
 
-fn check_row<'a, Message: 'a>(item: &PushCheckItem) -> Element<'a, Message> {
+/// The mark of a check: it draws its tick when the check turns good while on screen.
+fn check_mark<'a, Message: 'a>(ok: bool, accent: Color, reduced_motion: bool) -> Element<'a, Message> {
+    let kind = if ok { IconKind::Check } else { IconKind::Alert };
+    check_mark_over(icons::icon(kind, 14.0, accent), ok, accent, reduced_motion)
+}
+
+fn check_row<'a, Message: 'a>(item: &PushCheckItem, reduced_motion: bool) -> Element<'a, Message> {
     let (accent, badge) = match item.state {
         PushCheckState::Ok => (role::SUCCESS, "OK"),
         PushCheckState::Warning => (role::WARNING, "Chờ"),
         PushCheckState::Blocked => (role::DANGER, "Chặn"),
     };
 
-    let icon_el: Element<'a, Message> = if item.state == PushCheckState::Ok {
-        icons::icon(IconKind::Check, 14.0, accent)
-    } else {
-        icons::icon(IconKind::Alert, 14.0, accent)
-    };
+    let icon_el = check_mark(item.state == PushCheckState::Ok, accent, reduced_motion);
 
     row![
         icon_el,
@@ -242,8 +246,8 @@ pub fn checklist_grid_rows(items: &[PushCheckItem]) -> Vec<&[PushCheckItem]> {
     items.chunks(2).collect()
 }
 
-fn check_card<'a, Message: 'a>(item: &PushCheckItem) -> Element<'a, Message> {
-    container(check_row(item))
+fn check_card<'a, Message: 'a>(item: &PushCheckItem, reduced_motion: bool) -> Element<'a, Message> {
+    container(check_row(item, reduced_motion))
         .padding([10, 12])
         .width(Length::Fill)
         .style(glass::elevated_panel_style)
@@ -254,6 +258,7 @@ fn check_card<'a, Message: 'a>(item: &PushCheckItem) -> Element<'a, Message> {
 pub fn push_detail<'a, Message: 'a>(
     status: Option<&RepoStatus>,
     just_pushed: bool,
+    reduced_motion: bool,
 ) -> Vec<Element<'a, Message>> {
     let checklist = build_push_checklist(status, just_pushed);
     let passed = passed_check_count(status, just_pushed);
@@ -285,7 +290,7 @@ pub fn push_detail<'a, Message: 'a>(
     for pair in checklist_grid_rows(&checklist) {
         let mut grid_row = row![].spacing(8).width(Length::Fill);
         for item in pair {
-            grid_row = grid_row.push(check_card(item));
+            grid_row = grid_row.push(check_card(item, reduced_motion));
         }
         checklist_col = checklist_col.push(grid_row);
     }
@@ -310,59 +315,43 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
     } else {
         "Đẩy commit lên remote origin".to_string()
     };
-    let mut blocks: Vec<Element<'a, Message>> = vec![text(action_title)
+    let title: Element<'a, Message> = text(action_title)
         .font(theme::UI_FONT_SEMIBOLD)
         .size(12)
         .color(role::LABEL)
         .wrapping(text::Wrapping::WordOrGlyph)
-        .into()];
+        .into();
 
-    if !is_git_repo || !has_remote {
-        blocks.push(
-            container(
-                column![
-                    text("Chưa đủ điều kiện push: cần khởi tạo repo và gắn Origin ở Bước 2.")
-                        .size(12)
-                        .color(role::WARNING)
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                    pressable(text("Tới Bước 2 →").size(11), ButtonKind::Secondary, None)
-                        .padding([5, 10])
-                        .width(Length::Fill)
-                        .on_press((props.on_select_step)(StepId::Repo)),
-                ]
-                .spacing(8),
-            )
-            .padding([8, 10])
-            .width(Length::Fill)
-            .style(glass::banner_style(role::WARNING))
-            .into(),
-        );
-    }
+    // The strips below come and go: each opens its place under all that stands above it.
+    // Each strip takes the next free entrance slot.
+    let not_ready = !is_git_repo || !has_remote;
+    let unconfirmed_slot = 1 + usize::from(not_ready);
+    let pushed_slot = unconfirmed_slot + usize::from(props.status_unconfirmed);
+    let select_step = props.on_select_step;
+    let blocks: Element<'a, Message> = with_strip(
+        stagger.block(0, title),
+        not_ready.then_some(()),
+        10.0,
+        move |(), alpha| stagger.block(1, not_ready_strip(select_step(StepId::Repo), alpha)),
+    )
+    .into();
 
-    if props.status_unconfirmed {
-        let (reload_label, reload_enabled) =
-            reload_status_button_state(props.busy, props.reloading_status);
-        let mut reload_btn = pressable(text(reload_label).size(11), ButtonKind::Secondary, None)
-            .padding([5, 10])
-            .width(Length::Fill);
-        if reload_enabled {
-            reload_btn = reload_btn.on_press(props.on_reload_status);
-        }
-        blocks.push(
-            column![
-                text("Trạng thái repo chưa được xác nhận sau lỗi thao tác gần nhất — hãy tải lại trạng thái trước khi push.")
-                    .size(12)
-                    .color(role::WARNING)
-                    .wrapping(text::Wrapping::WordOrGlyph),
-                reload_btn,
-            ]
-            .spacing(8)
-            .into(),
-        );
-    }
+    let (reload_label, reload_enabled) =
+        reload_status_button_state(props.busy, props.reloading_status);
+    let on_reload = props.on_reload_status;
+    let blocks: Element<'a, Message> = with_strip(
+        blocks,
+        props.status_unconfirmed.then_some(()),
+        10.0,
+        move |(), alpha| {
+            let reload = reload_enabled.then(|| on_reload.clone());
+            stagger.block(unconfirmed_slot, unconfirmed_strip(reload_label, reload, alpha))
+        },
+    )
+    .into();
 
-    if props.just_pushed {
-        let summary_text = match props.last_push_summary {
+    let summary_text = props.just_pushed.then(|| {
+        match props.last_push_summary {
             Some(summary) => format!(
                 "Đã push {} commit lên {} (nhánh {}).",
                 summary.pushed_commit_count,
@@ -370,48 +359,99 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
                 summary.pushed_branch
             ),
             None => "Đã đồng bộ commit lên GitHub thành công.".to_string(),
-        };
+        }
+    });
+    let refetch = props.on_refetch_after_push;
+    with_strip(blocks, summary_text, 10.0, move |summary, alpha| {
+        stagger.block(pushed_slot, success_strip(summary.clone(), refetch.clone(), alpha))
+    })
+    .into()
+}
 
-        blocks.push(
-            container(
-                column![
-                    row![
-                        icons::icon(IconKind::Check, 16.0, role::SUCCESS),
-                        text("Push hoàn tất")
-                            .size(13)
-                            .color(role::SUCCESS),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                    text(summary_text)
-                        .size(12)
-                        .color(role::LABEL)
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                    text("GitHub có thể mất vài phút để cập nhật biểu đồ contribution.")
-                        .size(12)
-                        .color(role::SECONDARY_LABEL)
-                        .wrapping(text::Wrapping::WordOrGlyph),
-                    pressable(text("Làm mới biểu đồ").size(12), ButtonKind::Secondary, None)
-                        .padding([6, 12])
-                        .width(Length::Fill)
-                        .on_press(props.on_refetch_after_push),
-                ]
-                .spacing(6),
-            )
-            .padding(12)
-            .width(Length::Fill)
-            .style(success_card_style)
-            .into(),
-        );
-    }
-
-    column(
-        blocks
-            .into_iter()
-            .enumerate()
-            .map(|(block, content)| stagger.block(block, content)),
+/// Step 2 is not done yet, at `alpha`.
+fn not_ready_strip<'a, Message: Clone + 'a>(
+    to_repo: Message,
+    alpha: f32,
+) -> Element<'a, Message> {
+    container(
+        column![
+            text("Chưa đủ điều kiện push: cần khởi tạo repo và gắn Origin ở Bước 2.")
+                .size(12)
+                .color(role::WARNING.scale_alpha(alpha))
+                .wrapping(text::Wrapping::WordOrGlyph),
+            pressable(text("Tới Bước 2 →").size(11), ButtonKind::Secondary, None)
+                .opacity(alpha)
+                .padding([5, 10])
+                .width(Length::Fill)
+                .on_press(to_repo),
+        ]
+        .spacing(8),
     )
-    .spacing(10)
+    .padding([8, 10])
+    .width(Length::Fill)
+    .style(move |theme| glass::faded(glass::banner_style(role::WARNING)(theme), alpha))
+    .into()
+}
+
+/// The repo status needs reading again, at `alpha`; `reload` is `None` while that cannot be.
+fn unconfirmed_strip<'a, Message: Clone + 'a>(
+    label: &'static str,
+    reload: Option<Message>,
+    alpha: f32,
+) -> Element<'a, Message> {
+    let mut reload_btn = pressable(text(label).size(11), ButtonKind::Secondary, None)
+        .opacity(alpha)
+        .padding([5, 10])
+        .width(Length::Fill);
+    if let Some(reload) = reload {
+        reload_btn = reload_btn.on_press(reload);
+    }
+    column![
+        text("Trạng thái repo chưa được xác nhận sau lỗi thao tác gần nhất — hãy tải lại trạng thái trước khi push.")
+            .size(12)
+            .color(role::WARNING.scale_alpha(alpha))
+            .wrapping(text::Wrapping::WordOrGlyph),
+        reload_btn,
+    ]
+    .spacing(8)
+    .into()
+}
+
+/// The result of a push, at `alpha`.
+fn success_strip<'a, Message: Clone + 'a>(
+    summary: String,
+    refetch: Message,
+    alpha: f32,
+) -> Element<'a, Message> {
+    container(
+        column![
+            row![
+                icons::icon(IconKind::Check, 16.0, role::SUCCESS.scale_alpha(alpha)),
+                text("Push hoàn tất")
+                    .size(13)
+                    .color(role::SUCCESS.scale_alpha(alpha)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(summary)
+                .size(12)
+                .color(role::LABEL.scale_alpha(alpha))
+                .wrapping(text::Wrapping::WordOrGlyph),
+            text("GitHub có thể mất vài phút để cập nhật biểu đồ contribution.")
+                .size(12)
+                .color(role::SECONDARY_LABEL.scale_alpha(alpha))
+                .wrapping(text::Wrapping::WordOrGlyph),
+            pressable(text("Làm mới biểu đồ").size(12), ButtonKind::Secondary, None)
+                .opacity(alpha)
+                .padding([6, 12])
+                .width(Length::Fill)
+                .on_press(refetch),
+        ]
+        .spacing(6),
+    )
+    .padding(12)
+    .width(Length::Fill)
+    .style(move |theme| glass::faded(success_card_style(theme), alpha))
     .into()
 }
 
@@ -446,6 +486,57 @@ mod tests {
             unsafe_config_key: None,
             latest_batch: None,
         }
+    }
+
+    #[test]
+    fn a_strip_that_has_faded_out_leaves_nothing_to_see_buttons_included() {
+        use crate::widgets::test_rig::Rig;
+
+        let blank = || -> Element<'static, ()> { space::Space::new().into() };
+        let strips: [fn(f32) -> Element<'static, ()>; 3] = [
+            |alpha| not_ready_strip((), alpha),
+            |alpha| unconfirmed_strip("Tải lại trạng thái", Some(()), alpha),
+            |alpha| success_strip("Đã push 1 commit.".to_string(), (), alpha),
+        ];
+        let empty = Rig::new(320.0, 220.0).frame(0, blank());
+        for (index, strip) in strips.into_iter().enumerate() {
+            assert_ne!(Rig::new(320.0, 220.0).frame(0, strip(1.0)).pixels(), empty.pixels());
+            let faded = Rig::new(320.0, 220.0).frame(0, strip(0.0));
+            assert_eq!(faded.pixels(), empty.pixels(), "strip {index}");
+        }
+    }
+
+    const MARK: f32 = 14.0;
+
+    fn mark_frame(rig: &mut crate::widgets::test_rig::Rig, ms: u64, ok: bool, still: bool) -> (Vec<u8>, bool) {
+        let shot = rig.frame(ms, check_mark::<()>(ok, role::SUCCESS, still));
+        (shot.pixels().to_vec(), shot.asks)
+    }
+
+    #[test]
+    fn a_check_that_turns_good_on_screen_draws_its_tick() {
+        use crate::widgets::test_rig::Rig;
+        let rig = || Rig::new(MARK, MARK);
+
+        // Good from the start: it just shows.
+        let mut settled = rig();
+        let (check, asks) = mark_frame(&mut settled, 0, true, false);
+        assert!(!asks);
+
+        let mut turning = rig();
+        let (alert, _) = mark_frame(&mut turning, 0, false, false);
+        assert_ne!(alert, check);
+        let (first, asks) = mark_frame(&mut turning, 16, true, false);
+        assert!(asks && first != check && first != alert);
+        let mut last = (first, asks);
+        for n in 2..60 {
+            last = mark_frame(&mut turning, 16 * n, true, false);
+        }
+        assert_eq!(last, (check.clone(), false), "it rests as the icon and asks for nothing");
+
+        let mut still = rig();
+        mark_frame(&mut still, 0, false, true);
+        assert_eq!(mark_frame(&mut still, 16, true, true), (check, false));
     }
 
     #[test]
