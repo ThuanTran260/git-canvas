@@ -145,7 +145,7 @@ Map data stays in memory, is never written to disk, and is cleared when you swit
 
 ## Updates
 
-The app installed with the Setup exe looks for a new release each time it starts. When there is one, a card shows what is new. **Update** downloads it, installs it and opens the app again, with the days you painted still there. **Later** keeps a button in the sidebar.
+The app installed with the Setup exe looks for a new release each time it starts. When there is one, a card shows what is new. The card opens by itself at most once a day for each version. **Update** downloads it, installs it and opens the app again, with the days you painted still there. **Later** closes the card and keeps a button in the sidebar that opens it again.
 
 For this, only the installed build contacts `api.github.com` and `github.com` (which serves the download from GitHub's file servers). The Portable and debug builds send no update requests; to update a Portable, download the new one from the [releases page](https://github.com/ThuanTran260/git-canvas/releases).
 

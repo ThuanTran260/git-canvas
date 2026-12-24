@@ -69,6 +69,8 @@ Trên GitHub: **Settings → Environments → New environment**, đặt tên `re
 
 Bước 1 và 3 là chốt chặn: thiếu chúng, ai có quyền ghi vào repository đều lấy được bộ cài đã ký mà không cần bạn.
 
+Khóa thứ hai, không bắt buộc, là **tag ruleset**: **Settings → Rules → Rulesets → New ruleset → New tag ruleset**. Đặt **Enforcement status** là **Active**, thêm **Repository admin** (chính bạn) vào **Bypass list**, ở **Target tags** chọn **Include by pattern** và nhập `v*`, rồi bật **Restrict creations**, **Restrict updates** và **Restrict deletions**. Khi đó chỉ admin tạo, dời hay xóa được tag `v*`.
+
 Sau đó thêm hai **environment secrets** (đừng dùng repository secrets, vì mọi workflow đọc được chúng):
 
 ```powershell
@@ -112,19 +114,41 @@ Ví dụ phát hành 1.1.0.
    ```
 
 6. Vào tab **Actions**, mở lần chạy **Release**. Đợi **Tests** và **Build** xong.
-7. Trước khi duyệt, xem commit của lần chạy đúng là commit bạn muốn phát hành và nằm trên `main`. Workflow chạy theo file ở chính commit được gắn tag, nên bước duyệt này là chốt chặn cuối: thấy lạ thì chọn **Reject**. Nếu đúng, bấm **Review deployments**, chọn `release`, **Approve and deploy**.
+7. **Kiểm tra trước khi duyệt.** Workflow chạy theo file ở chính commit được gắn tag, nên bước duyệt này là chốt chặn cuối. Chạy trong thư mục project, trên máy bạn đã đẩy tag:
+
+   ```powershell
+   git fetch origin
+   gh run list --repo ThuanTran260/git-canvas --status waiting --json workflowName,headBranch,headSha,url
+   git rev-parse "v1.1.0^{commit}"
+   git merge-base --is-ancestor "v1.1.0" origin/main; $LASTEXITCODE
+   ```
+
+   Chỉ duyệt khi đủ cả ba:
+
+   - Lần chạy đang chờ có `workflowName` là `Release`, và `headBranch` đúng là tag bạn vừa tự đẩy (`v1.1.0`).
+   - `headSha` của nó trùng với dòng `git rev-parse` in ra.
+   - Dòng cuối in `0`, tức commit nằm trên `main`.
+
+   Mọi trường hợp khác, kể cả một lần chạy chờ duyệt mà bạn không tạo ra: mở `url` của nó và chọn **Reject**. Nếu đủ ba điều, mở `url`, bấm **Review deployments**, chọn `release`, **Approve and deploy**.
 8. Mở trang **Releases**: phải có 3 file (Setup, Setup `.minisig`, Portable) và nhãn **Latest**. Mở một bản đã cài cũ hơn để xem thẻ cập nhật hiện ra.
 
 ### Khi workflow báo lỗi
 
-- **Build lỗi** (tag lệch version, thiếu release notes, commit không nằm trên `main`): sửa qua pull request, rồi xóa tag và đặt lại. Chỉ làm khi version đó **chưa** có release công khai.
+Mở job màu đỏ, đọc dòng lỗi rồi chọn đúng cách. Mỗi lần chạy lại **Sign and publish** đều phải duyệt lại (kiểm tra như bước 7).
+
+- **Lỗi mạng** ở **Tests** hoặc **Build** (không tải được NSIS, crate...): chỉ cần bấm **Re-run failed jobs**. Không đặt lại tag.
+- **Lỗi nằm trong source** (test hỏng, tag lệch version, thiếu release notes, commit không nằm trên `main`, khóa công khai trong `packaging/update-keys.txt` thiếu hoặc sai): chạy lại vẫn dùng đúng commit cũ nên sẽ lỗi mãi. Sửa qua pull request, merge, xóa tag cũ rồi làm lại bước 5. Chỉ làm khi version đó **chưa** có release công khai.
 
   ```powershell
   git push origin --delete v1.1.0
   git tag -d v1.1.0
   ```
 
-- **Sign and publish lỗi**: vào trang **Releases**, nếu có bản **Draft** (nháp) của tag đó thì xóa nó, rồi bấm **Re-run failed jobs**.
+- **Bước ký báo `holds no key` hoặc `no key of ... accepts`**: so dòng khóa công khai ở mục A.4 với `packaging/update-keys.txt`. File trong source thiếu hoặc sai: làm như mục trên. File đúng: secret `MINISIGN_SECRET_KEY` đang chứa khóa khác, sửa secret rồi **Re-run failed jobs**.
+- **Sai mật khẩu** (`Wrong password`) hoặc thiếu secret: sửa secret trong environment `release`, rồi **Re-run failed jobs**.
+- **Upload hỏng** ở bước đăng: `gh` tự xóa bản nháp nó vừa tạo. Nếu trang **Releases** vẫn còn một bản **Draft** của tag đó (lần chạy bị hủy, quá giờ hoặc mất mạng), xóa nó đi. Rồi bấm **Re-run failed jobs**.
+- **`a release with the same tag name already exists`**: tag này đã có release công khai. Kiểm tra nó đủ 3 file; đủ thì không cần làm gì thêm.
+- **`the build says version ... but the tag is ...`**: lần chạy bình thường không thể gặp. Đừng duyệt lại; xem log **Build** và các dependency mới đổi.
 
 Pull request đụng tới `packaging/`, `crates/xtask/` hoặc `release.yml` sẽ build và ký thử bằng một khóa dùng một lần. Lần chạy đó không đọc secrets của bạn.
 

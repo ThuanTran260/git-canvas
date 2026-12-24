@@ -145,7 +145,7 @@ Dữ liệu bản đồ chỉ nằm trong bộ nhớ, không ghi xuống đĩa, 
 
 ## Cập nhật
 
-Bản cài bằng file Setup tìm bản mới mỗi lần khởi động. Khi có, một thẻ hiện nội dung mới. Nút **Cập nhật** tải về, cài và mở lại app, các ngày bạn đã tô vẫn còn. Nút **Để sau** giữ lại một nút ở thanh bên.
+Bản cài bằng file Setup tìm bản mới mỗi lần khởi động. Khi có, một thẻ hiện nội dung mới. Thẻ tự mở tối đa một lần mỗi ngày cho mỗi phiên bản. Nút **Cập nhật** tải về, cài và mở lại app, các ngày bạn đã tô vẫn còn. Nút **Để sau** đóng thẻ và giữ lại một nút ở thanh bên để mở lại.
 
 Để làm việc này, chỉ bản đã cài kết nối tới `api.github.com` và `github.com` (máy chủ này chuyển file tải về qua kho file của GitHub). Bản Portable và bản debug không gửi yêu cầu nào để cập nhật; muốn cập nhật bản Portable, bạn tải bản mới từ [trang releases](https://github.com/ThuanTran260/git-canvas/releases).
 
