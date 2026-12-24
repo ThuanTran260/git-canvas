@@ -1,14 +1,16 @@
 //! The card at the top right that offers a new version and follows it to the installer. It draws
 //! what `update::Updates` says; what its buttons do is decided there.
 
+use std::time::Instant;
+
 use git_canvas_core::{t, tf};
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{tree, Operation, Tree, Widget};
 use iced::advanced::{mouse, overlay, renderer, Clipboard, Shell};
 use iced::widget::{column, container, opaque, progress_bar, row, space, text};
 use iced::{
-    window, Alignment, Background, Border, Color, Element, Event, Length, Padding, Rectangle,
-    Renderer, Size, Theme, Vector,
+    touch, window, Alignment, Background, Border, Color, Element, Event, Length, Padding, Point,
+    Rectangle, Renderer, Size, Theme, Vector,
 };
 
 use crate::glass;
@@ -51,6 +53,154 @@ pub fn update_card<'a>(
         .height(Length::Fill)
         .padding(EDGE_INSET)
         .into()
+}
+
+/// The card's layer, with a card or without one. It remembers where the card stood: until `shut`
+/// a press there goes nowhere, so that the second half of a double click on "Hide" or "Later"
+/// does not reach what the card covered. It asks for no frame: the time is read at the press.
+pub fn keep_place<'a, M: 'a>(
+    card: Option<Element<'a, M>>,
+    shut: Option<Instant>,
+) -> Element<'a, M> {
+    let drawn = card.is_some();
+    Element::new(Place { content: card.unwrap_or_else(nothing), drawn, shut })
+}
+
+struct Place<'a, M> {
+    content: Element<'a, M>,
+    /// `content` is a card, whose box is the one to remember.
+    drawn: bool,
+    shut: Option<Instant>,
+}
+
+/// The size of the card that stood here last, nothing if none did.
+#[derive(Default)]
+struct Stood(Size);
+
+impl<M> Widget<M, Theme, Renderer> for Place<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Stood>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(Stood::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let content = self.content.as_widget_mut();
+        let node = content.layout(&mut tree.children[0], renderer, limits);
+        // The card is the one child of the box that holds it in its corner.
+        if let Some(card) = node.children().first().filter(|_| self.drawn) {
+            tree.state.downcast_mut::<Stood>().0 = card.size();
+        }
+        node
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        let content = self.content.as_widget_mut();
+        content.operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        let press = matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+                | Event::Touch(touch::Event::FingerPressed { .. })
+        );
+        if press && self.shut.is_some_and(|until| Instant::now() < until) {
+            let card = tree.state.downcast_ref::<Stood>().0;
+            let window = layout.bounds();
+            let corner = Point::new(
+                window.x + window.width - EDGE_INSET - card.width,
+                window.y + EDGE_INSET,
+            );
+            if cursor.is_over(Rectangle::new(corner, card)) {
+                shell.capture_event();
+                return;
+            }
+        }
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let content = self.content.as_widget();
+        content.draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        let content = self.content.as_widget();
+        content.mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, Theme, Renderer>> {
+        let content = self.content.as_widget_mut();
+        content.overlay(&mut tree.children[0], layout, renderer, viewport, translation)
+    }
 }
 
 /// The card as it is drawn, for [`make_room`] to measure.
@@ -244,7 +394,7 @@ fn panel<'a>(body: Element<'a, Message>) -> container::Container<'a, Message> {
     container(body).width(WIDTH).padding([14, 16])
 }
 
-fn nothing<'a>() -> Element<'a, Message> {
+fn nothing<'a, M: 'a>() -> Element<'a, M> {
     space::Space::new().width(Length::Fill).height(Length::Fill).into()
 }
 
@@ -776,15 +926,15 @@ pub(crate) mod test_support {
 mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use chrono::NaiveDate;
     use git_canvas_core::calendar::YearOption;
     use git_canvas_core::lang::{with_lang, Lang};
     use git_canvas_core::update::UpdateError;
-    use git_canvas_core::workflow::ActivityKind;
+    use git_canvas_core::workflow::{ActivityKind, StepId};
     use iced::widget::{mouse_area, Stack};
-    use iced::{mouse, Event, Point, Rectangle, Size};
+    use iced::{mouse, touch, Event, Point, Rectangle, Size};
 
     use super::test_support::{
         app_in, booting, hidden_download, host, lead, settle, Case, CASES, LONG_ERROR,
@@ -1053,6 +1203,11 @@ mod tests {
 
     /// The card, `progress` of the way in, over an app that hears everything.
     fn over_an_app_at<'a>(updates: &'a Updates, progress: f32) -> Element<'a, Under> {
+        over_everything(update_card(updates, false, progress, false).map(|_| Under::Card))
+    }
+
+    /// `layer` over an app that hears everything.
+    fn over_everything<'a>(layer: Element<'a, Under>) -> Element<'a, Under> {
         let app = mouse_area(space::Space::new().width(Length::Fill).height(Length::Fill))
             .on_press(Under::Press)
             .on_release(Under::Release)
@@ -1064,8 +1219,212 @@ mod tests {
             .width(Length::Fill)
             .height(Length::Fill)
             .push(app)
-            .push(update_card(updates, false, progress, false).map(|_| Under::Card))
+            .push(layer)
             .into()
+    }
+
+    /// The card's layer as the app keeps it, shut until `shut`, with the card of `updates` or
+    /// without one.
+    fn place<'a>(updates: Option<&'a Updates>, shut: Option<Instant>) -> Element<'a, Under> {
+        let card = updates.map(|updates| {
+            update_card(updates, false, 1.0, false).map(|_| Under::Card)
+        });
+        over_everything(keep_place(card, shut))
+    }
+
+    #[test]
+    fn the_place_of_a_card_just_closed_takes_no_press() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        register_bundled_fonts_for_test();
+        with_lang(Lang::En, || {
+            let updates = updates_in(dir.path(), Case::Found);
+            let on = texts(card(&updates, false))[0].0.center();
+            let soon = || Some(Instant::now() + Duration::from_secs(60));
+            let pressed = |button| Event::Mouse(mouse::Event::ButtonPressed(button));
+            let mut rig = Rig::new(SIZE.width, SIZE.height);
+            rig.frame(0, place(Some(&updates), None));
+
+            // The card has gone. A press where it stood goes nowhere.
+            rig.point(on.x, on.y);
+            let finger = Event::Touch(touch::Event::FingerPressed {
+                id: touch::Finger(1),
+                position: on,
+            });
+            for event in overlay_harness::BUTTONS.map(pressed).into_iter().chain([finger]) {
+                let (heard, _) = rig.send(place(None, soon()), std::slice::from_ref(&event));
+                assert_eq!(heard, [], "{event:?}");
+            }
+            // Nothing else is taken.
+            let delta = mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 };
+            let others = [
+                Event::Mouse(mouse::Event::CursorMoved { position: on }),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::WheelScrolled { delta }),
+            ];
+            let (heard, _) = rig.send(place(None, soon()), &others);
+            assert_eq!(heard, [Under::Move, Under::Release, Under::Wheel]);
+            assert!(!rig.frame(16, place(None, soon())).asks, "it waits for nothing");
+
+            // The press, without the pointer's arrival that may come with it.
+            let pressing = |rig: &mut Rig, shut| {
+                let (mut heard, _) =
+                    rig.send(place(None, shut), &[pressed(mouse::Button::Left)]);
+                heard.retain(|message| *message != Under::Move);
+                heard
+            };
+            for beside in [(100.0, 100.0), (700.0, 10.0), (950.0, 100.0), (700.0, 600.0)] {
+                rig.point(beside.0, beside.1);
+                assert_eq!(pressing(&mut rig, soon()), [Under::Press], "beside it: {beside:?}");
+            }
+            rig.point(on.x, on.y);
+            for shut in [None, Instant::now().checked_sub(Duration::from_millis(1))] {
+                assert_eq!(pressing(&mut rig, shut), [Under::Press], "open again: {shut:?}");
+            }
+            // Where no card ever stood, nothing is kept.
+            let mut rig = Rig::new(SIZE.width, SIZE.height);
+            rig.point(on.x, on.y);
+            assert_eq!(pressing(&mut rig, soon()), [Under::Press]);
+        });
+    }
+
+    /// One click on the window as it stands, in a rig that keeps the widgets' state as the real
+    /// window does; the messages go to the app.
+    fn click_window(rig: &mut Rig, app: &mut App, at: Point) -> Vec<String> {
+        rig.point(at.x, at.y);
+        let events = [
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ];
+        let (messages, _) = rig.send(app.view(), &events);
+        let names = messages.iter().map(|message| format!("{message:?}")).collect();
+        for message in messages {
+            let _ = app.update(message);
+        }
+        names
+    }
+
+    /// Step 3 with the card up, and the rig that has shown it.
+    fn painting(dir: &Path, case: Case, reduced: bool) -> (App, Rig) {
+        let mut app = app_in(dir, case);
+        if reduced {
+            let _ = app.update(AppMessage::ToggleReducedMotion);
+        }
+        let _ = app.update(AppMessage::SelectStep(StepId::Paint));
+        tick_frames(&mut app, 90);
+        register_bundled_fonts_for_test();
+        let mut rig = Rig::new(DEFAULT_VIEWPORT.width, DEFAULT_VIEWPORT.height);
+        rig.frame(0, app.view());
+        (app, rig)
+    }
+
+    /// What kind each message is: what it carries follows the days painted until then. The graph
+    /// giving up the focus it got from being painted is left out.
+    fn kinds(heard: &[String]) -> Vec<&str> {
+        let kinds = heard.iter().map(|message| message.split('(').next().unwrap_or(message));
+        kinds.filter(|&kind| kind != "HeatmapBlur").collect()
+    }
+
+    /// The first point from `from` downwards where a click says something `wanted`, and what it
+    /// says.
+    fn first_below(
+        rig: &mut Rig,
+        app: &mut App,
+        from: Point,
+        wanted: &str,
+    ) -> (Point, Vec<String>) {
+        for step in 0..80u16 {
+            let at = Point::new(from.x, from.y + 6.0 * f32::from(step));
+            let heard = click_window(rig, app, at);
+            if heard.iter().any(|message| message.starts_with(wanted)) {
+                return (at, heard);
+            }
+        }
+        panic!("nothing says {wanted:?} below {from:?}");
+    }
+
+    /// "Ẩn" and "Để sau" are pressed to go on working where the card was: the second half of a
+    /// double click must not reach the brush controls of step 3, and a later click must.
+    #[test]
+    fn the_second_half_of_a_double_click_on_hide_or_later_reaches_nothing() {
+        for (lang, case, label) in [
+            (Lang::Vi, Case::Downloading, "Ẩn"),
+            (Lang::En, Case::Downloading, "Hide"),
+            (Lang::Vi, Case::Found, "Để sau"),
+            (Lang::En, Case::Found, "Later"),
+        ] {
+            for reduced in [false, true] {
+                with_lang(lang, || {
+                    let at_once = format!("{label}, reduced motion {reduced}");
+                    let dir = tempfile::tempdir().expect("temp dir");
+                    let (mut app, mut rig) = painting(dir.path(), case, reduced);
+                    let card = overlay_harness::layout(app.view(), DEFAULT_VIEWPORT).children()[2]
+                        .children()[0]
+                        .bounds();
+                    let at = button(&app, label).center();
+
+                    // What a click says where the card was and under it, long after it went.
+                    let (mut later, mut later_rig) = painting(tempfile::tempdir()
+                        .expect("temp dir")
+                        .path(), case, reduced);
+                    click_window(&mut later_rig, &mut later, at);
+                    tick_frames(&mut later, 45);
+                    later.card_put_away_for_test(Duration::from_secs(5));
+                    let top = Point::new(card.center_x(), card.y + 4.0);
+                    let (brush, _) =
+                        first_below(&mut later_rig, &mut later, top, "SetBrushCount");
+                    assert!(card.contains(brush), "the brush lies under the card: {brush:?}");
+                    // Left of the card: the graph.
+                    let left = Point::new(card.x - 420.0, card.y + 100.0);
+                    let (graph, _) =
+                        first_below(&mut later_rig, &mut later, left, "HeatmapPaint");
+                    let mut say = |point| click_window(&mut later_rig, &mut later, point);
+                    let wanted = [(at, say(at)), (brush, say(brush))];
+                    let beside = [(graph, say(graph))];
+
+                    let first = click_window(&mut rig, &mut app, at);
+                    assert_eq!(first, ["Update(Later)"], "{at_once}");
+                    // Milliseconds since the first click, and frames drawn before the second:
+                    // the card may still be leaving, or be gone.
+                    for (gap, frames) in [(0, 0), (96, 6), (240, 45), (384, 0)] {
+                        tick_frames(&mut app, frames);
+                        for (point, _) in &wanted {
+                            app.card_put_away_for_test(Duration::from_millis(gap));
+                            let heard = click_window(&mut rig, &mut app, *point);
+                            assert_eq!(heard, [""; 0], "{at_once}, {gap} ms at {point:?}");
+                        }
+                    }
+                    assert!(!app.anim.is_update_visible() && !app.needs_animation_frames());
+                    for (point, heard) in &beside {
+                        app.card_put_away_for_test(Duration::ZERO);
+                        let now = click_window(&mut rig, &mut app, *point);
+                        assert_eq!(kinds(&now), kinds(heard), "{at_once}, beside at {point:?}");
+                    }
+                    for gap in [520, 900] {
+                        for (point, heard) in &wanted {
+                            app.card_put_away_for_test(Duration::from_millis(gap));
+                            let now = click_window(&mut rig, &mut app, *point);
+                            assert_eq!(kinds(&now), kinds(heard), "{at_once}, {gap} ms {point:?}");
+                        }
+                    }
+
+                    // The card brought back takes its presses at once, and so does the autofill
+                    // window where the card was.
+                    let _ = app.update(AppMessage::Update(Message::Open));
+                    tick_frames(&mut app, 45);
+                    app.card_put_away_for_test(Duration::ZERO);
+                    let again = click_window(&mut rig, &mut app, at);
+                    assert_eq!(again, ["Update(Later)"], "{at_once}, brought back");
+                    // The window stays shut on an unfetched year while only empty days are
+                    // painted.
+                    let _ = app.update(AppMessage::ToggleOnlyEmptyCells);
+                    let _ = app.update(AppMessage::OpenAutoFillModal);
+                    tick_frames(&mut app, 45);
+                    app.card_put_away_for_test(Duration::ZERO);
+                    let over = click_window(&mut rig, &mut app, at);
+                    assert!(!over.is_empty(), "{at_once}, on the autofill window");
+                });
+            }
+        }
     }
 
     #[test]

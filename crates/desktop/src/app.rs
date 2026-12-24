@@ -494,6 +494,8 @@ pub struct App {
     pub updates: Updates,
     /// The last press that put other buttons under the pointer, and when.
     moved_buttons: Option<(update::Message, Instant)>,
+    /// When the update card was last closed with its own button.
+    card_put_away: Option<Instant>,
     /// The marks of finished steps, and the light from one to the next.
     pub handover: HandOver,
     /// New commits being ticked: step 4 is drawn from the preview they keep.
@@ -838,6 +840,7 @@ impl App {
             explore: Explore::new(),
             updates,
             moved_buttons: None,
+            card_put_away: None,
             handover: HandOver::default(),
             commit_ticks: None,
             mark_clock: FrameClock::default(),
@@ -2177,6 +2180,9 @@ impl App {
             Message::Update(message) => {
                 if message.is_from_the_person() {
                     self.heatmap_focus_active = false;
+                }
+                if matches!(message, update::Message::Later) {
+                    self.card_put_away = Some(Instant::now());
                 }
                 let unseen = self.update_card_unseen();
                 let context = update::Context {
@@ -4439,14 +4445,16 @@ impl App {
             root = root.push(absent());
         }
         let card_open = self.updates.card_open();
-        let card = !self.update_card_covered() && (card_open || self.anim.is_update_visible());
+        let covered = self.update_card_covered();
+        let card = !covered && (card_open || self.anim.is_update_visible());
         let busy = self.session.is_repo_busy();
-        if card {
-            let card = update_card(&self.updates, busy, self.anim.update_eased(), !card_open);
-            root = root.push(card.map(Message::Update));
-        } else {
-            root = root.push(absent());
-        }
+        let drawn = card.then(|| {
+            let progress = self.anim.update_eased();
+            update_card(&self.updates, busy, progress, !card_open).map(Message::Update)
+        });
+        // For a moment after "Hide" and "Later" the card's place takes no press.
+        let shut = self.card_put_away.filter(|_| !card_open && !covered);
+        root = root.push(update_card::keep_place(drawn, shut.map(|at| at + DOUBLE_CLICK)));
         // The wallpaper under it, and the blocked panels, are the shell's (`SurfaceInput`).
         if self.anim.is_boot_splash_visible() {
             root = root.push(boot::boot_screen(
@@ -4471,6 +4479,11 @@ impl App {
 #[cfg(test)]
 #[allow(dead_code)]
 impl App {
+    /// As if `ago` had passed since "Hide" or "Later" was pressed.
+    pub fn card_put_away_for_test(&mut self, ago: Duration) {
+        self.card_put_away = self.card_put_away.and(Instant::now().checked_sub(ago));
+    }
+
     pub fn apply_today_for_test(&mut self, today: NaiveDate) {
         self.apply_today(today);
     }
