@@ -132,7 +132,10 @@ Ví dụ phát hành 1.1.0.
 
    Mọi trường hợp khác, kể cả một lần chạy chờ duyệt mà bạn không tạo ra: mở `url` của nó và chọn **Reject**. Nếu đủ bốn điều, mở `url`, bấm **Review deployments**, chọn `release`, **Approve and deploy**.
 
-   **Sau khi Reject một lần chạy bạn không hiểu vì sao có** (ví dụ tag đã bị dời sang commit khác): người đẩy nó có quyền ghi vào repository. Xem lại **Settings → Collaborators** và các token, đổi mật khẩu, bật xác thực hai lớp, và xem `main` có commit lạ không. Sau đó xóa tag đó trên GitHub (`git push origin --delete v1.1.0`). Nếu đó là version bạn đang phát hành, chạy thêm `git tag -d v1.1.0` rồi làm lại bước 5.
+   **Sau khi Reject một lần chạy bạn không hiểu vì sao có** (ví dụ tag đã bị dời sang commit khác): người đẩy nó có quyền ghi vào repository. Xem lại **Settings → Collaborators** và các token, đổi mật khẩu, bật xác thực hai lớp, và xem `main` có commit lạ không. Sau đó xem version của tag đó đã có release công khai chưa:
+
+   - **Chưa có**: xóa tag trên GitHub (`git push origin --delete v1.1.0`). Nếu đó là version bạn đang phát hành, chạy thêm `git tag -d v1.1.0` rồi làm lại bước 5.
+   - **Đã có**: đừng xóa tag, vì GitHub có thể đưa release đó về bản nháp và app đã cài không còn thấy nó. Đẩy tag về lại commit cũ (`git push --force origin v1.1.0`, từ máy còn tag đúng), rồi Reject lần chạy mà việc đó tạo ra.
 8. Mở trang **Releases**: phải có 3 file (Setup, Setup `.minisig`, Portable) và nhãn **Latest**. Mở một bản đã cài cũ hơn để xem thẻ cập nhật hiện ra.
 
 ### Khi workflow báo lỗi
@@ -161,7 +164,7 @@ Pull request đụng tới `packaging/`, `crates/xtask/` hoặc `release.yml` s�
 
 App đã cài chỉ tin các khóa công khai được build sẵn bên trong nó. Vì vậy phải cho nó biết khóa mới trước khi ký bằng khóa mới.
 
-Trước khi công khai, workflow kiểm tra chữ ký bằng `packaging/update-keys.txt` của release mới nhất (bước **Check the signature against the latest release**). Nếu bạn đổi secrets quá sớm, lần chạy dừng ở đó và không có gì được đăng.
+Trước khi công khai, workflow kiểm tra chữ ký bằng `packaging/update-keys.txt` của release mới nhất (bước **Check the signature against the latest release**). Nếu bạn đổi secrets quá sớm, lần chạy dừng ở đó, hoặc sớm hơn ở bước ký, và không có gì được đăng.
 
 1. Tạo khóa mới như mục A.2 và A.3, đặt tên khác: `-p minisign-new.pub -s minisign-new.key`.
 2. **Bản N**: thêm khóa công khai mới vào `packaging/update-keys.txt`, **giữ** khóa cũ, **chưa** đổi secrets (bản này vẫn ký bằng khóa cũ). Phát hành.
@@ -177,4 +180,4 @@ Ai còn ở bản cũ hơn N khi N+1 ra sẽ thấy lỗi chữ ký. Họ tải 
 
 - Phát hành **version cao hơn** (ví dụ 1.1.1). App không quay về bản cũ.
 - Đừng thay file trong release cũ và đừng dùng lại số version.
-- Nếu bản lỗi nguy hiểm, trong lúc chờ bản sửa: mở release đó, **Edit**, chọn **Set as a pre-release**, lưu. App ngừng mời cập nhật lên nó. Người đã cài vẫn cần bản sửa.
+- Nếu bản lỗi nguy hiểm, trong lúc chờ bản sửa: mở release đó, **Edit**, chọn **Set as a pre-release**, lưu. App ngừng mời cập nhật lên nó. Người đã cài vẫn cần bản sửa. Đừng thay khóa trong bản sửa đó: khi mọi release đều là pre-release, workflow không còn danh sách nào để kiểm tra và chỉ in cảnh báo.

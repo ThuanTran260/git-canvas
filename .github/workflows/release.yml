@@ -249,7 +249,12 @@ jobs:
           releases="$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 \
             --json tagName,isLatest --jq '.[] | "\(.isLatest) \(.tagName)"')"
           if [ -z "$releases" ]; then
-            echo "No earlier release: there is no installed app to check against."
+            withdrawn="$(gh release list --exclude-drafts --limit 100 --json tagName --jq 'map(.tagName) | join(" ")')"
+            if [ -n "$withdrawn" ]; then
+              echo "::warning::every release is a pre-release ($withdrawn), so the keys were not checked. Apps installed from them accept this release only if its key is the one they were built with"
+            else
+              echo "No earlier release: there is no installed app to check against."
+            fi
             exit 0
           fi
           latest="$(sed -n 's/^true //p' <<< "$releases")"
