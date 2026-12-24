@@ -12,6 +12,7 @@ pub mod models;
 pub mod path_guard;
 pub mod services;
 pub mod storage;
+pub mod update;
 pub mod workflow;
 
 pub use models::AuthMode;

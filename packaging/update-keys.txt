@@ -1,0 +1,4 @@
+# Public keys that installed copies accept updates from. The app is built with this file.
+#
+# One base64 minisign key per line (the second line of the .pub file). It must be an Ed25519 key:
+# make it with `minisign -G -E`. While there is no key here, no build asks for updates.

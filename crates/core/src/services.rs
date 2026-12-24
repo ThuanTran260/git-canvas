@@ -41,7 +41,7 @@ pub fn resolve_storage_dir(app_data_dir: &Path, is_debug: bool) -> PathBuf {
 }
 
 /// Compares two directories regardless of spelling (`\\?\` prefix, case, short names).
-fn is_same_dir(a: &Path, b: &Path) -> bool {
+pub fn is_same_dir(a: &Path, b: &Path) -> bool {
     let key = |p: &Path| {
         let real = canonicalize_clean(p).unwrap_or_else(|_| p.to_path_buf());
         normalize_for_compare(&real)

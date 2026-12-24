@@ -140,7 +140,7 @@ async fn write_json_atomic<T: Serialize>(file_path: &Path, data: &T) -> Result<(
     run_blocking(move || write_file_atomic(&file_path, &json)).await?
 }
 
-fn write_file_atomic(file_path: &Path, json: &str) -> Result<(), String> {
+pub(crate) fn write_file_atomic(file_path: &Path, json: &str) -> Result<(), String> {
     if let Some(parent) = file_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
