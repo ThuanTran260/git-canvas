@@ -1,3 +1,4 @@
+use git_canvas_core::{lang, t, tf};
 use iced::widget::{
     button, column, container, mouse_area, opaque, row, slider, space, stack, text,
 };
@@ -45,7 +46,10 @@ pub fn active_preset(brush_count: u32, _level_counts: [u32; 4], brush_level: u8)
 }
 
 pub fn exceeds_max_text(max: u32) -> String {
-    format!("Vượt mức cao nhất ({max}) — các ô khác sẽ nhạt hơn")
+    tf!(
+        "Vượt mức cao nhất ({max}) — các ô khác sẽ nhạt hơn",
+        "Above the highest level ({max}) — other days will look lighter"
+    )
 }
 
 pub fn warning_line(exceeds_max: Option<u32>) -> Option<String> {
@@ -136,35 +140,46 @@ pub fn resolve_next_action(input: NextActionInput) -> NextAction {
 
 pub fn next_action_label(action: &NextAction) -> String {
     match action {
-        NextAction::PreviewDraft(count) => format!("Xem trước {count} commit →"),
-        NextAction::ExecuteReady(count) => format!("Tạo {count} commit (Local)"),
+        NextAction::PreviewDraft(count) => tf!("Xem trước {count} commit →"; "Preview {} →", lang::plural(*count, "commit")),
+        NextAction::ExecuteReady(count) => tf!("Tạo {count} commit (Local)"; "Create {} (local)", lang::plural(*count, "commit")),
         NextAction::ExecuteBlocked { blocker, .. } => match blocker {
             ExecuteBlocker::NeedLargeBatchConfirm { threshold, .. } => {
-                format!("Xác nhận >{threshold} commit trước")
+                tf!("Xác nhận >{threshold} commit trước", "Confirm >{threshold} commits first")
             }
-            ExecuteBlocker::NeedReloadStatus => "Cần tải lại trạng thái".to_string(),
-            ExecuteBlocker::NeedRepoSetup => "Kiểm tra Repo (Bước 2)".to_string(),
-            ExecuteBlocker::NeedSyncFetch => "Fetch biểu đồ (Bước 1)".to_string(),
+            ExecuteBlocker::NeedReloadStatus => t!("Cần tải lại trạng thái", "Reload the status first").to_string(),
+            ExecuteBlocker::NeedRepoSetup => t!("Kiểm tra Repo (Bước 2)", "Check the repo (Step 2)").to_string(),
+            ExecuteBlocker::NeedSyncFetch => t!("Fetch biểu đồ (Bước 1)", "Fetch the graph (Step 1)").to_string(),
         },
-        NextAction::GoToPush(count) => format!("Tiếp tục: Push {count} commit →"),
-        NextAction::Hint => "Kéo trên biểu đồ để tô · chuột phải để xóa".to_string(),
+        NextAction::GoToPush(count) => tf!(
+            "Tiếp tục: Push {count} commit →";
+            "Next: push {} →", lang::plural(*count, "commit")
+        ),
+        NextAction::Hint => t!(
+            "Kéo trên biểu đồ để tô · chuột phải để xóa",
+            "Drag on the graph to paint · right-click to clear"
+        ).to_string(),
     }
 }
 
 /// Caption next to the count: erase, the preset it matches, or the nearest one above it.
 pub fn brush_caption(brush_count: u32, level_counts: [u32; 4]) -> String {
-    const NAMES: [&str; 4] = ["Nhạt", "Vừa", "Đậm", "Rất đậm"];
+    let names = [
+        t!("Nhạt", "Light"),
+        t!("Vừa", "Medium"),
+        t!("Đậm", "Dark"),
+        t!("Rất đậm", "Darkest"),
+    ];
     if brush_count == 0 {
-        return "commit/ô · Xóa".to_string();
+        return t!("commit/ô · Xóa", "commits/day · Clear").to_string();
     }
     if let Some(index) = level_counts.iter().position(|&count| count == brush_count) {
-        return format!("commit/ô · {}", NAMES[index]);
+        return tf!("commit/ô · {}", "commits/day · {}", names[index]);
     }
     let index = level_counts
         .iter()
         .position(|&count| brush_count <= count)
         .unwrap_or(3);
-    format!("commit/ô · {} (tùy chỉnh)", NAMES[index])
+    tf!("commit/ô · {} (tùy chỉnh)", "commits/day · {} (custom)", names[index])
 }
 
 const SWATCH_SIZE: f32 = 26.0;
@@ -423,7 +438,7 @@ fn clear_draft_button<'a, Message: Clone + 'a>(
     busy: bool,
 ) -> Element<'a, Message> {
     hold_confirm_button(
-        HoldConfirmButton::new(hold, "Xóa draft", "Đang xóa…", on_start, on_cancel)
+        HoldConfirmButton::new(hold, t!("Xóa draft", "Clear draft"), t!("Đang xóa…", "Clearing…"), on_start, on_cancel)
             .tone(HoldTone::Danger)
             .height(ACTION_H)
             .ghost(true)
@@ -436,7 +451,7 @@ fn back_to_edit_button<'a, Message: Clone + 'a>(
     on_press: Message,
     busy: bool,
 ) -> Element<'a, Message> {
-    let mut btn = slot_button(slot_label("← Sửa nháp"), ButtonKind::Secondary);
+    let mut btn = slot_button(slot_label(t!("← Sửa nháp", "← Edit draft")), ButtonKind::Secondary);
     if !busy {
         btn = btn.on_press(on_press);
     }
@@ -505,7 +520,7 @@ pub fn brush_controls<'a, Message: Clone + 'a>(props: BrushProps<Message>) -> El
 
     let only_empty_toggle = check(
         props.only_empty_cells,
-        "Chỉ tô ô trống",
+        t!("Chỉ tô ô trống", "Empty days only"),
         (!props.busy).then_some(props.on_toggle_only_empty),
     )
     .size(15.0)

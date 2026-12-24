@@ -1,5 +1,6 @@
 //! The list of chosen files in the sidebar.
 
+use git_canvas_core::{lang, t, tf};
 use git_canvas_core::browse::Ci;
 use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
@@ -143,7 +144,7 @@ fn file_row<'a, M: Clone + 'a>(file: &ChosenRow, on_show: fn(Key) -> M) -> Eleme
     let mut rest = row![].spacing(6).align_y(Alignment::Center);
     if file.pulled {
         rest = rest.push(
-            label("đã tách", type_scale::CAPTION2, role::LABEL).wrapping(text::Wrapping::None),
+            label(t!("đã tách", "separate"), type_scale::CAPTION2, role::LABEL).wrapping(text::Wrapping::None),
         );
     }
     rest = rest.push(counts(file.added.into(), file.removed.into()));
@@ -207,9 +208,12 @@ pub fn chosen_list<'a, M: Clone + 'a>(
     let chosen = rows().count();
     if chosen == 0 {
         return column![
-            label("Chưa chọn file", type_scale::CALLOUT, role::LABEL),
+            label(t!("Chưa chọn file", "No file selected"), type_scale::CALLOUT, role::LABEL),
             label(
-                "Bấm một file trên bản đồ. Giữ Ctrl hoặc bấm ô vuông để chọn thêm.",
+                t!(
+                    "Bấm một file trên bản đồ. Giữ Ctrl hoặc bấm ô vuông để chọn thêm.",
+                    "Click a file on the map. Hold Ctrl or click its checkbox to add more."
+                ),
                 type_scale::CAPTION,
                 role::SECONDARY_LABEL,
             )
@@ -223,7 +227,7 @@ pub fn chosen_list<'a, M: Clone + 'a>(
     let added: u64 = rows().map(|file| u64::from(file.added)).sum();
     let removed: u64 = rows().map(|file| u64::from(file.removed)).sum();
     let totals = column![
-        label(format!("{chosen} file đang chọn"), type_scale::CALLOUT, role::LABEL),
+        label(tf!("{chosen} file đang chọn"; "{} selected", lang::plural(chosen, "file")), type_scale::CALLOUT, role::LABEL),
         counts(added, removed),
         change_bar(added, removed),
     ]
@@ -434,6 +438,7 @@ mod tests {
             interactive_chips: true,
             on_toggle_drawer: |_| Msg::Other,
             on_select_step: |_| Msg::Other,
+            on_set_language: |_| Msg::Other,
             steps: StepId::all().map(row),
             handover: None,
             explore: ExploreEntry {

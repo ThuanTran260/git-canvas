@@ -1,5 +1,6 @@
 //! Badge rule of the workflow steps, shared by the sidebar rows and the rail tooltips.
 
+use git_canvas_core::t;
 use git_canvas_core::workflow::{NodeVisual, WorkflowStep};
 
 /// The badge text a step shows beside its name, if any. A warning replaces it, except
@@ -10,7 +11,7 @@ pub fn step_badge_display(
     is_warning: bool,
 ) -> Option<String> {
     if is_warning && !matches!(visual, NodeVisual::Running | NodeVisual::Failed) {
-        return Some("Cảnh báo".to_string());
+        return Some(t!("Cảnh báo", "Warning").to_string());
     }
     step.badge.clone()
 }

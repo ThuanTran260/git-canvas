@@ -1,3 +1,4 @@
+use git_canvas_core::{lang, t, tf};
 use git_canvas_core::calendar::{get_year_options, YearOption};
 use git_canvas_core::models::{
     AuthMode, ContributionsResponse, ContributionsSource, GitHubAccountStatus,
@@ -85,15 +86,15 @@ fn source_label(source: ContributionsSource) -> &'static str {
 fn status_line<'a, Message: 'a>(props: &StepSyncProps<'_, Message>) -> Element<'a, Message> {
     let (label, color) = match (props.status, &props.synced_at) {
         (RefreshStatus::Loading, _) => (
-            format!("Đang tải {}…", props.year_option.label()),
+            tf!("Đang tải {}…", "Loading {}…", props.year_option.label()),
             role::SECONDARY_LABEL,
         ),
         // Only while the readout matches the selection: the time belongs to that data.
         (RefreshStatus::Updated, Some(at)) if props.matched_sync.is_some() => {
-            (format!("Đã cập nhật lúc {at}"), role::TERTIARY_LABEL)
+            (tf!("Đã cập nhật lúc {at}", "Updated at {at}"), role::TERTIARY_LABEL)
         }
         (RefreshStatus::Failed, _) => (
-            "Không tải được — thử lại".to_string(),
+            t!("Không tải được — thử lại", "Could not load — try again").to_string(),
             glass::readable_accent_text(role::DANGER),
         ),
         (RefreshStatus::Idle, _) | (RefreshStatus::Updated, _) => {
@@ -115,22 +116,22 @@ pub fn sync_detail<'a, Message: Clone + 'a>(
 
     if let Some(sync) = props.matched_sync {
         let private_label = if sync.includes_private {
-            "Bao gồm private: Có"
+            t!("Bao gồm private: Có", "Includes private: Yes")
         } else {
-            "Bao gồm private: Không"
+            t!("Bao gồm private: Không", "Includes private: No")
         };
         let estimate_label = if sync.is_estimated_count {
-            "Số liệu ước lượng (HTML)"
+            t!("Số liệu ước lượng (HTML)", "Estimated counts (HTML)")
         } else {
-            "Số liệu chính xác"
+            t!("Số liệu chính xác", "Exact counts")
         };
 
         blocks.push(sub_card(
             column![
                 row![
-                    text(format!(
-                        "@{} · {} contributions",
-                        sync.username, sync.total_contributions
+                    text(tf!(
+                        "@{} · {} contributions", sync.username, sync.total_contributions;
+                        "@{} · {}", sync.username, lang::plural(sync.total_contributions, "contribution")
                     ))
                     .size(13)
                     .color(role::LABEL)
@@ -149,7 +150,7 @@ pub fn sync_detail<'a, Message: Clone + 'a>(
                 .align_y(Alignment::Center)
                 .wrap()
                 .vertical_spacing(6),
-                text(format!("Khoảng: {} · {private_label}", sync.year))
+                text(tf!("Khoảng: {} · {private_label}", "Range: {} · {private_label}", sync.year))
                     .size(11)
                     .color(role::SECONDARY_LABEL)
                     .wrapping(text::Wrapping::WordOrGlyph),
@@ -162,7 +163,10 @@ pub fn sync_detail<'a, Message: Clone + 'a>(
     // counts from the press, as its own status line is still 150 ms away.
     if props.matched_sync.is_none() && !(props.loading_label || props.year_loading) {
         blocks.push(sub_card(
-            text("Chưa có dữ liệu đóng góp — hãy bấm 'Tải lại biểu đồ' ở cột bên phải.")
+            text(t!(
+                "Chưa có dữ liệu đóng góp — hãy bấm 'Tải lại biểu đồ' ở cột bên phải.",
+                "No contribution data yet — press 'Reload graph' on the right."
+            ))
                 .size(12)
                 .color(role::SECONDARY_LABEL),
         ));
@@ -196,13 +200,13 @@ pub fn sync_primary<'a, Message: Clone + 'a>(
                 1.5,
                 Color::WHITE,
             ),
-            caption("Đang tải…"),
+            caption(t!("Đang tải…", "Loading…")),
         ]
         .spacing(6)
         .align_y(Alignment::Center)
         .into()
     } else {
-        caption("Tải lại biểu đồ").into()
+        caption(t!("Tải lại biểu đồ", "Reload graph")).into()
     };
     let can_submit = can_submit(&props);
     let mut fetch_btn = pressable(
@@ -262,14 +266,14 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
     ))
     .padding(2)
     .style(glass::segmented_track_style);
-    let mode_row = row![text("Nguồn:").size(12).color(role::SECONDARY_LABEL), mode_track]
+    let mode_row = row![text(t!("Nguồn:", "Source:")).size(12).color(role::SECONDARY_LABEL), mode_track]
         .spacing(6)
         .align_y(Alignment::Center);
 
     let refresh_label = if props.account_loading {
-        "Đang kiểm tra gh…"
+        t!("Đang kiểm tra gh…", "Checking gh…")
     } else {
-        "Làm mới gh"
+        t!("Làm mới gh", "Refresh gh")
     };
     let mut refresh_btn = pressable(text(refresh_label).size(12), ButtonKind::Secondary, None)
         .padding([6, 11]);
@@ -282,9 +286,9 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
             format!("gh: @{}", acc.login.as_deref().unwrap_or("user")),
             role::SUCCESS,
         ),
-        Some(acc) if !acc.gh_installed => status_pill("Chưa cài gh", role::WARNING),
-        Some(_) => status_pill("gh chưa đăng nhập", role::SECONDARY_LABEL),
-        None => status_pill("Đang kiểm tra gh", role::SECONDARY_LABEL),
+        Some(acc) if !acc.gh_installed => status_pill(t!("Chưa cài gh", "gh not installed"), role::WARNING),
+        Some(_) => status_pill(t!("gh chưa đăng nhập", "gh not signed in"), role::SECONDARY_LABEL),
+        None => status_pill(t!("Đang kiểm tra gh", "Checking gh"), role::SECONDARY_LABEL),
     };
 
     let source_bar = split_wrap_row(
@@ -303,7 +307,7 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
         .map(|(option, _label)| YearChoice { option })
         .collect();
 
-    let mut username_field = text_input("GitHub username (vd: octocat)", props.username_input)
+    let mut username_field = text_input(t!("GitHub username (vd: octocat)", "GitHub username (e.g. octocat)"), props.username_input)
         .id(SYNC_USERNAME_INPUT_ID)
         .on_input_maybe((!props.username_locked).then_some(props.on_username_input))
         .padding([8, 10])
@@ -356,13 +360,19 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
 
         let pat_box = sub_card(
             column![
-                text("Personal Access Token (chỉ đọc contribution)")
+                text(t!(
+                    "Personal Access Token (chỉ đọc contribution)",
+                    "Personal Access Token (read contributions only)"
+                ))
                     .size(12)
                     .color(role::LABEL),
                 with_notice(
                     Some(field(pat_field, true)),
                     Some(Notice::new(
-                        "PAT chỉ giữ tạm trong RAM, tự xóa khi đổi chế độ hoặc hoàn tất tải dữ liệu và không bao giờ ghi ra đĩa.",
+                        t!(
+                            "PAT chỉ giữ tạm trong RAM, tự xóa khi đổi chế độ hoặc hoàn tất tải dữ liệu và không bao giờ ghi ra đĩa.",
+                            "The PAT is kept in memory only. It is cleared when you change the source or the data has loaded, and is never written to disk."
+                        ),
                         role::WARNING,
                     )),
                     8.0,
@@ -387,7 +397,7 @@ pub fn step_sync<'a, Message: Clone + 'a>(props: StepSyncProps<'a, Message>) -> 
     if props.matched_sync.is_some() {
         blocks.push(stagger.block(
             slot,
-            pressable(text("Tiếp sang Bước 2 →").size(12), ButtonKind::Secondary, None)
+            pressable(text(t!("Tiếp sang Bước 2 →", "Go to Step 2 →")).size(12), ButtonKind::Secondary, None)
                 .padding([7, 12])
                 .width(Length::Fill)
                 .on_press((props.on_select_step)(StepId::Repo)),

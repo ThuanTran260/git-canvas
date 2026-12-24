@@ -2,6 +2,7 @@
 //!
 //! Plain state: the app runs each `Ticket` with `run` and hands the reply to `Loader::receive`.
 
+use git_canvas_core::t;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -593,7 +594,7 @@ impl Loader {
                     self.target.remove(pr);
                     if self.bodies.awaits(pr) {
                         let ask = Request::Comments(pr.clone(), None);
-                        self.failed.insert(pr.clone(), (ask, "Chưa tìm thấy bình luận".into()));
+                        self.failed.insert(pr.clone(), (ask, t!("Chưa tìm thấy bình luận", "Comment not found").into()));
                     }
                 } else if !self.advance(pr, tree, out) && (last || pages >= self.bodies.depth(pr))
                 {
@@ -639,7 +640,7 @@ pub async fn run(gh: &GhService, request: Request) -> Reply {
                 // The loader asks for the comments of pull requests only.
                 _ => Err(BrowseError {
                     kind: BrowseErrorKind::NotFound,
-                    message: "Không tìm thấy trên GitHub.".into(),
+                    message: t!("Không tìm thấy trên GitHub.", "Not found on GitHub.").into(),
                 }),
             };
             Reply::Comments(key, after.is_none(), page)

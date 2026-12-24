@@ -1,5 +1,6 @@
 //! Drawing the cards. Only what shows costs anything: rows outside the view are not shaped.
 
+use git_canvas_core::t;
 use iced::advanced::{renderer, Renderer as _};
 use iced::{border, Border, Color, Font, Point, Rectangle, Renderer, Shadow, Size, Vector};
 
@@ -266,8 +267,8 @@ impl<'a> View<'a> {
     /// What a button says, and whether it can do nothing.
     fn button_label(&self, zone: &Zone) -> (&'static str, bool) {
         match zone {
-            Zone::Columns if self.card.two => ("Một cột", false),
-            Zone::Columns => ("Hai cột", false),
+            Zone::Columns if self.card.two => (t!("Một cột", "One column"), false),
+            Zone::Columns => (t!("Hai cột", "Two columns"), false),
             Zone::Prev => ("↑", !self.card.steps),
             Zone::Next => ("↓", !self.card.steps),
             Zone::Smaller => ("A−", self.body.text_px <= 10.0),
@@ -276,10 +277,10 @@ impl<'a> View<'a> {
             Zone::PullOut(_) => ("⧉", self.body.slots.len() < 2),
             Zone::Copy(key) => {
                 let slot = self.body.slot(key);
-                ("Chép", !slot.is_some_and(|slot| slot.source.can_copy()))
+                (t!("Chép", "Copy"), !slot.is_some_and(|slot| slot.source.can_copy()))
             }
             Zone::Open(_) => ("↗", false),
-            Zone::Fill if self.card.frame.is_filled() => ("Thu lại", false),
+            Zone::Fill if self.card.frame.is_filled() => (t!("Thu lại", "Shrink"), false),
             Zone::Fill => ("⤢", false),
             _ => ("✕", false),
         }

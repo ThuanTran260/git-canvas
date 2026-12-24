@@ -439,7 +439,7 @@ fn section_buttons_copy_open_drop_and_pull_out() {
     let drop = map.section_button(&Zone::Drop(key(0)));
     let last = map.section_button(&Zone::PullOut(key(0)));
     // The first section is now the other file, the last one.
-    assert_eq!(map.click(last), Outcome::Notice(LAST_SECTION));
+    assert_eq!(map.click(last), Outcome::Notice(last_section()));
     assert_eq!(map.click(drop), Outcome::Changed);
     assert_eq!(map.cards.holds(&key(1)), None);
 }
@@ -482,7 +482,7 @@ fn a_fourth_card_is_refused_with_a_word() {
     map.cards.snap();
     let header = map.on((20.0, HEAD + 10.0));
     let outside = map.on((-300.0, 200.0));
-    assert_eq!(map.drag_from(header, outside), Outcome::Notice(TOO_MANY));
+    assert_eq!(map.drag_from(header, outside), Outcome::Notice(too_many()));
 }
 
 #[test]

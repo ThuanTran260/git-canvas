@@ -1,3 +1,4 @@
+use git_canvas_core::t;
 use git_canvas_core::draft::{
     form_value, is_author_save_disabled, is_origin_save_disabled, is_repo_path_unbound,
 };
@@ -27,8 +28,12 @@ use crate::views::steps::{
 pub const REPO_PATH_INPUT_ID: &str = "repo-path-input";
 pub const ORIGIN_URL_INPUT_ID: &str = "origin-url-input";
 
-const UNBOUND_REPO_HINT: &str =
-    "Bạn đã thay đổi đường dẫn — hãy bấm 'Gắn Repo này' hoặc 'Khởi tạo Repo mới' trước khi lưu Author / Origin.";
+fn unbound_repo_hint() -> &'static str {
+    t!(
+            "Bạn đã thay đổi đường dẫn — hãy bấm 'Gắn Repo này' hoặc 'Khởi tạo Repo mới' trước khi lưu Author / Origin.",
+            "You changed the path — press 'Use this repo' or 'Create new repo' before saving the author or origin."
+        )
+}
 
 pub fn focus_target_id(target: RepoFocusTarget) -> &'static str {
     match target {
@@ -123,7 +128,10 @@ pub fn repo_detail<'a, Message: 'a>(status: Option<&'a RepoStatus>) -> Vec<Eleme
     // A refused or missing repository has no facts worth trusting.
     let Some(status) = status.filter(|s| s.is_git_repo && s.unsafe_config_key.is_none()) else {
         return vec![sub_card(
-            text("Chưa có git repository hợp lệ để hiển thị chi tiết.")
+            text(t!(
+                "Chưa có git repository hợp lệ để hiển thị chi tiết.",
+                "There is no valid git repository to show."
+            ))
                 .size(12)
                 .color(role::SECONDARY_LABEL),
         )];
@@ -146,7 +154,7 @@ pub fn repo_detail<'a, Message: 'a>(status: Option<&'a RepoStatus>) -> Vec<Eleme
         .into()
     };
     let branch = match (&status.branch, status.is_detached_head) {
-        (_, true) => "HEAD rời".to_string(),
+        (_, true) => t!("HEAD rời", "Detached HEAD").to_string(),
         (Some(branch), false) => branch.clone(),
         (None, false) => "—".to_string(),
     };
@@ -155,24 +163,24 @@ pub fn repo_detail<'a, Message: 'a>(status: Option<&'a RepoStatus>) -> Vec<Eleme
         .as_deref()
         .map_or("—", |sha| sha.get(..7).unwrap_or(sha));
     let tree = if status.is_working_tree_clean {
-        "Sạch"
+        t!("Sạch", "Clean")
     } else {
-        "Có thay đổi"
+        t!("Có thay đổi", "Has changes")
     };
 
     vec![grouped_list([
-        fact("Đường dẫn", status.repo_path.clone(), theme::MONO_FONT),
-        fact("Nhánh", branch, theme::UI_FONT),
+        fact(t!("Đường dẫn", "Path"), status.repo_path.clone(), theme::MONO_FONT),
+        fact(t!("Nhánh", "Branch"), branch, theme::UI_FONT),
         fact("HEAD", head.to_string(), theme::MONO_FONT),
         fact(
             "Remote origin",
             status.remote_url.clone().unwrap_or_else(|| "—".to_string()),
             theme::MONO_FONT,
         ),
-        fact("Chờ push", status.ahead_count.to_string(), theme::MONO_FONT),
-        fact("Phía sau remote", status.behind_count.to_string(), theme::MONO_FONT),
-        fact("Tổng commit", status.total_commit_count.to_string(), theme::MONO_FONT),
-        fact("Tệp được theo dõi", status.tracked_file_count.to_string(), theme::MONO_FONT),
+        fact(t!("Chờ push", "To push"), status.ahead_count.to_string(), theme::MONO_FONT),
+        fact(t!("Phía sau remote", "Behind remote"), status.behind_count.to_string(), theme::MONO_FONT),
+        fact(t!("Tổng commit", "Total commits"), status.total_commit_count.to_string(), theme::MONO_FONT),
+        fact(t!("Tệp được theo dõi", "Tracked files"), status.tracked_file_count.to_string(), theme::MONO_FONT),
         fact("Working tree", tree.to_string(), theme::UI_FONT),
     ])]
 }
@@ -269,19 +277,19 @@ pub fn repo_primary<'a, Message: Clone + 'a>(
     let form = repo_form(&props);
     let (label, on_press) = match form.action {
         RepoAction::Init => (
-            "Khởi tạo Repo mới",
+            t!("Khởi tạo Repo mới", "Create new repo"),
             form.can_modify_repo_path.then_some(props.on_init_repo),
         ),
         RepoAction::SaveAuthor => (
-            "Lưu Author Local",
+            t!("Lưu Author Local", "Save local author"),
             (!form.author_disabled).then_some(props.on_save_author),
         ),
         RepoAction::SaveOrigin => (
-            "Lưu Origin",
+            t!("Lưu Origin", "Save origin"),
             (!form.origin_disabled).then_some(props.on_save_origin),
         ),
         RepoAction::NextStep => (
-            "Tiếp sang Bước 3 →",
+            t!("Tiếp sang Bước 3 →", "Go to Step 3 →"),
             Some((props.on_select_step)(StepId::Paint)),
         ),
     };
@@ -324,11 +332,14 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
     if !props.config_loaded {
         let error_msg = props
             .config_error
-            .unwrap_or("Không thể tải cấu hình repository cục bộ.");
+            .unwrap_or(t!(
+                "Không thể tải cấu hình repository cục bộ.",
+                "Could not load the local repository settings."
+            ));
         let retry_label = if props.config_loading {
-            "Đang tải…"
+            t!("Đang tải…", "Loading…")
         } else {
-            "Thử lại"
+            t!("Thử lại", "Try again")
         };
 
         blocks.push(sub_card(
@@ -349,16 +360,16 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
     // Block 1: Repo Path
     let refusal = unsafe_config_refusal(props.repo_status);
     let path_badge = match props.repo_status {
-        Some(_) if refusal.is_some() => status_pill("Repo bị từ chối", role::DANGER),
-        Some(s) if s.is_git_repo => status_pill("Git repo hợp lệ", role::SUCCESS),
-        Some(s) if s.exists => status_pill("Thư mục chưa init git", role::WARNING),
-        Some(_) => status_pill("Chưa tồn tại (sẽ tạo khi init)", role::SECONDARY_LABEL),
-        None => status_pill("Chưa kiểm tra", role::SECONDARY_LABEL),
+        Some(_) if refusal.is_some() => status_pill(t!("Repo bị từ chối", "Repo refused"), role::DANGER),
+        Some(s) if s.is_git_repo => status_pill(t!("Git repo hợp lệ", "Valid git repo"), role::SUCCESS),
+        Some(s) if s.exists => status_pill(t!("Thư mục chưa init git", "Not a git repo yet"), role::WARNING),
+        Some(_) => status_pill(t!("Chưa tồn tại (sẽ tạo khi init)", "Does not exist (will be created)"), role::SECONDARY_LABEL),
+        None => status_pill(t!("Chưa kiểm tra", "Not checked"), role::SECONDARY_LABEL),
     };
 
     let mut repo_block = column![
         split_wrap_row(
-            text("Thư mục Repository riêng")
+            text(t!("Thư mục Repository riêng", "Separate repository folder"))
                 .size(13)
                 .color(role::LABEL),
             path_badge,
@@ -366,7 +377,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
             6.0,
         ),
         field(
-            text_input("Đường dẫn thư mục git repo riêng…", form.repo_path)
+            text_input(t!("Đường dẫn thư mục git repo riêng…", "Path of a separate git repo folder…"), form.repo_path)
                 .id(REPO_PATH_INPUT_ID)
                 .on_input(props.on_repo_path_input)
                 .padding([8, 10])
@@ -376,18 +387,18 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
             true,
         ),
         wide_button(
-            "Chọn thư mục…",
+            t!("Chọn thư mục…", "Choose folder…"),
             (props.config_loaded && !props.busy).then_some(props.on_pick_folder),
         ),
         wide_button(
-            "Gắn Repo này",
+            t!("Gắn Repo này", "Use this repo"),
             form.can_modify_repo_path.then_some(props.on_bind_repo),
         ),
     ]
     .spacing(8);
     if form.action != RepoAction::Init {
         repo_block = repo_block.push(wide_button(
-            "Khởi tạo Repo mới",
+            t!("Khởi tạo Repo mới", "Create new repo"),
             form.can_modify_repo_path.then_some(props.on_init_repo),
         ));
     }
@@ -397,7 +408,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
         refusal.map(|message| Notice::new(message, role::DANGER)),
         8.0,
     );
-    let unbound = || form.repo_unbound.then(|| Notice::new(UNBOUND_REPO_HINT, role::WARNING));
+    let unbound = || form.repo_unbound.then(|| Notice::new(unbound_repo_hint(), role::WARNING));
     blocks.push(sub_card(with_notice(Some(repo_block), unbound(), 8.0)));
 
     // Block 2: Author & Email
@@ -413,7 +424,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
 
     let mut author_block = column![
         split_wrap_row(
-            text("Author & Email cục bộ")
+            text(t!("Author & Email cục bộ", "Local author & email"))
                 .size(13)
                 .color(role::LABEL),
             status_pill(badge_label, badge_color),
@@ -447,14 +458,14 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
     .spacing(8);
     if form.action != RepoAction::SaveAuthor {
         author_block = author_block.push(wide_button(
-            "Lưu Author Local",
+            t!("Lưu Author Local", "Save local author"),
             (!form.author_disabled).then_some(props.on_save_author),
         ));
     }
     if let Some(noreply) = eval.suggested_noreply {
         if !form.author_disabled {
             author_block = author_block.push(wide_button(
-                "Dùng GitHub noreply",
+                t!("Dùng GitHub noreply", "Use GitHub noreply"),
                 Some((props.on_use_noreply)(noreply)),
             ));
         }
@@ -472,7 +483,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
             role::PRIMARY,
         )
     } else {
-        status_pill("Chưa gắn origin", role::WARNING)
+        status_pill(t!("Chưa gắn origin", "No origin"), role::WARNING)
     };
     let origin_header = split_wrap_row(
         text("GitHub Remote (origin)")
@@ -513,14 +524,14 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
                     true,
                 ),
             )
-            .push(text("Chọn nhanh từ gh:").size(12).color(role::SECONDARY_LABEL));
+            .push(text(t!("Chọn nhanh từ gh:", "Pick from gh:")).size(12).color(role::SECONDARY_LABEL));
 
         if repo_options.is_empty() {
             origin_block = origin_block.push(
                 text(if props.repos_loading {
-                    "Đang tải danh sách repo…"
+                    t!("Đang tải danh sách repo…", "Loading the repo list…")
                 } else {
-                    "Chưa có repo nào từ gh"
+                    t!("Chưa có repo nào từ gh", "No repos from gh")
                 })
                 .size(12)
                 .color(role::SECONDARY_LABEL),
@@ -528,7 +539,7 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
         } else {
             origin_block = origin_block.push(acted(
                 dropdown(repo_options, selected_option, props.on_select_gh_repo)
-                    .placeholder("Chọn repository GitHub…")
+                    .placeholder(t!("Chọn repository GitHub…", "Choose a GitHub repository…"))
                     .padding([6, 10])
                     .text_size(12)
                     .width(Length::Fill)
@@ -538,9 +549,9 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
             ));
         }
         let refresh_repos_label = if props.repos_loading {
-            "Đang tải DS…"
+            t!("Đang tải DS…", "Loading list…")
         } else {
-            "Tải lại DS repo"
+            t!("Tải lại DS repo", "Reload repo list")
         };
         origin_block = origin_block.push(with_notice(
             Some(wide_button(
@@ -553,12 +564,12 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
 
         if form.action != RepoAction::SaveOrigin {
             origin_block = origin_block.push(wide_button(
-                "Lưu Origin",
+                t!("Lưu Origin", "Save origin"),
                 (!form.origin_disabled).then_some(props.on_save_origin),
             ));
         }
         if form.existing_remote.is_some() {
-            origin_block = origin_block.push(wide_button("Hủy", Some(props.on_cancel_edit_origin)));
+            origin_block = origin_block.push(wide_button(t!("Hủy", "Cancel"), Some(props.on_cancel_edit_origin)));
         }
     } else if let Some(remote) = form.existing_remote {
         origin_block = origin_block
@@ -570,14 +581,14 @@ pub fn step_repo<'a, Message: Clone + 'a>(props: StepRepoProps<'a, Message>) -> 
                     .width(Length::Fill)
                     .wrapping(text::Wrapping::WordOrGlyph),
             )
-            .push(wide_button("Đổi Origin", Some(props.on_start_edit_origin)));
+            .push(wide_button(t!("Đổi Origin", "Change origin"), Some(props.on_start_edit_origin)));
     }
 
     blocks.push(sub_card(with_notice(Some(origin_block.into()), unbound(), 8.0)));
 
     if props.step2_done && form.action != RepoAction::NextStep {
         blocks.push(wide_button(
-            "Tiếp sang Bước 3: Tô biểu đồ →",
+            t!("Tiếp sang Bước 3: Tô biểu đồ →", "Go to Step 3: Paint graph →"),
             Some((props.on_select_step)(StepId::Paint)),
         ));
     }
@@ -743,7 +754,7 @@ mod tests {
         let both = Boxes::of(step_repo(props(&refused, Some(r"E:\Other"))));
         let button = both.around("Gắn Repo này");
         let first = both.around(&refusal);
-        let second = both.around(UNBOUND_REPO_HINT);
+        let second = both.around(unbound_repo_hint());
         close(first.y, bottom(button) + 8.0);
         close(second.y, bottom(first) + 8.0);
         close(bottom(both.card("Gắn Repo này")), bottom(second) + 12.0);

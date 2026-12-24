@@ -1,5 +1,6 @@
 //! "Khám phá": a zoomable map of the owner's repositories.
 
+use git_canvas_core::t;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -121,7 +122,6 @@ impl Explore {
     }
 
     /// How many nodes are on the map.
-    #[cfg(all(test, feature = "explore-bench"))]
     pub fn node_count(&self) -> usize {
         self.tree.nodes().len()
     }
@@ -198,7 +198,7 @@ impl Explore {
             Message::Map(MapEvent::Copy(key)) => {
                 if let Some(text) = self.state.borrow().copy_text(&key) {
                     copy = iced::clipboard::write(text);
-                    effect = Some(Effect::Notice("Đã sao chép nội dung."));
+                    effect = Some(Effect::Notice(t!("Đã sao chép nội dung.", "Copied.")));
                 }
                 Vec::new()
             }

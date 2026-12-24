@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use git_canvas_core::lang::{self, Lang};
+use git_canvas_core::{t, tf};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -31,6 +33,8 @@ mod refresh;
 mod stage;
 mod theme;
 #[cfg(test)]
+mod lang_audit_tests;
+#[cfg(test)]
 mod ui_audit_tests;
 pub mod views;
 pub mod widgets;
@@ -40,7 +44,10 @@ const SINGLE_INSTANCE_ID: &str = "com.thuantran.github-contribution-filler.deskt
 
 fn acquire_single_instance(name: &str) -> Result<SingleInstance, String> {
     SingleInstance::new(name)
-        .map_err(|err| format!("Không thể khởi tạo khóa đơn phiên bản ứng dụng: {err}"))
+        .map_err(|err| tf!(
+            "Không thể khởi tạo khóa đơn phiên bản ứng dụng: {err}",
+            "Could not create the single-instance lock: {err}"
+        ))
 }
 
 fn resolve_app_storage_dir() -> PathBuf {
@@ -49,6 +56,12 @@ fn resolve_app_storage_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
         .join(APP_IDENTIFIER);
     resolve_storage_dir(&base, cfg!(debug_assertions))
+}
+
+/// The saved choice, else the display language of Windows.
+fn startup_language() -> Lang {
+    lang::load(&lang::file_in(&resolve_app_storage_dir()))
+        .unwrap_or_else(|| Lang::from_locale(sys_locale::get_locale().as_deref()))
 }
 
 fn resolve_default_repo_path() -> PathBuf {
@@ -98,7 +111,10 @@ impl iced::Executor for SingleWorkerTokioExecutor {
 fn build_app_services() -> Result<Arc<AppServices>, String> {
     let storage_dir = resolve_app_storage_dir();
     std::fs::create_dir_all(&storage_dir)
-        .map_err(|err| format!("Không thể tạo thư mục lưu trữ ứng dụng: {err}"))?;
+        .map_err(|err| tf!(
+            "Không thể tạo thư mục lưu trữ ứng dụng: {err}",
+            "Could not create the app's storage folder: {err}"
+        ))?;
 
     let default_repo_path = resolve_default_repo_path();
     let exe_dir = std::env::current_exe()
@@ -170,6 +186,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(args) = motion_bench::parse(std::env::args().skip(1))? {
         return motion_bench::run(args);
     }
+    // Before anything can speak, a startup error included.
+    lang::set(startup_language());
     run_and_report_startup_error(run, show_startup_error_dialog)
 }
 
@@ -182,7 +200,10 @@ fn run(
         rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Info)
             .set_title("GitHub Contribution Filler")
-            .set_description("GitHub Contribution Filler đang chạy ở một cửa sổ khác.")
+            .set_description(t!(
+                "GitHub Contribution Filler đang chạy ở một cửa sổ khác.",
+                "GitHub Contribution Filler is already running in another window."
+            ))
             .set_buttons(rfd::MessageButtons::Ok)
             .show();
         return Ok(());

@@ -1,3 +1,4 @@
+use crate::{t, tf};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{LazyLock, OnceLock};
@@ -87,7 +88,7 @@ fn has_non_disk_prefix(p: &Path) -> bool {
 pub fn normalize_windows_verbatim(p: &Path) -> Result<PathBuf, String> {
     let raw = p
         .to_str()
-        .ok_or_else(|| "Đường dẫn repository không hợp lệ.".to_string())?;
+        .ok_or_else(|| t!("Đường dẫn repository không hợp lệ.", "The repository path is not valid.").to_string())?;
 
     if let Some(rest) = raw.strip_prefix(r"\\?\") {
         let bytes = rest.as_bytes();
@@ -101,11 +102,17 @@ pub fn normalize_windows_verbatim(p: &Path) -> Result<PathBuf, String> {
                 return Ok(stripped);
             }
         }
-        return Err("Đường dẫn UNC hoặc thiết bị mạng bị chặn vì không an toàn.".to_string());
+        return Err(t!(
+            "Đường dẫn UNC hoặc thiết bị mạng bị chặn vì không an toàn.",
+            "UNC and network device paths are blocked because they are not safe."
+        ).to_string());
     }
 
     if has_unc_or_device_prefix(raw) || has_non_disk_prefix(p) {
-        return Err("Đường dẫn UNC hoặc thiết bị mạng bị chặn vì không an toàn.".to_string());
+        return Err(t!(
+            "Đường dẫn UNC hoặc thiết bị mạng bị chặn vì không an toàn.",
+            "UNC and network device paths are blocked because they are not safe."
+        ).to_string());
     }
 
     Ok(p.to_path_buf())
@@ -114,21 +121,24 @@ pub fn normalize_windows_verbatim(p: &Path) -> Result<PathBuf, String> {
 /// Canonicalizes an existing filesystem path and strips safe Windows `\\?\` drive prefixes.
 pub fn canonicalize_clean(p: &Path) -> Result<PathBuf, String> {
     let canonical = std::fs::canonicalize(p)
-        .map_err(|e| format!("Không thể phân giải đường dẫn: {e}"))?;
+        .map_err(|e| tf!("Không thể phân giải đường dẫn: {e}", "Could not resolve the path: {e}"))?;
     normalize_windows_verbatim(&canonical)
 }
 
 fn lexical_absolutize(p: &Path) -> Result<PathBuf, String> {
     let cleaned = normalize_windows_verbatim(p)?;
     let abs = std::path::absolute(&cleaned)
-        .map_err(|e| format!("Không thể phân giải đường dẫn: {e}"))?;
+        .map_err(|e| tf!("Không thể phân giải đường dẫn: {e}", "Could not resolve the path: {e}"))?;
     let mut out = PathBuf::new();
     for comp in abs.components() {
         match comp {
             Component::Prefix(prefix) => {
                 if !matches!(prefix.kind(), Prefix::Disk(_)) {
                     return Err(
-                        "Đường dẫn UNC hoặc thiết bị mạng bị chặn vì không an toàn.".to_string(),
+                        t!(
+                            "Đường dẫn UNC hoặc thiết bị mạng bị chặn vì không an toàn.",
+                            "UNC and network device paths are blocked because they are not safe."
+                        ).to_string(),
                     );
                 }
                 out.push(prefix.as_os_str());
@@ -163,7 +173,10 @@ fn resolve_with_real_ancestor(target: &Path) -> Result<PathBuf, String> {
             Err(_) => {
                 // Reject broken symlinks or junctions rather than falling back to their parent directory.
                 if std::fs::read_link(&current).is_ok() {
-                    return Err("Đường dẫn đích sau khi phân giải không an toàn.".to_string());
+                    return Err(t!(
+                        "Đường dẫn đích sau khi phân giải không an toàn.",
+                        "The resolved target path is not safe."
+                    ).to_string());
                 }
                 if let Some(name) = current.file_name().map(|n| n.to_os_string()) {
                     missing_segments.push(name);
@@ -270,32 +283,50 @@ pub fn validate_safe_repo_path(
     extra_roots: &[PathBuf],
 ) -> Result<PathBuf, String> {
     if raw.bytes().any(|b| b <= 0x1f) {
-        return Err("Đường dẫn repository chứa ký tự điều khiển không hợp lệ.".to_string());
+        return Err(t!(
+            "Đường dẫn repository chứa ký tự điều khiển không hợp lệ.",
+            "The repository path contains invalid control characters."
+        ).to_string());
     }
 
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("Đường dẫn repository không được để trống (không hợp lệ).".to_string());
+        return Err(t!(
+            "Đường dẫn repository không được để trống (không hợp lệ).",
+            "The repository path cannot be empty."
+        ).to_string());
     }
 
     if has_unc_or_device_prefix(trimmed) || has_non_disk_prefix(Path::new(trimmed)) {
-        return Err("Đường dẫn UNC hoặc thiết bị mạng bị chặn vì không an toàn.".to_string());
+        return Err(t!(
+            "Đường dẫn UNC hoặc thiết bị mạng bị chặn vì không an toàn.",
+            "UNC and network device paths are blocked because they are not safe."
+        ).to_string());
     }
 
     // A relative path would resolve against whatever the process working directory happens to be.
     if !Path::new(trimmed).is_absolute() {
         return Err(
-            "Đường dẫn repository không hợp lệ: cần nhập đường dẫn tuyệt đối.".to_string(),
+            t!(
+                "Đường dẫn repository không hợp lệ: cần nhập đường dẫn tuyệt đối.",
+                "The repository path is not valid: enter an absolute path."
+            ).to_string(),
         );
     }
 
     if has_alternate_data_stream_colon(trimmed) {
-        return Err("Đường dẫn chứa NTFS Alternate Data Stream (:) bị chặn vì không an toàn.".to_string());
+        return Err(t!(
+            "Đường dẫn chứa NTFS Alternate Data Stream (:) bị chặn vì không an toàn.",
+            "A path with an NTFS Alternate Data Stream (:) is blocked because it is not safe."
+        ).to_string());
     }
 
     if has_reserved_device_segment(trimmed) {
         return Err(
-            "Tên thiết bị dành riêng hoặc dấu chấm cuối của Windows bị chặn vì không hợp lệ."
+            t!(
+                "Tên thiết bị dành riêng hoặc dấu chấm cuối của Windows bị chặn vì không hợp lệ.",
+                "Reserved Windows device names and trailing dots are blocked because they are not valid."
+            )
                 .to_string(),
         );
     }
@@ -308,26 +339,36 @@ pub fn validate_safe_repo_path(
         || has_alternate_data_stream_colon(&resolved_str)
         || has_reserved_device_segment(&resolved_str)
     {
-        return Err("Đường dẫn đích sau khi phân giải không an toàn.".to_string());
+        return Err(t!(
+            "Đường dẫn đích sau khi phân giải không an toàn.",
+            "The resolved target path is not safe."
+        ).to_string());
     }
 
     if let Some(parsed_root) = extract_root_dir(&resolved) {
         if normalize_for_compare(&resolved) == normalize_for_compare(&parsed_root) {
             return Err(
-                "Không được chọn thư mục gốc ổ đĩa làm repository vì không an toàn.".to_string(),
+                t!(
+                    "Không được chọn thư mục gốc ổ đĩa làm repository vì không an toàn.",
+                    "The root of a drive cannot be used as a repository because it is not safe."
+                ).to_string(),
             );
         }
 
         for system_dir in BLOCKED_SYSTEM_DIRS {
             if is_same_or_descendant(&resolved, &parsed_root.join(system_dir)) {
-                return Err(format!(
-                    "Thư mục hệ thống ({system_dir}) bị chặn vì không an toàn."
-                ));
+                return Err(tf!(
+                        "Thư mục hệ thống ({system_dir}) bị chặn vì không an toàn.",
+                        "The system folder ({system_dir}) is blocked because it is not safe."
+                    ));
             }
         }
 
         if normalize_for_compare(&resolved) == normalize_for_compare(&parsed_root.join("Users")) {
-            return Err("Thư mục Users gốc bị chặn vì không an toàn.".to_string());
+            return Err(t!(
+                "Thư mục Users gốc bị chặn vì không an toàn.",
+                "The Users folder is blocked because it is not safe."
+            ).to_string());
         }
     }
 
@@ -335,15 +376,19 @@ pub fn validate_safe_repo_path(
         let real_home = resolve_with_real_ancestor(&home)?;
         if normalize_for_compare(&resolved) == normalize_for_compare(&real_home) {
             return Err(
-                "Không được chọn trực tiếp thư mục người dùng gốc vì không an toàn.".to_string(),
+                t!(
+                    "Không được chọn trực tiếp thư mục người dùng gốc vì không an toàn.",
+                    "Your home folder itself cannot be used because it is not safe."
+                ).to_string(),
             );
         }
 
         for sensitive_dir in BLOCKED_HOME_SUBDIRS {
             if is_same_or_descendant(&resolved, &real_home.join(sensitive_dir)) {
-                return Err(format!(
-                    "Thư mục nhạy cảm ({sensitive_dir}) bị chặn vì không an toàn."
-                ));
+                return Err(tf!(
+                        "Thư mục nhạy cảm ({sensitive_dir}) bị chặn vì không an toàn.",
+                        "The sensitive folder ({sensitive_dir}) is blocked because it is not safe."
+                    ));
             }
         }
     }
@@ -351,7 +396,10 @@ pub fn validate_safe_repo_path(
     let real_workspace = resolve_with_real_ancestor(workspace_root)?;
     if normalize_for_compare(&resolved) == normalize_for_compare(&real_workspace) {
         return Err(
-            "Không được chọn trực tiếp thư mục gốc của công cụ vì không an toàn.".to_string(),
+            t!(
+                "Không được chọn trực tiếp thư mục gốc của công cụ vì không an toàn.",
+                "The app's own root folder cannot be used because it is not safe."
+            ).to_string(),
         );
     }
 
@@ -360,9 +408,10 @@ pub fn validate_safe_repo_path(
     if is_source_checkout(&real_workspace) {
         for tool_subdir in BLOCKED_WORKSPACE_SUBDIRS {
             if is_same_or_descendant(&resolved, &real_workspace.join(tool_subdir)) {
-                return Err(format!(
-                    "Thư mục nội bộ của công cụ ({tool_subdir}) bị chặn vì không an toàn."
-                ));
+                return Err(tf!(
+                        "Thư mục nội bộ của công cụ ({tool_subdir}) bị chặn vì không an toàn.",
+                        "The app's internal folder ({tool_subdir}) is blocked because it is not safe."
+                    ));
             }
         }
     }
@@ -373,7 +422,10 @@ pub fn validate_safe_repo_path(
         }
         let real_extra = resolve_with_real_ancestor(extra_root)?;
         if is_same_or_descendant(&resolved, &real_extra) {
-            return Err("Thư mục ứng dụng được bảo vệ bị chặn vì không an toàn.".to_string());
+            return Err(t!(
+                "Thư mục ứng dụng được bảo vệ bị chặn vì không an toàn.",
+                "The protected app folder is blocked because it is not safe."
+            ).to_string());
         }
     }
 

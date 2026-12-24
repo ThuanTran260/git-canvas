@@ -1,5 +1,7 @@
 //! Left column: macOS-style source list, or the 64 px icon rail on narrow windows.
 
+use git_canvas_core::lang::{self, Lang};
+use git_canvas_core::{t, tf};
 use git_canvas_core::models::{AuthMode, GitHubAccountStatus};
 use git_canvas_core::workflow::{StepId, TargetRepoMeta};
 use iced::widget::{column, container, image, row, scrollable, space, stack, text, tooltip};
@@ -20,13 +22,18 @@ use crate::widgets::wave_link::scroll_tracked;
 
 const APP_NAME: &str = "Contribution Filler";
 /// Label and rail tooltip of the Explore entry, which is not one of the steps.
-const EXPLORE_LABEL: &str = "Khám phá";
+fn explore_label() -> &'static str {
+    t!("Khám phá", "Explore")
+}
 const SIDE_PAD: f32 = 10.0;
 const GLYPH_SIZE: f32 = 18.0;
 const STEP_SPACING: f32 = 2.0;
 const ROW_SIDE_PAD: f32 = 8.0;
 const AVATAR_SIZE: f32 = 28.0;
 const STATUS_DOT_SIZE: f32 = 8.0;
+/// Languages of the switch, as every reader finds them.
+const LANGUAGES: [(Lang, &str); 2] = [(Lang::Vi, "VI"), (Lang::En, "EN")];
+const LANGUAGE_SEGMENT_W: f32 = 36.0;
 const RAIL_BUTTON_W: f32 = 40.0;
 const RAIL_BUTTON_H: f32 = 32.0;
 const TOOLTIP_MAX_W: f32 = 360.0;
@@ -70,7 +77,7 @@ pub fn ahead_pill_text(ahead_count: u32) -> Option<String> {
 
 pub fn repo_chip_label(meta: &TargetRepoMeta, is_git_repo: bool) -> String {
     if !is_git_repo {
-        return "Chưa có repo".to_string();
+        return t!("Chưa có repo", "No repos yet").to_string();
     }
     meta.display_remote
         .as_deref()
@@ -82,7 +89,7 @@ pub fn repo_chip_label(meta: &TargetRepoMeta, is_git_repo: bool) -> String {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         })
-        .unwrap_or("Chưa có repo")
+        .unwrap_or(t!("Chưa có repo", "No repos yet"))
         .to_string()
 }
 
@@ -97,8 +104,8 @@ pub fn authenticated_login(account: Option<&GitHubAccountStatus>) -> Option<&str
 
 pub fn syncing_auth_label(account: Option<&GitHubAccountStatus>) -> String {
     match authenticated_login(account) {
-        Some(login) => format!("Đang kết nối @{login}…"),
-        None => "Đang kết nối GitHub…".to_string(),
+        Some(login) => tf!("Đang kết nối @{login}…", "Connecting to @{login}…"),
+        None => t!("Đang kết nối GitHub…", "Connecting to GitHub…").to_string(),
     }
 }
 
@@ -126,6 +133,7 @@ pub struct SidebarProps<'a, M> {
     /// The ticks of finished steps and the light between them; `None` shows them done.
     pub handover: Option<&'a HandOver>,
     pub explore: ExploreEntry<'a, M>,
+    pub on_set_language: fn(Lang) -> M,
 }
 
 impl<M> SidebarProps<'_, M> {
@@ -424,7 +432,7 @@ fn step_list<'a, M: Clone + 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
         container(icons::icon(IconKind::Help, 14.0, role::SECONDARY_LABEL))
             .center_x(Length::Fixed(GLYPH_SIZE))
             .into(),
-        "Hướng dẫn",
+        t!("Hướng dẫn", "Guide"),
         role::LABEL,
         Some((p.guide_progress(), glass::ROW_DETAIL_LABEL)),
         p.drawer_open(DrawerTab::Guide),
@@ -434,7 +442,7 @@ fn step_list<'a, M: Clone + 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
         container(icons::icon(IconKind::Explore, 14.0, role::SECONDARY_LABEL))
             .center_x(Length::Fixed(GLYPH_SIZE))
             .into(),
-        EXPLORE_LABEL,
+        explore_label(),
         role::LABEL,
         None,
         p.explore.selected,
@@ -542,6 +550,43 @@ fn repo_card<'a, M: Clone + 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
         .into()
 }
 
+/// `VI | EN`. Like the rest of the sidebar it does nothing under the boot splash.
+fn language_switch<'a, M: Clone + 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
+    let current = lang::current();
+    let segments = LANGUAGES
+        .iter()
+        .map(|&(language, code)| {
+            pressable(
+                container(styled(code, type_scale::CAPTION, role::LABEL)).center(Length::Fill),
+                ButtonKind::Segment,
+                None,
+            )
+            .padding(0)
+            .width(Length::Fixed(LANGUAGE_SEGMENT_W))
+            .height(Length::Fixed(layout_space::SEGMENT_H - 4.0))
+            .selected(language == current)
+            .on_press_maybe(p.interactive_chips.then(|| (p.on_set_language)(language)))
+            .into()
+        })
+        .collect();
+    let bar = selection_list(
+        segments,
+        LANGUAGES.iter().position(|(language, _)| *language == current),
+        Axis::Horizontal,
+        2.0,
+        p.reduced_motion,
+        glass::segment_bar(),
+    );
+    row![
+        styled(t!("Ngôn ngữ", "Language"), type_scale::CAPTION, role::SECONDARY_LABEL)
+            .width(Length::Fill),
+        container(bar).padding(2).style(glass::segmented_track_style),
+    ]
+    .align_y(Alignment::Center)
+    .padding([0.0, 4.0])
+    .into()
+}
+
 pub fn sidebar<'a, M: Clone + 'a>(mut p: SidebarProps<'a, M>) -> Element<'a, M> {
     let below = p.explore.below.take();
     let brand = row![
@@ -561,7 +606,7 @@ pub fn sidebar<'a, M: Clone + 'a>(mut p: SidebarProps<'a, M>) -> Element<'a, M> 
         .height(Length::Fill)
         .style(glass::scrollable_style);
 
-    column![brand, scroll_tracked(body), repo_card(&p)]
+    column![brand, scroll_tracked(body), language_switch(&p), repo_card(&p)]
         .spacing(12)
         .padding([layout_space::PANEL_PAD, SIDE_PAD])
         .width(Length::Fill)
@@ -640,7 +685,7 @@ pub fn icon_rail<'a, M: Clone + 'a>(p: SidebarProps<'a, M>) -> Element<'a, M> {
     rail = rail.push(bar(
         vec![rail_button(
             icons::icon(IconKind::Help, 14.0, role::SECONDARY_LABEL),
-            format!("Hướng dẫn · {}", p.guide_progress()),
+            tf!("Hướng dẫn · {}", "Guide · {}", p.guide_progress()),
             p.drawer_open(DrawerTab::Guide),
             p.toggle(DrawerTab::Guide),
         )],
@@ -649,13 +694,26 @@ pub fn icon_rail<'a, M: Clone + 'a>(p: SidebarProps<'a, M>) -> Element<'a, M> {
     rail = rail.push(bar(
         vec![rail_button(
             icons::icon(IconKind::Explore, 14.0, role::SECONDARY_LABEL),
-            EXPLORE_LABEL.to_string(),
+            explore_label().to_string(),
             p.explore.selected,
             p.select_explore(),
         )],
         p.explore.selected.then_some(0),
     ));
     rail = rail.push(space().height(Length::Fill));
+    // The rail has room for one word: the language in use, which goes to the other when pressed.
+    let current = lang::current();
+    if let (Some((_, code)), Some((other, _))) = (
+        LANGUAGES.iter().find(|(language, _)| *language == current),
+        LANGUAGES.iter().find(|(language, _)| *language != current),
+    ) {
+        rail = rail.push(rail_button(
+            styled(*code, type_scale::CAPTION, role::SECONDARY_LABEL).into(),
+            t!("Ngôn ngữ: Tiếng Việt · bấm để đổi", "Language: English · click to change").to_string(),
+            false,
+            p.interactive_chips.then(|| (p.on_set_language)(*other)),
+        ));
+    }
     rail = rail.push(bar(
         vec![rail_button(
             dot(STATUS_DOT_SIZE + 2.0, status_dot_color(p.repo_chip_tone)),
@@ -693,6 +751,7 @@ mod tests {
         Drawer(DrawerTab),
         Step(StepId),
         Explore,
+        Language(Lang),
     }
 
     fn account(login: &str) -> GitHubAccountStatus {
@@ -759,6 +818,7 @@ mod tests {
             steps: rows(),
             handover: None,
             explore: ExploreEntry { selected: false, on_select: Msg::Explore, below: None },
+            on_set_language: Msg::Language,
         }
     }
 

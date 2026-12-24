@@ -1,3 +1,5 @@
+use git_canvas_core::lang::{self, Lang};
+use git_canvas_core::{t, tf};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -183,7 +185,7 @@ fn avatar_decode_limits() -> ::image::Limits {
 fn open_avatar_reader(bytes: &[u8]) -> Result<::image::ImageReader<std::io::Cursor<&[u8]>>, String> {
     let mut reader = ::image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
-        .map_err(|err| format!("Không thể đọc định dạng avatar: {err}"))?;
+        .map_err(|err| tf!("Không thể đọc định dạng avatar: {err}", "Could not read the avatar format: {err}"))?;
     reader.limits(avatar_decode_limits());
     Ok(reader)
 }
@@ -196,7 +198,7 @@ fn decode_and_downscale_avatar(bytes: &[u8]) -> Result<DecodedAvatar, String> {
     let header_reader = open_avatar_reader(bytes)?;
     let (w, h) = header_reader
         .into_dimensions()
-        .map_err(|err| format!("Không thể đọc kích thước avatar: {err}"))?;
+        .map_err(|err| tf!("Không thể đọc kích thước avatar: {err}", "Could not read the avatar size: {err}"))?;
     if w == 0 || h == 0 {
         return Err("Avatar image has zero dimensions.".to_string());
     }
@@ -219,7 +221,7 @@ fn decode_and_downscale_avatar(bytes: &[u8]) -> Result<DecodedAvatar, String> {
     let decode_reader = open_avatar_reader(bytes)?;
     let img = decode_reader
         .decode()
-        .map_err(|err| format!("Không thể giải mã avatar: {err}"))?;
+        .map_err(|err| tf!("Không thể giải mã avatar: {err}", "Could not decode the avatar: {err}"))?;
     let (dw, dh) = (img.width(), img.height());
     if dw == 0 || dh == 0 || dw > MAX_AVATAR_DECODE_DIM || dh > MAX_AVATAR_DECODE_DIM {
         return Err("Avatar image has invalid decoded dimensions.".to_string());
@@ -252,6 +254,8 @@ pub enum Message {
     SelectStep(StepId),
     FocusRepoStep(RepoFocusTarget),
     ToggleReducedMotion,
+    /// The `VI | EN` switch.
+    SetLanguage(Lang),
     /// "Nền chuyển động": the glass drifts or stands still.
     ToggleMotionBackground,
     /// The background look at the machine's adapters. With no real GPU the glass stands still.
@@ -584,11 +588,11 @@ fn normalize_repo_path_str(p: &str) -> String {
 
 fn step_label(step: StepId) -> &'static str {
     match step {
-        StepId::Sync => "Đồng bộ GitHub",
-        StepId::Repo => "Repo đích",
-        StepId::Paint => "Tô biểu đồ",
-        StepId::Commits => "Tạo commit",
-        StepId::Push => "Push lên GitHub",
+        StepId::Sync => t!("Đồng bộ GitHub", "Sync GitHub"),
+        StepId::Repo => t!("Repo đích", "Target repo"),
+        StepId::Paint => t!("Tô biểu đồ", "Paint graph"),
+        StepId::Commits => t!("Tạo commit", "Create commits"),
+        StepId::Push => t!("Push lên GitHub", "Push to GitHub"),
     }
 }
 
@@ -1568,7 +1572,10 @@ impl App {
         if lock.lock_unverified {
             self.toasts.push(
                 ToastKind::Warning,
-                "Đang bật 'Chỉ tô ô trống' — hãy Fetch ở Bước 1 trước khi xem trước.",
+                t!(
+                    "Đang bật 'Chỉ tô ô trống' — hãy Fetch ở Bước 1 trước khi xem trước.",
+                    "'Empty days only' is on: Fetch in Step 1 before previewing."
+                ),
                 Instant::now(),
             );
             return Task::none();
@@ -2124,6 +2131,25 @@ impl App {
                 self.waves.set_reduced_motion(self.anim.reduced_motion);
                 self.total_tween = None;
             }
+            Message::SetLanguage(language) => {
+                self.heatmap_focus_active = false;
+                if language == lang::current() {
+                    return Task::none();
+                }
+                lang::set(language);
+                let file = lang::file_in(self.services.storage.storage_dir());
+                if let Err(err) = lang::save(&file, language) {
+                    let msg = tf!(
+                        "Không thể lưu lựa chọn ngôn ngữ: {err}",
+                        "Could not save the language choice: {err}"
+                    );
+                    self.toasts.push(ToastKind::Error, msg, Instant::now());
+                }
+                // The map keeps the words of its nodes, so its open branches are read again.
+                if self.explore.node_count() > 1 {
+                    return self.update(Message::Explore(explore::Message::Refresh));
+                }
+            }
             Message::ToggleMotionBackground => {
                 self.heatmap_focus_active = false;
                 // The switch is locked without a real GPU.
@@ -2192,7 +2218,10 @@ impl App {
                 if self.session.is_repo_busy() {
                     self.toasts.push(
                         ToastKind::Warning,
-                        "Đang thực hiện thao tác với repository; vui lòng chờ xong rồi đóng ứng dụng.",
+                        t!(
+                            "Đang thực hiện thao tác với repository; vui lòng chờ xong rồi đóng ứng dụng.",
+                            "A repository operation is running. Please wait for it to finish, then close the app."
+                        ),
                         Instant::now(),
                     );
                 } else {
@@ -2289,7 +2318,10 @@ impl App {
                     if self.current_lock().lock_unverified {
                         self.toasts.push(
                             ToastKind::Info,
-                            "Đang bật 'Chỉ tô ô trống' — hãy Fetch ở Bước 1 trước khi Auto-fill.",
+                            t!(
+                                "Đang bật 'Chỉ tô ô trống' — hãy Fetch ở Bước 1 trước khi Auto-fill.",
+                                "'Empty days only' is on: Fetch in Step 1 before using Auto-fill."
+                            ),
                             Instant::now(),
                         );
                     } else {
@@ -2382,7 +2414,10 @@ impl App {
                 if lock.lock_unverified {
                     self.toasts.push(
                         ToastKind::Warning,
-                        "Chưa thể Auto-fill khi 'Chỉ tô ô trống' chưa có dữ liệu khớp.",
+                        t!(
+                            "Chưa thể Auto-fill khi 'Chỉ tô ô trống' chưa có dữ liệu khớp.",
+                            "Auto-fill needs matching data while 'Empty days only' is on."
+                        ),
                         Instant::now(),
                     );
                     return Task::none();
@@ -2411,7 +2446,10 @@ impl App {
                         ) {
                             self.toasts.push(
                                 ToastKind::Info,
-                                "Không có ô hợp lệ nào thay đổi.",
+                                t!(
+                                    "Không có ô hợp lệ nào thay đổi.",
+                                    "No valid day was changed."
+                                ),
                                 Instant::now(),
                             );
                         } else {
@@ -2423,7 +2461,10 @@ impl App {
                             self.rebuild_heatmap_grid();
                             self.toasts.push(
                                 ToastKind::Success,
-                                "Đã áp dụng Auto-fill lên biểu đồ nháp.",
+                                t!(
+                                    "Đã áp dụng Auto-fill lên biểu đồ nháp.",
+                                    "Auto-fill was applied to the draft."
+                                ),
                                 Instant::now(),
                             );
                         }
@@ -2618,7 +2659,7 @@ impl App {
                 let token = if self.auth_mode == AuthMode::Pat {
                     let trimmed = self.pat_input.trim().to_string();
                     if trimmed.is_empty() {
-                        self.sync_error = Some("Vui lòng nhập PAT trước khi Fetch.".to_string());
+                        self.sync_error = Some(t!("Vui lòng nhập PAT trước khi Fetch.", "Enter a PAT before fetching.").to_string());
                         return Task::none();
                     }
                     Some(trimmed)
@@ -2653,10 +2694,10 @@ impl App {
                         {
                             self.sync_username_input = resp.username.clone();
                         }
-                        let msg = format!(
-                            "Đã đồng bộ {} contributions cho @{}.",
-                            resp.total_contributions, resp.username
-                        );
+                        let msg = tf!(
+                                "Đã đồng bộ {} contributions cho @{}.",
+                                "Synced {} for @{}.", lang::plural(resp.total_contributions, "contribution"), resp.username
+                            );
                         self.pending_push.reconcile(&resp.days);
                         let cascade = self.cascade_pending_year == Some(self.year_option)
                             && resp.year == self.year_option.as_api_string();
@@ -2754,7 +2795,10 @@ impl App {
                             .await
                             .unwrap_or_else(|e| PickFolderResponse {
                                 path: None,
-                                error: Some(format!("Không thể kiểm tra thư mục đã chọn: {e}")),
+                                error: Some(tf!(
+                                    "Không thể kiểm tra thư mục đã chọn: {e}",
+                                    "Could not check the selected folder: {e}"
+                                )),
                             })
                         },
                         Message::FolderPicked,
@@ -2817,7 +2861,10 @@ impl App {
                         ),
                         None => self.toasts.push(
                             ToastKind::Success,
-                            "Đã cập nhật repository đích.",
+                            t!(
+                                "Đã cập nhật repository đích.",
+                                "The target repository was updated."
+                            ),
                             Instant::now(),
                         ),
                     };
@@ -2947,7 +2994,7 @@ impl App {
                     self.editing_origin = false;
                     self.toasts.push(
                         ToastKind::Success,
-                        "Đã lưu cấu hình repository.",
+                        t!("Đã lưu cấu hình repository.", "The repository settings were saved."),
                         Instant::now(),
                     );
                 }
@@ -2988,13 +3035,19 @@ impl App {
                 if !is_allowed_external_url(&url) {
                     self.toasts.push(
                         ToastKind::Error,
-                        "URL ngoài không hợp lệ hoặc không thuộc GitHub.",
+                        t!(
+                            "URL ngoài không hợp lệ hoặc không thuộc GitHub.",
+                            "The link is not valid or is not on GitHub."
+                        ),
                         Instant::now(),
                     );
                 } else if let Err(err) = open::that_detached(&url) {
                     self.toasts.push(
                         ToastKind::Error,
-                        format!("Không thể mở trình duyệt: {err}"),
+                        tf!(
+                            "Không thể mở trình duyệt: {err}",
+                            "Could not open the browser: {err}"
+                        ),
                         Instant::now(),
                     );
                 }
@@ -3063,7 +3116,10 @@ impl App {
                     self.apply_config_and_status(resp, false);
                     self.toasts.push(
                         ToastKind::Success,
-                        "Đã lưu khung giờ & mẫu commit message.",
+                        t!(
+                            "Đã lưu khung giờ & mẫu commit message.",
+                            "The hours & message templates were saved."
+                        ),
                         Instant::now(),
                     );
                 }
@@ -3108,7 +3164,10 @@ impl App {
                         self.invalidate_preview();
                         self.toasts.push(
                             ToastKind::Info,
-                            "Dữ liệu đã thay đổi trong lúc tạo preview — hãy xem trước lại.",
+                            t!(
+                                "Dữ liệu đã thay đổi trong lúc tạo preview — hãy xem trước lại.",
+                                "The data changed while the preview was being made. Please preview again."
+                            ),
                             Instant::now(),
                         );
                     }
@@ -3210,7 +3269,10 @@ impl App {
                     }
                     self.toasts.push(
                         ToastKind::Success,
-                        format!("Đã tạo {count} commit cục bộ (chỉ local, chưa push)."),
+                        tf!(
+                            "Đã tạo {count} commit cục bộ (chỉ local, chưa push).";
+                            "Created {} (local only, not pushed).", lang::plural(count, "local commit")
+                        ),
                         Instant::now(),
                     );
                 }
@@ -3254,7 +3316,10 @@ impl App {
                     self.repo_status = Some(resp.status);
                     self.toasts.push(
                         ToastKind::Success,
-                        format!("Đã hoàn tác đợt {count} commit gần nhất."),
+                        tf!(
+                            "Đã hoàn tác đợt {count} commit gần nhất.";
+                            "Undid the last batch of {}.", lang::plural(count, "commit")
+                        ),
                         Instant::now(),
                     );
                 }
@@ -3325,12 +3390,10 @@ impl App {
                         .collect();
                     let now = self.fx_spawn_now();
                     self.cell_fx.spawn_celebration(now, pushed);
-                    let msg = format!(
-                        "Đã push {} commit lên {} ({}).",
-                        resp.pushed_commit_count,
-                        resp.remote_repo_label.as_deref().unwrap_or("origin"),
-                        resp.pushed_branch
-                    );
+                    let msg = tf!(
+                            "Đã push {} commit lên {} ({}).", resp.pushed_commit_count, resp.remote_repo_label.as_deref().unwrap_or("origin"), resp.pushed_branch;
+                            "Pushed {} to {} ({}).", lang::plural(resp.pushed_commit_count, "commit"), resp.remote_repo_label.as_deref().unwrap_or("origin"), resp.pushed_branch
+                        );
                     self.last_push_summary = Some(resp);
                     self.toasts.push(ToastKind::Success, msg, Instant::now());
                 }
@@ -3450,7 +3513,10 @@ impl App {
                     self.cell_fx.spawn_clear_all(fx_now, cleared);
                     self.toasts.push(
                         ToastKind::Info,
-                        "Đã xóa toàn bộ ô nháp của năm đang xem.",
+                        t!(
+                            "Đã xóa toàn bộ ô nháp của năm đang xem.",
+                            "The whole draft of this year was cleared."
+                        ),
                         now,
                     );
                     self.hold_wave();
@@ -3492,7 +3558,10 @@ impl App {
                     } else {
                         self.toasts.push(
                             ToastKind::Warning,
-                            "Chưa đủ điều kiện để push lên GitHub.",
+                            t!(
+                                "Chưa đủ điều kiện để push lên GitHub.",
+                                "Not ready to push to GitHub yet."
+                            ),
                             now,
                         );
                     }
@@ -3572,7 +3641,10 @@ impl App {
             role::PRIMARY
         };
         let draft = DraftBadge {
-            label: format!("Nháp: {} commit", self.anim.draft_display()),
+            label: tf!(
+                "Nháp: {} commit", self.anim.draft_display();
+                "Draft: {}", lang::plural(self.anim.draft_display(), "commit")
+            ),
             accent,
             shown: self.anim.draft_badge.value(),
             there: self.anim.draft_badge.target() > 0.0,
@@ -3582,7 +3654,10 @@ impl App {
             .pending_total_between(&self.heatmap_grid.range_start, &self.heatmap_grid.range_end);
         let pending = (pending_total > 0).then(|| {
             pill(
-                format!("Local: {pending_total} commit chờ push"),
+                tf!(
+                    "Local: {pending_total} commit chờ push";
+                    "Local: {} to push", lang::plural(pending_total, "commit")
+                ),
                 role::SUCCESS,
                 1.0,
             )
@@ -3769,17 +3844,20 @@ impl App {
         let stagger = self.stagger();
         let (title, content) = match step {
             StepId::Sync => (
-                Some("Chi tiết đồng bộ".to_string()),
+                Some(t!("Chi tiết đồng bộ", "Sync details").to_string()),
                 sync_detail(self.step_sync_props()),
             ),
             StepId::Repo => (
-                Some("Chi tiết repository".to_string()),
+                Some(t!("Chi tiết repository", "Repository details").to_string()),
                 repo_detail(self.repo_status.as_ref()),
             ),
             StepId::Paint => {
                 let entries = self.planned_entries();
                 (
-                    Some(format!("Ô đang tô nháp · {} ngày", entries.len())),
+                    Some(tf!(
+                        "Ô đang tô nháp · {} ngày", entries.len();
+                        "Draft · {}", lang::plural(entries.len(), "day")
+                    )),
                     draft_list(entries),
                 )
             }
@@ -3788,7 +3866,7 @@ impl App {
                 if self.stage_activity() == Some(ActivityKind::Preview) {
                     content.insert(0, preview_skeleton());
                 }
-                (Some("Danh sách dry-run".to_string()), content)
+                (Some(t!("Danh sách dry-run", "Dry-run list").to_string()), content)
             }
             // The checklist carries its own title.
             StepId::Push => (
@@ -3906,28 +3984,43 @@ impl App {
 
         let (title, help, inner): (_, _, Element<'_, Message>) = match step {
             StepId::Sync => (
-                "Bước 1 — Đồng bộ GitHub",
-                "Chọn nguồn, tài khoản và năm cần đọc.",
+                t!("Bước 1 — Đồng bộ GitHub", "Step 1 — Sync GitHub"),
+                t!(
+                    "Chọn nguồn, tài khoản và năm cần đọc.",
+                    "Choose the source, account and year to read."
+                ),
                 step_sync(self.step_sync_props()),
             ),
             StepId::Repo => (
-                "Bước 2 — Repo đích & Email",
-                "Chọn repo riêng, author local và remote origin.",
+                t!("Bước 2 — Repo đích & Email", "Step 2 — Target repo & email"),
+                t!(
+                    "Chọn repo riêng, author local và remote origin.",
+                    "Choose a separate repo, its local author and remote origin."
+                ),
                 step_repo(self.step_repo_props()),
             ),
             StepId::Paint => (
-                "Bước 3 — Tô & Auto-fill",
-                "Chọn cọ rồi tô trên biểu đồ, hoặc dùng Auto-fill.",
+                t!("Bước 3 — Tô & Auto-fill", "Step 3 — Paint & Auto-fill"),
+                t!(
+                    "Chọn cọ rồi tô trên biểu đồ, hoặc dùng Auto-fill.",
+                    "Pick a brush and paint on the graph, or use Auto-fill."
+                ),
                 step_paint(self.step_paint_props()),
             ),
             StepId::Commits => (
-                "Bước 4 — Xem trước & kiểm tra",
-                "Kiểm tra danh sách dry-run trước khi tạo commit cục bộ.",
+                t!("Bước 4 — Xem trước & kiểm tra", "Step 4 — Preview & check"),
+                t!(
+                    "Kiểm tra danh sách dry-run trước khi tạo commit cục bộ.",
+                    "Check the dry-run list before creating local commits."
+                ),
                 step_commits(self.step_commits_props()),
             ),
             StepId::Push => (
-                "Bước 5 — Push lên GitHub",
-                "Giữ nút 1.1 giây để xác nhận push an toàn (không dùng force).",
+                t!("Bước 5 — Push lên GitHub", "Step 5 — Push to GitHub"),
+                t!(
+                    "Giữ nút 1.1 giây để xác nhận push an toàn (không dùng force).",
+                    "Hold the button for 1.1 seconds to confirm a safe push (never forced)."
+                ),
                 step_push(StepPushProps {
                     busy: self.session.is_repo_busy(),
                     status_unconfirmed: self.status_unconfirmed,
@@ -4013,7 +4106,7 @@ impl App {
                 StepGlyph::Number(id.as_u8())
             };
             let trailing = if failed {
-                Some("Lỗi".to_string())
+                Some(t!("Lỗi", "Error").to_string())
             } else if id == StepId::Sync {
                 // Its badge is the username, which the account row shows in full.
                 None
@@ -4104,6 +4197,7 @@ impl App {
                 on_select: Message::Explore(explore::Message::Enter),
                 below,
             },
+            on_set_language: Message::SetLanguage,
         };
         let chosen = exploring.then(|| self.explore.chosen(Message::Explore)).flatten();
         let (steps_side, explore_side) = self.sides();

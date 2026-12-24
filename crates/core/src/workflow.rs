@@ -1,3 +1,4 @@
+use crate::{lang, t, tf};
 use std::collections::BTreeMap;
 
 use crate::git::extract_github_repo_label;
@@ -56,13 +57,13 @@ pub enum ActivityKind {
 
 pub fn activity_label(kind: ActivityKind) -> &'static str {
     match kind {
-        ActivityKind::Sync => "Đang tải biểu đồ GitHub…",
-        ActivityKind::Repo => "Đang cập nhật repo…",
-        ActivityKind::Schedule => "Đang lưu khung giờ & mẫu message…",
-        ActivityKind::Preview => "Đang tạo bản xem trước…",
-        ActivityKind::Execute => "Đang tạo commit cục bộ…",
-        ActivityKind::Undo => "Đang hoàn tác đợt commit…",
-        ActivityKind::Push => "Đang push lên GitHub…",
+        ActivityKind::Sync => t!("Đang tải biểu đồ GitHub…", "Loading the GitHub graph…"),
+        ActivityKind::Repo => t!("Đang cập nhật repo…", "Updating the repo…"),
+        ActivityKind::Schedule => t!("Đang lưu khung giờ & mẫu message…", "Saving hours & message templates…"),
+        ActivityKind::Preview => t!("Đang tạo bản xem trước…", "Preparing the preview…"),
+        ActivityKind::Execute => t!("Đang tạo commit cục bộ…", "Creating local commits…"),
+        ActivityKind::Undo => t!("Đang hoàn tác đợt commit…", "Undoing the batch…"),
+        ActivityKind::Push => t!("Đang push lên GitHub…", "Pushing to GitHub…"),
     }
 }
 
@@ -306,10 +307,10 @@ pub fn compute_workflow_state(input: &WorkflowInput<'_>) -> ComputedWorkflow {
     let steps = vec![
         WorkflowStep {
             id: StepId::Sync,
-            title: "Đồng bộ GitHub",
+            title: t!("Đồng bộ GitHub", "Sync GitHub"),
             subtitle: match input.matched_sync_username {
                 Some(username) => format!("@{username} ({})", input.matched_sync_total_contributions),
-                None => "Fetch biểu đồ hiện tại".to_string(),
+                None => t!("Fetch biểu đồ hiện tại", "Fetch the current graph").to_string(),
             },
             state: state_of(StepId::Sync),
             badge: input
@@ -318,26 +319,29 @@ pub fn compute_workflow_state(input: &WorkflowInput<'_>) -> ComputedWorkflow {
         },
         WorkflowStep {
             id: StepId::Repo,
-            title: "Repo đích",
+            title: t!("Repo đích", "Target repo"),
             subtitle: if step2_done {
                 input
                     .repo_status
                     .and_then(|s| s.remote_repo_label.as_deref().or(s.branch.as_deref()))
-                    .unwrap_or("Đã sẵn sàng")
+                    .unwrap_or(t!("Đã sẵn sàng", "Ready"))
                     .to_string()
             } else {
-                "Repo rỗng, email & GitHub".to_string()
+                t!("Repo rỗng, email & GitHub", "Empty repo, email & GitHub").to_string()
             },
             state: state_of(StepId::Repo),
             badge: step2_done.then(|| "OK".to_string()),
         },
         WorkflowStep {
             id: StepId::Paint,
-            title: "Tô / Auto-fill",
+            title: t!("Tô / Auto-fill", "Paint / Auto-fill"),
             subtitle: if input.planned_commit_total > 0 {
-                format!("{} commits nháp", input.planned_commit_total)
+                tf!(
+                    "{} commits nháp", input.planned_commit_total;
+                    "{} in draft", lang::plural(input.planned_commit_total, "commit")
+                )
             } else {
-                "Click/kéo ô hoặc Auto-fill".to_string()
+                t!("Click/kéo ô hoặc Auto-fill", "Click or drag cells, or Auto-fill").to_string()
             },
             state: state_of(StepId::Paint),
             badge: (input.planned_commit_total > 0)
@@ -345,13 +349,13 @@ pub fn compute_workflow_state(input: &WorkflowInput<'_>) -> ComputedWorkflow {
         },
         WorkflowStep {
             id: StepId::Commits,
-            title: "Tạo Commits",
+            title: t!("Tạo Commits", "Create commits"),
             subtitle: if let Some(total) = input.preview_total_commits {
-                format!("Preview {total} commits")
+                tf!("Preview {total} commits"; "Preview {}", lang::plural(total, "commit"))
             } else if let Some(count) = input.last_created_batch_count {
-                format!("Đã tạo +{count} local")
+                tf!("Đã tạo +{count} local", "Created +{count} locally")
             } else {
-                "Dry-run & tạo commit cục bộ".to_string()
+                t!("Dry-run & tạo commit cục bộ", "Dry run & create local commits").to_string()
             },
             state: state_of(StepId::Commits),
             badge: input
@@ -362,11 +366,14 @@ pub fn compute_workflow_state(input: &WorkflowInput<'_>) -> ComputedWorkflow {
             id: StepId::Push,
             title: "Push GitHub",
             subtitle: if ahead_count > 0 {
-                format!("Còn {ahead_count} commit chờ push")
+                tf!(
+                    "Còn {ahead_count} commit chờ push";
+                    "{} waiting to be pushed", lang::plural(ahead_count, "commit")
+                )
             } else if step5_done {
-                "Đã đồng bộ lên GitHub".to_string()
+                t!("Đã đồng bộ lên GitHub", "Synced to GitHub").to_string()
             } else {
-                "Giữ để Push".to_string()
+                t!("Giữ để Push", "Hold to push").to_string()
             },
             state: state_of(StepId::Push),
             badge: if ahead_count > 0 {

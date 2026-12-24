@@ -1,3 +1,4 @@
+use git_canvas_core::{lang, t, tf};
 use git_canvas_core::draft::is_batch_pushed;
 use git_canvas_core::models::{PushRepoResponse, RepoStatus};
 use git_canvas_core::workflow::StepId;
@@ -37,47 +38,59 @@ pub fn build_push_checklist(status: Option<&RepoStatus>, just_pushed: bool) -> V
     let item1 = if let Some(s) = status.filter(|s| s.is_git_repo && !s.is_detached_head) {
         if let Some(ref branch) = s.branch {
             PushCheckItem {
-                title: "Repo đã khởi tạo & nhánh hợp lệ",
-                detail: format!("Nhánh hiện tại: {branch}"),
+                title: t!("Repo đã khởi tạo & nhánh hợp lệ", "Repo initialised & valid branch"),
+                detail: tf!("Nhánh hiện tại: {branch}", "Current branch: {branch}"),
                 state: PushCheckState::Ok,
             }
         } else {
             PushCheckItem {
-                title: "Repo đã khởi tạo & nhánh hợp lệ",
-                detail: "Chưa xác định được tên nhánh hợp lệ".to_string(),
+                title: t!("Repo đã khởi tạo & nhánh hợp lệ", "Repo initialised & valid branch"),
+                detail: t!("Chưa xác định được tên nhánh hợp lệ", "No valid branch name was found").to_string(),
                 state: PushCheckState::Blocked,
             }
         }
     } else if status.is_some_and(|s| s.is_git_repo && s.is_detached_head) {
         PushCheckItem {
-            title: "Repo đã khởi tạo & nhánh hợp lệ",
-            detail: "Repository đang ở trạng thái HEAD rời".to_string(),
+            title: t!("Repo đã khởi tạo & nhánh hợp lệ", "Repo initialised & valid branch"),
+            detail: t!("Repository đang ở trạng thái HEAD rời", "The repository has a detached HEAD").to_string(),
             state: PushCheckState::Blocked,
         }
     } else {
         PushCheckItem {
-            title: "Repo đã khởi tạo & nhánh hợp lệ",
-            detail: "Thư mục đích chưa được khởi tạo git repository".to_string(),
+            title: t!("Repo đã khởi tạo & nhánh hợp lệ", "Repo initialised & valid branch"),
+            detail: t!(
+                "Thư mục đích chưa được khởi tạo git repository",
+                "The target folder is not a git repository yet"
+            ).to_string(),
             state: PushCheckState::Blocked,
         }
     };
 
     let item2 = if status.is_some_and(|s| s.is_git_repo && s.is_working_tree_clean) {
         PushCheckItem {
-            title: "Working tree sạch",
-            detail: "Không có tệp sửa đổi hoặc untracked ngoài ý muốn".to_string(),
+            title: t!("Working tree sạch", "Clean working tree"),
+            detail: t!(
+                "Không có tệp sửa đổi hoặc untracked ngoài ý muốn",
+                "No unexpected modified or untracked files"
+            ).to_string(),
             state: PushCheckState::Ok,
         }
     } else if is_git_repo {
         PushCheckItem {
-            title: "Working tree sạch",
-            detail: "Working tree đang có thay đổi chưa dọn sạch".to_string(),
+            title: t!("Working tree sạch", "Clean working tree"),
+            detail: t!(
+                "Working tree đang có thay đổi chưa dọn sạch",
+                "The working tree has uncommitted changes"
+            ).to_string(),
             state: PushCheckState::Blocked,
         }
     } else {
         PushCheckItem {
-            title: "Working tree sạch",
-            detail: "Chưa có git repository để kiểm tra working tree".to_string(),
+            title: t!("Working tree sạch", "Clean working tree"),
+            detail: t!(
+                "Chưa có git repository để kiểm tra working tree",
+                "No git repository to check the working tree of"
+            ).to_string(),
             state: PushCheckState::Blocked,
         }
     };
@@ -90,42 +103,51 @@ pub fn build_push_checklist(status: Option<&RepoStatus>, just_pushed: bool) -> V
             .and_then(|s| s.remote_repo_label.as_deref())
             .unwrap_or(remote);
         PushCheckItem {
-            title: "Đã gắn Remote Origin",
+            title: t!("Đã gắn Remote Origin", "Remote origin is set"),
             detail: format!("origin → {label}"),
             state: PushCheckState::Ok,
         }
     } else {
         PushCheckItem {
-            title: "Đã gắn Remote Origin",
-            detail: "Chưa cấu hình remote origin cho repository".to_string(),
+            title: t!("Đã gắn Remote Origin", "Remote origin is set"),
+            detail: t!(
+                "Chưa cấu hình remote origin cho repository",
+                "The repository has no remote origin"
+            ).to_string(),
             state: PushCheckState::Blocked,
         }
     };
 
     let item4 = if !is_git_repo {
         PushCheckItem {
-            title: "Commit chờ push",
-            detail: "Chưa có commit nào sẵn sàng để push".to_string(),
+            title: t!("Commit chờ push", "Commits to push"),
+            detail: t!("Chưa có commit nào sẵn sàng để push", "No commits are ready to push").to_string(),
             state: PushCheckState::Blocked,
         }
     } else {
         let ahead_count = status.map_or(0, |s| s.ahead_count);
         if ahead_count > 0 {
             PushCheckItem {
-                title: "Commit chờ push",
-                detail: format!("Sẵn sàng push {ahead_count} commit lên GitHub"),
+                title: t!("Commit chờ push", "Commits to push"),
+                detail: tf!(
+                    "Sẵn sàng push {ahead_count} commit lên GitHub";
+                    "Ready to push {} to GitHub", lang::plural(ahead_count, "commit")
+                ),
                 state: PushCheckState::Ok,
             }
         } else if just_pushed || is_batch_pushed(status) {
             PushCheckItem {
-                title: "Commit chờ push",
-                detail: "Đã đồng bộ toàn bộ commit lên GitHub".to_string(),
+                title: t!("Commit chờ push", "Commits to push"),
+                detail: t!("Đã đồng bộ toàn bộ commit lên GitHub", "All commits are synced to GitHub").to_string(),
                 state: PushCheckState::Ok,
             }
         } else {
             PushCheckItem {
-                title: "Commit chờ push",
-                detail: "Chưa có commit mới chờ push (tạo ở Bước 4)".to_string(),
+                title: t!("Commit chờ push", "Commits to push"),
+                detail: t!(
+                    "Chưa có commit mới chờ push (tạo ở Bước 4)",
+                    "No new commits to push (create them in Step 4)"
+                ).to_string(),
                 state: PushCheckState::Warning,
             }
         }
@@ -142,13 +164,19 @@ pub fn passed_check_count(status: Option<&RepoStatus>, just_pushed: bool) -> usi
 }
 
 pub fn checklist_title(passed: usize) -> String {
-    format!("Kiểm tra an toàn 4 lớp · {passed}/4 đạt")
+    tf!("Kiểm tra an toàn 4 lớp · {passed}/4 đạt", "4 safety checks · {passed}/4 passed")
 }
 
 pub fn push_ready_line(ahead_count: u32, branch: Option<&str>) -> String {
     match branch {
-        Some(branch) => format!("{ahead_count} commit sẵn sàng push lên origin/{branch}"),
-        None => format!("{ahead_count} commit sẵn sàng push lên origin"),
+        Some(branch) => tf!(
+            "{ahead_count} commit sẵn sàng push lên origin/{branch}";
+            "{} ready to push to origin/{branch}", lang::plural(ahead_count, "commit")
+        ),
+        None => tf!(
+            "{ahead_count} commit sẵn sàng push lên origin";
+            "{} ready to push to origin", lang::plural(ahead_count, "commit")
+        ),
     }
 }
 
@@ -161,7 +189,7 @@ pub fn push_hold_button<'a, Message: Clone + 'a>(
     disabled: bool,
 ) -> Element<'a, Message> {
     hold_confirm_button(
-        HoldConfirmButton::new(state, "Giữ để Push", "Đang xác nhận Push…", on_start, on_cancel)
+        HoldConfirmButton::new(state, t!("Giữ để Push", "Hold to push"), t!("Đang xác nhận Push…", "Confirming the push…"), on_start, on_cancel)
             .tone(HoldTone::Primary)
             .height(ACTION_H)
             .icon(Some(IconKind::CloudUpload))
@@ -213,8 +241,8 @@ fn check_mark<'a, Message: 'a>(ok: bool, accent: Color, reduced_motion: bool) ->
 fn check_row<'a, Message: 'a>(item: &PushCheckItem, reduced_motion: bool) -> Element<'a, Message> {
     let (accent, badge) = match item.state {
         PushCheckState::Ok => (role::SUCCESS, "OK"),
-        PushCheckState::Warning => (role::WARNING, "Chờ"),
-        PushCheckState::Blocked => (role::DANGER, "Chặn"),
+        PushCheckState::Warning => (role::WARNING, t!("Chờ", "Waiting")),
+        PushCheckState::Blocked => (role::DANGER, t!("Chặn", "Blocked")),
     };
 
     let icon_el = check_mark(item.state == PushCheckState::Ok, accent, reduced_motion);
@@ -313,7 +341,7 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
     let action_title = if ahead_count > 0 && !props.just_pushed {
         push_ready_line(ahead_count, branch_name)
     } else {
-        "Đẩy commit lên remote origin".to_string()
+        t!("Đẩy commit lên remote origin", "Pushes commits to the remote origin").to_string()
     };
     let title: Element<'a, Message> = text(action_title)
         .font(theme::UI_FONT_SEMIBOLD)
@@ -352,13 +380,11 @@ pub fn step_push<'a, Message: Clone + 'a>(props: StepPushProps<'a, Message>) -> 
 
     let summary_text = props.just_pushed.then(|| {
         match props.last_push_summary {
-            Some(summary) => format!(
-                "Đã push {} commit lên {} (nhánh {}).",
-                summary.pushed_commit_count,
-                summary.remote_repo_label.as_deref().unwrap_or("origin"),
-                summary.pushed_branch
-            ),
-            None => "Đã đồng bộ commit lên GitHub thành công.".to_string(),
+            Some(summary) => tf!(
+                    "Đã push {} commit lên {} (nhánh {}).", summary.pushed_commit_count, summary.remote_repo_label.as_deref().unwrap_or("origin"), summary.pushed_branch;
+                    "Pushed {} to {} (branch {}).", lang::plural(summary.pushed_commit_count, "commit"), summary.remote_repo_label.as_deref().unwrap_or("origin"), summary.pushed_branch
+                ),
+            None => t!("Đã đồng bộ commit lên GitHub thành công.", "The commits were synced to GitHub.").to_string(),
         }
     });
     let refetch = props.on_refetch_after_push;
@@ -375,11 +401,14 @@ fn not_ready_strip<'a, Message: Clone + 'a>(
 ) -> Element<'a, Message> {
     container(
         column![
-            text("Chưa đủ điều kiện push: cần khởi tạo repo và gắn Origin ở Bước 2.")
+            text(t!(
+                "Chưa đủ điều kiện push: cần khởi tạo repo và gắn Origin ở Bước 2.",
+                "Not ready to push: create the repo and set its origin in Step 2."
+            ))
                 .size(12)
                 .color(role::WARNING.scale_alpha(alpha))
                 .wrapping(text::Wrapping::WordOrGlyph),
-            pressable(text("Tới Bước 2 →").size(11), ButtonKind::Secondary, None)
+            pressable(text(t!("Tới Bước 2 →", "Go to Step 2 →")).size(11), ButtonKind::Secondary, None)
                 .opacity(alpha)
                 .padding([5, 10])
                 .width(Length::Fill)
@@ -407,7 +436,10 @@ fn unconfirmed_strip<'a, Message: Clone + 'a>(
         reload_btn = reload_btn.on_press(reload);
     }
     column![
-        text("Trạng thái repo chưa được xác nhận sau lỗi thao tác gần nhất — hãy tải lại trạng thái trước khi push.")
+        text(t!(
+            "Trạng thái repo chưa được xác nhận sau lỗi thao tác gần nhất — hãy tải lại trạng thái trước khi push.",
+            "The repo status is not confirmed since the last operation failed — reload the status before pushing."
+        ))
             .size(12)
             .color(role::WARNING.scale_alpha(alpha))
             .wrapping(text::Wrapping::WordOrGlyph),
@@ -427,7 +459,7 @@ fn success_strip<'a, Message: Clone + 'a>(
         column![
             row![
                 icons::icon(IconKind::Check, 16.0, role::SUCCESS.scale_alpha(alpha)),
-                text("Push hoàn tất")
+                text(t!("Push hoàn tất", "Push complete"))
                     .size(13)
                     .color(role::SUCCESS.scale_alpha(alpha)),
             ]
@@ -437,11 +469,14 @@ fn success_strip<'a, Message: Clone + 'a>(
                 .size(12)
                 .color(role::LABEL.scale_alpha(alpha))
                 .wrapping(text::Wrapping::WordOrGlyph),
-            text("GitHub có thể mất vài phút để cập nhật biểu đồ contribution.")
+            text(t!(
+                "GitHub có thể mất vài phút để cập nhật biểu đồ contribution.",
+                "GitHub may take a few minutes to update the contribution graph."
+            ))
                 .size(12)
                 .color(role::SECONDARY_LABEL.scale_alpha(alpha))
                 .wrapping(text::Wrapping::WordOrGlyph),
-            pressable(text("Làm mới biểu đồ").size(12), ButtonKind::Secondary, None)
+            pressable(text(t!("Làm mới biểu đồ", "Refresh graph")).size(12), ButtonKind::Secondary, None)
                 .opacity(alpha)
                 .padding([6, 12])
                 .width(Length::Fill)

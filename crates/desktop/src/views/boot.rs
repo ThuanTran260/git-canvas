@@ -2,6 +2,7 @@
 //! wallpaper. The shell draws the wallpaper (and covers the main view with it); this module
 //! draws the middle and keeps the screen's clock.
 
+use git_canvas_core::{t, tf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -66,11 +67,11 @@ pub enum BootStatus {
 impl BootStatus {
     pub fn line(&self) -> String {
         match self {
-            Self::Connecting => "Đang kết nối GitHub…".to_string(),
-            Self::Config => "Đang đọc cấu hình…".to_string(),
-            Self::Loading(year) => format!("Đang tải biểu đồ {year}…"),
-            Self::Offline => "Không kết nối được GitHub.".to_string(),
-            Self::FetchFailed(year) => format!("Không tải được biểu đồ {year}."),
+            Self::Connecting => t!("Đang kết nối GitHub…", "Connecting to GitHub…").to_string(),
+            Self::Config => t!("Đang đọc cấu hình…", "Reading settings…").to_string(),
+            Self::Loading(year) => tf!("Đang tải biểu đồ {year}…", "Loading the {year} graph…"),
+            Self::Offline => t!("Không kết nối được GitHub.", "Could not connect to GitHub.").to_string(),
+            Self::FetchFailed(year) => tf!("Không tải được biểu đồ {year}.", "Could not load the {year} graph."),
         }
     }
 
@@ -298,10 +299,10 @@ pub fn boot_screen<'a>(state: &'a BootScreen, alpha: f32, held: bool) -> Element
     let live = |message: Message| held.then_some(message);
     let mut buttons = row![].spacing(8);
     if failed {
-        buttons = buttons.push(link("Thử lại", RETRY_INK, alpha, live(Message::BootRetry)));
+        buttons = buttons.push(link(t!("Thử lại", "Try again"), RETRY_INK, alpha, live(Message::BootRetry)));
     }
     if state.offers_entry {
-        buttons = buttons.push(link("Vào app", ENTER_INK, alpha, live(Message::BootEnter)));
+        buttons = buttons.push(link(t!("Vào app", "Enter app"), ENTER_INK, alpha, live(Message::BootEnter)));
     }
 
     let middle = column![

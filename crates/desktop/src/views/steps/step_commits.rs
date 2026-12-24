@@ -1,3 +1,4 @@
+use git_canvas_core::{lang, t, tf};
 use std::collections::HashMap;
 
 use git_canvas_core::draft::{is_batch_pushed, validate_schedule};
@@ -75,37 +76,50 @@ pub fn repo_health_warning(
             Some(status) => match status.unsafe_config_key.as_deref() {
                 Some(key) => unsafe_repo_config_message(key),
                 None if status.is_git_repo && status.is_detached_head => {
-                    "Repo đang ở trạng thái detached HEAD — hãy checkout một nhánh ở Bước 2."
+                    t!(
+                        "Repo đang ở trạng thái detached HEAD — hãy checkout một nhánh ở Bước 2.",
+                        "The repo has a detached HEAD — check out a branch in Step 2."
+                    )
                         .to_string()
                 }
                 None if status.is_git_repo
                     && (status.author_name.trim().is_empty()
                         || status.author_email.trim().is_empty()) =>
                 {
-                    "Repo chưa có user.name/user.email — hãy lưu Author ở Bước 2.".to_string()
+                    t!(
+                        "Repo chưa có user.name/user.email — hãy lưu Author ở Bước 2.",
+                        "The repo has no user.name/user.email — save the author in Step 2."
+                    ).to_string()
                 }
-                None => REPO_NOT_READY_MESSAGE.to_string(),
+                None => repo_not_ready_message().to_string(),
             },
-            None => REPO_NOT_READY_MESSAGE.to_string(),
+            None => repo_not_ready_message().to_string(),
         };
         Some(message)
     } else if email_mismatch {
-        Some("Email tác giả git lệch với GitHub — commit có thể không lên ô xanh.".to_string())
+        Some(t!(
+            "Email tác giả git lệch với GitHub — commit có thể không lên ô xanh.",
+            "The git author email does not match GitHub — the commits may not turn days green."
+        ).to_string())
     } else {
         None
     }
 }
 
-const REPO_NOT_READY_MESSAGE: &str =
-    "Repo đích chưa sẵn sàng — hãy chọn hoặc khởi tạo git repository ở Bước 2.";
+fn repo_not_ready_message() -> &'static str {
+    t!(
+            "Repo đích chưa sẵn sàng — hãy chọn hoặc khởi tạo git repository ở Bước 2.",
+            "The target repo is not ready — choose or create a git repository in Step 2."
+        )
+}
 
 pub fn visible_preview_rows(preview: &PreviewResponse) -> (&[PlannedCommit], Option<String>) {
     let shown = preview.commits.len().min(PREVIEW_DISPLAY_LIMIT);
     let caption = (preview.total_commits > PREVIEW_DISPLAY_LIMIT).then(|| {
-        format!(
-            "Hiển thị {PREVIEW_DISPLAY_LIMIT}/{} commit đầu tiên.",
-            preview.total_commits
-        )
+        tf!(
+                "Hiển thị {PREVIEW_DISPLAY_LIMIT}/{} commit đầu tiên.",
+                "Showing the first {PREVIEW_DISPLAY_LIMIT} of {} commits.", preview.total_commits
+            )
     });
     (&preview.commits[..shown], caption)
 }
@@ -135,7 +149,10 @@ pub fn format_commit_time(iso_timestamp: &str) -> &str {
 }
 
 pub fn schedule_summary_text(start_hour: u8, end_hour: u8, template_count: usize) -> String {
-    format!("{start_hour}:00–{end_hour}:00 · {template_count} mẫu")
+    tf!(
+        "{start_hour}:00–{end_hour}:00 · {template_count} mẫu";
+        "{start_hour}:00–{end_hour}:00 · {}", lang::plural(template_count, "template")
+    )
 }
 
 pub fn preview_badge_text(
@@ -144,17 +161,23 @@ pub fn preview_badge_text(
     exceeds_safe_threshold: bool,
 ) -> String {
     if exceeds_safe_threshold {
-        format!("{total_commits} commit · Vượt ngưỡng an toàn {threshold}")
+        tf!(
+            "{total_commits} commit · Vượt ngưỡng an toàn {threshold}";
+            "{} · Above the safe limit of {threshold}", lang::plural(total_commits, "commit")
+        )
     } else {
-        format!("{total_commits} commit · Ngưỡng an toàn {threshold}")
+        tf!(
+            "{total_commits} commit · Ngưỡng an toàn {threshold}";
+            "{} · Safe limit {threshold}", lang::plural(total_commits, "commit")
+        )
     }
 }
 
 pub fn reload_status_button_state(busy: bool, reloading_status: bool) -> (&'static str, bool) {
     let label = if reloading_status {
-        "Đang tải lại…"
+        t!("Đang tải lại…", "Reloading…")
     } else {
-        "Tải lại trạng thái"
+        t!("Tải lại trạng thái", "Reload status")
     };
     let enabled = !busy && !reloading_status;
     (label, enabled)
@@ -223,7 +246,7 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
 
         let hours_row = row![
             column![
-                text("Giờ bắt đầu (0–23)")
+                text(t!("Giờ bắt đầu (0–23)", "Start hour (0–23)"))
                     .size(11)
                     .color(role::SECONDARY_LABEL),
                 field(
@@ -239,7 +262,7 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
             .spacing(4)
             .width(Length::Fill),
             column![
-                text("Giờ kết thúc (0–23)")
+                text(t!("Giờ kết thúc (0–23)", "End hour (0–23)"))
                     .size(11)
                     .color(role::SECONDARY_LABEL),
                 field(
@@ -258,7 +281,10 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
         .spacing(10);
 
         let templates_editor = column![
-            text("Mẫu commit message (mỗi dòng một mẫu, hỗ trợ {date})")
+            text(t!(
+                "Mẫu commit message (mỗi dòng một mẫu, hỗ trợ {date})",
+                "Commit message templates (one per line, {date} is supported)"
+            ))
                 .size(11)
                 .color(role::SECONDARY_LABEL),
             field(
@@ -277,7 +303,7 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
 
         let mut schedule_block = column![
             row![
-                text("Khung giờ Commit & Mẫu Message")
+                text(t!("Khung giờ Commit & Mẫu Message", "Commit hours & message templates"))
                     .size(13)
                     .color(role::LABEL)
                     .width(Length::Fill),
@@ -300,7 +326,7 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
         ]
         .spacing(8);
 
-        let mut save_schedule_btn = pressable(text("Lưu khung giờ & message").size(12), ButtonKind::Primary, None)
+        let mut save_schedule_btn = pressable(text(t!("Lưu khung giờ & message", "Save hours & messages")).size(12), ButtonKind::Primary, None)
             .padding([7, 13]);
         if props.config_loaded && !props.busy && schedule_validation.is_ok() {
             save_schedule_btn = save_schedule_btn.on_press(props.on_save_schedule);
@@ -317,12 +343,12 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
 
         let table_header = container(
             row![
-                text("Ngày")
+                text(t!("Ngày", "Date"))
                     .font(theme::UI_FONT_MEDIUM)
                     .size(11)
                     .color(role::SECONDARY_LABEL)
                     .width(Length::Fixed(DATE_COLUMN_W)),
-                text("Thời gian")
+                text(t!("Thời gian", "Time"))
                     .font(theme::UI_FONT_MEDIUM)
                     .size(11)
                     .color(role::SECONDARY_LABEL)
@@ -403,26 +429,29 @@ pub fn commits_detail<'a, Message: Clone + 'a>(
             preview_col = preview_col.push(text(caption).size(11).color(role::SECONDARY_LABEL));
         }
         preview_col = preview_col.push(
-            text(format!(
-                "Nhấn 'Tạo {} commit (Local)' ở cột bên phải để ghi vào repo cục bộ, hoặc '← Sửa nháp' để chỉnh lại trên biểu đồ.",
-                preview.total_commits
-            ))
+            text(tf!(
+                    "Nhấn 'Tạo {} commit (Local)' ở cột bên phải để ghi vào repo cục bộ, hoặc '← Sửa nháp' để chỉnh lại trên biểu đồ.", preview.total_commits;
+                    "Press 'Create {} (local)' on the right to write to the local repo, or '← Edit draft' to change it on the graph.", lang::plural(preview.total_commits, "commit")
+                ))
             .size(11)
             .color(role::SECONDARY_LABEL),
         );
         blocks.push(preview_col.into());
     } else if !props.planned_entries_empty {
         blocks.push(sub_card(
-            text(format!(
-                "Nhấn 'Xem trước {} commit →' ở cột bên phải (hoặc 'Tải lại preview') để xem danh sách dry-run trước khi tạo.",
-                props.planned_commit_total
-            ))
+            text(tf!(
+                    "Nhấn 'Xem trước {} commit →' ở cột bên phải (hoặc 'Tải lại preview') để xem danh sách dry-run trước khi tạo.", props.planned_commit_total;
+                    "Press 'Preview {} →' on the right (or 'Reload preview') to see the dry-run list first.", lang::plural(props.planned_commit_total, "commit")
+                ))
             .size(12)
             .color(role::SECONDARY_LABEL),
         ));
     } else if props.ahead_count == 0 {
         blocks.push(sub_card(
-            text("Chưa có ô nháp hợp lệ cho năm đang chọn — hãy tô trên biểu đồ hoặc dùng Auto-fill ở Bước 3.")
+            text(t!(
+                "Chưa có ô nháp hợp lệ cho năm đang chọn — hãy tô trên biểu đồ hoặc dùng Auto-fill ở Bước 3.",
+                "No valid draft for the selected year — paint on the graph or use Auto-fill in Step 3."
+            ))
                 .size(12)
                 .color(role::SECONDARY_LABEL),
         ));
@@ -450,7 +479,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
     let mut reload_preview_btn = pressable(
         row![
             icons::icon(IconKind::Refresh, 14.0, role::SECONDARY_LABEL),
-            text("Tải lại preview")
+            text(t!("Tải lại preview", "Reload preview"))
                 .font(theme::UI_FONT_MEDIUM)
                 .size(11),
         ]
@@ -475,10 +504,10 @@ pub fn step_commits<'a, Message: Clone + 'a>(
     let schedule_toggle_btn = pressable(
         row![
             icons::icon(IconKind::Schedule, 14.0, role::SECONDARY_LABEL),
-            text(format!(
-                "Khung giờ & mẫu ({}:00–{}:00)",
-                props.saved_start_hour, props.saved_end_hour
-            ))
+            text(tf!(
+                    "Khung giờ & mẫu ({}:00–{}:00)",
+                    "Hours & templates ({}:00–{}:00)", props.saved_start_hour, props.saved_end_hour
+                ))
             .font(theme::UI_FONT_MEDIUM)
             .size(11),
             icons::icon(schedule_chevron, 14.0, role::SECONDARY_LABEL),
@@ -497,8 +526,8 @@ pub fn step_commits<'a, Message: Clone + 'a>(
     let undo_btn = hold_confirm_button(
         HoldConfirmButton::new(
             props.undo_hold,
-            "Giữ để Undo",
-            "Đang giữ Undo…",
+            t!("Giữ để Undo", "Hold to undo"),
+            t!("Đang giữ Undo…", "Holding to undo…"),
             props.on_undo_hold_start,
             props.on_undo_hold_cancel,
         )
@@ -539,7 +568,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                         .size(12)
                         .color(role::WARNING)
                         .wrapping(text::Wrapping::WordOrGlyph),
-                    pressable(text("Mở Bước 2 →").size(11), ButtonKind::Secondary, None)
+                    pressable(text(t!("Mở Bước 2 →", "Open Step 2 →")).size(11), ButtonKind::Secondary, None)
                         .padding([4, 10])
                         .width(Length::Fill)
                         .on_press((props.on_select_step)(StepId::Repo)),
@@ -565,7 +594,10 @@ pub fn step_commits<'a, Message: Clone + 'a>(
         blocks.push(
             container(
                 column![
-                    text("Trạng thái repo chưa được xác nhận sau lỗi thao tác gần nhất — hãy tải lại trạng thái trước khi tạo/hoàn tác commit.")
+                    text(t!(
+                        "Trạng thái repo chưa được xác nhận sau lỗi thao tác gần nhất — hãy tải lại trạng thái trước khi tạo/hoàn tác commit.",
+                        "The repo status is not confirmed since the last operation failed — reload the status before creating or undoing commits."
+                    ))
                         .size(12)
                         .color(role::WARNING)
                         .wrapping(text::Wrapping::WordOrGlyph),
@@ -585,7 +617,10 @@ pub fn step_commits<'a, Message: Clone + 'a>(
             let confirm_box = container(
                 check(
                     props.confirmed_large_batch,
-                    "Xác nhận tạo đợt lớn hơn 500 commit cục bộ",
+                    t!(
+                        "Xác nhận tạo đợt lớn hơn 500 commit cục bộ",
+                        "Yes, create a batch of more than 500 local commits"
+                    ),
                     Some((props.on_toggle_large_batch_confirm)(!props.confirmed_large_batch)),
                 )
                 .size(15.0)
@@ -612,18 +647,18 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                         row![
                             icons::icon(IconKind::WarningTriangle, 20.0, role::WARNING),
                             column![
-                                text(format!(
-                                    "Đợt tạo lớn ({} commits) vượt ngưỡng an toàn {}",
-                                    preview.total_commits, preview.threshold
-                                ))
+                                text(tf!(
+                                        "Đợt tạo lớn ({} commits) vượt ngưỡng an toàn {}",
+                                        "This large batch ({} commits) is above the safe limit of {}", preview.total_commits, preview.threshold
+                                    ))
                                 .font(theme::UI_FONT_SEMIBOLD)
                                 .size(12)
                                 .color(role::WARNING)
                                 .wrapping(text::Wrapping::WordOrGlyph),
-                                text(format!(
-                                    "Tick ô bên dưới để mở khóa nút Tạo {} commits (Local) ở cuối cột này.",
-                                    preview.total_commits
-                                ))
+                                text(tf!(
+                                        "Tick ô bên dưới để mở khóa nút Tạo {} commits (Local) ở cuối cột này.",
+                                        "Tick the box below to unlock 'Create {} commits (local)' at the end of this column.", preview.total_commits
+                                    ))
                                 .size(12)
                                 .color(role::LABEL)
                                 .wrapping(text::Wrapping::WordOrGlyph),
@@ -650,7 +685,7 @@ pub fn step_commits<'a, Message: Clone + 'a>(
     if props.preview.is_none() && props.ahead_count > 0 {
         blocks.push(sub_card(
             column![
-                text("Lệnh kiểm tra thủ công (terminal)")
+                text(t!("Lệnh kiểm tra thủ công (terminal)", "Commands to check by hand (terminal)"))
                     .size(12)
                     .color(role::LABEL),
                 container(
