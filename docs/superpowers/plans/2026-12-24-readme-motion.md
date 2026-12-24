@@ -40,5 +40,5 @@ the action. The READMEs show them in `<picture>` elements with a still JPEG insi
 
 ### Task 3: Review and pull request
 
-- [ ] A fresh Opus 5.6 worker reviews the branch; its findings are handled.
-- [ ] Push and open the pull request.
+- [x] A fresh Opus 5.6 worker reviews the branch; its findings are handled.
+- [x] Push and open the pull request.

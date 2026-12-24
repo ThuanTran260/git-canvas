@@ -15,7 +15,7 @@
 </div>
 
 <p align="center">
-  <a href="docs/videos/demo.mp4"><picture><source srcset="docs/images/en/hero.webp" type="image/webp"><img src="docs/images/en/hero.jpg" alt="Days are painted by hand on a contribution graph, then Auto-fill writes GIT across it" width="100%"></picture></a>
+  <a href="docs/videos/demo.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/images/en/hero.jpg"><source srcset="docs/images/en/hero.webp" type="image/webp"><img src="docs/images/en/hero.jpg" alt="Days are painted by hand on a contribution graph, then Auto-fill writes GIT across it" width="100%"></picture></a>
 </p>
 
 <p align="center"><a href="docs/videos/demo.mp4"><b>Watch the full video (52 s)</b></a></p>
@@ -32,7 +32,7 @@ Sync the graph of your account, then drag across it to paint days, with a brush 
 
 </td>
 <td width="50%">
-  <picture><source srcset="docs/images/en/paint.webp" type="image/webp"><img src="docs/images/en/paint.jpg" alt="Dragging across the contribution graph paints five days, and the draft lists each one" width="100%"></picture>
+  <a href="docs/images/en/paint.webp"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/images/en/paint.jpg"><source srcset="docs/images/en/paint.webp" type="image/webp"><img src="docs/images/en/paint.jpg" alt="Dragging across the contribution graph paints five days, and the draft counts them" width="100%"></picture></a>
 </td>
 </tr>
 <tr>
@@ -44,7 +44,7 @@ Choose a natural random pattern, pixel text or a continuous streak, and see it b
 
 </td>
 <td width="50%">
-  <picture><source srcset="docs/images/en/auto-fill.webp" type="image/webp"><img src="docs/images/en/auto-fill.jpg" alt="GIT is typed into the Auto-fill dialog and appears on the contribution graph" width="100%"></picture>
+  <a href="docs/images/en/auto-fill.webp"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/images/en/auto-fill.jpg"><source srcset="docs/images/en/auto-fill.webp" type="image/webp"><img src="docs/images/en/auto-fill.jpg" alt="GIT is typed into the Auto-fill dialog and appears on the contribution graph" width="100%"></picture></a>
 </td>
 </tr>
 <tr>
@@ -52,11 +52,11 @@ Choose a natural random pattern, pixel text or a continuous streak, and see it b
 
 ### Check first, then commit
 
-See the date, time and message of every commit before anything is written. Commits are created locally, in a repository you choose. Nothing reaches GitHub until you push, and you can undo the last batch as long as it has not been pushed.
+See the date, time and message of the planned commits before anything is written. Commits are created locally, in a repository you choose. Nothing reaches GitHub until you push, and you can undo the last batch as long as it has not been pushed.
 
 </td>
 <td width="50%">
-  <picture><source srcset="docs/images/en/commit.webp" type="image/webp"><img src="docs/images/en/commit.jpg" alt="A list of 120 planned commits, then the button that creates them, and the painted days turn green" width="100%"></picture>
+  <a href="docs/images/en/commit.webp"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/images/en/commit.jpg"><source srcset="docs/images/en/commit.webp" type="image/webp"><img src="docs/images/en/commit.jpg" alt="A list of 120 planned commits, then the button that creates them, and the painted days turn green" width="100%"></picture></a>
 </td>
 </tr>
 <tr>
@@ -68,7 +68,7 @@ Go from a repository to its days, commits, pull requests, comments and changed f
 
 </td>
 <td width="50%">
-  <picture><source srcset="docs/images/en/explore.webp" type="image/webp"><img src="docs/images/en/explore.jpg" alt="A map opens from a repository to a commit and its files, and the diff of one file is read in place" width="100%"></picture>
+  <a href="docs/images/en/explore.webp"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/images/en/explore.jpg"><source srcset="docs/images/en/explore.webp" type="image/webp"><img src="docs/images/en/explore.jpg" alt="A map opens from a repository to a commit and its files, and the diff of one file is read in place" width="100%"></picture></a>
 </td>
 </tr>
 </table>

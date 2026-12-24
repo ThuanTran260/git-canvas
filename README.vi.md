@@ -15,7 +15,7 @@
 </div>
 
 <p align="center">
-  <a href="docs/videos/demo.mp4"><picture><source srcset="docs/images/vi/hero.webp" type="image/webp"><img src="docs/images/vi/hero.jpg" alt="Tô vài ngày bằng tay trên biểu đồ contribution, rồi Auto-fill viết chữ GIT lên đó" width="100%"></picture></a>
+  <a href="docs/videos/demo.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/images/vi/hero.jpg"><source srcset="docs/images/vi/hero.webp" type="image/webp"><img src="docs/images/vi/hero.jpg" alt="Tô vài ngày bằng tay trên biểu đồ contribution, rồi Auto-fill viết chữ GIT lên đó" width="100%"></picture></a>
 </p>
 
 <p align="center"><a href="docs/videos/demo.mp4"><b>Xem video đầy đủ (52 giây, giao diện tiếng Anh)</b></a></p>
@@ -32,7 +32,7 @@
 
 </td>
 <td width="50%">
-  <picture><source srcset="docs/images/vi/paint.webp" type="image/webp"><img src="docs/images/vi/paint.jpg" alt="Kéo chuột trên biểu đồ để tô năm ngày, bản nháp liệt kê từng ngày" width="100%"></picture>
+  <a href="docs/images/vi/paint.webp"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/images/vi/paint.jpg"><source srcset="docs/images/vi/paint.webp" type="image/webp"><img src="docs/images/vi/paint.jpg" alt="Kéo chuột trên biểu đồ để tô năm ngày, bản nháp đếm số ngày đã tô" width="100%"></picture></a>
 </td>
 </tr>
 <tr>
@@ -44,7 +44,7 @@ Chọn kiểu ngẫu nhiên tự nhiên, chữ pixel hoặc chuỗi liên tục,
 
 </td>
 <td width="50%">
-  <picture><source srcset="docs/images/vi/auto-fill.webp" type="image/webp"><img src="docs/images/vi/auto-fill.jpg" alt="Gõ GIT trong hộp thoại Auto-fill và chữ hiện lên biểu đồ" width="100%"></picture>
+  <a href="docs/images/vi/auto-fill.webp"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/images/vi/auto-fill.jpg"><source srcset="docs/images/vi/auto-fill.webp" type="image/webp"><img src="docs/images/vi/auto-fill.jpg" alt="Gõ GIT trong hộp thoại Auto-fill và chữ hiện lên biểu đồ" width="100%"></picture></a>
 </td>
 </tr>
 <tr>
@@ -52,11 +52,11 @@ Chọn kiểu ngẫu nhiên tự nhiên, chữ pixel hoặc chuỗi liên tục,
 
 ### Kiểm tra trước, tạo commit sau
 
-Xem ngày, giờ và message của từng commit trước khi ghi. Commit được tạo cục bộ trong repository bạn chọn. Chưa có gì lên GitHub cho đến khi bạn push, và bạn có thể hoàn tác đợt gần nhất nếu chưa push.
+Xem ngày, giờ và message của các commit dự kiến trước khi ghi. Commit được tạo cục bộ trong repository bạn chọn. Chưa có gì lên GitHub cho đến khi bạn push, và bạn có thể hoàn tác đợt gần nhất nếu chưa push.
 
 </td>
 <td width="50%">
-  <picture><source srcset="docs/images/vi/commit.webp" type="image/webp"><img src="docs/images/vi/commit.jpg" alt="Danh sách 120 commit dự kiến, rồi nút tạo commit, và các ngày đã tô chuyển sang màu xanh" width="100%"></picture>
+  <a href="docs/images/vi/commit.webp"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/images/vi/commit.jpg"><source srcset="docs/images/vi/commit.webp" type="image/webp"><img src="docs/images/vi/commit.jpg" alt="Danh sách 120 commit dự kiến, rồi nút tạo commit, và các ngày đã tô chuyển sang màu xanh" width="100%"></picture></a>
 </td>
 </tr>
 <tr>
@@ -68,7 +68,7 @@ Xem ngày, giờ và message của từng commit trước khi ghi. Commit đư�
 
 </td>
 <td width="50%">
-  <picture><source srcset="docs/images/vi/explore.webp" type="image/webp"><img src="docs/images/vi/explore.jpg" alt="Bản đồ mở từ repository đến commit và các file, rồi đọc diff của một file ngay tại chỗ" width="100%"></picture>
+  <a href="docs/images/vi/explore.webp"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/images/vi/explore.jpg"><source srcset="docs/images/vi/explore.webp" type="image/webp"><img src="docs/images/vi/explore.jpg" alt="Bản đồ mở từ repository đến commit và các file, rồi đọc diff của một file ngay tại chỗ" width="100%"></picture></a>
 </td>
 </tr>
 </table>
