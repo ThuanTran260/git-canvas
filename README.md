@@ -32,7 +32,7 @@ cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-CI (`.github/workflows/ci.yml`) chạy `cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings` và `cargo audit` trên `Cargo.lock` ở root workspace.
+CI (`.github/workflows/ci.yml`) chạy cùng những kiểm tra này trong ba job song song: test của `git-canvas-desktop`; clippy và test của các crate còn lại; `cargo audit` trên `Cargo.lock` ở root workspace.
 
 ## Đóng gói bản phát hành
 

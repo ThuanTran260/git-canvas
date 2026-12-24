@@ -8,12 +8,25 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request replaces its older run; a run on main is never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+
 jobs:
-  windows:
+  # `desktop` and `checks` together run what `cargo test --workspace` runs.
+  desktop:
+    name: Desktop tests
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
+    env:
+      # Backtraces keep their files and lines; the build and its cache get much smaller.
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -21,14 +34,61 @@ jobs:
         # Channel, components and profile come from rust-toolchain.toml.
         run: rustup toolchain install
 
-      - name: cargo test
-        run: cargo test --workspace --locked
+      - name: Cache built dependencies
+        # The crates of this repository are always built again: a checkout makes their files newer.
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            target
+          key: desktop-tests-${{ hashFiles('rust-toolchain.toml', '.github/workflows/ci.yml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: desktop-tests-${{ hashFiles('rust-toolchain.toml', '.github/workflows/ci.yml') }}-
+
+      - name: cargo test (desktop)
+        # Optimized dependencies draw and lay out more than twice as fast. Our own code, its
+        # debug assertions and its overflow checks stay as in a plain `cargo test`.
+        run: cargo test -p git-canvas-desktop --locked --config "profile.test.package.'*'.opt-level=1"
+
+  checks:
+    name: Clippy, core and xtask tests
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
 
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: cargo test (everything but desktop)
+        run: cargo test --workspace --exclude git-canvas-desktop --locked
+
+  audit:
+    name: cargo audit
+    # Reads only Cargo.lock, so the system it runs on makes no difference.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VERSION: 0.23.0
+      SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked --version 0.23.0
+        # The release of RustSec itself, checked against the hash above, in the place of an 11 minute build.
+        run: |
+          name="cargo-audit-x86_64-unknown-linux-musl-v$VERSION"
+          curl --fail --silent --show-error --location --retry 3 --output "$RUNNER_TEMP/audit.tgz" \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv$VERSION/$name.tgz"
+          echo "$SHA256  $RUNNER_TEMP/audit.tgz" | sha256sum --check
+          tar --extract --gzip --file "$RUNNER_TEMP/audit.tgz" --directory "$RUNNER_TEMP" --strip-components 1 "$name/cargo-audit"
 
       - name: cargo audit
-        run: cargo audit
+        run: '"$RUNNER_TEMP/cargo-audit" audit'
