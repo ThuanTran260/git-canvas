@@ -14,27 +14,64 @@
 
 </div>
 
-[![Xem video giới thiệu 52 giây (giao diện tiếng Anh)](docs/images/demo-poster.png)](docs/videos/demo.mp4)
+<p align="center">
+  <a href="docs/videos/demo.mp4"><picture><source srcset="docs/images/vi/hero.webp" type="image/webp"><img src="docs/images/vi/hero.jpg" alt="Tô vài ngày bằng tay trên biểu đồ contribution, rồi Auto-fill viết chữ GIT lên đó" width="100%"></picture></a>
+</p>
+
+<p align="center"><a href="docs/videos/demo.mp4"><b>Xem video đầy đủ (52 giây, giao diện tiếng Anh)</b></a></p>
 
 ## Tính năng
 
+<table>
+<tr>
+<td width="50%" valign="middle">
+
 ### Tô biểu đồ
 
-Đồng bộ biểu đồ của tài khoản, rồi kéo chuột để tô từng ngày; cọ quyết định số commit mỗi ngày. **Auto-fill** có thể tô giúp bạn: ngẫu nhiên tự nhiên, vẽ chữ pixel hoặc chuỗi liên tục. Mặc định app chỉ tô các ngày trống.
+Đồng bộ biểu đồ của tài khoản, rồi kéo chuột để tô từng ngày; cọ quyết định số commit mỗi ngày. Mặc định app chỉ tô các ngày trống.
 
-![Tô các ngày trên biểu đồ contribution](docs/images/paint.png)
+</td>
+<td width="50%">
+  <picture><source srcset="docs/images/vi/paint.webp" type="image/webp"><img src="docs/images/vi/paint.jpg" alt="Kéo chuột trên biểu đồ để tô năm ngày, bản nháp liệt kê từng ngày" width="100%"></picture>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
+
+### Để Auto-fill vẽ giúp
+
+Chọn kiểu ngẫu nhiên tự nhiên, chữ pixel hoặc chuỗi liên tục, và xem trước khi đưa vào bản nháp.
+
+</td>
+<td width="50%">
+  <picture><source srcset="docs/images/vi/auto-fill.webp" type="image/webp"><img src="docs/images/vi/auto-fill.jpg" alt="Gõ GIT trong hộp thoại Auto-fill và chữ hiện lên biểu đồ" width="100%"></picture>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
 
 ### Kiểm tra trước, tạo commit sau
 
-Xem trước từng commit với ngày, giờ và message trước khi ghi. Commit được tạo cục bộ trong repository bạn chọn. Chưa có gì lên GitHub cho đến khi bạn push, và bạn có thể hoàn tác đợt gần nhất nếu chưa push.
+Xem ngày, giờ và message của từng commit trước khi ghi. Commit được tạo cục bộ trong repository bạn chọn. Chưa có gì lên GitHub cho đến khi bạn push, và bạn có thể hoàn tác đợt gần nhất nếu chưa push.
 
-![Danh sách commit xem trước](docs/images/commit.png)
+</td>
+<td width="50%">
+  <picture><source srcset="docs/images/vi/commit.webp" type="image/webp"><img src="docs/images/vi/commit.jpg" alt="Danh sách 120 commit dự kiến, rồi nút tạo commit, và các ngày đã tô chuyển sang màu xanh" width="100%"></picture>
+</td>
+</tr>
+<tr>
+<td width="50%" valign="middle">
 
 ### Khám phá repository
 
-Một bản đồ phóng to, thu nhỏ được: từ repo đến ngày, commit, pull request, bình luận và file đã đổi. Bấm một file để đọc diff ngay trên bản đồ. Mục này chỉ đọc.
+Đi từ repo đến ngày, commit, pull request, bình luận và file đã đổi trên một bản đồ phóng to, thu nhỏ được. Bấm một file để đọc diff ngay tại đó. Mục này chỉ đọc.
 
-![Bản đồ một repository với diff đang mở](docs/images/explore.png)
+</td>
+<td width="50%">
+  <picture><source srcset="docs/images/vi/explore.webp" type="image/webp"><img src="docs/images/vi/explore.jpg" alt="Bản đồ mở từ repository đến commit và các file, rồi đọc diff của một file ngay tại chỗ" width="100%"></picture>
+</td>
+</tr>
+</table>
 
 ### Tiếng Việt và tiếng Anh
 
