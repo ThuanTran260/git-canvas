@@ -35,6 +35,7 @@ jobs:
     timeout-minutes: 60
     outputs:
       version: ${{ steps.version.outputs.version }}
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -110,6 +111,7 @@ jobs:
           cp "release/GitHub Contribution Filler Portable $VERSION.exe" "assets/GitHub-Contribution-Filler-Portable-$VERSION.exe"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         with:
           name: release-files
           path: assets/
@@ -131,7 +133,7 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-files
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
           path: assets
 
       - name: Install minisign
@@ -186,13 +188,25 @@ jobs:
     env:
       VERSION: ${{ needs.build.outputs.version }}
     steps:
+      - name: Compare the version with the tag
+        # VERSION comes from the job that runs the code of the dependencies. The tag does not.
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::the build says version '$VERSION', but the tag is '$TAG': nothing is signed"
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-files
+          # By id: an artifact that another job puts under the same name is not taken.
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
           path: assets
 
       - name: Install minisign
@@ -228,9 +242,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          # A draft first: the app must never see a release that still lacks a file.
-          gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file "docs/releases/$VERSION.md" \
+          # One command. With files attached, gh makes the release a draft, uploads them, and only
+          # then makes that same release public, so the app never sees one that lacks a file. If an
+          # upload or the publishing fails, gh deletes its draft, and it refuses a tag that already
+          # has a public release. A --draft of our own would switch both guards off (gh 2.107.0,
+          # pkg/cmd/release/create/create.go).
+          gh release create "$TAG" --verify-tag --latest --title "$TAG" --notes-file "docs/releases/$VERSION.md" \
             "assets/GitHub-Contribution-Filler-Setup-$VERSION.exe" \
             "assets/GitHub-Contribution-Filler-Setup-$VERSION.exe.minisig" \
             "assets/GitHub-Contribution-Filler-Portable-$VERSION.exe"
-          gh release edit "$TAG" --draft=false --latest

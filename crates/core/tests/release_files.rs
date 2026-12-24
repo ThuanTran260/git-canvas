@@ -15,22 +15,40 @@ fn repository_path(path: &str) -> PathBuf {
 fn the_workflow_publishes_the_name_the_app_asks_for() {
     let workflow = fs::read_to_string(repository_path(".github/workflows/release.yml"))
         .expect("read release.yml");
-    // Only the file list of the release counts: no pull request runs that step.
-    let uploaded = workflow
-        .split_once("gh release create")
-        .and_then(|(_, rest)| rest.split_once("gh release edit"))
-        .map(|(files, _)| files)
-        .expect("release.yml creates a release, then makes it public");
+    // The commands as the shell reads them: without comments, continued lines joined.
+    let commands = workflow
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("\\\n", " ");
+    // Only the files of the release itself count: no pull request runs that step.
+    let publish = commands
+        .lines()
+        .find(|line| line.contains("gh release create"))
+        .expect("release.yml creates a release");
 
     let version = Version::parse("1.2.3").expect("a version");
     let setup = setup_file_name(version).replace("1.2.3", "$VERSION");
     for name in [setup.clone(), format!("{setup}.minisig")] {
         // With its quotes, so that the signature's name does not stand in for the exe's.
         assert!(
-            uploaded.contains(&format!("\"assets/{name}\"")),
+            publish.contains(&format!("\"assets/{name}\"")),
             "release.yml does not upload {name}"
         );
     }
+
+    // With the files and without --draft, gh itself keeps the release a draft until every file is
+    // up, and deletes it if one fails. A draft of our own, made public by tag afterwards, has
+    // neither guard: a second run could publish the incomplete draft of the first.
+    assert!(
+        !commands.contains("--draft") && !publish.split_whitespace().any(|word| word == "-d"),
+        "release.yml makes its own draft"
+    );
+    assert!(
+        !commands.contains("gh release edit"),
+        "release.yml edits a release after creating it"
+    );
 }
 
 #[test]
@@ -48,13 +66,24 @@ fn every_release_note_has_both_languages() {
         assert!(!notes.en.is_empty(), "{name}: no English notes");
         // A missing part is replaced by the other, which makes the two equal.
         assert_ne!(notes.vi, notes.en, "{name}: one language part is missing");
-        // The app shows only so many lines, so long: what is written must arrive whole.
-        for line in body.lines().filter_map(|line| line.trim().strip_prefix("- ")) {
-            assert!(
-                notes.vi.iter().chain(&notes.en).any(|shown| shown == line.trim()),
-                "{name}: the app cuts or drops this line: {line}"
-            );
-        }
+        // The app shows only so many lines, so long: what is written must arrive whole. It takes
+        // every line that is not a heading, with or without a list marker.
+        let mut written: Vec<&str> = body
+            .lines()
+            .filter(|line| !line.starts_with("# ") && !line.starts_with("## "))
+            .map(|line| {
+                let line = line.trim_start();
+                line.strip_prefix("- ")
+                    .or_else(|| line.strip_prefix("* "))
+                    .unwrap_or(line)
+                    .trim()
+            })
+            .filter(|line| !line.is_empty())
+            .collect();
+        let mut shown: Vec<&str> = notes.vi.iter().chain(&notes.en).map(String::as_str).collect();
+        written.sort_unstable();
+        shown.sort_unstable();
+        assert_eq!(shown, written, "{name}: the app cuts or drops a line");
         checked += 1;
     }
     assert!(checked > 0, "docs/releases holds no X.Y.Z.md");
