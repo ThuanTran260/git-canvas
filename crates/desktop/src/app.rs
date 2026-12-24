@@ -89,7 +89,7 @@ use crate::views::steps::Stagger;
 use crate::views::steps::step_sync::{
     step_sync, sync_detail, sync_primary, StepSyncProps, YearChoice,
 };
-use crate::views::update_card::{self, update_card};
+use crate::views::update_card::{self, update_card, Hold};
 use crate::widgets::heatmap::{
     find_cell_coords, heatmap_canvas, heatmap_fitted_height, FxView, HeatmapCaches, HeatmapCanvas,
     HeatmapVeil,
@@ -2187,7 +2187,7 @@ impl App {
                 let unseen = self.update_card_unseen();
                 let context = update::Context {
                     storage_dir: self.services.storage.storage_dir(),
-                    busy: self.holds_the_update(),
+                    busy: self.holds_the_update().is_some(),
                     unseen,
                     today: self.today,
                     year: self.year_option,
@@ -4283,11 +4283,14 @@ impl App {
         self.boot_screen_up() || self.autofill_modal.open || self.anim.is_modal_visible()
     }
 
-    /// The update may not close the app now: a repository operation runs, or a folder window is
-    /// open, under which nothing closes. The card is drawn and its messages are answered by this
-    /// one rule.
-    fn holds_the_update(&self) -> bool {
-        self.session.is_repo_busy() || self.folder_window_open
+    /// What keeps the update from closing the app now, if anything: a repository operation, or
+    /// else an open folder window, under which nothing closes. The card is drawn and its messages
+    /// are answered by this one rule.
+    fn holds_the_update(&self) -> Option<Hold> {
+        if self.session.is_repo_busy() {
+            return Some(Hold::Repository);
+        }
+        self.folder_window_open.then_some(Hold::FolderWindow)
     }
 
     /// The person cannot have read the card: it is covered, or has not come in far enough. The
@@ -4453,10 +4456,10 @@ impl App {
         let card_open = self.updates.card_open();
         let covered = self.update_card_covered();
         let card = !covered && (card_open || self.anim.is_update_visible());
-        let busy = self.holds_the_update();
+        let held = self.holds_the_update();
         let drawn = card.then(|| {
             let progress = self.anim.update_eased();
-            update_card(&self.updates, busy, progress, !card_open).map(Message::Update)
+            update_card(&self.updates, held, progress, !card_open).map(Message::Update)
         });
         // For a moment after "Hide" and "Later" the card's place takes no press.
         let shut = self.card_put_away.filter(|_| !card_open && !covered);
@@ -4473,7 +4476,7 @@ impl App {
         }
         // Always there: a toast that has left the stack still has to fade out. The toasts stand
         // at the card's edge of the window, and move aside when they would meet it.
-        let measured = card.then(|| update_card::measured(&self.updates, busy)).flatten();
+        let measured = card.then(|| update_card::measured(&self.updates, held)).flatten();
         root = root.push(update_card::make_room(
             toast_stack(&self.toasts, Message::DismissToast),
             measured.map(|card| card.map(Message::Update)),

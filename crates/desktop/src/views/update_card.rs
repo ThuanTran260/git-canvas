@@ -34,15 +34,24 @@ pub fn is_seen(progress: f32) -> bool {
     progress >= SEEN
 }
 
+/// What keeps "Update" and "Install and restart" from doing anything, for the card to say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// A repository operation runs.
+    Repository,
+    /// The system's window to choose a folder is open.
+    FolderWindow,
+}
+
 /// The card in its place at the top right. `progress` is how far it is in (`0.0..=1.0`); a
 /// `closing` one is only seen. Around the card nothing is taken from what is under this layer.
 pub fn update_card<'a>(
     updates: &'a Updates,
-    busy: bool,
+    held: Option<Hold>,
     progress: f32,
     closing: bool,
 ) -> Element<'a, Message> {
-    let Some(body) = body(updates, busy) else { return nothing() };
+    let Some(body) = body(updates, held) else { return nothing() };
     let card = reveal(panel(body), progress, glass::toast_card_style);
     // Presses and wheel turns on the card stay on it. Before it can be seen and on its way out
     // they do nothing; a leaving card that is nearly gone lets them through.
@@ -204,8 +213,8 @@ impl<M> Widget<M, Theme, Renderer> for Place<'_, M> {
 }
 
 /// The card as it is drawn, for [`make_room`] to measure.
-pub fn measured(updates: &Updates, busy: bool) -> Option<Element<'_, Message>> {
-    body(updates, busy).map(|body| panel(body).into())
+pub fn measured(updates: &Updates, held: Option<Hold>) -> Option<Element<'_, Message>> {
+    body(updates, held).map(|body| panel(body).into())
 }
 
 /// The toasts stand at the same edge as the card. This is their layer, moved aside while they and
@@ -399,19 +408,26 @@ fn nothing<'a, M: 'a>() -> Element<'a, M> {
 }
 
 /// What the card holds in this state; `None` if the state has no card to draw.
-fn body(updates: &Updates, busy: bool) -> Option<Element<'_, Message>> {
+fn body(updates: &Updates, held: Option<Hold>) -> Option<Element<'_, Message>> {
+    let busy = held.is_some();
     let running = updates.running();
     let later = || action(t!("Để sau", "Later"), ButtonKind::Secondary, Some(Message::Later));
     let card = match updates.phase() {
         Phase::Found => {
             let offer = updates.offered()?;
             let version = offer.version;
-            let (words, notes) = if busy {
-                let words = t!(
+            let reason = held.map(|held| match held {
+                Hold::Repository => t!(
                     "Đang có thao tác với repository. Bạn có thể cập nhật khi thao tác xong.",
                     "A repository operation is running. You can update when it finishes."
-                );
-                (words.to_string(), &[][..])
+                ),
+                Hold::FolderWindow => t!(
+                    "Cửa sổ chọn thư mục đang mở. Đóng cửa sổ đó rồi hãy cập nhật.",
+                    "The folder window is open. Close it to update."
+                ),
+            });
+            let (words, notes) = if let Some(reason) = reason {
+                (reason.to_string(), &[][..])
             } else if offer.notes.lines().is_empty() {
                 (tf!("Bạn đang dùng {running}.", "You have {running}."), &[][..])
             } else {
@@ -461,16 +477,19 @@ fn body(updates: &Updates, busy: bool) -> Option<Element<'_, Message>> {
         Phase::Quiet => return None,
         Phase::Ready => {
             let version = updates.offered()?.version;
-            let words = if busy {
-                t!(
+            let words = match held {
+                Some(Hold::Repository) => t!(
                     "Đang có thao tác với repository. Bạn có thể cài khi thao tác xong.",
                     "A repository operation is running. You can install when it finishes."
-                )
-            } else {
-                t!(
+                ),
+                Some(Hold::FolderWindow) => t!(
+                    "Cửa sổ chọn thư mục đang mở. Đóng cửa sổ đó rồi hãy cài.",
+                    "The folder window is open. Close it to install."
+                ),
+                None => t!(
                     "App sẽ đóng rồi tự mở lại. Các ngày đang vẽ được giữ nguyên.",
                     "The app will close and open again. Your painted days are kept."
-                )
+                ),
             };
             Card {
                 tone: tone_of_offer(busy),
@@ -648,7 +667,8 @@ pub(crate) mod test_support {
     };
     use git_canvas_core::workflow::ActivityKind;
 
-    use crate::app::tests::{gh_account, pin_mid_year, tick_frames};
+    use super::Hold;
+    use crate::app::tests::{gh_account, pin_mid_year, sample_config_and_status, tick_frames};
     use crate::app::{App, Message as AppMessage};
     use crate::update::Message;
     use crate::update_host::Host;
@@ -667,24 +687,29 @@ pub(crate) mod test_support {
         FoundWithoutNotes,
         FoundWithLongNotes,
         FoundBusy,
+        /// Found, with the folder window open.
+        FoundFolder,
         Downloading,
         /// "Try again" after a failed installation, before the release is found.
         Looking,
         Ready,
         ReadyBusy,
+        ReadyFolder,
         Failed,
         NotInstalled,
     }
 
-    pub const CASES: [Case; 10] = [
+    pub const CASES: [Case; 12] = [
         Case::Found,
         Case::FoundWithoutNotes,
         Case::FoundWithLongNotes,
         Case::FoundBusy,
+        Case::FoundFolder,
         Case::Downloading,
         Case::Looking,
         Case::Ready,
         Case::ReadyBusy,
+        Case::ReadyFolder,
         Case::Failed,
         Case::NotInstalled,
     ];
@@ -732,14 +757,14 @@ pub(crate) mod test_support {
                 Self::Found => send(found(notes()), false),
                 Self::FoundWithoutNotes => send(found(Notes::default()), false),
                 Self::FoundWithLongNotes => send(found(long_notes()), false),
-                Self::FoundBusy => send(found(notes()), true),
+                Self::FoundBusy | Self::FoundFolder => send(found(notes()), true),
                 Self::Downloading => {
                     send(found(notes()), false);
                     send(Message::Start, false);
                     send(Message::Percent(42), false);
                 }
                 Self::Looking => send(Message::Start, false),
-                Self::Ready | Self::ReadyBusy => {
+                Self::Ready | Self::ReadyBusy | Self::ReadyFolder => {
                     send(found(notes()), false);
                     send(Message::Start, true);
                     send(Message::Downloaded(Ok(verified())), true);
@@ -754,9 +779,13 @@ pub(crate) mod test_support {
             }
         }
 
-        /// Whether the repository is busy while the card is looked at.
-        pub fn busy(self) -> bool {
-            matches!(self, Self::FoundBusy | Self::ReadyBusy)
+        /// What holds the card back while it is looked at.
+        pub fn held(self) -> Option<Hold> {
+            match self {
+                Self::FoundBusy | Self::ReadyBusy => Some(Hold::Repository),
+                Self::FoundFolder | Self::ReadyFolder => Some(Hold::FolderWindow),
+                _ => None,
+            }
         }
     }
 
@@ -905,17 +934,30 @@ pub(crate) mod test_support {
         app
     }
 
+    /// Opens the folder window over a repository whose config is loaded. Its task is dropped:
+    /// nothing opens.
+    fn open_folder_window(app: &mut App) {
+        let loaded = Ok(sample_config_and_status("repo", 0));
+        let _ = app.update(AppMessage::RepoConfigLoaded(loaded));
+        let _ = app.update(AppMessage::PickRepoFolder);
+    }
+
     pub fn lead(app: &mut App, case: Case) {
+        let folder = case.held() == Some(Hold::FolderWindow);
+        if folder {
+            open_folder_window(app);
+        }
         case.drive(&mut |message, busy| {
-            if busy {
+            let repository = busy && !folder;
+            if repository {
                 app.session.activity_start(ActivityKind::Execute);
             }
             let _ = app.update(AppMessage::Update(message));
-            if busy {
+            if repository {
                 app.session.activity_end(ActivityKind::Execute, true);
             }
         });
-        if case.busy() {
+        if case.held() == Some(Hold::Repository) {
             app.session.activity_start(ActivityKind::Execute);
         }
         tick_frames(app, 45);
@@ -974,8 +1016,8 @@ mod tests {
         updates
     }
 
-    fn card(updates: &Updates, busy: bool) -> Element<'_, Message> {
-        update_card(updates, busy, 1.0, false)
+    fn card(updates: &Updates, held: Option<Hold>) -> Element<'_, Message> {
+        update_card(updates, held, 1.0, false)
     }
 
     fn texts(view: Element<'_, Message>) -> Vec<(Rectangle, String)> {
@@ -992,14 +1034,14 @@ mod tests {
     }
 
     /// The names of what a press on the word `label` publishes.
-    fn pressing(updates: &Updates, busy: bool, label: &str) -> Vec<String> {
-        let at = texts(card(updates, busy))
+    fn pressing(updates: &Updates, held: Option<Hold>, label: &str) -> Vec<String> {
+        let at = texts(card(updates, held))
             .into_iter()
             .find(|(_, text)| text == label)
-            .unwrap_or_else(|| panic!("no {label:?}: {:?}", words(card(updates, busy))))
+            .unwrap_or_else(|| panic!("no {label:?}: {:?}", words(card(updates, held))))
             .0
             .center();
-        click(card(updates, busy), at).iter().map(|message| format!("{message:?}")).collect()
+        click(card(updates, held), at).iter().map(|message| format!("{message:?}")).collect()
     }
 
     #[test]
@@ -1014,6 +1056,14 @@ mod tests {
         let busy_ready = (
             "Đang có thao tác với repository. Bạn có thể cài khi thao tác xong.",
             "A repository operation is running. You can install when it finishes.",
+        );
+        let folder_found = (
+            "Cửa sổ chọn thư mục đang mở. Đóng cửa sổ đó rồi hãy cập nhật.",
+            "The folder window is open. Close it to update.",
+        );
+        let folder_ready = (
+            "Cửa sổ chọn thư mục đang mở. Đóng cửa sổ đó rồi hãy cài.",
+            "The folder window is open. Close it to install.",
         );
         for (lang, en) in [(Lang::Vi, false), (Lang::En, true)] {
             with_lang(lang, || {
@@ -1054,6 +1104,9 @@ mod tests {
                         ],
                         Case::FoundWithLongNotes => continue,
                         Case::FoundBusy => vec![found.clone(), pick(busy_found.0, busy_found.1)],
+                        Case::FoundFolder => {
+                            vec![found.clone(), pick(folder_found.0, folder_found.1)]
+                        }
                         Case::Downloading => vec![
                             pick("Đang tải bản 9.9.9", "Downloading 9.9.9"),
                             pick(
@@ -1079,6 +1132,9 @@ mod tests {
                             ),
                         ],
                         Case::ReadyBusy => vec![ready.clone(), pick(busy_ready.0, busy_ready.1)],
+                        Case::ReadyFolder => {
+                            vec![ready.clone(), pick(folder_ready.0, folder_ready.1)]
+                        }
                         // The words of Windows end without a full stop.
                         Case::Failed => {
                             vec![failed.clone(), format!("{}. {still}", error.text())]
@@ -1089,15 +1145,18 @@ mod tests {
                         ],
                     };
                     match case {
-                        Case::Found | Case::FoundWithoutNotes | Case::FoundBusy => {
-                            wanted.extend(found_buttons.clone());
+                        Case::Found
+                        | Case::FoundWithoutNotes
+                        | Case::FoundBusy
+                        | Case::FoundFolder => wanted.extend(found_buttons.clone()),
+                        Case::Ready | Case::ReadyBusy | Case::ReadyFolder => {
+                            wanted.extend(ready_buttons.clone());
                         }
-                        Case::Ready | Case::ReadyBusy => wanted.extend(ready_buttons.clone()),
                         Case::Failed | Case::NotInstalled => wanted.extend(failed_buttons.clone()),
                         _ => {}
                     }
                     let updates = updates_in(dir.path(), case);
-                    assert_eq!(words(card(&updates, case.busy())), wanted, "{case:?} {lang:?}");
+                    assert_eq!(words(card(&updates, case.held())), wanted, "{case:?} {lang:?}");
                 }
             });
         }
@@ -1121,7 +1180,7 @@ mod tests {
                 (Case::NotInstalled, "Try again", "Start"),
             ] {
                 let updates = updates_in(dir.path(), case);
-                assert_eq!(pressing(&updates, false, label), [message], "{case:?} {label}");
+                assert_eq!(pressing(&updates, None, label), [message], "{case:?} {label}");
             }
         });
     }
@@ -1132,13 +1191,16 @@ mod tests {
         with_lang(Lang::En, || {
             for (case, label) in [(Case::Found, "Update"), (Case::Ready, "Install and restart")] {
                 let updates = updates_in(dir.path(), case);
-                assert_eq!(pressing(&updates, true, label), Vec::<String>::new(), "{case:?}");
-                // "Later" still works.
-                assert_eq!(pressing(&updates, true, "Later"), ["Later"], "{case:?}");
+                for held in [Some(Hold::Repository), Some(Hold::FolderWindow)] {
+                    let heard = pressing(&updates, held, label);
+                    assert_eq!(heard, Vec::<String>::new(), "{case:?} {held:?}");
+                    // "Later" still works.
+                    assert_eq!(pressing(&updates, held, "Later"), ["Later"], "{case:?} {held:?}");
+                }
             }
             // Downloading again is harmless: the installer then waits.
             let updates = updates_in(dir.path(), Case::Failed);
-            assert_eq!(pressing(&updates, true, "Try again"), ["Start"]);
+            assert_eq!(pressing(&updates, Some(Hold::Repository), "Try again"), ["Start"]);
         });
     }
 
@@ -1149,7 +1211,7 @@ mod tests {
 
     /// A card on its way out.
     fn leaving(updates: &Updates, progress: f32) -> Element<'_, Message> {
-        update_card(updates, false, progress, true)
+        update_card(updates, None, progress, true)
     }
 
     #[test]
@@ -1157,7 +1219,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         with_lang(Lang::En, || {
             let updates = updates_in(dir.path(), Case::Found);
-            let at = texts(card(&updates, false))
+            let at = texts(card(&updates, None))
                 .into_iter()
                 .find(|(_, text)| text == "Update")
                 .expect("Update")
@@ -1183,9 +1245,9 @@ mod tests {
             let failed = Phase::Failed(UpdateError::NotInstalled);
             assert_eq!((updates.phase(), updates.card_open()), (&failed, true));
             let never_retried = updates_in(dir.path(), Case::NotInstalled);
-            assert!(!words(card(&updates, false)).is_empty());
-            assert_eq!(words(card(&updates, false)), words(card(&never_retried, false)));
-            assert!(pixels(card(&updates, false)) == pixels(card(&never_retried, false)));
+            assert!(!words(card(&updates, None)).is_empty());
+            assert_eq!(words(card(&updates, None)), words(card(&never_retried, None)));
+            assert!(pixels(card(&updates, None)) == pixels(card(&never_retried, None)));
         });
     }
 
@@ -1204,7 +1266,7 @@ mod tests {
 
     /// The card, `progress` of the way in, over an app that hears everything.
     fn over_an_app_at<'a>(updates: &'a Updates, progress: f32) -> Element<'a, Under> {
-        over_everything(update_card(updates, false, progress, false).map(|_| Under::Card))
+        over_everything(update_card(updates, None, progress, false).map(|_| Under::Card))
     }
 
     /// `layer` over an app that hears everything.
@@ -1228,7 +1290,7 @@ mod tests {
     /// without one.
     fn place<'a>(updates: Option<&'a Updates>, shut: Option<Instant>) -> Element<'a, Under> {
         let card = updates.map(|updates| {
-            update_card(updates, false, 1.0, false).map(|_| Under::Card)
+            update_card(updates, None, 1.0, false).map(|_| Under::Card)
         });
         over_everything(keep_place(card, shut))
     }
@@ -1239,7 +1301,7 @@ mod tests {
         register_bundled_fonts_for_test();
         with_lang(Lang::En, || {
             let updates = updates_in(dir.path(), Case::Found);
-            let on = texts(card(&updates, false))[0].0.center();
+            let on = texts(card(&updates, None))[0].0.center();
             let soon = || Some(Instant::now() + Duration::from_secs(60));
             let pressed = |button| Event::Mouse(mouse::Event::ButtonPressed(button));
             let mut rig = Rig::new(SIZE.width, SIZE.height);
@@ -1454,7 +1516,7 @@ mod tests {
         with_lang(Lang::En, || {
             let updates = updates_in(dir.path(), Case::Found);
             // Its title, its empty corner and its notes: none of them a button.
-            let title = texts(card(&updates, false))[0].0.center();
+            let title = texts(card(&updates, None))[0].0.center();
             for at in [title, Point::new(584.0, 24.0), Point::new(936.0, 90.0)] {
                 for button in overlay_harness::BUTTONS {
                     let pressed = overlay_harness::press(over_an_app(&updates), SIZE, at, button);
@@ -1522,17 +1584,19 @@ mod tests {
     #[test]
     fn an_open_folder_window_greys_what_a_press_would_not_do() {
         with_lang(Lang::En, || {
-            for (case, label, message, reason) in [
+            for (case, label, message, reason, operation) in [
                 (
                     Case::Found,
                     "Update",
                     "Update(Start)",
+                    "The folder window is open. Close it to update.",
                     "A repository operation is running. You can update when it finishes.",
                 ),
                 (
                     Case::Ready,
                     "Install and restart",
                     "Update(Install)",
+                    "The folder window is open. Close it to install.",
                     "A repository operation is running. You can install when it finishes.",
                 ),
             ] {
@@ -1548,6 +1612,11 @@ mod tests {
                 let at = button(&app, label).center();
                 let heard = click_app(&mut app, DEFAULT_VIEWPORT, at);
                 assert_eq!(heard, [""; 0], "{case:?}");
+                // An operation that runs at the same time is the one that is named.
+                app.session.activity_start(ActivityKind::Push);
+                assert!(shows(&app, operation) && !shows(&app, reason), "{case:?}");
+                app.session.activity_end(ActivityKind::Push, true);
+                assert!(shows(&app, reason), "{case:?}");
 
                 let closed = PickFolderResponse { path: None, error: None };
                 let _ = app.update(AppMessage::FolderPicked(closed));
@@ -1656,8 +1725,8 @@ mod tests {
                     crate::motion::set_reduced_motion(reduced);
                     register_bundled_fonts_for_test();
                     let mut rig = Rig::new(SIZE.width, SIZE.height);
-                    rig.frame(0, card(&app.updates, false));
-                    assert!(!rig.frame(16, card(&app.updates, false)).asks, "{at}");
+                    rig.frame(0, card(&app.updates, None));
+                    assert!(!rig.frame(16, card(&app.updates, None)).asks, "{at}");
                     crate::motion::set_reduced_motion(false);
                 }
                 // Opening it asks for frames only with motion.
@@ -1862,7 +1931,7 @@ mod tests {
         register_bundled_fonts_for_test();
         with_lang(Lang::En, || {
             let updates = updates_in(dir.path(), Case::Found);
-            let at = texts(card(&updates, false))
+            let at = texts(card(&updates, None))
                 .into_iter()
                 .find(|(_, text)| text == "Update")
                 .expect("Update")
@@ -1895,16 +1964,18 @@ mod tests {
             for (case, colour) in [
                 (Case::Found, role::PRIMARY),
                 (Case::FoundBusy, role::WARNING),
+                (Case::FoundFolder, role::WARNING),
                 (Case::Downloading, role::PRIMARY),
                 (Case::Looking, role::PRIMARY),
                 (Case::Ready, role::PRIMARY),
                 (Case::ReadyBusy, role::WARNING),
+                (Case::ReadyFolder, role::WARNING),
                 (Case::Failed, role::DANGER),
                 (Case::NotInstalled, role::DANGER),
             ] {
                 let updates = updates_in(dir.path(), case);
-                let title = texts(card(&updates, case.busy()))[0].0;
-                let shot = Rig::new(SIZE.width, SIZE.height).frame(0, card(&updates, case.busy()));
+                let title = texts(card(&updates, case.held()))[0].0;
+                let shot = Rig::new(SIZE.width, SIZE.height).frame(0, card(&updates, case.held()));
                 // The mark is 4 wide and 9 before the title.
                 let mark = shot.pixel((title.x - 11.0) as u32, title.center_y() as u32);
                 assert!(distance(mark, rgb(colour)) <= 8, "{case:?}: {mark:?}");
@@ -1914,10 +1985,10 @@ mod tests {
 
     /// The most `PRIMARY` pixels in one row between the card's words and its buttons.
     fn bar_length(updates: &Updates, last_button: &str) -> usize {
-        let found = texts(card(updates, false));
+        let found = texts(card(updates, None));
         let words = found[1].0;
         let buttons = found.iter().find(|(_, text)| text == last_button).expect("button").0;
-        let shot = Rig::new(SIZE.width, SIZE.height).frame(0, card(updates, false));
+        let shot = Rig::new(SIZE.width, SIZE.height).frame(0, card(updates, None));
         let left = (SIZE.width - EDGE_INSET - WIDTH + 16.0) as u32;
         ((words.y + words.height) as u32..(buttons.y - 7.0) as u32)
             .map(|y| {
@@ -2039,7 +2110,7 @@ mod tests {
             let updates = updates_in(dir.path(), Case::FoundWithLongNotes);
             let toasts = four_toasts();
             let view = |card: bool| -> Element<'_, Message> {
-                let card = card.then(|| measured(&updates, false)).flatten();
+                let card = card.then(|| measured(&updates, None)).flatten();
                 make_room(toast_stack(&toasts, |_| Message::Later), card)
             };
             let home = SIZE.width - 20.0 - 360.0;

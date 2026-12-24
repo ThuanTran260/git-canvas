@@ -761,10 +761,12 @@ pub(crate) fn build_audit_states() -> Vec<(&'static str, App)> {
             ("update_found", Case::Found),
             ("update_found_long_notes", Case::FoundWithLongNotes),
             ("update_found_busy", Case::FoundBusy),
+            ("update_found_folder", Case::FoundFolder),
             ("update_downloading", Case::Downloading),
             ("update_looking", Case::Looking),
             ("update_ready", Case::Ready),
             ("update_ready_busy", Case::ReadyBusy),
+            ("update_ready_folder", Case::ReadyFolder),
             ("update_failed", Case::Failed),
         ] {
             states.push((name, in_state(case)));
@@ -888,11 +890,15 @@ fn public_mode_long_username_keeps_the_sync_label_on_one_line() {
 #[test]
 fn layout_bounds_pass_across_all_states_and_viewports() {
     let states = build_audit_states();
-    assert_eq!(states.len(), 34);
+    assert_eq!(states.len(), 36);
     // Each update state shows what it is named for.
     for (name, app) in &states {
         let wanted = match *name {
             "update_found" | "update_found_long_notes" | "update_found_busy" => "Có bản mới 9.9.9",
+            "update_found_folder" => {
+                "Cửa sổ chọn thư mục đang mở. Đóng cửa sổ đó rồi hãy cập nhật."
+            }
+            "update_ready_folder" => "Cửa sổ chọn thư mục đang mở. Đóng cửa sổ đó rồi hãy cài.",
             "update_downloading" => "Đang tải bản 9.9.9",
             "update_looking" => "Đang tìm bản mới",
             "update_ready" | "update_ready_busy" => "Bản 9.9.9 đã tải xong",
