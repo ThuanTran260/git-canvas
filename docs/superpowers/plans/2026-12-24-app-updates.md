@@ -38,10 +38,9 @@
 
 ## Order and Workers (Orca)
 
-- Wave 1, in parallel: Task 1 and Task 2 (no shared files; Task 2 runs no cargo).
-- Wave 2, in parallel, once Task 1 is reviewed: Task 3 and Task 5 (no shared files).
-- Wave 3: Task 4. Wave 4: Task 6, coordinator.
-- Implementers and task reviewers: `--model sonnet`. Re-review of a small fix: `--model haiku`. Final review of the whole branch: a fresh worker, `--model claude-opus-5-5 --effort high`.
+- Wave 1, in parallel: Tasks 1, 2 and 5 (no shared files). Task 5 adds its Rust test once Task 1 is committed.
+- Wave 2, once Task 1 is reviewed: Task 3. Wave 3: Task 4. Wave 4: Task 6, coordinator.
+- Implementers: `--model sonnet`. Every review, after each task and of the whole branch: a fresh worker, `--model claude-opus-5-6 --effort high` (the owner's choice on 2026-12-24).
 - All workers use the existing worktree (`--worktree path:E:\orca\workspaces\Tool\app-updates`) and commit only their own files by path. A failed review goes back to the same worker until it is clean.
 - The coordinator limits each worker to threads `0x3FF`, runs `stall_watch.py --minutes 10`, and keeps the ledger in `.superpowers/sdd/2026-12-24-app-updates/progress.md`.
 
