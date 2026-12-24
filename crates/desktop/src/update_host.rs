@@ -164,11 +164,22 @@ pub fn remember_shown(storage_dir: &Path, shown: (Version, NaiveDate), taken: bo
     let _ = save_note(storage_dir, &note);
 }
 
+/// What a hand-over that failed leaves to be known besides its error.
+#[derive(Debug, Default)]
+pub struct Left {
+    /// The days of this run, written for an installer that did not start, could not be taken out
+    /// again.
+    pub days_in_file: bool,
+    /// Another program holds the installer's file, so it could not be written.
+    pub setup_in_use: bool,
+}
+
+/// `ERROR_SHARING_VIOLATION` of Windows.
+const SHARING_VIOLATION: i32 = 32;
+
 /// Writes the installer and the note, then starts the installer. A step that fails undoes the ones
 /// before it. `note_was_read` says whether this run holds the painted days or the version in the
-/// file; if not, the file may hold days nobody has seen, and they go along. `left_in_file` is set
-/// when the days of this run, written for an installer that did not start, could not be taken out
-/// again.
+/// file; if not, the file may hold days nobody has seen, and they go along.
 pub fn hand_over(
     host: &Host,
     storage_dir: &Path,
@@ -176,7 +187,7 @@ pub fn hand_over(
     draft: Option<SavedDraft>,
     shown: Option<(Version, NaiveDate)>,
     note_was_read: bool,
-    left_in_file: &mut bool,
+    left: &mut Left,
 ) -> Result<(), UpdateError> {
     let file = storage_dir.join(SETUP_FILE);
     let failed = |error: UpdateError| {
@@ -185,6 +196,7 @@ pub fn hand_over(
         Err(error)
     };
     if let Err(err) = std::fs::create_dir_all(storage_dir).and_then(|()| setup.write_to(&file)) {
+        left.setup_in_use = cfg!(windows) && err.raw_os_error() == Some(SHARING_VIOLATION);
         return failed(UpdateError::Write(err.to_string()));
     }
     let unseen = if note_was_read {
@@ -211,7 +223,7 @@ pub fn hand_over(
                 let note = UpdateNote { installing: None, draft: Some(draft), shown };
                 let _ = save_note(storage_dir, &note);
             }
-            None => *left_in_file = !take_days(storage_dir, shown),
+            None => left.days_in_file = !take_days(storage_dir, shown),
         }
         return failed(UpdateError::Start(err.to_string()));
     }

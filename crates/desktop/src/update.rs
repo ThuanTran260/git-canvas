@@ -14,7 +14,7 @@ use iced::futures::channel::mpsc;
 use iced::futures::{SinkExt, Stream};
 use iced::{task, Task};
 
-use crate::update_host::{self, Host};
+use crate::update_host::{self, Host, Left};
 
 /// Percentages on their way to the screen; what finds no room is dropped.
 const PERCENT_BUFFER: usize = 16;
@@ -59,7 +59,7 @@ pub enum Effect {
 /// What the update needs to know about the app, as it is right now.
 pub struct Context<'a> {
     pub storage_dir: &'a Path,
-    /// A repository operation runs, so the app must not close.
+    /// A repository operation runs or a folder window is open, so the app must not close.
     pub busy: bool,
     /// The person cannot read the card: something is over its place, or it has not come in yet.
     pub unseen: bool,
@@ -87,6 +87,8 @@ pub struct Updates {
     days_left_in_file: bool,
     /// The version an installer started by another run waits to put here.
     installer: Option<Version>,
+    /// The failure shown is that this installer still holds the file of the new one.
+    last_installer_runs: bool,
     /// This version was installed by an update, which is still to be said.
     updated: bool,
     /// The app has been on screen.
@@ -116,6 +118,7 @@ impl Updates {
             note_was_read: false,
             days_left_in_file: false,
             installer: None,
+            last_installer_runs: false,
             updated: false,
             started: false,
             checking: false,
@@ -160,6 +163,11 @@ impl Updates {
 
     pub fn offered(&self) -> Option<&Offer> {
         self.offer.as_ref()
+    }
+
+    /// Whether the failure shown is that the installer of the last try still runs.
+    pub fn last_installer_runs(&self) -> bool {
+        self.last_installer_runs
     }
 
     pub fn card_open(&self) -> bool {
@@ -368,7 +376,7 @@ impl Updates {
             return Task::none();
         };
         let draft = painted(context);
-        let mut left_in_file = false;
+        let mut left = Left::default();
         let handed = update_host::hand_over(
             host,
             context.storage_dir,
@@ -376,10 +384,10 @@ impl Updates {
             draft,
             self.shown,
             self.note_was_read,
-            &mut left_in_file,
+            &mut left,
         );
         // Not to be read back as days nobody has seen; the close tries again to take them out.
-        if left_in_file {
+        if left.days_in_file {
             self.note_was_read = true;
             self.days_left_in_file = true;
         }
@@ -390,6 +398,9 @@ impl Updates {
             }
             Err(error) => {
                 self.fail(error);
+                // The installer another run started waits for this app to close, and it runs
+                // from the file that was to be written.
+                self.last_installer_runs = left.setup_in_use && self.installer.is_some();
                 Task::none()
             }
         }
@@ -397,6 +408,7 @@ impl Updates {
 
     fn fail(&mut self, error: UpdateError) {
         self.phase = Phase::Failed(error);
+        self.last_installer_runs = false;
         self.card_open = true;
         self.setup = None;
     }
@@ -1444,6 +1456,8 @@ mod tests {
         assert!(started.lock().expect("started").is_empty());
         assert_eq!(app.draft_counts, painted);
         assert_eq!(std::fs::read(&file).expect("read"), b"the running installer");
+        // No installer is known to wait.
+        assert!(!app.updates.last_installer_runs());
         let note = load_note(dir.path());
         assert_eq!((note.installing, note.draft), (None, None));
         // Under no other name either.
@@ -1475,6 +1489,94 @@ mod tests {
         let note = load_note(dir.path());
         assert_eq!((note.installing, note.draft), (None, None));
         assert_eq!(note.shown, Some((version("9.9.9"), app.today)));
+    }
+
+    /// The installer of the last try, still running from its file: nobody else can write it.
+    #[cfg(windows)]
+    fn running_installer(dir: &Path) -> std::fs::File {
+        let file = dir.join(SETUP_FILE);
+        std::fs::write(&file, "the running installer").expect("write");
+        hold(&file, READ_ONLY_SHARE)
+    }
+
+    /// An app whose installer of the last try still waits for it to close, at "Try again".
+    #[cfg(windows)]
+    fn waited_for(dir: &Path, host: Host) -> App {
+        let mut app = after_a_failed_installation(dir, host);
+        // The check made at the start answers, so that "Start" asks again itself.
+        send(&mut app, Message::Checked(Ok(None)));
+        tick_frames(&mut app, 45);
+        app
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn try_again_while_the_last_installer_runs_says_to_wait() {
+        let dir = folder();
+        let (url, _) = serve(SETUP);
+        let (host, started) = host(&url);
+        let mut app = waited_for(dir.path(), host);
+        // The start of the app removed the file, if it could.
+        let held = running_installer(dir.path());
+
+        assert_eq!(send(&mut app, Message::Start), 0, "the app stays open");
+        assert!(matches!(app.updates.phase(), Phase::Failed(UpdateError::Write(_))));
+        assert!(app.updates.last_installer_runs());
+        assert!(started.lock().expect("started").is_empty());
+
+        // Half a minute later it has given up.
+        drop(held);
+        tick_frames(&mut app, 45);
+        assert_eq!(send(&mut app, Message::Start), 1);
+        assert_eq!(started.lock().expect("started").len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failure_after_the_last_installer_has_gone_keeps_its_own_words() {
+        let dir = folder();
+        let (url, _) = serve(SETUP);
+        let mut app = waited_for(dir.path(), host_that(&url, Some("blocked by policy")).0);
+        let held = running_installer(dir.path());
+        assert_eq!(send(&mut app, Message::Start), 0);
+        assert!(app.updates.last_installer_runs());
+
+        drop(held);
+        tick_frames(&mut app, 45);
+        assert_eq!(send(&mut app, Message::Start), 0);
+        assert!(matches!(app.updates.phase(), Phase::Failed(UpdateError::Start(_))));
+        assert!(!app.updates.last_installer_runs());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_later_download_that_fails_is_not_blamed_on_the_last_installer() {
+        let dir = folder();
+        let (url, _) = serve(SETUP);
+        let mut app = waited_for(dir.path(), host(&url).0);
+        let _held = running_installer(dir.path());
+        assert_eq!(send(&mut app, Message::Start), 0);
+        assert!(app.updates.last_installer_runs());
+
+        // "Try again", and this time the network is gone.
+        tick_frames(&mut app, 45);
+        let _ = app.update(AppMessage::Update(Message::Start));
+        let _ = app.update(AppMessage::Update(Message::Downloaded(Err(UpdateError::Network))));
+        assert_eq!(app.updates.phase(), &Phase::Failed(UpdateError::Network));
+        assert!(!app.updates.last_installer_runs());
+    }
+
+    /// Only a file another program holds says that the installer runs.
+    #[cfg(windows)]
+    #[test]
+    fn another_failure_to_write_the_installer_keeps_its_own_words() {
+        let dir = folder();
+        let (url, _) = serve(SETUP);
+        let mut app = waited_for(dir.path(), host(&url).0);
+        std::fs::create_dir(dir.path().join(SETUP_FILE)).expect("a folder in the way");
+        assert_eq!(send(&mut app, Message::Start), 0);
+        assert!(matches!(app.updates.phase(), Phase::Failed(UpdateError::Write(_))));
+        assert!(!app.updates.last_installer_runs());
     }
 
     /// A host whose installer refuses the first time and starts after that. As it refuses,

@@ -508,7 +508,17 @@ fn body(updates: &Updates, held: Option<Hold>) -> Option<Element<'_, Message>> {
             }
         }
         Phase::Failed(error) => {
-            let error = sentence(&error.text());
+            let error = if updates.last_installer_runs() {
+                // Windows' own words for this say nothing of what to do.
+                t!(
+                    "Bộ cài của lần trước vẫn đang chạy. Hãy đợi nửa phút rồi thử lại.",
+                    "The installer from the last try is still running. Wait half a minute, then \
+                     try again."
+                )
+                .to_string()
+            } else {
+                sentence(&error.text())
+            };
             Card {
                 tone: role::DANGER,
                 title: t!("Chưa cập nhật được", "The update did not finish").to_string(),
@@ -697,9 +707,12 @@ pub(crate) mod test_support {
         ReadyFolder,
         Failed,
         NotInstalled,
+        /// "Try again" while the installer of the last try still runs.
+        #[cfg_attr(not(windows), allow(dead_code))]
+        StillRunning,
     }
 
-    pub const CASES: [Case; 12] = [
+    pub const CASES: &[Case] = &[
         Case::Found,
         Case::FoundWithoutNotes,
         Case::FoundWithLongNotes,
@@ -712,6 +725,8 @@ pub(crate) mod test_support {
         Case::ReadyFolder,
         Case::Failed,
         Case::NotInstalled,
+        #[cfg(windows)]
+        Case::StillRunning,
     ];
 
     pub fn offer(notes: Notes) -> Offer {
@@ -745,7 +760,8 @@ pub(crate) mod test_support {
     impl Case {
         /// The note the last run left.
         pub fn note(self) -> UpdateNote {
-            let installing = matches!(self, Self::Looking | Self::NotInstalled)
+            let installing =
+                matches!(self, Self::Looking | Self::NotInstalled | Self::StillRunning)
                 .then(|| Version::parse("999.0.0").expect("version"));
             UpdateNote { installing, ..UpdateNote::default() }
         }
@@ -776,6 +792,11 @@ pub(crate) mod test_support {
                     send(Message::Downloaded(Err(error)), false);
                 }
                 Self::NotInstalled => {}
+                Self::StillRunning => {
+                    send(found(notes()), false);
+                    send(Message::Start, false);
+                    send(Message::Downloaded(Ok(verified())), false);
+                }
             }
         }
 
@@ -787,6 +808,17 @@ pub(crate) mod test_support {
                 _ => None,
             }
         }
+    }
+
+    /// The installer of the last try, still running from its file: nobody else can write it.
+    #[cfg(windows)]
+    pub fn running_installer(dir: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const OTHERS_MAY_READ: u32 = 1;
+        let file = dir.join("update-setup.exe");
+        std::fs::write(&file, "the running installer").expect("write");
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).share_mode(OTHERS_MAY_READ).open(file).expect("hold")
     }
 
     /// A host that reaches no server of anyone and runs nothing.
@@ -910,6 +942,9 @@ pub(crate) mod test_support {
         let mut app = booting(dir, case);
         pin_mid_year(&mut app);
         settle(&mut app);
+        // The start removes the installer's file, so it comes after that.
+        #[cfg(windows)]
+        let _installer = (case == Case::StillRunning).then(|| running_installer(dir));
         lead(&mut app, case);
         app
     }
@@ -978,9 +1013,10 @@ mod tests {
     use iced::widget::{mouse_area, Stack};
     use iced::{mouse, touch, Event, Point, Rectangle, Size};
 
+    #[cfg(windows)]
+    use super::test_support::running_installer;
     use super::test_support::{
-        app_in, booting, hidden_download, host, lead, settle, Case, CASES, LONG_ERROR,
-        verified,
+        app_in, booting, hidden_download, host, lead, settle, verified, Case, CASES, LONG_ERROR,
     };
     use super::*;
     use crate::app::tests::{sample_config_and_status, tick_frames};
@@ -1001,6 +1037,8 @@ mod tests {
     /// The update alone, led to `case`; `dir` is where it remembers that the card was shown.
     fn updates_in(dir: &Path, case: Case) -> Updates {
         let mut updates = Updates::new(host(), running_version(), &case.note());
+        #[cfg(windows)]
+        let _installer = (case == Case::StillRunning).then(|| running_installer(dir));
         case.drive(&mut |message, busy| {
             let draft = BTreeMap::new();
             let context = Context {
@@ -1066,6 +1104,10 @@ mod tests {
             "Cửa sổ chọn thư mục đang mở. Đóng cửa sổ đó rồi hãy cài.",
             "The folder window is open. Close it to install.",
         );
+        let still_running = (
+            "Bộ cài của lần trước vẫn đang chạy. Hãy đợi nửa phút rồi thử lại.",
+            "The installer from the last try is still running. Wait half a minute, then try again.",
+        );
         for (lang, en) in [(Lang::Vi, false), (Lang::En, true)] {
             with_lang(lang, || {
                 let pick = |vi: &str, english: &str| {
@@ -1086,7 +1128,7 @@ mod tests {
                     &format!("Bạn vẫn đang dùng bản {r}."),
                     &format!("You still have version {r}."),
                 );
-                for case in CASES {
+                for &case in CASES {
                     let mut wanted = match case {
                         Case::Found => vec![
                             found.clone(),
@@ -1144,6 +1186,10 @@ mod tests {
                             failed.clone(),
                             format!("{} {still}", UpdateError::NotInstalled.text()),
                         ],
+                        Case::StillRunning => vec![
+                            failed.clone(),
+                            format!("{} {still}", pick(still_running.0, still_running.1)),
+                        ],
                     };
                     match case {
                         Case::Found
@@ -1153,7 +1199,9 @@ mod tests {
                         Case::Ready | Case::ReadyBusy | Case::ReadyFolder => {
                             wanted.extend(ready_buttons.clone());
                         }
-                        Case::Failed | Case::NotInstalled => wanted.extend(failed_buttons.clone()),
+                        Case::Failed | Case::NotInstalled | Case::StillRunning => {
+                            wanted.extend(failed_buttons.clone());
+                        }
                         _ => {}
                     }
                     let updates = updates_in(dir.path(), case);
@@ -2031,6 +2079,8 @@ mod tests {
                 (Case::ReadyFolder, role::WARNING),
                 (Case::Failed, role::DANGER),
                 (Case::NotInstalled, role::DANGER),
+                #[cfg(windows)]
+                (Case::StillRunning, role::DANGER),
             ] {
                 let updates = updates_in(dir.path(), case);
                 let title = texts(card(&updates, case.held()))[0].0;

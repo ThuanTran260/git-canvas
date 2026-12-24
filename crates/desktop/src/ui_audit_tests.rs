@@ -768,6 +768,8 @@ pub(crate) fn build_audit_states() -> Vec<(&'static str, App)> {
             ("update_ready_busy", Case::ReadyBusy),
             ("update_ready_folder", Case::ReadyFolder),
             ("update_failed", Case::Failed),
+            #[cfg(windows)]
+            ("update_failed_running", Case::StillRunning),
         ] {
             states.push((name, in_state(case)));
         }
@@ -890,7 +892,7 @@ fn public_mode_long_username_keeps_the_sync_label_on_one_line() {
 #[test]
 fn layout_bounds_pass_across_all_states_and_viewports() {
     let states = build_audit_states();
-    assert_eq!(states.len(), 36);
+    assert_eq!(states.len(), if cfg!(windows) { 37 } else { 36 });
     // Each update state shows what it is named for.
     for (name, app) in &states {
         let wanted = match *name {
@@ -903,6 +905,7 @@ fn layout_bounds_pass_across_all_states_and_viewports() {
             "update_looking" => "Đang tìm bản mới",
             "update_ready" | "update_ready_busy" => "Bản 9.9.9 đã tải xong",
             "update_failed" => "Chưa cập nhật được",
+            "update_failed_running" => "Bộ cài của lần trước vẫn đang chạy.",
             "update_sidebar_entry" => "Có bản mới 9.9.9",
             "update_hidden_download" => "Đang tải 100.200.300 · 100%",
             "update_failed_entry" => "Chưa cập nhật được",
@@ -910,7 +913,8 @@ fn layout_bounds_pass_across_all_states_and_viewports() {
         };
         // The entry's words are in the sidebar, which the narrow window has no room for.
         let (_, op, _) = measure_and_audit(app.view(), DEFAULT_VIEWPORT, name);
-        assert!(op.texts.iter().any(|(_, text)| text == wanted), "[{name}] lacks {wanted:?}");
+        let shown = op.texts.iter().any(|(_, text)| text.starts_with(wanted));
+        assert!(shown, "[{name}] lacks {wanted:?}");
     }
 
     let mut all_violations = Vec::new();
