@@ -12,6 +12,7 @@ pub mod shell_stage;
 pub mod sidebar;
 pub mod steps;
 pub mod target_repo_card;
+pub mod update_card;
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree, Widget};

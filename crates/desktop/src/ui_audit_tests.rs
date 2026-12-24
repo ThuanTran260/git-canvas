@@ -749,6 +749,32 @@ pub(crate) fn build_audit_states() -> Vec<(&'static str, App)> {
         states.push(("toast_stack_error", app));
     }
 
+    // The update card in every state, and the sidebar entry that opens it again.
+    {
+        use crate::views::update_card::test_support::{app_in, Case};
+        // The note of the run is read while the app is built, and nothing later needs the folder.
+        let in_state = |case| {
+            let dir = tempfile::tempdir().expect("temp dir");
+            app_in(dir.path(), case)
+        };
+        for (name, case) in [
+            ("update_found", Case::Found),
+            ("update_found_long_notes", Case::FoundWithLongNotes),
+            ("update_found_busy", Case::FoundBusy),
+            ("update_downloading", Case::Downloading),
+            ("update_looking", Case::Looking),
+            ("update_ready", Case::Ready),
+            ("update_ready_busy", Case::ReadyBusy),
+            ("update_failed", Case::Failed),
+        ] {
+            states.push((name, in_state(case)));
+        }
+        let mut app = in_state(Case::Found);
+        let _ = app.update(Message::Update(crate::update::Message::Later));
+        tick_frames(&mut app, 45);
+        states.push(("update_sidebar_entry", app));
+    }
+
     states
 }
 
@@ -856,7 +882,22 @@ fn public_mode_long_username_keeps_the_sync_label_on_one_line() {
 #[test]
 fn layout_bounds_pass_across_all_states_and_viewports() {
     let states = build_audit_states();
-    assert_eq!(states.len(), 23);
+    assert_eq!(states.len(), 32);
+    // Each update state shows what it is named for.
+    for (name, app) in &states {
+        let wanted = match *name {
+            "update_found" | "update_found_long_notes" | "update_found_busy" => "Có bản mới 9.9.9",
+            "update_downloading" => "Đang tải bản 9.9.9",
+            "update_looking" => "Đang tìm bản mới",
+            "update_ready" | "update_ready_busy" => "Bản 9.9.9 đã tải xong",
+            "update_failed" => "Chưa cập nhật được",
+            "update_sidebar_entry" => "Có bản mới 9.9.9",
+            _ => continue,
+        };
+        // The entry's words are in the sidebar, which the narrow window has no room for.
+        let (_, op, _) = measure_and_audit(app.view(), DEFAULT_VIEWPORT, name);
+        assert!(op.texts.iter().any(|(_, text)| text == wanted), "[{name}] lacks {wanted:?}");
+    }
 
     let mut all_violations = Vec::new();
     for (name, app) in &states {

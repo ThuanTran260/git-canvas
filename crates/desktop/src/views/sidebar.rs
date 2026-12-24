@@ -4,8 +4,8 @@ use git_canvas_core::lang::{self, Lang};
 use git_canvas_core::{t, tf};
 use git_canvas_core::models::{AuthMode, GitHubAccountStatus};
 use git_canvas_core::workflow::{StepId, TargetRepoMeta};
-use iced::widget::{column, container, image, row, scrollable, space, stack, text, tooltip};
-use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
+use iced::widget::{button, column, container, image, row, scrollable, space, stack, text, tooltip};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Theme};
 
 use crate::handover::HandOver;
 use crate::widgets::pressable::{pressable, ButtonKind};
@@ -134,6 +134,8 @@ pub struct SidebarProps<'a, M> {
     pub handover: Option<&'a HandOver>,
     pub explore: ExploreEntry<'a, M>,
     pub on_set_language: fn(Lang) -> M,
+    /// The entry that opens the update card again: its label and what a press sends.
+    pub update: Option<(String, M)>,
 }
 
 impl<M> SidebarProps<'_, M> {
@@ -550,6 +552,53 @@ fn repo_card<'a, M: Clone + 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
         .into()
 }
 
+/// The pill of the update entry: the accent as a see-through fill and rim.
+fn update_entry_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let fill = match status {
+        button::Status::Hovered => 0.24,
+        button::Status::Pressed => 0.12,
+        button::Status::Active | button::Status::Disabled => 0.16,
+    };
+    button::Style {
+        background: Some(Background::Color(role::PRIMARY.scale_alpha(fill))),
+        text_color: glass::readable_accent_text(role::PRIMARY),
+        border: Border {
+            color: role::PRIMARY_HOVER.scale_alpha(0.4),
+            width: 1.0,
+            radius: radii::CONTROL.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+/// "Có bản mới", over the repo card while the update card is closed. Under the boot splash it
+/// emits nothing.
+fn update_entry<'a, M: Clone + 'a>(label: String, on_press: Option<M>) -> Element<'a, M> {
+    let label = text(label)
+        .font(type_scale::CALLOUT.font)
+        .size(type_scale::CAPTION.size)
+        .width(Length::Fill);
+    pressable(label, ButtonKind::Secondary, on_press)
+        .width(Length::Fill)
+        .padding([7, 10])
+        .style(update_entry_style)
+        .into()
+}
+
+/// `slot` over `below`, `gap` apart, and only `below` while there is nothing for the slot. The
+/// slot keeps its place either way, so `below` keeps its state as the slot fills and empties.
+fn with_slot<'a, M: 'a>(
+    slot: Option<Element<'a, M>>,
+    below: Element<'a, M>,
+    gap: f32,
+) -> iced::widget::Column<'a, M> {
+    let slot = match slot {
+        Some(content) => container(content).padding(Padding::ZERO.bottom(gap)).into(),
+        None => Element::from(space()),
+    };
+    column![slot, below]
+}
+
 /// `VI | EN`. Like the rest of the sidebar it does nothing under the boot splash.
 fn language_switch<'a, M: Clone + 'a>(p: &SidebarProps<'a, M>) -> Element<'a, M> {
     let current = lang::current();
@@ -606,7 +655,12 @@ pub fn sidebar<'a, M: Clone + 'a>(mut p: SidebarProps<'a, M>) -> Element<'a, M> 
         .height(Length::Fill)
         .style(glass::scrollable_style);
 
-    column![brand, scroll_tracked(body), language_switch(&p), repo_card(&p)]
+    let language = language_switch(&p);
+    let entry = p.update.take().map(|(label, open)| {
+        update_entry(label, p.interactive_chips.then_some(open))
+    });
+    let repo = with_slot(entry, repo_card(&p), 12.0);
+    column![brand, scroll_tracked(body), language, repo]
         .spacing(12)
         .padding([layout_space::PANEL_PAD, SIDE_PAD])
         .width(Length::Fill)
@@ -714,7 +768,7 @@ pub fn icon_rail<'a, M: Clone + 'a>(p: SidebarProps<'a, M>) -> Element<'a, M> {
             p.interactive_chips.then(|| (p.on_set_language)(*other)),
         ));
     }
-    rail = rail.push(bar(
+    let repo = bar(
         vec![rail_button(
             dot(STATUS_DOT_SIZE + 2.0, status_dot_color(p.repo_chip_tone)),
             repo_tip(
@@ -726,7 +780,12 @@ pub fn icon_rail<'a, M: Clone + 'a>(p: SidebarProps<'a, M>) -> Element<'a, M> {
             p.toggle(DrawerTab::Repo),
         )],
         p.drawer_open(DrawerTab::Repo).then_some(0),
-    ));
+    );
+    let entry = p.update.as_ref().map(|(label, open)| {
+        let open = p.interactive_chips.then(|| open.clone());
+        rail_button(dot(STATUS_DOT_SIZE + 2.0, role::PRIMARY), label.clone(), false, open)
+    });
+    rail = rail.push(with_slot(entry, repo, 6.0).align_x(Alignment::Center));
 
     rail.padding([layout_space::PANEL_PAD, 0.0])
         .width(Length::Fill)
@@ -752,6 +811,7 @@ mod tests {
         Step(StepId),
         Explore,
         Language(Lang),
+        Update,
     }
 
     fn account(login: &str) -> GitHubAccountStatus {
@@ -819,6 +879,56 @@ mod tests {
             handover: None,
             explore: ExploreEntry { selected: false, on_select: Msg::Explore, below: None },
             on_set_language: Msg::Language,
+            update: None,
+        }
+    }
+
+    #[test]
+    fn the_update_entry_opens_the_card_from_the_sidebar_and_the_rail() {
+        let label = "Có bản mới 9.9.9";
+        let offered = || SidebarProps {
+            update: Some((label.to_string(), Msg::Update)),
+            ..props("o/r", 0)
+        };
+
+        let (_, found) = texts(sidebar(offered()), SIDEBAR_SIZE);
+        let entry = bounds_of(&found, label);
+        assert!(entry.y > bounds_of(&found, "Ngôn ngữ").y, "under the language switch");
+        assert!(entry.y + entry.height < bounds_of(&found, "o/r").y, "over the repo card");
+        assert!(entry.height < 20.0, "one line: {entry:?}");
+        let hits = overlay_harness::click_each(sidebar(offered()), SIDEBAR_SIZE, [entry.center()]);
+        assert_eq!(hits, vec![Msg::Update]);
+
+        // A dot on the rail, with the label as its tooltip.
+        let at = overlay_harness::grid(0..64, 0..836)
+            .into_iter()
+            .find(|&at| {
+                overlay_harness::click_each(icon_rail(offered()), RAIL_SIZE, [at]) == [Msg::Update]
+            })
+            .expect("an update dot");
+        assert!(hover_raises_overlay(icon_rail(offered()), RAIL_SIZE, at));
+        let (_, found) = texts(icon_rail(offered()), RAIL_SIZE);
+        assert!(found.iter().all(|(_, t)| t != label), "{found:?}");
+        // In `PRIMARY`: the dot's colour is in the pixels the entry brought.
+        let blue = |view: Element<'_, Msg>| {
+            crate::theme::register_bundled_fonts_for_test();
+            let shot = crate::widgets::test_rig::Rig::new(RAIL_SIZE.width, RAIL_SIZE.height)
+                .frame(0, view);
+            let primary = [role::PRIMARY.r, role::PRIMARY.g, role::PRIMARY.b]
+                .map(|v| (v * 255.0).round() as u8);
+            let (pixels, _) = shot.pixels().as_chunks::<4>();
+            pixels.iter().filter(|p| near_rgb([p[0], p[1], p[2]], primary)).count()
+        };
+        assert!(blue(icon_rail(offered())) > blue(icon_rail(props("o/r", 0))) + 30);
+
+        // Under the boot screen it sends nothing.
+        for (view, size) in [
+            (sidebar(SidebarProps { interactive_chips: false, ..offered() }), SIDEBAR_SIZE),
+            (icon_rail(SidebarProps { interactive_chips: false, ..offered() }), RAIL_SIZE),
+        ] {
+            let everywhere = overlay_harness::grid(0..size.width as u16, 0..836);
+            let hits = overlay_harness::click_each(view, size, everywhere);
+            assert!(hits.is_empty(), "got {hits:?}");
         }
     }
 

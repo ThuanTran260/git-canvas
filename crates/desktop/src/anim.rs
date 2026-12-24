@@ -39,6 +39,8 @@ pub struct AnimState {
     pub drawer: Progress,
     pub drawer_content_slide: f32,
     pub modal: Progress,
+    /// The update card, the same way.
+    pub update: Progress,
     /// From the steps (`0.0`) to Explore (`1.0`).
     pub explore: Progress,
     pub reduced_motion: bool,
@@ -64,6 +66,7 @@ impl Default for AnimState {
             drawer: Progress::new(0.0, OPEN_STIFFNESS),
             drawer_content_slide: 0.0,
             modal: Progress::new(0.0, OPEN_STIFFNESS),
+            update: Progress::new(0.0, OPEN_STIFFNESS),
             explore: Progress::new(0.0, GROW_STIFFNESS),
             reduced_motion: false,
             software_gpu: false,
@@ -156,6 +159,7 @@ impl AnimState {
             || !self.drawer.is_settled()
             || self.drawer_tab_moving()
             || !self.modal.is_settled()
+            || !self.update.is_settled()
             || !self.explore.is_settled()
     }
 
@@ -178,6 +182,7 @@ impl AnimState {
                 self.drawer.step(dt);
                 self.step_drawer_tab(dt);
                 self.modal.step(dt);
+                self.update.step(dt);
                 self.explore.step(dt);
             }
         }
@@ -415,6 +420,20 @@ impl AnimState {
         self.modal.value()
     }
 
+    /// Animates the update card in or out, as the modal.
+    pub fn set_update_open(&mut self, open: bool) {
+        aim_overlay(&mut self.update, open, self.reduced_motion);
+    }
+
+    pub fn is_update_visible(&self) -> bool {
+        self.update.value() > SETTLE_EPSILON
+    }
+
+    /// How far the update card is in (`0.0..=1.0`).
+    pub fn update_eased(&self) -> f32 {
+        self.update.value()
+    }
+
     /// Starts the drawer content slide for a tab switch. Reduced motion skips the slide.
     pub fn start_drawer_tab_switch(&mut self, direction: Direction) {
         if self.reduced_motion {
@@ -465,6 +484,7 @@ impl AnimState {
         self.drawer.snap();
         self.drawer_content_slide = 0.0;
         self.modal.snap();
+        self.update.snap();
         self.explore.snap();
         self.last_tick = None;
     }
@@ -832,6 +852,7 @@ mod tests {
     type Overlay = (fn(&mut AnimState, bool), fn(&AnimState) -> f32);
     const DRAWER: Overlay = (AnimState::set_drawer_open, AnimState::drawer_eased);
     const MODAL: Overlay = (AnimState::set_modal_open, AnimState::modal_eased);
+    const UPDATE: Overlay = (AnimState::set_update_open, AnimState::update_eased);
 
     /// Opens, turns round half way and turns round again: each turn keeps the place and the
     /// speed, and no frame is a jump.
@@ -878,6 +899,21 @@ mod tests {
     }
 
     #[test]
+    fn the_update_card_opens_and_closes_like_the_modal() {
+        reverses_without_a_jump(UPDATE);
+
+        let mut anim = AnimState::default();
+        assert!(!anim.is_update_visible());
+        anim.set_update_open(true);
+        assert!(anim.is_active());
+        anim.set_reduced_motion(true);
+        assert_eq!(anim.update_eased(), 1.0);
+        assert!(anim.is_update_visible() && !anim.is_active());
+        anim.set_update_open(false);
+        assert!(!anim.is_update_visible() && !anim.is_active());
+    }
+
+    #[test]
     fn closing_is_quicker_than_opening() {
         /// Ticks every millisecond until the value is within 0.05 of `end`.
         fn millis_to(anim: &mut AnimState, value: fn(&AnimState) -> f32, end: f32, from: Instant) -> u64 {
@@ -890,7 +926,7 @@ mod tests {
             }
             panic!("never gets there");
         }
-        for (set_open, value) in [DRAWER, MODAL] {
+        for (set_open, value) in [DRAWER, MODAL, UPDATE] {
             let mut anim = AnimState::default();
             let t0 = Instant::now();
             set_open(&mut anim, true);

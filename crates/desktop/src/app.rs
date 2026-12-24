@@ -38,7 +38,7 @@ use git_canvas_core::workflow::{
 use iced::widget::{
     column, container, image, operation, responsive, scrollable, text, text_editor, Stack, space,
 };
-use iced::{Element, Length, Point, Size, Subscription, Task};
+use iced::{Element, Length, Padding, Point, Size, Subscription, Task};
 
 use crate::anim::AnimState;
 use crate::cell_fx::{level_color, CellFx, CellKey, FxKind, PaintOrigin};
@@ -89,6 +89,7 @@ use crate::views::steps::Stagger;
 use crate::views::steps::step_sync::{
     step_sync, sync_detail, sync_primary, StepSyncProps, YearChoice,
 };
+use crate::views::update_card::{self, update_card};
 use crate::widgets::heatmap::{
     find_cell_coords, heatmap_canvas, heatmap_fitted_height, FxView, HeatmapCaches, HeatmapCanvas,
     HeatmapVeil,
@@ -2041,6 +2042,12 @@ impl App {
             task = Task::batch([task, Explore::focus().map(Message::Explore)]);
         }
         self.anim.set_modal_open(self.autofill_modal.open);
+        // A covered card is gone at once, so that it never lies over what covers it.
+        let covered = self.update_card_covered();
+        self.anim.set_update_open(self.updates.card_open() && !covered);
+        if covered {
+            self.anim.update.snap();
+        }
         let exploring = self.explore.is_open();
         self.anim.set_exploring(exploring);
         if exploring && self.anim.explore_stage() >= STEPS_GONE {
@@ -4208,6 +4215,20 @@ impl App {
         .into()
     }
 
+    /// The boot screen or the autofill window is up, or still on its way out: no update card.
+    fn update_card_covered(&self) -> bool {
+        self.boot_screen_up() || self.autofill_modal.open || self.anim.is_modal_visible()
+    }
+
+    /// The sidebar's way back to the update card: there while a release is known and the card is
+    /// closed.
+    fn update_entry(&self) -> Option<(String, Message)> {
+        let offer = self.updates.offered().filter(|_| !self.updates.card_open())?;
+        let version = offer.version;
+        let label = tf!("Có bản mới {version}", "Version {version} available");
+        Some((label, Message::Update(update::Message::Open)))
+    }
+
     pub fn view(&self) -> Element<'_, Message> {
         motion::set_reduced_motion(self.anim.reduced_motion);
         motion::set_software_gpu(self.software_gpu);
@@ -4248,6 +4269,7 @@ impl App {
                 below,
             },
             on_set_language: Message::SetLanguage,
+            update: self.update_entry(),
         };
         let chosen = exploring.then(|| self.explore.chosen(Message::Explore)).flatten();
         let (steps_side, explore_side) = self.sides();
@@ -4337,6 +4359,19 @@ impl App {
         } else {
             root = root.push(absent());
         }
+        let card_open = self.updates.card_open();
+        let card = !self.update_card_covered() && (card_open || self.anim.is_update_visible());
+        if card {
+            let card = update_card(
+                &self.updates,
+                self.session.is_repo_busy(),
+                self.anim.update_eased(),
+                !card_open,
+            );
+            root = root.push(card.map(Message::Update));
+        } else {
+            root = root.push(absent());
+        }
         // The wallpaper under it, and the blocked panels, are the shell's (`SurfaceInput`).
         if self.anim.is_boot_splash_visible() {
             root = root.push(boot::boot_screen(
@@ -4347,8 +4382,15 @@ impl App {
         } else {
             root = root.push(absent());
         }
-        // Always there: a toast that has left the stack still has to fade out.
-        root = root.push(toast_stack(&self.toasts, Message::DismissToast));
+        // Always there: a toast that has left the stack still has to fade out. The toasts stand
+        // at the card's edge of the window, so they move aside while it is drawn.
+        let beside = if card { update_card::room_beside(self.anim.update_eased()) } else { 0.0 };
+        root = root.push(
+            container(toast_stack(&self.toasts, Message::DismissToast))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(Padding::ZERO.right(beside)),
+        );
         wave_scope(root, &self.waves)
     }
 }
