@@ -980,6 +980,7 @@ mod tests {
 
     use super::test_support::{
         app_in, booting, hidden_download, host, lead, settle, Case, CASES, LONG_ERROR,
+        verified,
     };
     use super::*;
     use crate::app::tests::{sample_config_and_status, tick_frames};
@@ -1883,6 +1884,64 @@ mod tests {
                     assert_ne!(git_canvas_core::lang::current(), Lang::Vi);
                 }
             });
+        }
+    }
+
+    /// A hidden download that ends or fails between the two clicks on "Ẩn" brings the card back
+    /// under the pointer: the second click must hit neither it nor what lies beside its buttons.
+    #[test]
+    fn a_card_that_comes_back_by_itself_takes_no_second_click() {
+        for (lang, hide, ready, failed) in [
+            (Lang::Vi, "Ẩn", "Cài và mở lại", "Thử lại"),
+            (Lang::En, "Hide", "Install and restart", "Try again"),
+        ] {
+            for (reduced, fails) in [(false, false), (false, true), (true, false), (true, true)] {
+                with_lang(lang, || {
+                    let at_once = format!("{hide}, reduced motion {reduced}, fails {fails}");
+                    let dir = tempfile::tempdir().expect("temp dir");
+                    let (mut app, mut rig) = painting(dir.path(), Case::Downloading, reduced);
+                    let old = button(&app, hide);
+                    let (mid, end) = (old.center(), old.position() + iced::Vector::new(
+                        old.width - 2.0,
+                        old.height - 2.0,
+                    ));
+                    // The middle of the button and each of its edges.
+                    let points = [
+                        mid,
+                        Point::new(old.x + 2.0, mid.y),
+                        Point::new(end.x, mid.y),
+                        Point::new(mid.x, old.y + 2.0),
+                        Point::new(mid.x, end.y),
+                    ];
+                    let first = click_window(&mut rig, &mut app, mid);
+                    assert_eq!(first, ["Update(Later)"], "{at_once}");
+                    let result = if fails {
+                        Err(UpdateError::Network)
+                    } else {
+                        Ok(verified())
+                    };
+                    let _ = app.update(AppMessage::Update(Message::Downloaded(result)));
+                    assert!(app.updates.card_open(), "{at_once}: the card comes back");
+
+                    for (gap, frames) in [(0, 0), (96, 6), (240, 45), (320, 0)] {
+                        tick_frames(&mut app, frames);
+                        for point in points {
+                            app.card_put_away_for_test(Duration::from_millis(gap));
+                            let heard = click_window(&mut rig, &mut app, point);
+                            assert_eq!(heard, [""; 0], "{at_once}, {gap} ms at {point:?}");
+                        }
+                    }
+                    // A click made a moment later is meant.
+                    app.card_put_away_for_test(Duration::from_millis(600));
+                    let (label, message) = if fails {
+                        (failed, "Update(Start)")
+                    } else {
+                        (ready, "Update(Install)")
+                    };
+                    let at = button(&app, label).center();
+                    assert_eq!(click_window(&mut rig, &mut app, at), [message], "{at_once}");
+                });
+            }
         }
     }
 

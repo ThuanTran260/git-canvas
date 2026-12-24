@@ -2181,8 +2181,11 @@ impl App {
                 if message.is_from_the_person() {
                     self.heatmap_focus_active = false;
                 }
-                if matches!(message, update::Message::Later) {
-                    self.card_put_away = Some(Instant::now());
+                match message {
+                    update::Message::Later => self.card_put_away = Some(Instant::now()),
+                    // The person brought the card back, to press it.
+                    update::Message::Open => self.card_put_away = None,
+                    _ => {}
                 }
                 let unseen = self.update_card_unseen();
                 let context = update::Context {
@@ -4461,8 +4464,9 @@ impl App {
             let progress = self.anim.update_eased();
             update_card(&self.updates, held, progress, !card_open).map(Message::Update)
         });
-        // For a moment after "Hide" and "Later" the card's place takes no press.
-        let shut = self.card_put_away.filter(|_| !card_open && !covered);
+        // For a moment after "Hide" and "Later" the card's place takes no press, also when the
+        // card has come back there by itself.
+        let shut = self.card_put_away.filter(|_| !covered);
         root = root.push(update_card::keep_place(drawn, shut.map(|at| at + DOUBLE_CLICK)));
         // The wallpaper under it, and the blocked panels, are the shell's (`SurfaceInput`).
         if self.anim.is_boot_splash_visible() {
