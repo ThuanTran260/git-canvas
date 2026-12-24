@@ -123,20 +123,23 @@ Ví dụ phát hành 1.1.0.
    git merge-base --is-ancestor "v1.1.0" origin/main; $LASTEXITCODE
    ```
 
-   Chỉ duyệt khi đủ cả ba:
+   Chỉ duyệt khi đủ cả bốn:
 
-   - Lần chạy đang chờ có `workflowName` là `Release`, và `headBranch` đúng là tag bạn vừa tự đẩy (`v1.1.0`).
+   - Chỉ có **đúng một** lần chạy đang chờ cho tag đó. Có hai trở lên thì Reject tất cả.
+   - Lần chạy đó có `workflowName` là `Release`, và `headBranch` đúng là tag bạn vừa tự đẩy (`v1.1.0`).
    - `headSha` của nó trùng với dòng `git rev-parse` in ra.
    - Dòng cuối in `0`, tức commit nằm trên `main`.
 
-   Mọi trường hợp khác, kể cả một lần chạy chờ duyệt mà bạn không tạo ra: mở `url` của nó và chọn **Reject**. Nếu đủ ba điều, mở `url`, bấm **Review deployments**, chọn `release`, **Approve and deploy**.
+   Mọi trường hợp khác, kể cả một lần chạy chờ duyệt mà bạn không tạo ra: mở `url` của nó và chọn **Reject**. Nếu đủ bốn điều, mở `url`, bấm **Review deployments**, chọn `release`, **Approve and deploy**.
+
+   **Sau khi Reject một lần chạy bạn không hiểu vì sao có** (ví dụ tag đã bị dời sang commit khác): người đẩy nó có quyền ghi vào repository. Xem lại **Settings → Collaborators** và các token, đổi mật khẩu, bật xác thực hai lớp, và xem `main` có commit lạ không. Sau đó xóa tag đó trên GitHub (`git push origin --delete v1.1.0`). Nếu đó là version bạn đang phát hành, chạy thêm `git tag -d v1.1.0` rồi làm lại bước 5.
 8. Mở trang **Releases**: phải có 3 file (Setup, Setup `.minisig`, Portable) và nhãn **Latest**. Mở một bản đã cài cũ hơn để xem thẻ cập nhật hiện ra.
 
 ### Khi workflow báo lỗi
 
 Mở job màu đỏ, đọc dòng lỗi rồi chọn đúng cách. Mỗi lần chạy lại **Sign and publish** đều phải duyệt lại (kiểm tra như bước 7).
 
-- **Lỗi mạng** ở **Tests** hoặc **Build** (không tải được NSIS, crate...): chỉ cần bấm **Re-run failed jobs**. Không đặt lại tag.
+- **Lỗi mạng** ở **Tests** hoặc **Build** (không tải được NSIS, crate...), hoặc ở **Sign and publish** (không tải được minisign, `gh` hay `git fetch` không hỏi được GitHub): chỉ cần bấm **Re-run failed jobs**. Không đặt lại tag.
 - **Lỗi nằm trong source** (test hỏng, tag lệch version, thiếu release notes, commit không nằm trên `main`, khóa công khai trong `packaging/update-keys.txt` thiếu hoặc sai): chạy lại vẫn dùng đúng commit cũ nên sẽ lỗi mãi. Sửa qua pull request, merge, xóa tag cũ rồi làm lại bước 5. Chỉ làm khi version đó **chưa** có release công khai.
 
   ```powershell
@@ -144,7 +147,9 @@ Mở job màu đỏ, đọc dòng lỗi rồi chọn đúng cách. Mỗi lần c
   git tag -d v1.1.0
   ```
 
-- **Bước ký báo `holds no key` hoặc `no key of ... accepts`**: so dòng khóa công khai ở mục A.4 với `packaging/update-keys.txt`. File trong source thiếu hoặc sai: làm như mục trên. File đúng: secret `MINISIGN_SECRET_KEY` đang chứa khóa khác, sửa secret rồi **Re-run failed jobs**.
+- **`apps installed from vX.Y.Z would refuse this release`**: chữ ký không được khóa nào trong `packaging/update-keys.txt` của release mới nhất chấp nhận, nên app đã cài sẽ từ chối bản này. Thường là secrets đã đổi quá sớm khi thay khóa: đặt lại hai secrets bằng khóa cũ (mục A.5) rồi **Re-run failed jobs**. Thay khóa đúng cách ở mục C.
+- **`none is marked latest`**: mở trang **Releases**, **Edit** release mới nhất không phải pre-release, chọn **Set as the latest release**, lưu rồi **Re-run failed jobs**.
+- **Bước `Sign the Setup exe` báo `holds no key` hoặc `no key of ... accepts`**: so dòng khóa công khai ở mục A.4 với `packaging/update-keys.txt`. File trong source thiếu hoặc sai: làm như mục trên. File đúng: secret `MINISIGN_SECRET_KEY` đang chứa khóa khác, sửa secret rồi **Re-run failed jobs**.
 - **Sai mật khẩu** (`Wrong password`) hoặc thiếu secret: sửa secret trong environment `release`, rồi **Re-run failed jobs**.
 - **Upload hỏng** ở bước đăng: `gh` tự xóa bản nháp nó vừa tạo. Nếu trang **Releases** vẫn còn một bản **Draft** của tag đó (lần chạy bị hủy, quá giờ hoặc mất mạng), xóa nó đi. Rồi bấm **Re-run failed jobs**.
 - **`a release with the same tag name already exists`**: tag này đã có release công khai. Kiểm tra nó đủ 3 file; đủ thì không cần làm gì thêm.
@@ -156,6 +161,8 @@ Pull request đụng tới `packaging/`, `crates/xtask/` hoặc `release.yml` s�
 
 App đã cài chỉ tin các khóa công khai được build sẵn bên trong nó. Vì vậy phải cho nó biết khóa mới trước khi ký bằng khóa mới.
 
+Trước khi công khai, workflow kiểm tra chữ ký bằng `packaging/update-keys.txt` của release mới nhất (bước **Check the signature against the latest release**). Nếu bạn đổi secrets quá sớm, lần chạy dừng ở đó và không có gì được đăng.
+
 1. Tạo khóa mới như mục A.2 và A.3, đặt tên khác: `-p minisign-new.pub -s minisign-new.key`.
 2. **Bản N**: thêm khóa công khai mới vào `packaging/update-keys.txt`, **giữ** khóa cũ, **chưa** đổi secrets (bản này vẫn ký bằng khóa cũ). Phát hành.
 3. Chờ một thời gian cho người dùng cập nhật lên bản N.
@@ -164,7 +171,7 @@ App đã cài chỉ tin các khóa công khai được build sẵn bên trong n�
 Ai còn ở bản cũ hơn N khi N+1 ra sẽ thấy lỗi chữ ký. Họ tải bộ cài từ trang Releases và cài đè.
 
 - **Khóa bị lộ**: làm như trên càng sớm càng tốt, bật xác thực hai lớp cho tài khoản GitHub, xem lại ai có quyền ghi và kiểm tra trang Releases không có bản lạ. Bản app cũ vẫn tin khóa cũ cho tới khi nó được cập nhật.
-- **Khóa hoặc mật khẩu bị mất**: không làm được bản N. Tạo khóa mới, đổi cả `update-keys.txt` và secrets, phát hành; mọi người phải tải và cài tay một lần.
+- **Khóa hoặc mật khẩu bị mất**: không làm được bản N. Tạo khóa mới, đổi cả `update-keys.txt` và secrets; mọi người phải tải và cài tay một lần. Workflow sẽ chặn bản này, đúng vì app đã cài không nhận nó. Để đi tiếp, trên trang **Releases** hãy **Edit** từng release phát hành bằng workflow này và chọn **Set as a pre-release**, rồi **Re-run failed jobs**. Làm việc này chỉ khi khóa thật sự đã mất.
 
 ## D. Sau một bản lỗi
 
