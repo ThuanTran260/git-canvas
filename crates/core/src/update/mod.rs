@@ -6,7 +6,7 @@ mod note;
 use std::fmt;
 
 pub use client::UpdateClient;
-pub use note::{load_note, save_note, SavedDraft, UpdateNote};
+pub use note::{load_note, remove_note, save_note, try_load_note, SavedDraft, UpdateNote};
 pub use verified::VerifiedSetup;
 
 use crate::browse::patch::unsafe_to_draw;

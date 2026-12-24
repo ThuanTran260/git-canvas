@@ -34,6 +34,8 @@ pub struct UpdateNote {
 pub struct SavedDraft {
     pub year: YearOption,
     pub counts: BTreeMap<String, u32>,
+    /// The switch "Empty days only", which decides what of the days is drawn and committed.
+    pub only_empty_cells: bool,
 }
 
 #[derive(Serialize)]
@@ -47,25 +49,37 @@ struct StoredNote {
 struct StoredDraft {
     year: String,
     counts: BTreeMap<String, u32>,
+    only_empty_cells: bool,
 }
 
 /// Never fails: a note that is missing, stays locked or cannot be understood is an empty one.
 pub fn load_note(storage_dir: &Path) -> UpdateNote {
-    read_past_a_lock(&storage_dir.join(FILE_NAME))
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    try_load_note(storage_dir).unwrap_or_default()
+}
+
+/// As `load_note`, but an error when the file is there and could not be read, so that a caller
+/// that means to write does not take it for no file.
+pub fn try_load_note(storage_dir: &Path) -> std::io::Result<UpdateNote> {
+    let bytes = match read_past_a_lock(&storage_dir.join(FILE_NAME)) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(UpdateNote::default()),
+        Err(err) => return Err(err),
+    };
+    Ok(serde_json::from_slice(&bytes)
+        .ok()
         .and_then(|stored| note_from(&stored))
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 /// The bytes of `file`, trying again while something else holds it. A missing file answers at once.
-fn read_past_a_lock(file: &Path) -> Option<Vec<u8>> {
+fn read_past_a_lock(file: &Path) -> std::io::Result<Vec<u8>> {
     for _ in 0..MAX_READ_RETRIES {
         match std::fs::read(file) {
             Err(err) if is_locked(&err) => std::thread::sleep(READ_RETRY_WAIT),
-            result => return result.ok(),
+            result => return result,
         }
     }
-    std::fs::read(file).ok()
+    std::fs::read(file)
 }
 
 /// What `storage.rs` retries its rename on: access denied, sharing and lock violations.
@@ -115,7 +129,9 @@ fn draft_from(draft: &Value) -> Option<SavedDraft> {
             real.then(|| (day.clone(), count))
         })
         .collect();
-    Some(SavedDraft { year, counts })
+    // A note without the switch means on, as the app starts with it.
+    let only_empty_cells = draft.get("only_empty_cells").and_then(Value::as_bool).unwrap_or(true);
+    Some(SavedDraft { year, counts, only_empty_cells })
 }
 
 /// The reverse of `YearOption::as_api_string`.
@@ -133,12 +149,18 @@ pub fn save_note(storage_dir: &Path, note: &UpdateNote) -> Result<(), String> {
         draft: note.draft.as_ref().map(|draft| StoredDraft {
             year: draft.year.as_api_string(),
             counts: draft.counts.clone(),
+            only_empty_cells: draft.only_empty_cells,
         }),
         shown: note.shown.map(|(version, day)| (version.to_string(), day.to_string())),
     };
     let json = serde_json::to_string_pretty(&stored)
         .map_err(|e| tf!("Không thể tuần tự hóa JSON: {e}", "Could not serialise the JSON: {e}"))?;
     write_file_atomic(&storage_dir.join(FILE_NAME), &json)
+}
+
+/// Takes the file away altogether, which works where a new one cannot be written.
+pub fn remove_note(storage_dir: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(storage_dir.join(FILE_NAME))
 }
 
 #[cfg(test)]
@@ -159,12 +181,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         // The storage folder may not exist yet.
         let storage = dir.path().join("storage");
-        for year in [YearOption::LastYear, YearOption::Specific(2025)] {
+        for (year, only_empty_cells) in
+            [(YearOption::LastYear, true), (YearOption::Specific(2025), false)]
+        {
             let note = UpdateNote {
                 installing: Some(version("1.1.0")),
                 draft: Some(SavedDraft {
                     year,
                     counts: BTreeMap::from([("2025-01-02".into(), 1), ("2025-03-04".into(), 50)]),
+                    only_empty_cells,
                 }),
                 shown: Some((version("1.1.0"), day("2026-12-24"))),
             };
@@ -215,6 +240,7 @@ mod tests {
             Some(SavedDraft {
                 year: YearOption::Specific(2026),
                 counts: BTreeMap::from([("2026-01-01".into(), 1), ("2026-01-04".into(), 50)]),
+                only_empty_cells: true,
             })
         );
     }
@@ -225,6 +251,7 @@ mod tests {
         let draft = Some(SavedDraft {
             year: YearOption::Specific(2026),
             counts: BTreeMap::from([("2026-01-01".into(), 3)]),
+            only_empty_cells: true,
         });
         let installing = Some(version("1.1.0"));
         let shown = Some((version("1.1.0"), day("2026-12-24")));
@@ -250,6 +277,42 @@ mod tests {
         )
         .expect("write");
         assert_eq!(load_note(dir.path()).draft, draft);
+    }
+
+    #[test]
+    fn a_note_without_the_switch_means_empty_days_only() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for (field, expected) in [
+            ("", true),
+            (r#","only_empty_cells":false"#, false),
+            (r#","only_empty_cells":true"#, true),
+            (r#","only_empty_cells":"no""#, true),
+        ] {
+            let json = format!(r#"{{"draft":{{"year":"2026","counts":{{}}{field}}}}}"#);
+            std::fs::write(dir.path().join(".tool-update.json"), &json).expect("write");
+            let draft = load_note(dir.path()).draft.expect("a draft");
+            assert_eq!(draft.only_empty_cells, expected, "{json}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_stays_locked_is_not_taken_for_no_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join(".tool-update.json");
+        assert_eq!(try_load_note(dir.path()).expect("missing"), UpdateNote::default());
+        std::fs::write(&file, "{ broken").expect("write");
+        assert_eq!(try_load_note(dir.path()).expect("junk"), UpdateNote::default());
+        let note = UpdateNote { installing: Some(version("1.1.0")), ..UpdateNote::default() };
+        save_note(dir.path(), &note).expect("save");
+        assert_eq!(try_load_note(dir.path()).expect("readable"), note);
+
+        let held =
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).expect("lock");
+        assert!(try_load_note(dir.path()).is_err());
+        drop(held);
     }
 
     #[test]

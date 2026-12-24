@@ -13,7 +13,7 @@ use git_canvas_core::draft::{
     adjust_cell, auto_fill_changed_nothing, boot_fetch_request, contribution_lock_from, form_value,
     is_author_save_disabled, is_batch_pushed, is_large_batch_confirmed, is_origin_save_disabled,
     keep_for_repo, paint_cell, preview_input_key, startup_identity, validate_schedule,
-    visible_plan_from, ContributionLock,
+    visible_plan_from, BootFetchParams, ContributionLock,
 };
 use git_canvas_core::gh_cli::evaluate_email_match;
 use git_canvas_core::git::SAFE_BATCH_WARNING_THRESHOLD;
@@ -689,16 +689,18 @@ impl App {
     pub fn boot_with(services: Arc<AppServices>, host: Option<Host>) -> (Self, Task<Message>) {
         let today = chrono::Local::now().date_naive();
         // Painted days an update handed over are there before the first grid is built.
-        let note = update_host::take_note(services.storage.storage_dir(), today);
-        let updates = host.map_or_else(Updates::off, |host| {
-            Updates::new(host, update_host::running_version(), &note)
-        });
+        let note = update_host::read_note(services.storage.storage_dir(), today);
+        let running = update_host::running_version();
+        let updates = match host {
+            Some(host) => Updates::new(host, running, &note),
+            None => Updates::off().with_note(running, &note),
+        };
+        let only_empty_cells = note.draft.as_ref().is_none_or(|draft| draft.only_empty_cells);
         let (year_option, draft_counts) = note.draft.map_or_else(
             || (YearOption::Specific(today.year()), BTreeMap::new()),
             |draft| (draft.year, draft.counts),
         );
         let fetched_days = BTreeMap::new();
-        let only_empty_cells = true;
         let heatmap_grid = build_calendar_grid(
             year_option,
             today,
@@ -992,6 +994,15 @@ impl App {
             token,
             persist_username,
         )
+    }
+
+    /// The fetch made by itself once the account is known.
+    pub(crate) fn boot_fetch(&self, account: &GitHubAccountStatus) -> Option<BootFetchParams> {
+        let mut params =
+            boot_fetch_request(Some(account), self.user_interacted_sync, self.today.year())?;
+        // Painted days an update handed over may be of another year, which is the one on screen.
+        params.target_year = self.year_option;
+        Some(params)
     }
 
     /// Nothing covers the app, so a fetch may show its refresh motion.
@@ -2063,7 +2074,9 @@ impl App {
         if self.boot_screen_up() {
             let status = self.boot_status();
             self.boot_screen.say(status);
-        } else if let Some((words, check)) = self.updates.app_shown() {
+        } else if let Some((words, check)) =
+            self.updates.app_shown(self.services.storage.storage_dir())
+        {
             if let Some(words) = words {
                 self.toasts.push(ToastKind::Success, words, Instant::now());
             }
@@ -2129,9 +2142,11 @@ impl App {
                 if message.is_from_the_person() {
                     self.heatmap_focus_active = false;
                 }
+                self.updates.painted_with(self.only_empty_cells);
                 let context = update::Context {
                     storage_dir: self.services.storage.storage_dir(),
-                    busy: self.session.is_repo_busy(),
+                    // Nothing closes the app under an open folder window.
+                    busy: self.session.is_repo_busy() || self.folder_window_open,
                     today: self.today,
                     year: self.year_option,
                     draft: &self.draft_counts,
@@ -2282,6 +2297,9 @@ impl App {
                         Instant::now(),
                     );
                 } else {
+                    self.updates.painted_with(self.only_empty_cells);
+                    let storage_dir = self.services.storage.storage_dir();
+                    self.updates.closing(storage_dir, self.year_option, &self.draft_counts);
                     return iced::window::close(id);
                 }
             }
@@ -2622,11 +2640,7 @@ impl App {
                 }
 
                 if !self.boot_fetch_dispatched && !self.sync_loading {
-                    if let Some(params) = boot_fetch_request(
-                        Some(&account),
-                        self.user_interacted_sync,
-                        self.today.year(),
-                    ) {
+                    if let Some(params) = self.boot_fetch(&account) {
                         self.boot_fetch_dispatched = true;
                         // Usually still under the splash, but a later account reload
                         // can also get here.
@@ -6700,6 +6714,15 @@ pub mod tests {
         app.preview = Some(sample_preview_with_commit());
         let _ = app.update(Message::ExecuteCommits);
         assert_eq!(app.session.running_activity(), None);
+    }
+
+    #[test]
+    fn only_what_the_person_did_in_the_update_counts_as_theirs() {
+        let theirs = |message| from_the_person(&Message::Update(message));
+        assert!(theirs(update::Message::Later));
+        assert!(theirs(update::Message::Start));
+        assert!(!theirs(update::Message::Percent(40)));
+        assert!(!theirs(update::Message::Checked(Ok(None))));
     }
 
     pub fn gh_account(login: Option<&str>) -> GitHubAccountStatus {

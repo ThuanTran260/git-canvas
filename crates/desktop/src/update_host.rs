@@ -10,8 +10,8 @@ use chrono::{Datelike, NaiveDate};
 use git_canvas_core::calendar::YearOption;
 use git_canvas_core::services::is_same_dir;
 use git_canvas_core::update::{
-    load_note, save_note, SavedDraft, UpdateClient, UpdateError, UpdateNote, VerifiedSetup,
-    Version,
+    load_note, remove_note, save_note, try_load_note, SavedDraft, UpdateClient, UpdateError,
+    UpdateNote, VerifiedSetup, Version,
 };
 
 /// Ends the storage folder, the mutex and the registry key of a rehearsal build, so that it never
@@ -100,35 +100,66 @@ fn setup_command(setup: &Path) -> Command {
     command
 }
 
-/// What the last run left, read once at start. The painted days and the version being installed
-/// are taken out of the file, so that they are used once.
-pub fn take_note(storage_dir: &Path, today: NaiveDate) -> UpdateNote {
+/// What the last run left, read once at start. The file stays as it is until the app is on
+/// screen, so that a version that does not get that far loses nothing.
+pub fn read_note(storage_dir: &Path, today: NaiveDate) -> UpdateNote {
     let mut note = load_note(storage_dir);
-    // Left by an update. While the installer that started the app still runs, this fails.
-    let _ = std::fs::remove_file(storage_dir.join(SETUP_FILE));
-    // `load_note` answers an empty note also for a file it could not read: never write over that.
-    if note.draft.is_some() || note.installing.is_some() {
-        let _ = save_note(storage_dir, &UpdateNote { shown: note.shown, ..Default::default() });
-    }
+    remove_setup(storage_dir);
     note.draft = note.draft.map(|draft| paintable(draft, today));
     note
 }
 
-/// The file says nothing about today. A year that has not come becomes this one, and days after
-/// today are dropped, as neither can be painted. Days of other years stay: a draft holds every year
-/// that was painted, and only the viewed one is drawn and committed.
+/// Takes the painted days and the version being installed out of the file, so that they are used
+/// once. When it cannot be saved it goes altogether: deleting works on a full disk too.
+pub fn take_days(storage_dir: &Path, shown: Option<(Version, NaiveDate)>) {
+    if save_note(storage_dir, &UpdateNote { shown, ..Default::default() }).is_err() {
+        // If this fails as well, what writes the note later leaves the days out.
+        let _ = remove_note(storage_dir);
+    }
+}
+
+/// Deletes the downloaded installer. `false` when it is there and stays, as while it runs.
+pub fn remove_setup(storage_dir: &Path) -> bool {
+    match std::fs::remove_file(storage_dir.join(SETUP_FILE)) {
+        Ok(()) => true,
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Writes the painted days back for an installer that waits for this app to close.
+pub fn keep_for_installer(
+    storage_dir: &Path,
+    installing: Version,
+    draft: Option<SavedDraft>,
+    shown: Option<(Version, NaiveDate)>,
+) {
+    let note = UpdateNote { installing: Some(installing), draft, shown };
+    // Nothing more can be done for a file that cannot be written while the app closes.
+    let _ = save_note(storage_dir, &note);
+}
+
+/// The file says nothing about today. A year that has not come becomes this one, and days that
+/// cannot have been painted are dropped. One day after today stays, as "today" may have been
+/// painted further east. Days of other years stay: a draft holds every year that was painted, and
+/// only the viewed one is drawn and committed.
 fn paintable(mut draft: SavedDraft, today: NaiveDate) -> SavedDraft {
     if matches!(draft.year, YearOption::Specific(year) if year > today.year()) {
         draft.year = YearOption::Specific(today.year());
     }
-    let last = today.format("%Y-%m-%d").to_string();
+    let last = today.succ_opt().unwrap_or(today).format("%Y-%m-%d").to_string();
     draft.counts.retain(|day, _| *day <= last);
     draft
 }
 
-/// Saves when the card was shown, and leaves the rest of the note as it is now.
-pub fn remember_shown(storage_dir: &Path, shown: (Version, NaiveDate)) {
-    let mut note = load_note(storage_dir);
+/// Saves when the card was shown, and leaves the rest of the note as it is now. `taken` says that
+/// this run holds the painted days: they are not written back, even if the file still has them.
+pub fn remember_shown(storage_dir: &Path, shown: (Version, NaiveDate), taken: bool) {
+    // Written over a file that could not be read, this would lose what it holds.
+    let Ok(mut note) = try_load_note(storage_dir) else { return };
+    if taken {
+        note.draft = None;
+        note.installing = None;
+    }
     note.shown = Some(shown);
     // Not saved, the card opens once more at the next start.
     let _ = save_note(storage_dir, &note);
@@ -154,7 +185,15 @@ pub fn hand_over(
     if let Err(err) = std::fs::create_dir_all(storage_dir).and_then(|()| setup.write_to(&file)) {
         return failed(UpdateError::Write(err.to_string()));
     }
-    let unseen = if note_was_read { None } else { load_note(storage_dir).draft };
+    let unseen = if note_was_read {
+        None
+    } else {
+        match try_load_note(storage_dir) {
+            Ok(note) => note.draft,
+            // Days nobody has seen may be in it, and would be written over.
+            Err(err) => return failed(UpdateError::Write(err.to_string())),
+        }
+    };
     let note = UpdateNote {
         installing: Some(setup.version()),
         draft: together(unseen.clone(), draft),
@@ -177,7 +216,7 @@ fn together(before: Option<SavedDraft>, now: Option<SavedDraft>) -> Option<Saved
     };
     let mut counts: BTreeMap<String, u32> = before.counts.clone();
     counts.extend(now.counts.clone());
-    Some(SavedDraft { year: now.year, counts })
+    Some(SavedDraft { counts, ..now.clone() })
 }
 
 #[cfg(test)]

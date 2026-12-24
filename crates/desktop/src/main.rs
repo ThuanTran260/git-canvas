@@ -70,7 +70,7 @@ fn resolve_default_repo_path() -> PathBuf {
     dirs::document_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join("Documents")))
         .unwrap_or_else(std::env::temp_dir)
-        .join("ContributionFiller")
+        .join(format!("ContributionFiller{}", update_host::NAME_SUFFIX))
         .join("contribution-repo")
 }
 
@@ -387,17 +387,20 @@ mod tests {
     #[test]
     fn storage_and_protected_roots_resolve_safely() {
         let storage_dir = resolve_app_storage_dir();
-        let expected_suffix = if cfg!(debug_assertions) {
-            "com.thuantran.github-contribution-filler-dev"
-        } else {
-            "com.thuantran.github-contribution-filler"
-        };
+        let dev = if cfg!(debug_assertions) { "-dev" } else { "" };
+        let expected =
+            format!("com.thuantran.github-contribution-filler{}{dev}", update_host::NAME_SUFFIX);
         assert_eq!(
             storage_dir.file_name().and_then(|n| n.to_str()),
-            Some(expected_suffix)
+            Some(expected.as_str())
         );
 
         let default_repo = resolve_default_repo_path();
+        // A rehearsal build reads and offers a folder of its own.
+        assert_eq!(
+            default_repo.parent().and_then(Path::file_name).and_then(|n| n.to_str()),
+            Some(format!("ContributionFiller{}", update_host::NAME_SUFFIX).as_str())
+        );
         assert_eq!(
             default_repo.file_name().and_then(|n| n.to_str()),
             Some("contribution-repo")

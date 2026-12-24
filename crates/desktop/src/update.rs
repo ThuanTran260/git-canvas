@@ -32,20 +32,13 @@ pub enum Phase {
 #[derive(Debug, Clone)]
 pub enum Message {
     Checked(Result<Option<Offer>, UpdateError>),
-    // Task 4 draws the card and the sidebar entry that send these.
-    #[cfg_attr(not(test), allow(dead_code))]
     Open,
-    #[cfg_attr(not(test), allow(dead_code))]
     Later,
-    #[cfg_attr(not(test), allow(dead_code))]
     Start,
     Percent(u8),
     Downloaded(Result<VerifiedSetup, UpdateError>),
-    #[cfg_attr(not(test), allow(dead_code))]
     Cancel,
-    #[cfg_attr(not(test), allow(dead_code))]
     Install,
-    #[cfg_attr(not(test), allow(dead_code))]
     OpenPage,
 }
 
@@ -82,16 +75,21 @@ pub struct Updates {
     card_open: bool,
     /// The day the card last opened by itself, and for which version.
     shown: Option<(Version, NaiveDate)>,
-    /// The start of this run saw painted days or a version in the note.
+    /// The start of this run saw painted days or a version in the note, and so holds them.
     note_was_read: bool,
+    /// The version an installer started by another run waits to put here.
+    installer: Option<Version>,
+    /// The switch "Empty days only", which goes with the painted days.
+    only_empty_cells: bool,
     /// This version was installed by an update, which is still to be said.
     updated: bool,
-    /// The check of this run was made.
+    /// The app has been on screen.
     started: bool,
     /// A check is on its way.
     checking: bool,
-    /// "Start" was pressed with no offer: the answer of the check starts the download.
-    wanted: bool,
+    /// "Try again" was pressed with no offer, on this failure: the answer of the check starts the
+    /// download.
+    wanted: Option<UpdateError>,
     /// Ends the download when dropped.
     download: Option<task::Handle>,
     setup: Option<VerifiedSetup>,
@@ -110,10 +108,12 @@ impl Updates {
             card_open: false,
             shown: None,
             note_was_read: false,
+            installer: None,
+            only_empty_cells: true,
             updated: false,
             started: false,
             checking: false,
-            wanted: false,
+            wanted: None,
             download: None,
             setup: None,
             leaving: false,
@@ -122,36 +122,40 @@ impl Updates {
 
     /// `note` is what the last run left.
     pub fn new(host: Host, running: Version, note: &UpdateNote) -> Self {
-        let failed = note.installing.is_some_and(|version| version > running);
+        let base = Self::off().with_note(running, note);
+        let failed = base.installer.is_some();
         Self {
             host: Some(host),
-            running,
             phase: if failed { Phase::Failed(UpdateError::NotInstalled) } else { Phase::Quiet },
             card_open: failed,
-            shown: note.shown,
-            note_was_read: note.draft.is_some() || note.installing.is_some(),
             updated: note.installing == Some(running),
-            ..Self::off()
+            ..base
         }
     }
 
-    // The card of Task 4 reads these four.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// What every build takes from the note, one that looks for no update too.
+    pub fn with_note(self, running: Version, note: &UpdateNote) -> Self {
+        Self {
+            running,
+            shown: note.shown,
+            note_was_read: note.draft.is_some() || note.installing.is_some(),
+            installer: note.installing.filter(|&version| version > running),
+            ..self
+        }
+    }
+
     pub fn phase(&self) -> &Phase {
         &self.phase
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn running(&self) -> Version {
         self.running
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn offered(&self) -> Option<&Offer> {
         self.offer.as_ref()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn card_open(&self) -> bool {
         self.card_open
     }
@@ -160,17 +164,48 @@ impl Updates {
         self.leaving
     }
 
-    /// Called once the app is on screen. The first time: what to say about the last update, and
-    /// the one check of this run.
-    pub fn app_shown(&mut self) -> Option<(Option<String>, Task<Message>)> {
-        if self.host.is_none() || self.started {
+    /// Called whenever the app is on screen. The first time: the painted days leave the file,
+    /// and, in a build that looks for updates, what to say about the last one and the one check of
+    /// this run.
+    pub fn app_shown(&mut self, storage_dir: &Path) -> Option<(Option<String>, Task<Message>)> {
+        if std::mem::replace(&mut self.started, true) {
             return None;
         }
-        self.started = true;
+        if self.note_was_read {
+            update_host::take_days(storage_dir, self.shown);
+        }
+        // The installer that opened the app has ended by now.
+        update_host::remove_setup(storage_dir);
+        self.host.as_ref()?;
         let version = self.running;
         let words = std::mem::take(&mut self.updated)
             .then(|| tf!("Đã cập nhật lên {version}", "Updated to {version}"));
         Some((words, self.check()))
+    }
+
+    /// Told before a message that may hand the painted days over.
+    pub fn painted_with(&mut self, only_empty_cells: bool) {
+        self.only_empty_cells = only_empty_cells;
+    }
+
+    /// The window closes. While an installer started by another run waits for that, the painted
+    /// days go back into the note, so that the new version has them.
+    pub fn closing(&self, storage_dir: &Path, year: YearOption, draft: &BTreeMap<String, u32>) {
+        let Some(installing) = self.installer else { return };
+        // Not taken yet, they are still in the file. An installer that has gone updates nothing.
+        if !self.started || update_host::remove_setup(storage_dir) {
+            return;
+        }
+        let draft = self.painted(year, draft);
+        update_host::keep_for_installer(storage_dir, installing, draft, self.shown);
+    }
+
+    fn painted(&self, year: YearOption, draft: &BTreeMap<String, u32>) -> Option<SavedDraft> {
+        (!draft.is_empty()).then(|| SavedDraft {
+            year,
+            counts: draft.clone(),
+            only_empty_cells: self.only_empty_cells,
+        })
     }
 
     pub fn update(
@@ -228,7 +263,7 @@ impl Updates {
         context: &Context<'_>,
     ) -> Task<Message> {
         self.checking = false;
-        let wanted = std::mem::take(&mut self.wanted);
+        let wanted = self.wanted.take().is_some();
         match answer {
             Ok(Some(offer)) => {
                 self.offer = Some(offer.clone());
@@ -241,10 +276,8 @@ impl Updates {
                     self.open_once_a_day(offer.version, context);
                 }
             }
-            Ok(None) if wanted => {
-                self.phase = Phase::Quiet;
-                self.card_open = false;
-            }
+            // The card of this failure has the link to the release page.
+            Ok(None) if wanted => self.fail(UpdateError::NotInstalled),
             Err(error) if wanted => self.fail(error),
             Ok(None) | Err(_) => {}
         }
@@ -256,19 +289,21 @@ impl Updates {
         if self.shown != Some(now) {
             self.card_open = true;
             self.shown = Some(now);
-            update_host::remember_shown(context.storage_dir, now);
+            update_host::remember_shown(context.storage_dir, now, self.note_was_read);
         }
     }
 
     /// "Cập nhật" and "Thử lại". After a failed installation no offer is known yet.
     fn start(&mut self) -> Task<Message> {
-        if !matches!(self.phase, Phase::Found | Phase::Failed(_)) {
-            return Task::none();
-        }
+        let failure = match &self.phase {
+            Phase::Found => None,
+            Phase::Failed(error) => Some(error.clone()),
+            _ => return Task::none(),
+        };
         if let Some(offer) = self.offer.clone() {
             return self.fetch(offer);
         }
-        self.wanted = true;
+        self.wanted = failure;
         self.phase = Phase::Downloading { percent: 0 };
         self.check()
     }
@@ -309,13 +344,8 @@ impl Updates {
             return;
         }
         self.download = None;
-        self.wanted = false;
-        if self.offer.is_some() {
-            self.phase = Phase::Found;
-        } else {
-            self.phase = Phase::Quiet;
-            self.card_open = false;
-        }
+        // A retry that was still looking goes back to what it was pressed on.
+        self.phase = self.wanted.take().map_or(Phase::Found, Phase::Failed);
     }
 
     /// Hands over to the installer and asks the app to close, all in one message, so that no
@@ -329,8 +359,7 @@ impl Updates {
         let (Some(host), Some(setup)) = (&self.host, &self.setup) else {
             return Task::none();
         };
-        let draft = (!context.draft.is_empty())
-            .then(|| SavedDraft { year: context.year, counts: context.draft.clone() });
+        let draft = self.painted(context.year, context.draft);
         let handed = update_host::hand_over(
             host,
             context.storage_dir,
@@ -393,7 +422,9 @@ mod tests {
     use git_canvas_core::gh_cli::GhService;
     use git_canvas_core::github::build_http_client;
     use git_canvas_core::lang::{with_lang, Lang};
-    use git_canvas_core::models::{ContributionsResponse, ContributionsSource};
+    use git_canvas_core::models::{
+        ContributionsResponse, ContributionsSource, DayContribution, PickFolderResponse,
+    };
     use git_canvas_core::services::{is_allowed_external_url, AppServices};
     use git_canvas_core::storage::{StoragePaths, StorageService};
     use git_canvas_core::update::{
@@ -404,7 +435,7 @@ mod tests {
     use iced::futures::StreamExt;
     use iced_runtime::Action;
 
-    use crate::app::tests::gh_account;
+    use crate::app::tests::{app_with_ready_repo_and_draft, gh_account, sample_config_and_status};
     use crate::app::{App, Message as AppMessage};
     use crate::update_host::{is_installed_copy, running_version, Host};
     use crate::widgets::toast::ToastKind;
@@ -693,7 +724,7 @@ mod tests {
             .block_on(client(&serve(SETUP).0).download(&offer("9.9.9"), |_| {}))
             .expect("verified");
         let mut off = Updates::off();
-        assert!(off.app_shown().is_none());
+        assert!(off.app_shown(dir.path()).is_none());
         let none = BTreeMap::new();
         for message in [
             found(),
@@ -725,13 +756,13 @@ mod tests {
         assert!(!app.updates.started, "the boot screen is still up");
         let _ = app.update(AppMessage::AccountStatusLoaded(gh_account(None)));
         assert!(app.updates.started);
-        assert!(app.updates.app_shown().is_none(), "once");
+        assert!(app.updates.app_shown(dir.path()).is_none(), "once");
 
         let mut updates = Updates::new(host(&url).0, running_version(), &UpdateNote::default());
         assert_eq!(updates.running(), running_version());
-        let (words, task) = updates.app_shown().expect("first time");
+        let (words, task) = updates.app_shown(dir.path()).expect("first time");
         assert_eq!(words, None);
-        assert!(updates.app_shown().is_none());
+        assert!(updates.app_shown(dir.path()).is_none());
         let said = actions(task);
         assert!(
             matches!(
@@ -981,7 +1012,7 @@ mod tests {
     }
 
     #[test]
-    fn a_check_that_finds_nothing_ends_the_retry() {
+    fn a_retry_that_finds_no_release_says_so() {
         let dir = folder();
         let (url, _) = serve(SETUP);
         let mut app = after_a_failed_installation(dir.path(), host(&url).0);
@@ -989,8 +1020,25 @@ mod tests {
         let task = app.update(AppMessage::Update(Message::Start));
         assert_eq!(task.units(), 0);
         send(&mut app, Message::Checked(Ok(None)));
-        assert_eq!(app.updates.phase(), &Phase::Quiet);
-        assert!(!app.updates.card_open());
+        // The card of this failure has the link to the release page.
+        assert_eq!(app.updates.phase(), &Phase::Failed(UpdateError::NotInstalled));
+        assert!(app.updates.card_open());
+    }
+
+    #[test]
+    fn cancelling_a_retry_brings_the_earlier_failure_back() {
+        let dir = folder();
+        let (url, _) = serve(SETUP);
+        let mut app = after_a_failed_installation(dir.path(), host(&url).0);
+        send(&mut app, Message::Checked(Ok(None)));
+        // A retry whose check fails, and then one that is cancelled: that failure comes back.
+        let _ = app.update(AppMessage::Update(Message::Start));
+        send(&mut app, Message::Checked(Err(UpdateError::Network)));
+        let _ = app.update(AppMessage::Update(Message::Start));
+        assert_eq!(app.updates.phase(), &Phase::Downloading { percent: 0 });
+        send(&mut app, Message::Cancel);
+        assert_eq!(app.updates.phase(), &Phase::Failed(UpdateError::Network));
+        assert!(app.updates.card_open());
     }
 
     #[test]
@@ -1000,11 +1048,12 @@ mod tests {
         let mut app = after_a_failed_installation(dir.path(), host(&url).0);
         send(&mut app, Message::Start);
         send(&mut app, Message::Cancel);
-        assert_eq!(app.updates.phase(), &Phase::Quiet);
-        assert!(!app.updates.card_open());
+        assert_eq!(app.updates.phase(), &Phase::Failed(UpdateError::NotInstalled));
+        assert!(app.updates.card_open());
         let task = app.update(AppMessage::Update(found()));
         assert_eq!(task.units(), 0, "nothing is downloaded");
-        assert_eq!(app.updates.phase(), &Phase::Found);
+        assert_eq!(app.updates.phase(), &Phase::Failed(UpdateError::NotInstalled));
+        assert_eq!(app.updates.offered(), Some(&offer("9.9.9")));
     }
 
     #[test]
@@ -1079,7 +1128,8 @@ mod tests {
         assert_eq!(std::fs::read(&file).expect("the installer"), SETUP);
         let note = load_note(dir.path());
         assert_eq!(note.installing, Some(version("9.9.9")));
-        assert_eq!(note.draft, Some(SavedDraft { year, counts: painted }));
+        let saved = SavedDraft { year, counts: painted, only_empty_cells: true };
+        assert_eq!(note.draft, Some(saved));
         assert_eq!(note.shown, Some((version("9.9.9"), app.today)));
 
         // The app is leaving: nothing starts any more.
@@ -1268,7 +1318,10 @@ mod tests {
     fn days_that_cannot_have_been_painted_are_left_out() {
         let dir = folder();
         let today = chrono::Local::now().date_naive();
-        let tomorrow = today.succ_opt().expect("tomorrow").to_string();
+        // West of where it was painted, "today" can still be tomorrow.
+        let tomorrow = today.succ_opt().expect("tomorrow");
+        let later = tomorrow.succ_opt().expect("the day after").to_string();
+        let tomorrow = tomorrow.to_string();
         let long_ago = format!("{}-05-05", today.year() - 8);
         let note = UpdateNote {
             draft: Some(SavedDraft {
@@ -1276,9 +1329,11 @@ mod tests {
                 counts: BTreeMap::from([
                     (long_ago.clone(), 2),
                     (today.to_string(), 4),
-                    (tomorrow, 6),
-                    (format!("{}-01-01", today.year() + 1), 8),
+                    (tomorrow.clone(), 6),
+                    (later, 7),
+                    (format!("{}-01-01", today.year() + 2), 8),
                 ]),
+                only_empty_cells: true,
             }),
             ..Default::default()
         };
@@ -1286,7 +1341,8 @@ mod tests {
         let (app, _) = App::boot_with(services_in(dir.path()), None);
         assert_eq!(app.year_option, YearOption::Specific(today.year()));
         // Another year's days are kept: a draft holds every year that was painted.
-        assert_eq!(app.draft_counts, BTreeMap::from([(long_ago, 2), (today.to_string(), 4)]));
+        let kept = BTreeMap::from([(long_ago, 2), (today.to_string(), 4), (tomorrow, 6)]);
+        assert_eq!(app.draft_counts, kept);
     }
 
     #[test]
@@ -1333,18 +1389,368 @@ mod tests {
         assert!(!app.updates.card_open() && succeeded(&app).is_empty());
     }
 
+    // ---- the days come back as they were, once ------------------------------------------
+
+    fn last_year() -> i32 {
+        chrono::Local::now().date_naive().year() - 1
+    }
+
+    /// What an update to `installing` left: two days of last year.
+    fn handed_over(dir: &Path, installing: &str) -> SavedDraft {
+        let year = last_year();
+        let draft = SavedDraft {
+            year: YearOption::Specific(year),
+            counts: BTreeMap::from([(format!("{year}-03-02"), 3), (format!("{year}-07-09"), 50)]),
+            only_empty_cells: true,
+        };
+        let note = UpdateNote {
+            installing: Some(version(installing)),
+            draft: Some(draft.clone()),
+            shown: None,
+        };
+        save_note(dir, &note).expect("save");
+        draft
+    }
+
+    /// GitHub shows two contributions on `date` and nothing else.
+    fn contributions_on(app: &mut App, year: YearOption, date: &str) {
+        let day = DayContribution { date: date.to_string(), count: 2, level: 1 };
+        let _ = app.update(AppMessage::SyncCompleted(Ok(ContributionsResponse {
+            username: "octocat".to_string(),
+            year: year.as_api_string(),
+            source: ContributionsSource::Graphql,
+            includes_private: false,
+            is_estimated_count: false,
+            total_contributions: 2,
+            days: BTreeMap::from([(date.to_string(), day)]),
+        })));
+    }
+
+    #[test]
+    fn days_painted_on_contributions_come_back_as_they_were_seen() {
+        let dir = folder();
+        let (url, _) = serve(SETUP);
+        let mut app = booted(dir.path(), host(&url).0);
+        let (year, painted) = paint(&mut app);
+        app.sync_username_input = "octocat".to_string();
+        let _ = app.update(AppMessage::ToggleOnlyEmptyCells);
+        let taken = painted.keys().next().expect("a day").clone();
+        contributions_on(&mut app, year, &taken);
+        assert_eq!(app.heatmap_grid.total_planned, 53, "as the person sees it");
+        assert_eq!(download(&mut app), 1);
+
+        let (mut next, _) = App::boot_with(services_in(dir.path()), Some(host(&url).0));
+        assert!(!next.only_empty_cells);
+        settle(&mut next);
+        next.sync_username_input = "octocat".to_string();
+        contributions_on(&mut next, year, &taken);
+        assert_eq!(next.draft_counts, painted);
+        assert_eq!(next.heatmap_grid.total_planned, 53);
+    }
+
+    #[test]
+    fn the_start_loads_the_year_of_the_restored_days() {
+        let dir = folder();
+        let draft = handed_over(dir.path(), "999.0.0");
+        let (app, _) = App::boot_with(services_in(dir.path()), None);
+        let asked = app.boot_fetch(&gh_account(Some("octocat"))).expect("a fetch");
+        assert_eq!(asked.target_year, draft.year);
+
+        // With nothing handed over it is this year, as before.
+        let (app, _) = App::boot_with(services_in(folder().path()), None);
+        let asked = app.boot_fetch(&gh_account(Some("octocat"))).expect("a fetch");
+        assert_eq!(asked.target_year, YearOption::Specific(app.today.year()));
+    }
+
+    #[test]
+    fn the_days_stay_in_the_file_until_the_boot_screen_is_down() {
+        for with_host in [true, false] {
+            let dir = folder();
+            let draft = handed_over(dir.path(), "999.0.0");
+            let (url, _) = serve(SETUP);
+            let host = with_host.then(|| host(&url).0);
+            let (mut app, _) = App::boot_with(services_in(dir.path()), host);
+            let _ = app.update(AppMessage::RepoConfigLoaded(Err("io err".to_string())));
+            // A version that does not get this far must find them at its next start.
+            let note = load_note(dir.path());
+            assert_eq!(note.draft, Some(draft.clone()), "host: {with_host}");
+            assert_eq!(note.installing, Some(version("999.0.0")), "host: {with_host}");
+            assert_eq!(app.draft_counts, draft.counts, "host: {with_host}");
+
+            let _ = app.update(AppMessage::AccountStatusLoaded(gh_account(None)));
+            let note = load_note(dir.path());
+            assert_eq!((note.installing, note.draft), (None, None), "host: {with_host}");
+            assert_eq!(app.draft_counts, draft.counts, "host: {with_host}");
+        }
+    }
+
+    /// Holds the file as another program would, letting others do what `share` says.
+    #[cfg(windows)]
+    fn hold(file: &Path, share: u32) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(share).open(file).expect("hold")
+    }
+
+    /// Others may read the file, and neither replace nor delete it.
+    #[cfg(windows)]
+    const READ_ONLY_SHARE: u32 = 1;
+    /// Others may replace or delete the file, but not read it: as a lock that ends between a
+    /// read and the write that follows it.
+    #[cfg(windows)]
+    const NO_READ_SHARE: u32 = 4;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_note_that_cannot_be_saved_once_the_app_is_shown_is_deleted() {
+        let dir = folder();
+        handed_over(dir.path(), "999.0.0");
+        let file = dir.path().join(NOTE_FILE);
+        // Such a file is read and deleted, but not replaced.
+        let mut permissions = std::fs::metadata(&file).expect("note").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).expect("read only");
+
+        let (mut app, _) = App::boot_with(services_in(dir.path()), None);
+        settle(&mut app);
+        assert!(!file.exists(), "the days would come back: {:?}", load_note(dir.path()));
+        assert_eq!(app.draft_counts.len(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn days_already_taken_are_not_written_back_with_the_day_the_card_was_shown() {
+        let dir = folder();
+        handed_over(dir.path(), "0.0.1");
+        let file = dir.path().join(NOTE_FILE);
+        let (url, _) = serve(SETUP);
+        let held = hold(&file, READ_ONLY_SHARE);
+        let mut app = booted(dir.path(), host(&url).0);
+        drop(held);
+        assert!(load_note(dir.path()).draft.is_some(), "neither saved nor deleted");
+
+        send(&mut app, found());
+        let note = load_note(dir.path());
+        assert_eq!((note.installing, note.draft), (None, None));
+        assert_eq!(note.shown, Some((version("9.9.9"), app.today)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installing_does_not_bring_taken_days_back() {
+        let dir = folder();
+        handed_over(dir.path(), "0.0.1");
+        let file = dir.path().join(NOTE_FILE);
+        let (url, _) = serve(SETUP);
+        let held = hold(&file, READ_ONLY_SHARE);
+        let mut app = booted(dir.path(), host(&url).0);
+        // Still held when the card opens, so that only the hand-over can leave the days out.
+        send(&mut app, found());
+        drop(held);
+        assert!(load_note(dir.path()).draft.is_some(), "the file still has them");
+
+        // Committed or cleared by now.
+        app.draft_counts.clear();
+        assert_eq!(send(&mut app, Message::Start), 1);
+        let note = load_note(dir.path());
+        assert_eq!((note.installing, note.draft), (Some(version("9.9.9")), None));
+    }
+
+    // ---- a copy opened while the installer waits ----------------------------------------
+
+    fn close(app: &mut App) {
+        let _ = app.update(AppMessage::CloseRequested(iced::window::Id::unique()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_closed_while_the_installer_waits_keeps_its_days_for_it() {
+        for with_host in [true, false] {
+            let dir = folder();
+            let mut draft = handed_over(dir.path(), "999.0.0");
+            let setup = dir.path().join(SETUP_FILE);
+            std::fs::write(&setup, "the waiting installer").expect("write");
+            // A running exe can be read, and neither written nor deleted.
+            let held = hold(&setup, READ_ONLY_SHARE);
+            let (url, _) = serve(SETUP);
+            let host = with_host.then(|| host(&url).0);
+            let (mut app, _) = App::boot_with(services_in(dir.path()), host);
+
+            // Closed under the boot screen: the file still has them.
+            close(&mut app);
+            assert_eq!(load_note(dir.path()).draft, Some(draft.clone()), "host: {with_host}");
+
+            settle(&mut app);
+            assert_eq!(load_note(dir.path()).draft, None, "taken, host: {with_host}");
+            let extra = format!("{}-08-08", last_year());
+            app.draft_counts.insert(extra.clone(), 9);
+            draft.counts.insert(extra, 9);
+            app.only_empty_cells = false;
+            draft.only_empty_cells = false;
+
+            app.session.activity_start(ActivityKind::Push);
+            close(&mut app);
+            assert_eq!(load_note(dir.path()).draft, None, "the app stays, host: {with_host}");
+            app.session.activity_end(ActivityKind::Push, true);
+
+            close(&mut app);
+            let note = load_note(dir.path());
+            assert_eq!(note.installing, Some(version("999.0.0")), "host: {with_host}");
+            assert_eq!(note.draft, Some(draft), "host: {with_host}");
+            drop(held);
+        }
+    }
+
+    #[test]
+    fn closing_without_a_waiting_installer_drops_the_paint() {
+        let dir = folder();
+        handed_over(dir.path(), "999.0.0");
+        let (url, _) = serve(SETUP);
+        let mut app = booted(dir.path(), host(&url).0);
+        // The installer has given up and gone: its file can be deleted.
+        std::fs::write(dir.path().join(SETUP_FILE), "left behind").expect("write");
+        close(&mut app);
+        let note = load_note(dir.path());
+        assert_eq!((note.installing, note.draft), (None, None));
+
+        // No update under way at all.
+        let dir = folder();
+        let mut app = booted(dir.path(), host(&url).0);
+        paint(&mut app);
+        close(&mut app);
+        assert!(!dir.path().join(NOTE_FILE).exists());
+    }
+
+    // ---- a note that stays locked --------------------------------------------------------
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_note_is_not_written_over_with_the_day_the_card_was_shown() {
+        let dir = folder();
+        let (url, _) = serve(SETUP);
+        let mut app = booted(dir.path(), host(&url).0);
+        let draft = unseen_days(dir.path());
+        let held = hold(&dir.path().join(NOTE_FILE), NO_READ_SHARE);
+        send(&mut app, found());
+        drop(held);
+        assert!(app.updates.card_open());
+        assert_eq!(load_note(dir.path()).draft, Some(draft));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installing_stops_when_the_note_stays_locked() {
+        let dir = folder();
+        let (url, _) = serve(SETUP);
+        let (host, started) = host(&url);
+        let mut app = booted(dir.path(), host);
+        send(&mut app, found());
+        let draft = unseen_days(dir.path());
+        let (_, painted) = paint(&mut app);
+        let held = hold(&dir.path().join(NOTE_FILE), NO_READ_SHARE);
+
+        assert_eq!(send(&mut app, Message::Start), 0, "the app stays open");
+        drop(held);
+        assert!(
+            matches!(app.updates.phase(), Phase::Failed(UpdateError::Write(_))),
+            "{:?}",
+            app.updates.phase()
+        );
+        assert!(started.lock().expect("started").is_empty());
+        assert!(!dir.path().join(SETUP_FILE).exists());
+        assert_eq!(app.draft_counts, painted);
+        let note = load_note(dir.path());
+        assert_eq!((note.installing, note.draft), (None, Some(draft)));
+    }
+
+    // ---- what holds the installation, and the leaving app ---------------------------------
+
+    #[test]
+    fn an_open_folder_window_holds_the_installation() {
+        let dir = folder();
+        let (url, _) = serve(SETUP);
+        let (host, started) = host(&url);
+        let mut app = booted(dir.path(), host);
+        let repo = dir.path().join("repo").to_string_lossy().into_owned();
+        let _ = app.update(AppMessage::RepoConfigLoaded(Ok(sample_config_and_status(&repo, 0))));
+        // The folder window's task is dropped: nothing opens.
+        let _ = app.update(AppMessage::PickRepoFolder);
+
+        assert_eq!(download(&mut app), 0);
+        assert_eq!(app.updates.phase(), &Phase::Ready);
+        assert!(started.lock().expect("started").is_empty());
+
+        let closed = PickFolderResponse { path: None, error: None };
+        let _ = app.update(AppMessage::FolderPicked(closed));
+        assert_eq!(send(&mut app, Message::Install), 1);
+    }
+
+    #[test]
+    fn nothing_starts_while_the_app_is_leaving() {
+        let ready = || {
+            let (mut app, _) = app_with_ready_repo_and_draft();
+            app.only_empty_cells = false;
+            app
+        };
+        let mut staying = ready();
+        let _ = staying.update(AppMessage::GeneratePreview);
+        assert!(staying.session.is_repo_busy(), "the message starts an operation");
+
+        let mut leaving = ready();
+        leaving.updates.leaving = true;
+        let task = leaving.update(AppMessage::GeneratePreview);
+        assert!(!leaving.session.is_repo_busy());
+        assert_eq!(task.units(), 0);
+    }
+
+    #[test]
+    fn the_app_sends_the_check_once_the_boot_screen_is_down() {
+        let dir = folder();
+        let (url, seen) = serve(SETUP);
+        let (mut app, _) = App::boot_with(services_in(dir.path()), Some(host(&url).0));
+        let _ = app.update(AppMessage::RepoConfigLoaded(Err("io err".to_string())));
+        let task = app.update(AppMessage::AccountStatusLoaded(gh_account(None)));
+        let said = actions(task);
+        assert!(
+            said.iter().any(|action| matches!(
+                action,
+                Action::Output(AppMessage::Update(Message::Checked(Ok(Some(_)))))
+            )),
+            "{said:?}"
+        );
+        assert_eq!(*seen.lock().expect("seen"), ["/feed"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_installer_file_held_at_start_is_removed_once_the_app_is_shown() {
+        for with_host in [true, false] {
+            let dir = folder();
+            let setup = dir.path().join(SETUP_FILE);
+            std::fs::write(&setup, "ending installer").expect("write");
+            let held = hold(&setup, READ_ONLY_SHARE);
+            let (url, _) = serve(SETUP);
+            let host = with_host.then(|| host(&url).0);
+            let (mut app, _) = App::boot_with(services_in(dir.path()), host);
+            drop(held);
+            assert!(setup.exists(), "it could not be deleted then, host: {with_host}");
+            settle(&mut app);
+            assert!(!setup.exists(), "host: {with_host}");
+        }
+    }
+
     // ---- never write over what may not have been read ------------------------------------
 
     #[test]
     fn a_note_with_nothing_to_hand_over_is_not_saved_at_start() {
         let dir = folder();
         let file = dir.path().join(NOTE_FILE);
-        let _ = App::boot_with(services_in(dir.path()), None);
+        let start = || settle(&mut App::boot_with(services_in(dir.path()), None).0);
+        start();
         assert!(!file.exists());
         // `load_note` answers an empty note for these too, so they stay as they are.
         for text in ["{ broken", r#"{"shown":["9.9.9","2026-01-01"]}"#] {
             std::fs::write(&file, text).expect("write");
-            let _ = App::boot_with(services_in(dir.path()), None);
+            start();
             assert_eq!(std::fs::read_to_string(&file).expect("read"), text);
         }
     }
@@ -1354,6 +1760,7 @@ mod tests {
         let draft = SavedDraft {
             year: YearOption::Specific(2025),
             counts: BTreeMap::from([("2025-02-02".to_string(), 7)]),
+            only_empty_cells: true,
         };
         save_note(dir, &UpdateNote { draft: Some(draft.clone()), ..Default::default() })
             .expect("save");
@@ -1386,7 +1793,7 @@ mod tests {
             if refusal.is_none() {
                 let mut both = painted;
                 both.extend(unseen.counts);
-                assert_eq!(kept, SavedDraft { year, counts: both });
+                assert_eq!(kept, SavedDraft { year, counts: both, only_empty_cells: true });
             } else {
                 assert_eq!(kept, unseen, "as it was before the attempt");
             }

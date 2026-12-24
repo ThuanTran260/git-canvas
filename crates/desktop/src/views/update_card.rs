@@ -780,11 +780,9 @@ mod tests {
             let heard = click(leaving(&updates, 0.6), at);
             assert!(heard.is_empty(), "{heard:?}");
 
-            // "Cancel" while looking, with no offer, goes back to nothing. What leaves is the
-            // card that was there.
+            // "Cancel" while looking, with no offer, brings back the card of the failure that
+            // "Try again" was pressed on.
             let mut updates = updates_in(dir.path(), Case::Looking);
-            let before = words(card(&updates, false));
-            let there = pixels(card(&updates, false));
             let draft = BTreeMap::new();
             let context = Context {
                 storage_dir: dir.path(),
@@ -794,12 +792,12 @@ mod tests {
                 draft: &draft,
             };
             let _ = updates.update(Message::Cancel, context);
-            assert_eq!((updates.phase(), updates.card_open()), (&Phase::Quiet, false));
-            // Nothing can be read from a leaving card, so its pixels are compared.
-            assert!(!before.is_empty());
-            assert!(pixels(leaving(&updates, 1.0)) == there, "not the card that was there");
-            // A card that was never up shows nothing.
-            assert_eq!(words(card(&updates, false)), Vec::<String>::new());
+            let failed = Phase::Failed(UpdateError::NotInstalled);
+            assert_eq!((updates.phase(), updates.card_open()), (&failed, true));
+            let never_retried = updates_in(dir.path(), Case::NotInstalled);
+            assert!(!words(card(&updates, false)).is_empty());
+            assert_eq!(words(card(&updates, false)), words(card(&never_retried, false)));
+            assert!(pixels(card(&updates, false)) == pixels(card(&never_retried, false)));
         });
     }
 
