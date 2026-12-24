@@ -80,7 +80,8 @@ pub struct Updates {
     card_open: bool,
     /// The day the card last opened by itself, and for which version.
     shown: Option<(Version, NaiveDate)>,
-    /// The start of this run saw painted days or a version in the note, and so holds them.
+    /// This run holds the painted days or the version in the note: its start saw them, or it
+    /// wrote them itself and could not take them out again.
     note_was_read: bool,
     /// The days this run holds could not be taken out of the note.
     days_left_in_file: bool,
@@ -367,6 +368,7 @@ impl Updates {
             return Task::none();
         };
         let draft = painted(context);
+        let mut left_in_file = false;
         let handed = update_host::hand_over(
             host,
             context.storage_dir,
@@ -374,7 +376,13 @@ impl Updates {
             draft,
             self.shown,
             self.note_was_read,
+            &mut left_in_file,
         );
+        // Not to be read back as days nobody has seen; the close tries again to take them out.
+        if left_in_file {
+            self.note_was_read = true;
+            self.days_left_in_file = true;
+        }
         match handed {
             Ok(()) => {
                 self.leaving = true;
@@ -1469,6 +1477,106 @@ mod tests {
         assert_eq!(note.shown, Some((version("9.9.9"), app.today)));
     }
 
+    /// A host whose installer refuses the first time and starts after that. As it refuses,
+    /// `meanwhile` happens to the note, which the hand-over has yet to put back.
+    #[cfg(windows)]
+    fn host_refusing_once(url: &str, meanwhile: impl Fn(&Path) + Send + Sync + 'static) -> Host {
+        let refused = std::sync::atomic::AtomicBool::new(false);
+        let start = move |setup: &Path| {
+            if refused.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Ok(());
+            }
+            meanwhile(&setup.with_file_name(NOTE_FILE));
+            Err(std::io::Error::other("blocked by policy"))
+        };
+        Host { client: client(url), start: Arc::new(start) }
+    }
+
+    /// An installed app whose installer is refused while the note is held by another program,
+    /// which lets go of it right after; `before` runs ahead of the download.
+    #[cfg(windows)]
+    fn refused_while_held(dir: &Path, before: impl Fn(&Path)) -> App {
+        let held: Arc<Mutex<Option<std::fs::File>>> = Arc::default();
+        let holding = held.clone();
+        let (url, _) = serve(SETUP);
+        let host = host_refusing_once(&url, move |note| {
+            *holding.lock().expect("held") = Some(hold(note, READ_ONLY_SHARE));
+        });
+        let mut app = booted(dir, host);
+        before(dir);
+        paint(&mut app);
+        assert_eq!(download(&mut app), 0, "the app stays open");
+        assert!(matches!(app.updates.phase(), Phase::Failed(UpdateError::Start(_))));
+        assert!(load_note(dir).draft.is_some(), "neither written over nor deleted");
+        drop(held.lock().expect("held").take());
+        app
+    }
+
+    /// Clears what is painted, as the person would, and paints one other day.
+    #[cfg(windows)]
+    fn paint_anew(app: &mut App) -> BTreeMap<String, u32> {
+        let year = app.today.year() - 1;
+        app.draft_counts = BTreeMap::from([(format!("{year}-05-05"), 1)]);
+        app.rebuild_heatmap_grid_for_test();
+        app.draft_counts.clone()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn days_left_by_a_refused_installer_do_not_come_back_with_try_again() {
+        let dir = folder();
+        let mut app = refused_while_held(dir.path(), |_| {});
+        let now = paint_anew(&mut app);
+        tick_frames(&mut app, 45);
+        assert_eq!(send(&mut app, Message::Start), 1, "tried again, it installs");
+        let kept = load_note(dir.path()).draft.expect("handed over").counts;
+        assert_eq!(kept, now, "the cleared days came back");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn days_left_by_a_refused_installer_are_taken_out_when_the_app_closes() {
+        let dir = folder();
+        let mut app = refused_while_held(dir.path(), |_| {});
+        app.draft_counts.clear();
+        close(&mut app);
+        let note = load_note(dir.path());
+        assert_eq!((note.installing, note.draft), (None, None), "the next start has them");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_note_that_cannot_be_put_back_after_a_refused_installer_is_deleted() {
+        let dir = folder();
+        let (url, _) = serve(SETUP);
+        // Such a file is read and deleted, but not replaced.
+        let host = host_refusing_once(&url, |note| {
+            let mut permissions = std::fs::metadata(note).expect("note").permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(note, permissions).expect("read only");
+        });
+        let mut app = booted(dir.path(), host);
+        paint(&mut app);
+        assert_eq!(download(&mut app), 0, "the app stays open");
+        let file = dir.path().join(NOTE_FILE);
+        assert!(!file.exists(), "the days would come back: {:?}", load_note(dir.path()));
+    }
+
+    /// Days nobody has seen were never taken: they stay, whatever becomes of the installer.
+    #[cfg(windows)]
+    #[test]
+    fn days_nobody_has_seen_stay_in_the_note_after_a_refused_installer() {
+        let dir = folder();
+        let unseen = |dir: &Path| {
+            unseen_days(dir);
+        };
+        let mut app = refused_while_held(dir.path(), unseen);
+        app.draft_counts.clear();
+        close(&mut app);
+        let kept = load_note(dir.path()).draft.expect("still in the file").counts;
+        assert_eq!(kept.get("2025-02-02"), Some(&7), "{kept:?}");
+    }
+
     #[test]
     fn the_switch_goes_with_the_days_as_the_context_says() {
         for only_empty_cells in [true, false] {
@@ -1949,6 +2057,8 @@ mod tests {
         let dir = folder();
         let mut app =
             started_with(dir.path(), today.year(), &[(&today_text, 4), (&tomorrow, 6)]);
+        // The app read the clock for itself, and midnight may have passed since.
+        app.apply_today_for_test(today);
         assert_eq!(app.draft_counts.len(), 2, "both are kept");
         assert_eq!(app.heatmap_grid.total_planned, 4);
         assert_eq!(preview(&mut app), Ok(set_of(&[&today_text])));
@@ -1985,7 +2095,8 @@ mod tests {
     #[test]
     fn the_app_asks_for_the_year_of_the_restored_days_at_start() {
         let dir = folder();
-        handed_over(dir.path(), "999.0.0");
+        // The year as the note has it: the new year may begin while the test runs.
+        let year = handed_over(dir.path(), "999.0.0").year.as_api_string();
         let asked: Seen = Arc::default();
         let mut services = services_in(dir.path());
         Arc::get_mut(&mut services).expect("not shared yet").gh =
@@ -1994,7 +2105,7 @@ mod tests {
         actions(app.update(AppMessage::AccountStatusLoaded(gh_account(Some("octocat")))));
 
         let asked = asked.lock().expect("asked").clone();
-        let first_day = format!("from={}-01-01", last_year());
+        let first_day = format!("from={year}-01-01");
         assert!(asked.iter().any(|args| args.contains(&first_day)), "{asked:?}");
     }
 

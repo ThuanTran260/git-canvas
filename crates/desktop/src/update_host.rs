@@ -165,8 +165,10 @@ pub fn remember_shown(storage_dir: &Path, shown: (Version, NaiveDate), taken: bo
 }
 
 /// Writes the installer and the note, then starts the installer. A step that fails undoes the ones
-/// before it. `note_was_read` says whether the start of this run saw painted days or a version in
-/// the file; if not, the file may hold days nobody has seen, and they go along.
+/// before it. `note_was_read` says whether this run holds the painted days or the version in the
+/// file; if not, the file may hold days nobody has seen, and they go along. `left_in_file` is set
+/// when the days of this run, written for an installer that did not start, could not be taken out
+/// again.
 pub fn hand_over(
     host: &Host,
     storage_dir: &Path,
@@ -174,6 +176,7 @@ pub fn hand_over(
     draft: Option<SavedDraft>,
     shown: Option<(Version, NaiveDate)>,
     note_was_read: bool,
+    left_in_file: &mut bool,
 ) -> Result<(), UpdateError> {
     let file = storage_dir.join(SETUP_FILE);
     let failed = |error: UpdateError| {
@@ -202,7 +205,14 @@ pub fn hand_over(
         return failed(UpdateError::Write(err));
     }
     if let Err(err) = (host.start)(&file) {
-        let _ = save_note(storage_dir, &UpdateNote { installing: None, draft: unseen, shown });
+        match unseen {
+            // Never on screen: they stay, whether or not this is written.
+            Some(draft) => {
+                let note = UpdateNote { installing: None, draft: Some(draft), shown };
+                let _ = save_note(storage_dir, &note);
+            }
+            None => *left_in_file = !take_days(storage_dir, shown),
+        }
         return failed(UpdateError::Start(err.to_string()));
     }
     Ok(())
