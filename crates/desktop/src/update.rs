@@ -24,8 +24,8 @@ pub enum Phase {
     Quiet,
     Found,
     Downloading { percent: u8 },
-    /// Downloaded and verified while the repository was busy, or while the card was put aside;
-    /// "Install" starts it.
+    /// Downloaded and verified while the repository was busy, or while the card could not be
+    /// seen; "Install" starts it.
     Ready,
     Failed(UpdateError),
 }
@@ -61,6 +61,8 @@ pub struct Context<'a> {
     pub storage_dir: &'a Path,
     /// A repository operation runs, so the app must not close.
     pub busy: bool,
+    /// Something is drawn over the card's place, so the person cannot read it.
+    pub covered: bool,
     pub today: NaiveDate,
     /// The viewed year and the painted days, which are handed over to the next version.
     pub year: YearOption,
@@ -331,8 +333,9 @@ impl Updates {
         match result {
             Ok(setup) => {
                 self.setup = Some(setup);
-                // A download put aside never closes the app: the card comes up to ask.
-                if !self.card_open {
+                // The app never closes by itself unless the card that says so can be seen: a
+                // download put aside or covered ends by asking.
+                if !self.card_open || context.covered {
                     self.phase = Phase::Ready;
                     self.card_open = true;
                     return Task::none();
@@ -447,6 +450,7 @@ mod tests {
     };
     use crate::app::{App, Message as AppMessage};
     use crate::update_host::{is_installed_copy, running_version, Host};
+    use crate::views::guide_zone::overlay_harness;
     use crate::widgets::toast::ToastKind;
 
     const SETUP: &[u8] = include_bytes!("../../core/src/update/testdata/setup.bin");
@@ -698,6 +702,7 @@ mod tests {
         Context {
             storage_dir: dir,
             busy: false,
+            covered: false,
             today: day("2026-12-24"),
             year: YearOption::Specific(2026),
             draft,
@@ -1175,6 +1180,45 @@ mod tests {
         send(&mut app, Message::Downloaded(Err(UpdateError::Stalled)));
         let failed = Phase::Failed(UpdateError::Stalled);
         assert_eq!((app.updates.phase(), app.updates.card_open()), (&failed, true));
+    }
+
+    /// The card's words on the window.
+    fn on_the_window(app: &App, word: &str) -> bool {
+        crate::theme::register_bundled_fonts_for_test();
+        let size = crate::ui_audit_tests::DEFAULT_VIEWPORT;
+        let (_, found) = overlay_harness::layout_with_texts(app.view(), size);
+        found.iter().any(|(_, text)| text == word)
+    }
+
+    /// A card that cannot be seen has not said that the app will close: the autofill window
+    /// covers it, while it is open and while it is on its way out.
+    #[test]
+    fn a_download_that_ends_under_the_autofill_window_never_closes_the_app() {
+        for leaving in [false, true] {
+            with_lang(Lang::En, || {
+                let dir = folder();
+                let (host, started) = host(&serve(SETUP).0);
+                let mut app = booted(dir.path(), host);
+                send(&mut app, found());
+                let download = app.update(AppMessage::Update(Message::Start));
+                // The window stays shut on an unfetched year while only empty days are painted.
+                let _ = app.update(AppMessage::ToggleOnlyEmptyCells);
+                let _ = app.update(AppMessage::OpenAutoFillModal);
+                assert!(app.autofill_modal.open);
+                tick_frames(&mut app, 45);
+                if leaving {
+                    let _ = app.update(AppMessage::CloseAutoFillModal);
+                }
+                assert_eq!(drive(&mut app, download), 0, "no exit, leaving: {leaving}");
+                assert!(started.lock().expect("started").is_empty());
+                assert_eq!((app.updates.phase(), app.updates.card_open()), (&Phase::Ready, true));
+
+                let _ = app.update(AppMessage::CloseAutoFillModal);
+                tick_frames(&mut app, 90);
+                assert!(on_the_window(&app, "Install and restart"), "the card is there to ask");
+                assert_eq!(send(&mut app, Message::Install), 1);
+            });
+        }
     }
 
     // ---- installing ------------------------------------------------------------------

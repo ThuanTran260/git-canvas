@@ -2179,10 +2179,13 @@ impl App {
                     self.heatmap_focus_active = false;
                 }
                 self.updates.painted_with(self.only_empty_cells);
+                // The rule `view` draws the card by.
+                let covered = self.update_card_covered();
                 let context = update::Context {
                     storage_dir: self.services.storage.storage_dir(),
                     // Nothing closes the app under an open folder window.
                     busy: self.session.is_repo_busy() || self.folder_window_open,
+                    covered,
                     today: self.today,
                     year: self.year_option,
                     draft: &self.draft_counts,

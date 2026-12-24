@@ -806,6 +806,7 @@ mod tests {
             let context = Context {
                 storage_dir: dir,
                 busy,
+                covered: false,
                 today: NaiveDate::from_ymd_opt(2026, 6, 15).expect("date"),
                 year: YearOption::Specific(2026),
                 draft: &draft,
@@ -1014,6 +1015,7 @@ mod tests {
             let context = Context {
                 storage_dir: dir.path(),
                 busy: false,
+                covered: false,
                 today: NaiveDate::from_ymd_opt(2026, 6, 15).expect("date"),
                 year: YearOption::Specific(2026),
                 draft: &draft,
@@ -1528,6 +1530,7 @@ mod tests {
                 let context = Context {
                     storage_dir: dir.path(),
                     busy: false,
+                    covered: false,
                     today: NaiveDate::from_ymd_opt(2026, 6, 15).expect("date"),
                     year: YearOption::Specific(2026),
                     draft: &draft,
