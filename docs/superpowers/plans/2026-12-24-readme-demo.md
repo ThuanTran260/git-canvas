@@ -29,26 +29,26 @@ only and hides email addresses. Work files stay in the git-ignored `.superpowers
 
 ### Task 1: Safe recording setup
 
-- [ ] Back up both app data folders and store SHA-256 of each file.
-- [ ] Create the throwaway repository (no remote, noreply author).
-- [ ] Build the `gh.exe` stand-in: `user/repos` gets `visibility=public`, `user/emails` returns `[]`, everything else goes to the real `gh`.
-- [ ] Verify: listing through the stand-in returns 0 private repositories.
+- [x] Back up both app data folders and store SHA-256 of each file.
+- [x] Create the throwaway repository (no remote, noreply author).
+- [x] Build the `gh.exe` stand-in: `user/repos` gets `visibility=public`, `user/emails` returns `[]`, everything else goes to the real `gh`.
+- [x] Verify: listing through the stand-in returns 0 private repositories.
 
 ### Task 2: Record
 
-- [ ] Tell the owner, start the app, find the positions of the controls.
-- [ ] Record the four scenes; take the screenshots.
-- [ ] Close the app, restore the settings, compare hashes.
+- [x] Tell the owner, start the app, find the positions of the controls.
+- [x] Record the four scenes; take the screenshots.
+- [x] Close the app, restore the settings, compare hashes.
 
 ### Task 3: Edit
 
-- [ ] Cut, caption, add title and end cards, encode.
-- [ ] Verify with `ffprobe`: duration, size, codec. Look at one frame per second for private data.
+- [x] Cut, caption, add title and end cards, encode.
+- [x] Verify with `ffprobe`: duration, size, codec. Look at one frame per second for private data.
 
 ### Task 4: READMEs
 
-- [ ] Write `README.md` and `README.vi.md`, add `docs/images/`.
-- [ ] Check every relative link; commit.
+- [x] Write `README.md` and `README.vi.md`, add `docs/images/`.
+- [x] Check every relative link; commit.
 
 ### Task 5: Publish (owner)
 
