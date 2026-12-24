@@ -35,3 +35,4 @@ SOFTWARE.
 Third-party material in this repository is not covered by this license and
 stays under the license of its own authors. This includes vendor/ (iced_tiny_skia,
 MIT), the fonts in crates/desktop/assets/fonts/ and the skills in .agents/.
+The licenses of what is compiled into the app are in THIRD-PARTY-LICENSES.txt.

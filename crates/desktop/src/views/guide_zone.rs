@@ -140,6 +140,7 @@ pub struct DrawerOverlayProps<'a, Message> {
     pub on_toggle_motion_background: Message,
     pub on_focus_repo: fn(RepoFocusTarget) -> Message,
     pub on_open_external_url: fn(String) -> Message,
+    pub on_show_licenses: Message,
 }
 
 /// The slide-over drawer layer, laid out over the whole window.
@@ -337,13 +338,17 @@ fn repo_tab<'a, Message: Clone + 'a>(props: &DrawerOverlayProps<'a, Message>) ->
     )
 }
 
-/// Step guide and shortcuts scroll; the Reduced Motion switch stays pinned at the bottom.
+/// Step guide, shortcuts and the licenses line scroll; the switches stay pinned at the bottom.
 fn guide_tab<'a, Message: Clone + 'a>(props: &DrawerOverlayProps<'a, Message>) -> Element<'a, Message> {
     let body = scrollable(
         container(
-            column![step_stepper(props.selected_step_id), shortcuts_card()]
-                .spacing(14)
-                .width(Length::Fill),
+            column![
+                step_stepper(props.selected_step_id),
+                shortcuts_card(),
+                licenses_line(props.on_show_licenses.clone()),
+            ]
+            .spacing(14)
+            .width(Length::Fill),
         )
         .padding(Padding {
             right: 8.0,
@@ -536,6 +541,18 @@ fn shortcuts_card<'a, Message: 'a>() -> Element<'a, Message> {
         .width(Length::Fill)
         .style(glass::card_style)
         .into()
+}
+
+/// Opens the license texts of the app and of everything in it.
+fn licenses_line<'a, Message: Clone + 'a>(on_press: Message) -> Element<'a, Message> {
+    pressable(
+        text(t!("Giấy phép ↗", "Licenses ↗")).size(11).color(role::SECONDARY_LABEL),
+        ButtonKind::Row,
+        Some(on_press),
+    )
+    .padding([6, 14])
+    .width(Length::Fill)
+    .into()
 }
 
 /// A card with an icon, a title and a line under it, and a switch.
@@ -891,6 +908,7 @@ mod tests {
         ToggleMotionBackground,
         Focus,
         Url,
+        Licenses,
     }
 
     const SIZE: Size = Size::new(1000.0, 800.0);
@@ -922,6 +940,7 @@ mod tests {
             on_toggle_motion_background: TestMsg::ToggleMotionBackground,
             on_focus_repo: |_| TestMsg::Focus,
             on_open_external_url: |_| TestMsg::Url,
+            on_show_licenses: TestMsg::Licenses,
         }
     }
 
@@ -1210,6 +1229,32 @@ mod tests {
             header,
         );
         assert_eq!(messages, vec![]);
+    }
+
+    #[test]
+    fn the_guide_tab_ends_with_a_line_that_opens_the_licenses() {
+        use git_canvas_core::lang::{with_lang, Lang};
+
+        theme::register_bundled_fonts_for_test();
+        // Tall enough to show the tab without scrolling.
+        let size = Size::new(1000.0, 1400.0);
+        let anim = anim_at(1.0);
+        for (lang, label) in [(Lang::Vi, "Giấy phép ↗"), (Lang::En, "Licenses ↗")] {
+            with_lang(lang, || {
+                let (_, texts) =
+                    overlay_harness::layout_with_texts(drawer_over_under(&anim, DrawerTab::Guide), size);
+                let (line, _) = texts.iter().find(|(_, text)| text == label).expect(label);
+                let shortcuts = texts.iter().find(|(_, text)| text == "Space / Enter").expect("shortcuts");
+                assert!(line.y > shortcuts.0.y, "{label} comes after the shortcuts");
+
+                let messages = overlay_harness::click_each(
+                    drawer_over_under(&anim, DrawerTab::Guide),
+                    size,
+                    [line.center()],
+                );
+                assert_eq!(messages, vec![TestMsg::Licenses]);
+            });
+        }
     }
 
     #[test]

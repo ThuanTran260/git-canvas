@@ -23,6 +23,7 @@ mod flight;
 mod glass;
 mod handover;
 mod icons;
+mod licenses;
 mod motion;
 #[cfg(feature = "explore-bench")]
 mod motion_bench;

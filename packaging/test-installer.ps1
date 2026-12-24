@@ -29,6 +29,8 @@ $Dir = Join-Path $Root 'install dir'
 $Exe = Join-Path $Dir "$Product.exe"
 $NewExe = Join-Path $Dir "$Product.new.exe"
 $OldExe = Join-Path $Dir "$Product.old.exe"
+$LicenseFile = Join-Path $Dir 'LICENSE.txt'
+$NoticesFile = Join-Path $Dir 'THIRD-PARTY-LICENSES.txt'
 $StartedFile = Join-Path $Dir 'started.txt'
 $ReleaseFile = Join-Path $Dir 'release.txt'
 # The command line the app starts a Setup with: /NCRC, so that NSIS never shows the window of its
@@ -83,10 +85,16 @@ public static class Stub$Version
 }
 
 # Setups differ in how long they keep trying; a step is a pause of 500 ms unless said otherwise.
+# The license texts of a Setup name its version, to tell which one wrote them.
 function New-Setup([string]$Name, [string]$Version, [string]$Stub, [string[]]$Defines) {
     $setup = Join-Path $Root "$Name.exe"
+    $license = Join-Path $Root "license$Version.txt"
+    $notices = Join-Path $Root "notices$Version.txt"
+    [IO.File]::WriteAllText($license, "license $Version")
+    [IO.File]::WriteAllText($notices, "notices $Version")
     $log = & $MakeNsis /V2 "/DPRODUCT_NAME=$Product" "/DVERSION=$Version" "/DPORTABLE_SRC=$Stub" `
-        "/DOUT_SETUP=$setup" "/DICON_FILE=$Icon" "/DAPP_MUTEX=$MutexName" "/DREG_KEY=$RegKey" `
+        "/DOUT_SETUP=$setup" "/DICON_FILE=$Icon" "/DLICENSE_SRC=$license" `
+        "/DTHIRD_PARTY_SRC=$notices" "/DAPP_MUTEX=$MutexName" "/DREG_KEY=$RegKey" `
         "/DUNINSTALL_KEY=$UninstallKey" $Defines $Script
     if ($LASTEXITCODE -ne 0) { throw "makensis failed: $($log -join [Environment]::NewLine)" }
     $setup
@@ -223,6 +231,15 @@ function Get-Leftovers {
     $found -join '+'
 }
 
+function Get-Text([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return 'missing' }
+    [IO.File]::ReadAllText($Path)
+}
+
+function Get-Texts {
+    "license '$(Get-Text $LicenseFile)', notices '$(Get-Text $NoticesFile)'"
+}
+
 # The state of the installation after a run, as one line to compare.
 function Get-State($ExitCode, [string]$ExpectStarted) {
     $started = Get-Started $ExpectStarted
@@ -233,7 +250,8 @@ function Get-State($ExitCode, [string]$ExpectStarted) {
 # Version 1, freshly installed, with nothing left of the case before.
 function Reset-Install {
     if (Test-Path -LiteralPath $Exe) { (Get-Item -LiteralPath $Exe).IsReadOnly = $false }
-    Remove-Item -LiteralPath $NewExe, $OldExe, $StartedFile, $ReleaseFile -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $NewExe, $OldExe, $LicenseFile, $NoticesFile, $StartedFile, $ReleaseFile `
+        -Force -ErrorAction SilentlyContinue
     $code = Invoke-Program $Setup1 "/S /D=$Dir"
     if ($code -ne 0) { throw "installing version 1 ended with $code" }
 }
@@ -643,15 +661,49 @@ try {
         "$first, then $(Get-State $code '2')"
     }
 
-    Test-Case 'uninstall also removes left-over exes' `
-        'exit 0, folder False, registry False False, start menu False' {
+    Test-Case 'a plain install puts the license texts beside the exe' `
+        "license 'license 1', notices 'notices 1'" {
+        Get-Texts
+    }
+
+    Test-Case 'an update of an installation without license texts adds them' `
+        "exit 0, exe 2, DisplayVersion 2, started '2', leftovers none, license 'license 2', notices 'notices 2'" {
+        # As a Setup from before the texts left it.
+        Remove-Item -LiteralPath $LicenseFile, $NoticesFile -Force -ErrorAction SilentlyContinue
+        $code = Invoke-Program $Setup2 $AsApp
+        "$(Get-State $code '2'), $(Get-Texts)"
+    }
+
+    Test-Case 'a license text that is held does not stop the update' `
+        "exit 0, exe 2, DisplayVersion 2, started '2', leftovers none, license 'license 1', notices 'notices 2'" {
+        $lock = Lock-File $LicenseFile 'None'
+        try {
+            $code = Invoke-Program $Setup2 $AsApp
+            $state = Get-State $code '2'
+        } finally {
+            $lock.Dispose()
+        }
+        "$state, $(Get-Texts)"
+    }
+
+    Test-Case 'a license text that is read-only does not stop the update' `
+        "exit 0, exe 2, DisplayVersion 2, started '2', leftovers none, license 'license 2', notices 'notices 1'" {
+        (Get-Item -LiteralPath $NoticesFile).IsReadOnly = $true
+        $code = Invoke-Program $Setup2 $AsApp
+        "$(Get-State $code '2'), $(Get-Texts)"
+    }
+
+    Test-Case 'uninstall also removes left-over exes and the license texts' `
+        'texts True True, exit 0, folder False, registry False False, start menu False' {
         Copy-Item -LiteralPath $Stub1 -Destination $OldExe
         Copy-Item -LiteralPath $Stub1 -Destination $NewExe
+        $texts = "texts $(Test-Path -LiteralPath $LicenseFile) $(Test-Path -LiteralPath $NoticesFile)"
         # Run a copy with _?= so that the uninstaller itself is waited for.
         $uninstaller = Join-Path $Root 'un.exe'
         Copy-Item -LiteralPath (Join-Path $Dir 'Uninstall.exe') -Destination $uninstaller -Force
         $code = Invoke-Program $uninstaller "/S _?=$Dir"
-        "exit $code, folder $(Test-Path -LiteralPath $Dir), " +
+        # Without the folder, nothing of them is left.
+        "$texts, exit $code, folder $(Test-Path -LiteralPath $Dir), " +
             "registry $(Test-Path "HKCU:\$RegKey") $(Test-Path "HKCU:\$UninstallKey"), " +
             "start menu $(Test-Path -LiteralPath $StartMenu)"
     }

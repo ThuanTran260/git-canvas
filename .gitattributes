@@ -3,3 +3,6 @@
 
 # Bash on Linux cannot run a script with CRLF line endings
 *.sh text eol=lf
+
+# The exe holds this text, and a test compares it with a fresh `cargo xtask licenses`.
+THIRD-PARTY-LICENSES.txt text eol=lf

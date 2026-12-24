@@ -160,7 +160,7 @@ Bản cài bằng file Setup tìm bản mới mỗi lần khởi động. Khi c�
 
 ## Dữ liệu được lưu ở đâu
 
-Cấu hình (`.tool-config.json`), lịch sử dùng để hoàn tác (`.tool-history.json`) và ngôn ngữ đã chọn (`.tool-language`) nằm trong:
+Cấu hình (`.tool-config.json`), lịch sử dùng để hoàn tác (`.tool-history.json`), ngôn ngữ đã chọn (`.tool-language`) và `licenses.txt` (có sau khi bạn mở mục Giấy phép) nằm trong:
 
 - Bản Portable, bản cài đặt và các bản release khác: `%APPDATA%\com.thuantran.github-contribution-filler\`
 - Bản debug: `%APPDATA%\com.thuantran.github-contribution-filler-dev\`
@@ -193,4 +193,4 @@ Lệnh này tạo bản Portable và bản Setup trong `release/`, rồi in SHA-
 
 ## Giấy phép
 
-[MIT-NC](LICENSE): giấy phép MIT kèm điều kiện phi thương mại. Bạn được dùng, sửa và chia sẻ project miễn phí. Không được bán hoặc dùng cho mục đích thương mại nếu chưa được chủ sở hữu đồng ý bằng văn bản. Các phần do tác giả khác làm vẫn theo giấy phép riêng của chúng.
+[MIT-NC](LICENSE): giấy phép MIT kèm điều kiện phi thương mại. Bạn được dùng, sửa và chia sẻ project miễn phí. Không được bán hoặc dùng cho mục đích thương mại nếu chưa được chủ sở hữu đồng ý bằng văn bản. Các phần do tác giả khác làm vẫn theo giấy phép riêng của chúng. Văn bản của các giấy phép đó có trong app (Hướng dẫn → Giấy phép), trong thư mục cài đặt và trong [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).

@@ -47,6 +47,7 @@ use crate::explore::{self, Explore};
 use crate::flight::{flight_layer, pill, Flights};
 use crate::glass::{glass_panel, glass_panel_fit};
 use crate::handover::HandOver;
+use crate::licenses;
 use crate::widgets::notice::with_strip;
 use crate::widgets::wave_link::wave_scope;
 use crate::motion::{self, FrameClock, WaveField};
@@ -330,6 +331,9 @@ pub enum Message {
     RefreshGhRepos,
     ReposLoaded(u64, Result<Vec<GitHubRepoSummary>, String>),
     OpenExternalUrl(String),
+    /// The line "Licenses" at the end of the Guide drawer.
+    ShowLicenses,
+    LicensesShown(Result<(), String>),
     ToggleScheduleSettings,
     ScheduleStartInput(String),
     ScheduleEndInput(String),
@@ -492,6 +496,8 @@ pub struct App {
     pub toasts: ToastStack,
     pub explore: Explore,
     pub updates: Updates,
+    /// Opens the license file. Tests put their own in its place.
+    pub open_file: Arc<licenses::Open>,
     /// The last press that put other buttons under the pointer, and when.
     moved_buttons: Option<(update::Message, Instant)>,
     /// When the update card was last closed with its own button.
@@ -579,6 +585,7 @@ fn from_the_person(message: &Message) -> bool {
             | Message::UndoCommitsCompleted(_)
             | Message::ReloadRepoStatusCompleted { .. }
             | Message::PushCompleted(_)
+            | Message::LicensesShown(_)
             | Message::CancelAllHolds
             | Message::HeatmapFocusDate(_)
             | Message::HeatmapBlur
@@ -839,6 +846,7 @@ impl App {
             toasts: ToastStack::default(),
             explore: Explore::new(),
             updates,
+            open_file: licenses::system_opener(),
             moved_buttons: None,
             card_put_away: None,
             handover: HandOver::default(),
@@ -3175,6 +3183,29 @@ impl App {
                     );
                 }
             }
+            // It touches nothing of the workflow, so it works during an operation too.
+            Message::ShowLicenses => {
+                self.heatmap_focus_active = false;
+                let storage_dir = self.services.storage.storage_dir().to_path_buf();
+                let open = Arc::clone(&self.open_file);
+                let show = move || licenses::show(&storage_dir, open.as_ref());
+                return Task::perform(
+                    async move {
+                        let shown = tokio::task::spawn_blocking(show).await;
+                        shown.unwrap_or_else(|err| Err(err.to_string()))
+                    },
+                    Message::LicensesShown,
+                );
+            }
+            Message::LicensesShown(result) => {
+                if let Err(err) = result {
+                    self.toasts.push(
+                        ToastKind::Error,
+                        tf!("Không thể mở giấy phép: {err}", "Could not open the licenses: {err}"),
+                        Instant::now(),
+                    );
+                }
+            }
             Message::ToggleScheduleSettings => {
                 self.heatmap_focus_active = false;
                 self.schedule_expanded = !self.schedule_expanded;
@@ -4407,6 +4438,7 @@ impl App {
             on_toggle_motion_background: Message::ToggleMotionBackground,
             on_focus_repo: Message::FocusRepoStep,
             on_open_external_url: Message::OpenExternalUrl,
+            on_show_licenses: Message::ShowLicenses,
         });
         if let Some(drawer) = drawer {
             content_stack = content_stack.push(drawer);

@@ -160,7 +160,7 @@ For this, only the installed build contacts `api.github.com` and `github.com` (w
 
 ## Where your data is stored
 
-Settings (`.tool-config.json`), the history used for undo (`.tool-history.json`) and your language choice (`.tool-language`) are in:
+Settings (`.tool-config.json`), the history used for undo (`.tool-history.json`), your language choice (`.tool-language`) and, once you have opened the licenses, `licenses.txt` are in:
 
 - Portable, installed and other release builds: `%APPDATA%\com.thuantran.github-contribution-filler\`
 - Debug builds: `%APPDATA%\com.thuantran.github-contribution-filler-dev\`
@@ -193,4 +193,4 @@ This writes a Portable and a Setup `.exe` to `release/` and prints their SHA-256
 
 ## License
 
-[MIT-NC](LICENSE): the MIT License with a non-commercial condition. You may use, change and share the project free of charge. It may not be sold or used commercially without written permission from the owner. Parts by other authors keep their own licenses.
+[MIT-NC](LICENSE): the MIT License with a non-commercial condition. You may use, change and share the project free of charge. It may not be sold or used commercially without written permission from the owner. Parts by other authors keep their own licenses. Their texts are in the app (Guide → Licenses), in the install folder and in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
