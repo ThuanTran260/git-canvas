@@ -425,6 +425,8 @@ pub struct App {
     pub last_created_batch: Option<BatchRecord>,
     pub just_pushed: bool,
     pub last_push_summary: Option<PushRepoResponse>,
+    /// The system's window to choose a folder is open; a second press opens no other.
+    folder_window_open: bool,
     pub schedule_expanded: bool,
     pub schedule_start_draft: Option<String>,
     pub schedule_end_draft: Option<String>,
@@ -746,6 +748,7 @@ impl App {
             last_created_batch: None,
             just_pushed: false,
             last_push_summary: None,
+            folder_window_open: false,
             schedule_expanded: false,
             schedule_start_draft: None,
             schedule_end_draft: None,
@@ -2722,30 +2725,39 @@ impl App {
             }
             Message::PickRepoFolder => {
                 self.heatmap_focus_active = false;
-                if !self.config_loaded || self.session.is_repo_busy() {
+                if !self.config_loaded || self.session.is_repo_busy() || self.folder_window_open {
                     return Task::none();
                 }
+                self.folder_window_open = true;
                 let services = Arc::clone(&self.services);
-                return Task::perform(
-                    async move {
-                        let chosen = rfd::AsyncFileDialog::new()
-                            .pick_folder()
+                // With the app's window as its parent the folder window is modal: it stays in
+                // front, and the app takes no clicks behind it.
+                let opened = iced::window::latest().and_then(|id| {
+                    iced::window::run(id, |window| {
+                        rfd::AsyncFileDialog::new().set_parent(&window).pick_folder()
+                    })
+                });
+                return opened.then(move |picking| {
+                    let services = Arc::clone(&services);
+                    Task::perform(
+                        async move {
+                            let chosen = picking.await.map(|handle| handle.path().to_path_buf());
+                            let storage = services.storage.clone();
+                            tokio::task::spawn_blocking(move || {
+                                validate_picked_folder_path(&storage, chosen)
+                            })
                             .await
-                            .map(|handle| handle.path().to_path_buf());
-                        let storage = services.storage.clone();
-                        tokio::task::spawn_blocking(move || {
-                            validate_picked_folder_path(&storage, chosen)
-                        })
-                        .await
-                        .unwrap_or_else(|e| PickFolderResponse {
-                            path: None,
-                            error: Some(format!("Không thể kiểm tra thư mục đã chọn: {e}")),
-                        })
-                    },
-                    Message::FolderPicked,
-                );
+                            .unwrap_or_else(|e| PickFolderResponse {
+                                path: None,
+                                error: Some(format!("Không thể kiểm tra thư mục đã chọn: {e}")),
+                            })
+                        },
+                        Message::FolderPicked,
+                    )
+                });
             }
             Message::FolderPicked(resp) => {
+                self.folder_window_open = false;
                 if let Some(path) = resp.path {
                     self.repo_path_draft = Some(path);
                 } else if let Some(err) = resp.error {
@@ -6113,6 +6125,22 @@ pub mod tests {
         tick_frames(&mut app, 8);
         assert_eq!(app.shown_step(), StepId::Push);
         assert!(app.anim.stage_block(0).x > 0.0);
+    }
+
+    #[test]
+    fn a_second_press_does_not_open_a_second_folder_window() {
+        let (mut app, _) = App::boot(test_services());
+        app.config_loaded = true;
+
+        assert_eq!(app.update(Message::PickRepoFolder).units(), 1);
+        assert_eq!(app.update(Message::PickRepoFolder).units(), 0, "the first is still open");
+
+        // Closed without a choice, with one, or with a folder the app refuses: it opens again.
+        for (path, error) in [(None, None), (Some("D:/log".to_string()), None), (None, Some("x".to_string()))] {
+            let _ = app.update(Message::FolderPicked(PickFolderResponse { path, error }));
+            assert_eq!(app.update(Message::PickRepoFolder).units(), 1);
+        }
+        assert_eq!(app.repo_path_draft.as_deref(), Some("D:/log"));
     }
 
     #[test]
