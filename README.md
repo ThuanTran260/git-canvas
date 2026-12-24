@@ -190,3 +190,7 @@ cargo xtask dist-win
 This writes a Portable and a Setup `.exe` to `release/` and prints their SHA-256. `release/` is replaced only if packaging succeeds. If a file is reported as locked, close the app and run the command again. The `.exe` files have no Windows code-signing certificate, so Windows SmartScreen may warn about them.
 
 `start-app.bat` opens the first build it finds: Portable, installed, then `target\release`. If there is none, it builds and runs from source. An existing `.exe` always wins, even when the source has changed.
+
+## License
+
+[MIT-NC](LICENSE): the MIT License with a non-commercial condition. You may use, change and share the project free of charge. It may not be sold or used commercially without written permission from the owner. Parts by other authors keep their own licenses.

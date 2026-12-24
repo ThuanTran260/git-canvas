@@ -190,3 +190,7 @@ cargo xtask dist-win
 Lệnh này tạo bản Portable và bản Setup trong `release/`, rồi in SHA-256 của từng file. `release/` chỉ được thay khi đóng gói thành công. Nếu báo file đang bị khóa, hãy đóng app rồi chạy lại. File `.exe` không có chứng chỉ ký mã của Windows, nên SmartScreen có thể cảnh báo.
 
 `start-app.bat` mở bản đầu tiên tìm được: Portable, bản đã cài, rồi `target\release`. Nếu chưa có bản nào, nó build và chạy từ source. File `.exe` có sẵn luôn được ưu tiên, kể cả khi source đã thay đổi.
+
+## Giấy phép
+
+[MIT-NC](LICENSE): giấy phép MIT kèm điều kiện phi thương mại. Bạn được dùng, sửa và chia sẻ project miễn phí. Không được bán hoặc dùng cho mục đích thương mại nếu chưa được chủ sở hữu đồng ý bằng văn bản. Các phần do tác giả khác làm vẫn theo giấy phép riêng của chúng.
