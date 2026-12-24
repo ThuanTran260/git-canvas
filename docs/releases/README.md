@@ -127,13 +127,21 @@ Ví dụ phát hành 1.1.0.
    git merge-base --is-ancestor "v1.1.0" origin/main; $LASTEXITCODE
    ```
 
-   Rồi xem bản này phát hành **cái gì**. **Lần phát hành đầu tiên** chưa có tag cũ để so, nên xem toàn bộ lịch sử, và xem riêng các commit đụng tới phần build và ký:
+   Rồi xem bản này phát hành **cái gì**. Chạy dòng này trước, trong cùng cửa sổ PowerShell:
+
+   ```powershell
+   $env:GIT_PAGER = "less -+R -+F"
+   ```
+
+   Nhờ nó, `git` hiện từng trang và in ký tự điều khiển thành chữ (như `ESC[2K`). Thiếu nó, một commit có thể tự xóa dòng của mình khỏi danh sách. Bấm phím cách để xem tiếp tới `(END)`, bấm `q` để thoát. Đừng thêm `--no-pager`.
+
+   **Lần phát hành đầu tiên** chưa có tag cũ để so, nên xem toàn bộ lịch sử, và xem riêng các commit đụng tới phần build và ký:
 
    ```powershell
    git show "v1.1.0:packaging/update-keys.txt"
    Get-Content "$env:USERPROFILE\git-canvas-keys\minisign.pub" | Select-Object -Index 1
-   git --no-pager log --format="%h %ad %an %s" --date=short v1.1.0
-   git --no-pager log --stat --format="%h %ad %an %s" --date=short v1.1.0 -- packaging .github Cargo.lock
+   git log --no-color --format="%h %ad %an %s" --date=short v1.1.0
+   git log --no-color --stat --format="%h %ad %an %s" --date=short v1.1.0 -- packaging .github Cargo.lock
    ```
 
    **Từ lần thứ hai**, so với release công khai mới nhất (ví dụ đang phát hành 1.2.0):
@@ -143,11 +151,11 @@ Ví dụ phát hành 1.1.0.
    $previous
    git show "v1.2.0:packaging/update-keys.txt"
    Get-Content "$env:USERPROFILE\git-canvas-keys\minisign.pub" | Select-Object -Index 1
-   git --no-pager log --format="%h %ad %an %s" --date=short "$previous^{commit}..v1.2.0"
-   git --no-pager diff --text "$previous^{commit}" v1.2.0 -- packaging .github Cargo.lock
+   git log --no-color --format="%h %ad %an %s" --date=short "$previous^{commit}..v1.2.0"
+   git diff --no-color --text "$previous^{commit}" v1.2.0 -- packaging .github Cargo.lock
    ```
 
-   Dòng `$previous` phải in đúng tag mà **bạn** phát hành lần trước. Nếu nó in tag khác, không in gì, hoặc một lệnh `git` báo lỗi thì đừng duyệt.
+   Dòng `$previous` phải in đúng tag mà **bạn** phát hành lần trước. Nếu nó in tag khác, không in gì, hoặc một lệnh `git` báo lỗi thì đừng duyệt. Ngoại lệ: chính bạn đã chuyển release trước thành pre-release (mục C hoặc D). Khi đó gán tay tag bạn phát hành lần trước, ví dụ `$previous = "v1.1.0"`, rồi chạy các lệnh `git` còn lại.
 
    Chỉ duyệt khi đủ cả sáu:
 
@@ -156,7 +164,7 @@ Ví dụ phát hành 1.1.0.
    - `headSha` của nó trùng với dòng `git rev-parse` in ra.
    - Dòng `git merge-base` cho ra `0`, tức commit nằm trên `main`.
    - **Danh sách khóa** ở tag (`git show`) chỉ có khóa công khai của chính bạn, trùng với dòng lấy từ `minisign.pub`. Danh sách này chỉ được đổi khi bạn thay khóa theo mục C: bản N có thêm khóa trong `minisign-new.pub`, từ bản N+1 chỉ còn khóa đó. Ai thêm được một khóa vào đây thì về sau tự ký được bản cập nhật, không cần bạn.
-   - Bạn **biết mọi commit** trong danh sách, và mọi thay đổi trong `packaging`, `.github`, `Cargo.lock`. Tên tác giả và ngày của commit giả được: commit bạn không biết thì **Reject**, dù nó ghi tên bạn.
+   - Bạn **biết mọi commit** trong danh sách, và mọi thay đổi trong `packaging`, `.github`, `Cargo.lock`, và không dòng nào có ký tự điều khiển (`ESC[...`, `^M`...). Tên tác giả và ngày của commit giả được: commit bạn không biết thì **Reject**, dù nó ghi tên bạn.
 
    Mọi trường hợp khác, kể cả một lần chạy chờ duyệt mà bạn không tạo ra: mở `url` của nó và chọn **Reject**. Nếu đủ sáu điều, mở `url`, bấm **Review deployments**, chọn `release`, **Approve and deploy**.
 
@@ -216,7 +224,7 @@ Ai còn ở bản cũ hơn N khi N+1 ra sẽ thấy lỗi chữ ký. Họ tải 
 
 - **Trên GitHub**: repository `ThuanTran260/git-canvas`; tag `vX.Y.Z`; hai file `GitHub-Contribution-Filler-Setup-X.Y.Z.exe` và `GitHub-Contribution-Filler-Setup-X.Y.Z.exe.minisig`.
 - **Chữ ký**: minisign Ed25519 dạng prehashed, comment `git-canvas setup X.Y.Z`; file Setup không quá 64 MB. Thay khóa chỉ theo mục C.
-- **Lệnh chạy Setup**: Setup mới phải hiểu `/S /NCRC /UPDATE`.
+- **Lệnh chạy Setup**: Setup mới phải hiểu `/S /NCRC /UPDATE` và chạy được mà không cần quyền admin (`RequestExecutionLevel user`).
 - **Tên trên máy**: mutex `com.thuantran.github-contribution-filler.desktop`; registry key `HKCU\Software\GitHubContributionFiller` và value `InstallDir`; tên sản phẩm `GitHub Contribution Filler` (cũng là tên file exe); thư mục `%APPDATA%\com.thuantran.github-contribution-filler`.
 - **File `.tool-update.json`**: các trường `installing`, `draft` (`year`, `counts`, `only_empty_cells`) và `shown`. Được thêm trường mới, không đổi tên hay đổi nghĩa trường cũ.
 
