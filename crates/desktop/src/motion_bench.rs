@@ -340,6 +340,8 @@ struct Drive {
     drew_ms: Cell<f32>,
     /// What the frame before left on screen, as far as the app tells.
     scene: String,
+    /// What the view asked for in the frame before.
+    asked: RedrawRequest,
 }
 
 struct MotionBench {
@@ -371,6 +373,7 @@ impl MotionBench {
             done: 0,
             drew_ms: Cell::new(0.0),
             scene: String::new(),
+            asked: RedrawRequest::Wait,
         };
         Self { app, drive: RefCell::new(drive), file, software }
     }
@@ -412,11 +415,13 @@ impl MotionBench {
 
     /// The app takes `message`; whatever it would then run is left out.
     fn tell(&mut self, message: app::Message) {
-        // The person at the PC is no part of the script, and neither is their browser.
+        // The person at the PC is no part of the script, and neither is their browser. The app
+        // hears their press or key beside the view; the ticks' own end is not this message.
         let person = matches!(
             message,
             app::Message::CancelAllHolds
                 | app::Message::EscapePressed
+                | app::Message::EndCommitTicks
                 | app::Message::OpenExternalUrl(_)
         );
         if !person {
@@ -444,6 +449,8 @@ fn probe(app: &App, phase: Phase) -> Option<f32> {
         Phase::Explore => Some(app.anim.explore_stage()),
         Phase::Steps => Some(app.session.selected_step_id.index() as f32),
         Phase::Paint | Phase::Clear => Some(app.draft_counts.len() as f32),
+        // Where the CPU draws there are no ticks, and a reply takes step 4 on to step 5.
+        Phase::Commits if app.software_gpu => Some(app.session.selected_step_id.index() as f32),
         // How much of the first row's tick is drawn.
         Phase::Commits => Some(app.commit_ticks.as_ref().map_or(0.0, |ticks| ticks.row(0))),
         Phase::Drawer => Some(app.anim.drawer.value()),
@@ -563,8 +570,15 @@ impl Driver<'_> {
         if let Some(step) = step {
             let mut drive = self.drive.borrow_mut();
             drive.bench.note(probe(self.app, step.phase));
+            // A frame the view had asked for shows something, also when the app does not tell
+            // of it: a spring in a widget's own tree, or the bar of a hold.
+            let asked_for = match std::mem::replace(&mut drive.asked, asks) {
+                RedrawRequest::NextFrame => true,
+                RedrawRequest::At(at) => at <= now,
+                RedrawRequest::Wait => false,
+            };
             let scene = scene(self.app);
-            if drive.scene != scene {
+            if drive.scene != scene || asked_for {
                 drive.scene = scene;
                 drive.bench.changed();
             }
@@ -701,6 +715,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::commit_ticks::CommitTicks;
     use crate::explore::bench::script::{script, HEADER};
     use crate::widgets::test_rig::Rig;
 
@@ -787,47 +802,62 @@ mod tests {
         rest_requests: usize,
     }
 
-    /// The whole script, a frame every 25 ms, played once for all the tests.
+    /// The run with the glass's renderer, played once for all the tests.
     fn played() -> &'static Played {
         static PLAYED: OnceLock<Played> = OnceLock::new();
-        PLAYED.get_or_init(|| {
-            let services = services(&storage_dir()).expect("services");
-            let mut bench = MotionBench::new(services, "unused.csv".into(), true);
-            let mut rig = Rig::new(1360.0, 860.0);
-            // The app keeps the time of day for itself, so the frames do too.
-            let start = Instant::now();
-            rig.send(bench.view(), &[Event::Window(window::Event::Focused)]);
-            let mut seen = Vec::new();
-            let frames = (Phase::DONE.start() / 0.025) as u64 + 40;
-            for frame in 0..frames {
-                let now = start + Duration::from_millis(frame * 25);
-                if bench.app.needs_animation_frames() || bench.app.needs_toast_expiry_ticks() {
-                    let tick = app::Message::AnimationTick(now);
-                    let _ = bench.update(Message::of_app(tick));
-                }
-                let redraw = Event::Window(window::Event::RedrawRequested(now));
-                let (messages, _) = rig.send(bench.view(), &[redraw]);
-                for message in messages {
-                    if let Message::Benched(csv) = message {
-                        let rest_requests = bench.drive.borrow().bench.rest_requests;
-                        return Played { seen, csv, rest_requests };
-                    }
-                    let _ = bench.update(message);
-                }
-                let app = &bench.app;
-                seen.push(Seen {
-                    phase: bench.drive.borrow().bench.phase,
-                    exploring: app.explore.is_open(),
-                    step: app.session.selected_step_id,
-                    drafted: app.draft_counts.len(),
-                    drawer: app.anim.drawer.value(),
-                    modal: app.anim.modal.value(),
-                    nodes: app.explore.node_count(),
-                    ticking: app.commit_ticks.as_ref().is_some_and(|ticks| !ticks.is_over()),
-                });
+        PLAYED.get_or_init(|| play(false))
+    }
+
+    /// The whole script, a frame every 25 ms; with `software_only` the app is told that the CPU
+    /// draws, as it finds for itself under `--software`.
+    fn play(software_only: bool) -> Played {
+        let services = services(&storage_dir()).expect("services");
+        let mut bench = MotionBench::new(services, "unused.csv".into(), true);
+        if software_only {
+            bench.tell(app::Message::AdaptersProbed { software_only });
+        }
+        let mut rig = Rig::new(1360.0, 860.0);
+        // The app keeps the time of day for itself, so the frames do too.
+        let start = Instant::now();
+        rig.send(bench.view(), &[Event::Window(window::Event::Focused)]);
+        let mut seen = Vec::new();
+        let frames = (Phase::DONE.start() / 0.025) as u64 + 40;
+        for frame in 0..frames {
+            let now = start + Duration::from_millis(frame * 25);
+            if bench.app.needs_animation_frames() || bench.app.needs_toast_expiry_ticks() {
+                let tick = app::Message::AnimationTick(now);
+                let _ = bench.update(Message::of_app(tick));
             }
-            panic!("the script never ended");
-        })
+            let redraw = Event::Window(window::Event::RedrawRequested(now));
+            let (messages, _) = rig.send(bench.view(), &[redraw]);
+            for message in messages {
+                if let Message::Benched(csv) = message {
+                    let rest_requests = bench.drive.borrow().bench.rest_requests;
+                    return Played { seen, csv, rest_requests };
+                }
+                let _ = bench.update(message);
+            }
+            let app = &bench.app;
+            seen.push(Seen {
+                phase: bench.drive.borrow().bench.phase,
+                exploring: app.explore.is_open(),
+                step: app.session.selected_step_id,
+                drafted: app.draft_counts.len(),
+                drawer: app.anim.drawer.value(),
+                modal: app.anim.modal.value(),
+                nodes: app.explore.node_count(),
+                ticking: app.commit_ticks.as_ref().is_some_and(|ticks| !ticks.is_over()),
+            });
+        }
+        panic!("the script never ended");
+    }
+
+    /// No ticks run where the CPU draws: what the commit replies change there is the step.
+    #[test]
+    fn a_good_run_on_the_software_renderer_is_not_marked() {
+        let played = play(true);
+        assert!(!played.csv.contains('!'), "{}", played.csv);
+        assert_eq!(played.rest_requests, 0);
     }
 
     fn of(phase: Phase) -> Vec<Seen> {
@@ -874,6 +904,85 @@ mod tests {
         assert_eq!(times(&of(Phase::Drawer), |seen| seen.drawer < 0.1), 5);
         assert_eq!(times(&of(Phase::Modal), |seen| seen.modal > 0.9), 5);
         assert_eq!(times(&of(Phase::Modal), |seen| seen.modal < 0.1), 5);
+    }
+
+    /// A click or a key in the window ends the ticks in the app. The ticks end themselves on the
+    /// app's `AnimationTick`, not with this message.
+    #[test]
+    fn the_persons_touch_does_not_end_the_benchs_ticks() {
+        let services = services(&storage_dir()).expect("services");
+        let mut bench = MotionBench::new(services, "unused.csv".into(), true);
+        bench.app.commit_ticks = Some(CommitTicks::new(dry_run(&bench.app)));
+        bench.tell(app::Message::EndCommitTicks);
+        assert!(bench.app.commit_ticks.as_ref().is_some_and(|ticks| !ticks.is_over()));
+    }
+
+    /// A view that leaves the scene as it is and asks for frames: a spring in a widget's own
+    /// tree, or the bar of a hold.
+    struct Asking(bool);
+
+    impl Widget<Message, Theme, Renderer> for Asking {
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Fill, Length::Fill)
+        }
+
+        fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
+            layout::Node::new(limits.max())
+        }
+
+        fn update(
+            &mut self,
+            _: &mut Tree,
+            _: &Event,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Renderer,
+            _: &mut dyn Clipboard,
+            shell: &mut Shell<'_, Message>,
+            _: &Rectangle,
+        ) {
+            if self.0 {
+                shell.request_redraw();
+            }
+        }
+
+        fn draw(
+            &self,
+            _: &Tree,
+            _: &mut Renderer,
+            _: &Theme,
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Rectangle,
+        ) {
+        }
+    }
+
+    #[test]
+    fn a_frame_the_view_asked_for_counts_as_changed() {
+        let counted = |asks: bool| {
+            let services = services(&storage_dir()).expect("services");
+            let bench = MotionBench::new(services, "unused.csv".into(), true);
+            let mut rig = Rig::new(1360.0, 860.0);
+            let start = Instant::now();
+            // Into the first measured phase, with nothing of the app moving: what the script
+            // publishes is dropped.
+            for ms in [0, 2100, 2125, 2150, 2175] {
+                let view = Element::new(Driver {
+                    view: Element::new(Asking(asks)),
+                    app: &bench.app,
+                    drive: &bench.drive,
+                    backend: "tiny-skia",
+                });
+                let now = start + Duration::from_millis(ms);
+                rig.send(view, &[Event::Window(window::Event::RedrawRequested(now))]);
+            }
+            let rows = bench.drive.borrow().bench.rows();
+            rows[0].stats.changed
+        };
+        assert_eq!(counted(false), 0);
+        assert_eq!(counted(true), 3);
     }
 
     #[test]

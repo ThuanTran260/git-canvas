@@ -298,6 +298,7 @@ pub(crate) fn prepare(args: &Args) -> iced::Result {
     // A path that cannot be written is found before the run, and a run that dies leaves only
     // the header.
     std::fs::write(&args.file, format!("{}\n", script::HEADER)).map_err(failed)?;
+    crate::views::glass_gpu::log_gpu_loss_beside(&args.file);
 
     // A window that hangs, or is minimised and gets no frames, is ended all the same.
     std::thread::spawn(|| {

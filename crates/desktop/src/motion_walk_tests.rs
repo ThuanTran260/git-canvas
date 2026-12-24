@@ -3,6 +3,12 @@
 //! reduced motion, 0 to 400 ms apart. It goes through the app's messages and its view only, so
 //! that it holds whatever the shell is made of.
 //!
+//! Most sessions count their own time and take the CPU; four sleep through the real one, and
+//! meet mid-way what the app times by the time of day.
+//!
+//! The view is drawn in software, by tiny-skia: the veils of the glass are drawn by the GPU only
+//! and are not seen here, nor is any shader of it.
+//!
 //! No task of the app is run but those of Explore, which reach a `gh` in memory.
 //!
 //! `MOTION_WALK_SEEDS` and `MOTION_WALK_STEPS` make a longer run.
@@ -11,7 +17,7 @@ use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Datelike as _;
 use git_canvas_core::calendar::YearOption;
@@ -52,10 +58,27 @@ const REST_MS: u64 = 3000;
 const TOAST_FADE_MS: u64 = 500;
 /// How far apart the app's ticks are when only a toast waits for them.
 const TOAST_TICK_MS: u64 = 250;
+/// Every how many actions a frame is drawn while things move.
+const DRAWN_EVERY: usize = 8;
 /// The most commits a made-up preview lists.
 const MOST_COMMITS: usize = 300;
 /// The most messages and answers any one thing leads to.
 const MOST: usize = 100;
+/// What a session on the real clock meets mid-way: the app times each by the time of day.
+const HOLD_LET_GO: &str = "a hold let go early";
+const SQUARE_CUT_OFF: &str = "a resize or minimise while a square flies";
+const WAVE_STILLED: &str = "reduced motion on while a wave lives";
+const CELLS_COVERED: &str = "Explore opened while cell effects run";
+const MIDWAY: [&str; 4] = [HOLD_LET_GO, SQUARE_CUT_OFF, WAVE_STILLED, CELLS_COVERED];
+
+/// What a message ends there and then.
+#[derive(Clone, Copy)]
+enum Ends {
+    Holds,
+    /// Nothing travels through a resize or off screen.
+    Travel,
+    Motion,
+}
 
 /// A `gh` with one repository and nothing in it.
 struct Gh;
@@ -202,9 +225,27 @@ impl Walk {
             ticked_at: 0,
         };
         walk.answer_all();
-        walk.run_for(REST_MS);
+        match clock {
+            Clock::Virtual => walk.run_for(REST_MS),
+            Clock::Real => walk.rest_frames(),
+        }
         assert!(!walk.app.needs_animation_frames(), "boot settled");
         walk
+    }
+
+    /// Frames a display's apart for [`REST_MS`]; on the real clock only as long as anything is
+    /// waited for, since a frame beyond that is only a sleep.
+    fn rest_frames(&mut self) {
+        for _ in 0..REST_MS / FRAME_MS {
+            if self.clock == Clock::Real
+                && !self.app.needs_animation_frames()
+                && !self.app.needs_toast_expiry_ticks()
+                && !self.app.surface_needs_frames_at(Instant::now())
+            {
+                return;
+            }
+            self.frame(FRAME_MS);
+        }
     }
 
     fn now(&self) -> std::time::Instant {
@@ -217,12 +258,57 @@ impl Walk {
             return;
         }
         let explore = matches!(message, Message::Explore(_));
+        let ends = self.meets(&message);
         let was_shown = self.app.shown_step();
         let task = self.app.update(message);
         if explore {
             self.late.extend(answers_of(task));
         }
         self.check(was_shown);
+        match ends {
+            Some(Ends::Holds) => assert!(!self.holding(), "a hold goes on after its release"),
+            Some(Ends::Travel) => assert!(self.app.flights.is_empty(), "a square still flies"),
+            Some(Ends::Motion) => assert!(
+                self.app.flights.is_empty() && !self.a_wave_lives(),
+                "something still travels in reduced motion"
+            ),
+            None => {}
+        }
+    }
+
+    fn holding(&self) -> bool {
+        self.app.clear_draft_hold.is_holding()
+            || self.app.undo_hold.is_holding()
+            || self.app.action_hold.is_holding()
+    }
+
+    fn a_wave_lives(&self) -> bool {
+        self.app.waves.waves(Instant::now()).next().is_some()
+    }
+
+    /// What `message` is about to end, noting what it finds mid-way.
+    fn meets(&mut self, message: &Message) -> Option<Ends> {
+        let ends = match message {
+            Message::CancelAllHolds => Some(Ends::Holds),
+            Message::WindowResized(size)
+                if *size == Size::ZERO || *size != self.app.window_size =>
+            {
+                Some(Ends::Travel)
+            }
+            Message::ToggleReducedMotion if !self.app.anim.reduced_motion => Some(Ends::Motion),
+            _ => None,
+        };
+        let covers = matches!(message, Message::Explore(explore::Message::Enter))
+            && !self.app.explore.is_open();
+        let met = match ends {
+            Some(Ends::Holds) if self.holding() => Some(HOLD_LET_GO),
+            Some(Ends::Travel) if !self.app.flights.is_empty() => Some(SQUARE_CUT_OFF),
+            Some(Ends::Motion) if self.a_wave_lives() => Some(WAVE_STILLED),
+            None if covers && self.app.cell_fx.is_active(Instant::now()) => Some(CELLS_COVERED),
+            _ => None,
+        };
+        self.reached.extend(met);
+        ends
     }
 
     /// Whether new commits are being ticked on step 4.
@@ -276,6 +362,14 @@ impl Walk {
             return (0, false);
         }
         self.send(&[Event::Window(window::Event::RedrawRequested(self.now()))])
+    }
+
+    /// Frames until `ms` after `since` by the real clock. A busy machine oversleeps each wait,
+    /// so that a sum of waits falls behind what the app has timed.
+    fn run_until(&mut self, since: Instant, ms: u64) {
+        while since.elapsed() < Duration::from_millis(ms) {
+            self.frame(FRAME_MS);
+        }
     }
 
     /// Frames for `ms`: the first ones a display's apart, later ones also as far apart as a
@@ -519,9 +613,83 @@ impl Walk {
 
     /// Waits, now and then not at all, so that what comes next often finds things mid-way.
     fn pause(&mut self) {
-        let longest = if self.rng.u8(0..100) < 40 { 50 } else { GAP_MS };
+        // Closer together on the real clock, where a wait is slept through.
+        let gap = if self.clock == Clock::Real { GAP_MS / 2 } else { GAP_MS };
+        let longest = if self.rng.u8(0..100) < 40 { 50 } else { gap };
         let wait = self.rng.u64(0..=longest);
         self.run_for(wait);
+    }
+
+    /// Nothing over the steps and motion on, so that what comes next is seen.
+    fn clear_the_way(&mut self) {
+        if self.app.window_minimized {
+            let size = self.app.window_size;
+            self.resize((size.width, size.height));
+        }
+        if self.app.anim.reduced_motion {
+            self.say(Message::ToggleReducedMotion);
+        }
+        if self.app.explore.is_open() {
+            let back = self.app.session.selected_step_id;
+            self.say(Message::SelectStep(back));
+        }
+        if self.app.autofill_modal.open {
+            self.say(Message::CloseAutoFillModal);
+        }
+        if self.app.active_drawer.is_some() {
+            self.say(Message::CloseDrawer);
+        }
+    }
+
+    /// Sets up and interrupts, one in turn, what only the real clock lets a session meet
+    /// mid-way.
+    fn midway(&mut self, turn: usize) {
+        self.log.push(format!("midway {}", turn % MIDWAY.len()));
+        self.clear_the_way();
+        self.answer_all();
+        self.say(Message::SelectStep(StepId::Paint));
+        // A frame between the two, in which the badge of the draft tells where it is.
+        self.paint(PaintOrigin::Press);
+        self.run_for(50);
+        self.paint(PaintOrigin::Press);
+        let wait = self.rng.u64(0..=100);
+        match MIDWAY[turn % MIDWAY.len()] {
+            HOLD_LET_GO => {
+                let draft = self.app.draft_counts.clone();
+                let pressed = Instant::now();
+                self.say(Message::ClearDraftHoldStart);
+                self.run_until(pressed, 100 + 4 * wait);
+                self.say(Message::CancelAllHolds);
+                // A machine that stalled may have held it its 900 ms: then it acts by right.
+                let early = pressed.elapsed() < Duration::from_millis(900);
+                // Past the time the hold would have taken.
+                self.run_until(pressed, 950);
+                if early {
+                    assert_eq!(self.app.draft_counts, draft, "a hold let go acted all the same");
+                }
+            }
+            SQUARE_CUT_OFF => {
+                self.run_for(wait);
+                let size = self.app.window_size;
+                if turn % 8 < 4 {
+                    let other = SIZES.into_iter().find(|&(w, h)| Size::new(w, h) != size);
+                    self.resize(other.expect("two sizes"));
+                } else {
+                    self.log.push("minimise".into());
+                    self.tell(Message::WindowResized(Size::ZERO));
+                }
+            }
+            WAVE_STILLED => {
+                self.run_for(wait);
+                self.say(Message::ToggleReducedMotion);
+                self.run_for(wait);
+                self.say(Message::ToggleReducedMotion);
+            }
+            _ => {
+                self.run_for(wait / 2);
+                self.say(Message::Explore(explore::Message::Enter));
+            }
+        }
     }
 
     /// Asks for the dry run of a few painted days.
@@ -585,24 +753,8 @@ impl Walk {
     /// is pressed again, or the world says something.
     fn ticked_batch(&mut self) {
         self.log.push("ticked batch".into());
-        if self.app.window_minimized {
-            let size = self.app.window_size;
-            self.resize((size.width, size.height));
-        }
-        if self.app.anim.reduced_motion {
-            self.say(Message::ToggleReducedMotion);
-        }
         // Nothing over step 4, so that the batch is one that is seen.
-        if self.app.explore.is_open() {
-            let back = self.app.session.selected_step_id;
-            self.say(Message::SelectStep(back));
-        }
-        if self.app.autofill_modal.open {
-            self.say(Message::CloseAutoFillModal);
-        }
-        if self.app.active_drawer.is_some() {
-            self.say(Message::CloseDrawer);
-        }
+        self.clear_the_way();
         self.ask_for_dry_run();
         self.answer_all();
         self.pause();
@@ -627,8 +779,12 @@ impl Walk {
         }
         self.reached.insert("ticks");
         self.ticked += 1;
-        let wait = self.rng.u64(0..=200);
-        self.run_for(wait);
+        // The second press comes with no frame in between: on the busiest machine too it finds
+        // the ticks running.
+        if self.ticked % 4 != 2 {
+            let wait = self.rng.u64(0..=200);
+            self.run_for(wait);
+        }
         match self.ticked % 4 {
             0 => {}
             1 => {
@@ -637,12 +793,10 @@ impl Walk {
                 self.reached.insert("Explore over ticks");
             }
             2 => {
-                let mid = self.ticking();
+                assert!(self.ticking(), "no time has passed since the reply");
                 self.click_at(button);
                 self.say(Message::ExecuteCommits);
-                if mid {
-                    self.reached.insert("second press in ticks");
-                }
+                self.reached.insert("second press in ticks");
             }
             _ => {
                 let size = self.pick(&SIZES);
@@ -909,13 +1063,30 @@ impl Walk {
             assert!(!self.app.anim.is_active(), "something moves in reduced motion");
         }
         // Whatever asks for no frames is where it was going.
-        if let Some(status) = self.app.repo_status.as_ref().filter(|_| !self.app.needs_animation_frames()) {
+        if !self.app.needs_animation_frames() {
+            self.assert_arrived();
+        }
+    }
+
+    /// The counters, the drawer, the modal, the way to Explore and the step change stand
+    /// exactly where they were going.
+    fn assert_arrived(&self) {
+        if let Some(status) = &self.app.repo_status {
             assert_eq!(
                 (self.app.anim.commits_display(), self.app.anim.ahead_display()),
                 (status.total_commit_count, status.ahead_count),
                 "the counters stopped short"
             );
         }
+        let all_the_way = |open: bool| if open { 1.0 } else { 0.0 };
+        let anim = &self.app.anim;
+        let drawer = all_the_way(self.app.active_drawer.is_some());
+        assert_eq!(anim.drawer.value(), drawer, "the drawer stopped short");
+        let modal = all_the_way(self.app.autofill_modal.open);
+        assert_eq!(anim.modal.value(), modal, "the modal stopped short");
+        let explore = all_the_way(self.app.explore.is_open());
+        assert_eq!(anim.explore_stage(), explore, "the way to Explore stopped short");
+        assert!(!anim.is_stage_staggering(), "the step change stopped short");
     }
 
     /// Lets everything go, answers all work, waits [`REST_MS`] and checks that the app is still
@@ -946,9 +1117,7 @@ impl Walk {
         }
         assert!(self.late.is_empty(), "answers without end");
 
-        for _ in 0..REST_MS / FRAME_MS {
-            self.frame(FRAME_MS);
-        }
+        self.rest_frames();
         // A toast that goes by itself lives longer than that: let the last one fade out.
         for _ in 0..REST_MS / FRAME_MS {
             if !self.app.needs_toast_expiry_ticks() {
@@ -959,6 +1128,8 @@ impl Walk {
         for _ in 0..TOAST_FADE_MS / FRAME_MS {
             self.frame(FRAME_MS);
         }
+        // Before the tick below, which would bring anything a step further.
+        self.assert_arrived();
         // A wave ages by the time it is asked at; this drops those over by the walk's clock.
         self.tell(Message::AnimationTick(self.now()));
         self.frame(FRAME_MS);
@@ -1014,12 +1185,32 @@ impl Walk {
         }
     }
 
+    /// Draws a frame a little way into what the last action set moving, so that `draw` of
+    /// what moves runs too: a panic or an assertion in it is met.
+    fn draw_moving(&mut self) {
+        self.run_for(48);
+        if self.app.window_minimized {
+            return;
+        }
+        let (said, _) = self.rig.draw(self.ms, self.app.view());
+        for message in said {
+            self.tell(message);
+        }
+    }
+
     fn run(&mut self, steps: usize) {
         for step in 0..steps {
             self.log.push(format!("-- {step} at {} ms", self.ms));
             // Every message the action leads to is checked as it lands, in `tell`.
-            self.act();
+            if self.clock == Clock::Real && step % 8 == 3 {
+                self.midway(step / 8);
+            } else {
+                self.act();
+            }
             self.check(self.app.shown_step());
+            if step % DRAWN_EVERY == 0 {
+                self.draw_moving();
+            }
             // The view builds and lays out, whatever the wait.
             self.send(&[]);
             let shown = self.app.shown_step();
@@ -1039,7 +1230,7 @@ const PARTS: u64 = 4;
 
 /// Every [`PARTS`]th seed from `part` on. The last of each four has no real GPU.
 fn walk(part: u64) {
-    let steps = number("MOTION_WALK_STEPS", 120) as usize;
+    let steps = number("MOTION_WALK_STEPS", 100) as usize;
     let seeds = number("MOTION_WALK_SEEDS", 12);
     let mut reached = BTreeSet::new();
     for seed in (part..seeds).step_by(PARTS as usize) {
@@ -1051,7 +1242,7 @@ fn walk(part: u64) {
         reached.extend(walk.reached.iter().copied());
     }
     // The last part has no real GPU, and so no ticks. A shorter run may miss some.
-    if part != 3 && steps >= 120 && seeds >= 12 {
+    if part != 3 && steps >= 100 && seeds >= 12 {
         for what in [
             "ticks",
             "Explore over ticks",
@@ -1083,7 +1274,32 @@ fn long_sessions_leave_the_app_still_and_fresh_4() {
     walk(3);
 }
 
+/// A session on the real clock, which is asleep most of its time: it runs beside the others.
+fn real_walk(seed: u64) {
+    let mut walk = Walk::new(seed, Clock::Real);
+    // Enough for eight turns mid-way, each situation twice.
+    walk.run(number("MOTION_WALK_STEPS", 64) as usize);
+    for what in MIDWAY {
+        assert!(walk.reached.contains(what), "seed {seed} never met: {what}");
+    }
+}
+
 #[test]
-fn a_session_on_the_real_clock_leaves_the_app_still_and_fresh() {
-    Walk::new(99, Clock::Real).run(40);
+fn real_clock_sessions_leave_the_app_still_and_fresh_1() {
+    real_walk(99);
+}
+
+#[test]
+fn real_clock_sessions_leave_the_app_still_and_fresh_2() {
+    real_walk(100);
+}
+
+#[test]
+fn real_clock_sessions_leave_the_app_still_and_fresh_3() {
+    real_walk(101);
+}
+
+#[test]
+fn real_clock_sessions_leave_the_app_still_and_fresh_4() {
+    real_walk(102);
 }

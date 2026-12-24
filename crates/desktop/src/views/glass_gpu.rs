@@ -8,8 +8,9 @@
 //! no view rebuild. On the tiny-skia renderer none of this runs: the shell keeps the static
 //! image of `glass_scene.rs`.
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use std::{fs::OpenOptions, io::Write as _, path::Path};
+use std::{fs::OpenOptions, io::Write as _, path::Path, path::PathBuf};
 
 use iced::widget::shader::Viewport;
 use iced::{Point, Rectangle, Renderer, Size};
@@ -634,6 +635,22 @@ struct GlassPrimitive {
     pass: Pass,
 }
 
+/// A bench's own folder for that log; unset in the app.
+static BENCH_LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Where the loss of the GPU is logged: the app's own folder, unless a bench has another.
+fn gpu_log_dir() -> PathBuf {
+    BENCH_LOG_DIR.get().cloned().unwrap_or_else(crate::resolve_app_storage_dir)
+}
+
+/// Keeps that log beside `file`, a bench's result: a bench writes nothing in the app's folder.
+#[cfg(any(test, feature = "explore-bench"))]
+pub fn log_gpu_loss_beside(file: &Path) {
+    let dir = file.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    // Set once, before the window and its GPU.
+    let _ = BENCH_LOG_DIR.set(dir.to_path_buf());
+}
+
 /// Appends `report`, with the time, to `gpu-lost.log` in `dir`. Best effort: it runs as
 /// the GPU fails, so a write that cannot be made is given up.
 fn log_gpu_loss(dir: &Path, report: &str) {
@@ -664,7 +681,7 @@ impl Pipeline for GlassPipeline {
         device.set_device_lost_callback(|reason, message| {
             let report = format!("the GPU device was lost ({reason:?}): {message}");
             eprintln!("{report}");
-            log_gpu_loss(&crate::resolve_app_storage_dir(), &report);
+            log_gpu_loss(&gpu_log_dir(), &report);
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("liquid glass"),
@@ -806,6 +823,15 @@ pub(crate) mod tests {
         /// The passes handed to the renderer by this thread since the last look.
         pub(crate) static SUBMITTED: std::cell::RefCell<Vec<Pass>> =
             const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The only test that sets the folder, which stays set for the whole run.
+    #[test]
+    fn a_bench_keeps_its_gpu_log_out_of_the_apps_folder() {
+        assert_eq!(gpu_log_dir(), crate::resolve_app_storage_dir(), "a normal start");
+        let out = std::env::temp_dir().join("gcf-bench-out").join("gpu.csv");
+        log_gpu_loss_beside(&out);
+        assert_eq!(gpu_log_dir(), out.parent().unwrap());
     }
 
     #[test]

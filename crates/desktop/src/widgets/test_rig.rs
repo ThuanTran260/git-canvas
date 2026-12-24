@@ -120,6 +120,20 @@ impl Rig {
 
     /// One redraw at `ms` after the start: the view is built anew, updated and drawn.
     pub fn frame<M>(&mut self, ms: u64, view: Element<'_, M>) -> Shot {
+        let (_, wake) = self.draw(ms, view);
+        let asks = wake != window::RedrawRequest::Wait;
+        let width = (self.size.width * self.scale).round() as u32;
+        let rgba = self.renderer.screenshot(
+            Size::new(width, (self.size.height * self.scale).round() as u32),
+            self.scale,
+            Color { a: 1.0, ..role::BACKDROP_BASE },
+        );
+        Shot { rgba, width, asks, wake }
+    }
+
+    /// [`frame`](Self::frame) without turning what the widgets drew into pixels, which is most
+    /// of its time. Returns what was published and when a redraw was asked for.
+    pub fn draw<M>(&mut self, ms: u64, view: Element<'_, M>) -> (Vec<M>, window::RedrawRequest) {
         let now = self.at(ms);
         let cache = std::mem::take(&mut self.cache);
         let mut ui = UserInterface::build(view, self.size, cache, &mut self.renderer);
@@ -135,7 +149,6 @@ impl Rig {
             State::Outdated => window::RedrawRequest::NextFrame,
             State::Updated { redraw_request, .. } => redraw_request,
         };
-        let asks = wake != window::RedrawRequest::Wait;
         iced::advanced::Renderer::reset(&mut self.renderer, Rectangle::with_size(self.size));
         ui.draw(
             &mut self.renderer,
@@ -144,12 +157,6 @@ impl Rig {
             self.cursor,
         );
         self.cache = ui.into_cache();
-        let width = (self.size.width * self.scale).round() as u32;
-        let rgba = self.renderer.screenshot(
-            Size::new(width, (self.size.height * self.scale).round() as u32),
-            self.scale,
-            Color { a: 1.0, ..role::BACKDROP_BASE },
-        );
-        Shot { rgba, width, asks, wake }
+        (messages, wake)
     }
 }
