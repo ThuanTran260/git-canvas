@@ -33,12 +33,15 @@ if [ "$key" != --verify ]; then
 fi
 
 [ -f "$keys_file" ] || die "no key list at $keys_file"
+list="$(<"$keys_file")"
+# An editor may put a byte order mark in front. The app ignores it, so this does too.
+list="${list#$'\xef\xbb\xbf'}"
 keys=()
-while IFS= read -r line || [ -n "$line" ]; do
+while IFS= read -r line; do
   line="${line%%#*}"
   line="${line//[[:space:]]/}"
   [ -z "$line" ] || keys+=("$line")
-done <"$keys_file"
+done <<<"$list"
 [ ${#keys[@]} -gt 0 ] || die "$keys_file holds no key"
 
 if [ "$key" != --verify ]; then
