@@ -1,0 +1,236 @@
+name: Release
+
+# A tag vX.Y.Z builds, signs and publishes a release. See docs/releases/README.md.
+on:
+  push:
+    tags: ["v*"]
+  # A change to the packaging builds, and signs with a throwaway key, so a mistake shows before a tag.
+  pull_request:
+    paths:
+      - "packaging/**"
+      - "crates/xtask/**"
+      - ".github/workflows/release.yml"
+
+# Only the publish job gets more. No concurrency group: the called ci.yml would share it.
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  # The release of minisign's author, checked against the hash below before it is run.
+  MINISIGN_URL: https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-linux.tar.gz
+  MINISIGN_SHA256: a6e6f0eb5affcd13b730fcd04acc0537c9260ef03eee0b510af2c35255c4273d
+
+jobs:
+  checks:
+    name: Tests
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/ci.yml
+
+  # Runs the code of the repository and of its dependencies, so it gets no secret. It also uses no
+  # cache: nothing that another run has built may end up in a release.
+  build:
+    name: Build
+    runs-on: windows-latest
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The whole history, for the check that the tagged commit is on main.
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        # Channel, components and profile come from rust-toolchain.toml.
+        run: rustup toolchain install
+
+      - name: Read the version of the app
+        id: version
+        shell: bash
+        run: |
+          id="$(cargo pkgid --locked -p git-canvas-desktop)"
+          version="${id##*[#@]}"
+          version="${version%$'\r'}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::'$version' is not X.Y.Z"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Check the tag and the release notes
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [ "$TAG" = "v$VERSION" ] || fail "tag $TAG does not match the version of the app, $VERSION"
+          git merge-base --is-ancestor HEAD origin/main || fail "the tagged commit is not on main"
+          notes="docs/releases/$VERSION.md"
+          [ -f "$notes" ] || fail "$notes is missing"
+          # Read the parts as the app does: from the heading to the next heading of level 1 or 2.
+          for heading in "## Tiếng Việt" "## English"; do
+            tr -d '\r' < "$notes" |
+              awk -v heading="$heading" '
+                { line = $0; gsub(/^[ \t]+|[ \t]+$/, "", line) }
+                !seen && line == heading { seen = 1; part = 1; next }
+                /^##? / { part = 0 }
+                part { sub(/^[-*]( |$)/, "", line); if (line != "") found = 1 }
+                END { exit !found }' ||
+              fail "$notes has no text under $heading"
+          done
+
+      - name: Install NSIS
+        # Not on the runner image. Pinned by version and hash.
+        shell: bash
+        env:
+          URL: https://downloads.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip
+          SHA256: ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 --max-time 300 --output nsis.zip "$URL"
+          echo "$SHA256  nsis.zip" | sha256sum --check
+          unzip -q nsis.zip
+          cygpath -w "$PWD/nsis-3.13" >> "$GITHUB_PATH"
+
+      - name: Test the installer
+        # Windows PowerShell, not pwsh: the test compiles small programs, which pwsh cannot.
+        shell: powershell
+        run: ./packaging/test-installer.ps1 -MakeNsis (Get-Command makensis.exe).Source
+
+      - name: Build the Portable and the Setup exe
+        run: cargo xtask dist-win
+
+      - name: Name the files as the app asks for them
+        # Names without spaces, so that GitHub does not rewrite them.
+        shell: bash
+        run: |
+          mkdir assets
+          cp "release/GitHub Contribution Filler Setup $VERSION.exe" "assets/GitHub-Contribution-Filler-Setup-$VERSION.exe"
+          cp "release/GitHub Contribution Filler Portable $VERSION.exe" "assets/GitHub-Contribution-Filler-Portable-$VERSION.exe"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: assets/
+          if-no-files-found: error
+
+  # The steps of publish, up to the upload, with a key that exists only in this job.
+  rehearse-signing:
+    name: Rehearse signing
+    if: github.event_name == 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: assets
+
+      - name: Install minisign
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 --max-time 300 --output minisign.tar.gz "$MINISIGN_URL"
+          echo "$MINISIGN_SHA256  minisign.tar.gz" | sha256sum --check
+          tar --extract --gzip --file minisign.tar.gz minisign-linux/x86_64/minisign
+          echo "$PWD/minisign-linux/x86_64" >> "$GITHUB_PATH"
+
+      - name: Sign with a throwaway key
+        shell: bash
+        run: |
+          password="$(openssl rand -hex 16)"
+          key="$RUNNER_TEMP/rehearsal.key"
+          printf '%s\n%s\n' "$password" "$password" | minisign -G -E -p "$RUNNER_TEMP/rehearsal.pub" -s "$key"
+          export UPDATE_KEYS_FILE="$RUNNER_TEMP/rehearsal-keys.txt"
+          sed -n 2p "$RUNNER_TEMP/rehearsal.pub" > "$UPDATE_KEYS_FILE"
+
+          setup="assets/GitHub-Contribution-Filler-Setup-$VERSION.exe"
+          printf '%s\n' "$password" | bash packaging/sign-release.sh "$key" "$setup" "$VERSION"
+          [ -s "assets/GitHub-Contribution-Filler-Setup-$VERSION.exe.minisig" ]
+
+          # must_fail <expected message> <command...>: a failure for another reason does not count.
+          must_fail() {
+            local expected="$1" said
+            shift
+            if said="$("$@" 2>&1)"; then echo "::error::succeeded: $*"; exit 1; fi
+            echo "$said"
+            grep -qF -- "$expected" <<< "$said" || { echo "::error::failed, but not with '$expected'"; exit 1; }
+          }
+          must_fail "trusted comment" bash packaging/sign-release.sh --verify "$setup" 0.0.0
+          changed="$RUNNER_TEMP/changed.exe"
+          cp "$setup" "$changed"
+          cp "$setup.minisig" "$changed.minisig"
+          printf 'x' >> "$changed"
+          must_fail "Signature verification failed" bash packaging/sign-release.sh --verify "$changed" "$VERSION"
+          printf 'wrong\n' | must_fail "Wrong password" bash packaging/sign-release.sh "$key" "$setup" "$VERSION"
+          [ ! -e "$setup.minisig" ]
+
+  publish:
+    name: Sign and publish
+    if: github.event_name == 'push'
+    needs: [checks, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Holds the signing secrets, and waits for the owner's approval before it starts.
+    environment: release
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: assets
+
+      - name: Install minisign
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 --max-time 300 --output minisign.tar.gz "$MINISIGN_URL"
+          echo "$MINISIGN_SHA256  minisign.tar.gz" | sha256sum --check
+          tar --extract --gzip --file minisign.tar.gz minisign-linux/x86_64/minisign
+          echo "$PWD/minisign-linux/x86_64" >> "$GITHUB_PATH"
+
+      - name: Sign the Setup exe
+        shell: bash
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          if [ -z "$MINISIGN_SECRET_KEY" ] || [ -z "$MINISIGN_PASSWORD" ]; then
+            echo "::error::the environment 'release' lacks MINISIGN_SECRET_KEY or MINISIGN_PASSWORD"
+            exit 1
+          fi
+          umask 077
+          key="$RUNNER_TEMP/minisign.key"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
+          printf '%s\n' "$MINISIGN_PASSWORD" |
+            bash packaging/sign-release.sh "$key" "assets/GitHub-Contribution-Filler-Setup-$VERSION.exe" "$VERSION"
+
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # A draft first: the app must never see a release that still lacks a file.
+          gh release create "$TAG" --draft --verify-tag --title "$TAG" --notes-file "docs/releases/$VERSION.md" \
+            "assets/GitHub-Contribution-Filler-Setup-$VERSION.exe" \
+            "assets/GitHub-Contribution-Filler-Setup-$VERSION.exe.minisig" \
+            "assets/GitHub-Contribution-Filler-Portable-$VERSION.exe"
+          gh release edit "$TAG" --draft=false --latest

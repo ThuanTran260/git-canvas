@@ -79,7 +79,12 @@ The app follows your Windows language the first time it starts. Change it any ti
 
 ## Install
 
-There is no published release yet, so build the app from source.
+Download from the [releases page](https://github.com/ThuanTran260/git-canvas/releases):
+
+- `GitHub-Contribution-Filler-Setup-X.Y.Z.exe` installs the app, and the installed app can update itself.
+- `GitHub-Contribution-Filler-Portable-X.Y.Z.exe` runs without installing. It does not update itself.
+
+The files have no Windows code-signing certificate, so SmartScreen may warn when you run one. If the page has no release yet, build from source.
 
 **To run it you need**
 
@@ -87,7 +92,9 @@ There is no published release yet, so build the app from source.
 - [Git for Windows](https://git-scm.com/download/win), with `git` on your `PATH`
 - [GitHub CLI](https://cli.github.com/), signed in with `gh auth login`
 
-**To build it you also need**
+### Build from source
+
+**You also need**
 
 - [Rust](https://rustup.rs/) with the `stable-x86_64-pc-windows-msvc` toolchain
 - Visual Studio Build Tools with the "Desktop development with C++" workload
@@ -136,8 +143,15 @@ Map data stays in memory, is never written to disk, and is cleared when you swit
 
 </details>
 
+## Updates
+
+The app installed with the Setup exe looks for a new release each time it starts. When there is one, a card shows what is new. **Update** downloads it, installs it and opens the app again, with the days you painted still there. **Later** keeps a button in the sidebar.
+
+For this, only the installed build contacts `api.github.com` and `github.com` (which serves the download from GitHub's file servers). The Portable and debug builds send no update requests; to update a Portable, download the new one from the [releases page](https://github.com/ThuanTran260/git-canvas/releases).
+
 ## Security
 
+- **Signed updates.** A downloaded installer runs only if it is signed with this project's release key, for the version offered.
 - **No open ports.** The interface calls the core library directly in one process: no local server, no WebView, no Node.js.
 - **No `unsafe` code in the app's own crates**, enforced with `#![forbid(unsafe_code)]`.
 - **Guarded paths.** Relative, UNC and device paths, reserved Windows names, and system folders are refused as a target repository.
@@ -151,6 +165,8 @@ Settings (`.tool-config.json`), the history used for undo (`.tool-history.json`)
 - Portable, installed and other release builds: `%APPDATA%\com.thuantran.github-contribution-filler\`
 - Debug builds: `%APPDATA%\com.thuantran.github-contribution-filler-dev\`
 
+The installed app also keeps `.tool-update.json` there: the version being installed, the painted days to bring back after an update, and when the update card was last shown.
+
 ## Development
 
 The workspace has three crates: `crates/core` (Git, GitHub and safety rules), `crates/desktop` (the `iced` interface) and `crates/xtask` (packaging).
@@ -161,7 +177,7 @@ cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-[CI](.github/workflows/ci.yml) runs the tests and clippy, plus `cargo audit`.
+[CI](.github/workflows/ci.yml) runs the tests and clippy, plus `cargo audit`. A tag `vX.Y.Z` runs [the release workflow](.github/workflows/release.yml), which signs and publishes after an approval: see [how to release](docs/releases/README.md) (in Vietnamese).
 
 ### Packaging
 
@@ -171,6 +187,6 @@ Packaging needs [NSIS 3](https://nsis.sourceforge.io/) (`makensis.exe`).
 cargo xtask dist-win
 ```
 
-This writes a Portable and a Setup `.exe` to `release/` and prints their SHA-256. `release/` is replaced only if packaging succeeds. If a file is reported as locked, close the app and run the command again. The `.exe` files are not signed, so Windows SmartScreen may warn about them.
+This writes a Portable and a Setup `.exe` to `release/` and prints their SHA-256. `release/` is replaced only if packaging succeeds. If a file is reported as locked, close the app and run the command again. The `.exe` files have no Windows code-signing certificate, so Windows SmartScreen may warn about them.
 
 `start-app.bat` opens the first build it finds: Portable, installed, then `target\release`. If there is none, it builds and runs from source. An existing `.exe` always wins, even when the source has changed.
