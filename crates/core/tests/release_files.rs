@@ -72,6 +72,97 @@ fn the_workflow_publishes_the_name_the_app_asks_for() {
     );
 }
 
+/// What stands between `before` and the next `"`.
+fn quoted_after<'a>(source: &'a str, before: &str) -> &'a str {
+    source
+        .split_once(before)
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .unwrap_or_else(|| panic!("a source lacks: {before}"))
+        .0
+}
+
+/// The names on which an installed copy and the Setup of a later release must agree, as
+/// installer.nsi, main.rs and update_host.rs spell them. Lists those that differ. The product and
+/// exe name are not among them: the app knows its installation by the folder alone.
+fn differing_names(installer: &str, main: &str, host: &str) -> Vec<&'static str> {
+    let mutex = quoted_after(installer, r#"!define APP_MUTEX ""#)
+        == quoted_after(main, r#"const SINGLE_INSTANCE_ID: &str = ""#);
+
+    let key = quoted_after(host, r#".open(format!(r""#).strip_suffix("{NAME_SUFFIX}");
+    let key = Some(quoted_after(installer, r#"!define REG_KEY ""#)) == key;
+
+    // The app reads what the installer writes, and the next Setup reads it to find the folder.
+    let written = quoted_after(installer, r#"WriteRegStr HKCU "${REG_KEY}" ""#);
+    let value = written == quoted_after(host, r#".get_string(""#)
+        && written == quoted_after(installer, r#"InstallDirRegKey HKCU "${REG_KEY}" ""#);
+
+    // The word the installer looks for on its command line, among those the app passes.
+    let switch = quoted_after(installer, r#"${WordFindS} " $0 " " " "E/"#);
+    let passed = host
+        .split_once("command.args([")
+        .and_then(|(_, rest)| rest.split_once("])"))
+        .expect("update_host.rs passes arguments to the installer")
+        .0;
+    let update = passed.contains(&format!("\"{switch}\""));
+
+    [
+        ("mutex", mutex),
+        ("registry key", key),
+        ("registry value", value),
+        ("/UPDATE", update),
+    ]
+    .into_iter()
+    .filter_map(|(name, agrees)| (!agrees).then_some(name))
+    .collect()
+}
+
+fn shared_name_sources() -> [String; 3] {
+    [
+        "packaging/installer.nsi",
+        "crates/desktop/src/main.rs",
+        "crates/desktop/src/update_host.rs",
+    ]
+    .map(|path| fs::read_to_string(repository_path(path)).expect(path))
+}
+
+#[test]
+fn the_app_and_the_installer_share_their_names() {
+    let [installer, main, host] = shared_name_sources();
+    assert_eq!(differing_names(&installer, &main, &host), [""; 0]);
+}
+
+#[test]
+fn a_name_renamed_on_one_side_is_reported() {
+    const INSTALLER: usize = 0;
+    const MAIN: usize = 1;
+    const HOST: usize = 2;
+    let sources = shared_name_sources();
+    // What the rename changes: the text that follows this, in that source.
+    let renames = [
+        ("mutex", INSTALLER, r#"!define APP_MUTEX ""#),
+        ("mutex", MAIN, r#"const SINGLE_INSTANCE_ID: &str = ""#),
+        ("registry key", INSTALLER, r#"!define REG_KEY ""#),
+        ("registry key", HOST, r#".open(format!(r""#),
+        ("registry value", INSTALLER, r#"InstallDirRegKey HKCU "${REG_KEY}" ""#),
+        ("registry value", INSTALLER, r#"WriteRegStr HKCU "${REG_KEY}" ""#),
+        ("registry value", HOST, r#".get_string(""#),
+        ("/UPDATE", INSTALLER, r#"${WordFindS} " $0 " " " "E/"#),
+        ("/UPDATE", HOST, r#""/NCRC", ""#),
+    ];
+    let mut missed = Vec::new();
+    for (name, side, before) in renames {
+        let mut renamed = sources.clone();
+        assert!(renamed[side].contains(before), "source {side} lacks: {before}");
+        renamed[side] = renamed[side].replacen(before, &format!("{before}renamed-"), 1);
+        let [installer, main, host] = &renamed;
+        let said = differing_names(installer, main, host);
+        if said != [name] {
+            missed.push(format!("{name}, renamed after `{before}`: said {said:?}"));
+        }
+    }
+    assert!(missed.is_empty(), "{missed:#?}");
+}
+
 #[test]
 fn every_release_note_has_both_languages() {
     let mut checked = 0;
