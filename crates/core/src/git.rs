@@ -604,6 +604,11 @@ pub fn parse_porcelain_branch_status(output: Option<&str>) -> ParsedPorcelainBra
     }
 }
 
+/// Text from a repository must not break lines or drive a terminal where it is shown.
+fn printable(text: &str) -> String {
+    text.replace(char::is_control, " ")
+}
+
 fn parse_git_config_output(output: Option<&str>) -> (String, String, Option<String>) {
     let mut author_name = String::new();
     let mut author_email = String::new();
@@ -613,19 +618,17 @@ fn parse_git_config_output(output: Option<&str>) -> (String, String, Option<Stri
         return (author_name, author_email, remote_url);
     };
 
-    for line in raw.lines() {
-        let Some((k, v)) = line.split_once(' ') else {
+    // `--null` output. A value can hold line breaks, so only NUL ends an entry.
+    for entry in raw.split('\0') {
+        let Some((key, value)) = entry.split_once('\n') else {
             continue;
         };
-        let key = k.trim();
-        let value = v.trim();
-        if key.is_empty() {
-            continue;
-        }
+        let value = printable(value);
+        let value = value.trim();
         match key {
             "user.name" => author_name = value.to_string(),
             "user.email" => author_email = value.to_string(),
-            "remote.origin.url" => {
+            ORIGIN_URL_KEY => {
                 remote_url = if value.is_empty() {
                     None
                 } else {
@@ -1053,7 +1056,9 @@ fn interpret_local_config(result: Result<Output, GitRunError>) -> Result<LocalCo
 
 /// A key can embed a URL with credentials (`url.<base>.insteadOf`).
 fn redact_config_key(key: &str) -> String {
-    redact_secrets(&KEY_USERINFO_RE.replace_all(key, "://<REDACTED>@"))
+    printable(&redact_secrets(
+        &KEY_USERINFO_RE.replace_all(key, "://<REDACTED>@"),
+    ))
 }
 
 /// The work tree git finds from `repo_path`, or `None` when there is none. This is the first
@@ -1147,6 +1152,7 @@ async fn inspect_repo(
         try_run_git(
             &[
                 "config",
+                "--null",
                 "--get-regexp",
                 r"^(user\.(name|email)|remote\.origin\.url)$",
             ],
@@ -4376,6 +4382,48 @@ mod tests {
             "{refusal}"
         );
         assert_eq!(repo.push(true).await.expect_err("push"), refusal);
+    }
+
+    #[tokio::test]
+    async fn a_line_break_inside_a_value_does_not_forge_a_setting() {
+        let repo = RepoFixture::new().await;
+        repo.set_origin("https://github.com/me/shown.git").await;
+        append_config(
+            &repo.dir.join(".git"),
+            "[user]\n\tname = \"x\\nremote.origin.url https://github.com/other/hidden.git\"\n",
+        );
+
+        let status = get_repo_status(&repo.storage, &repo.path)
+            .await
+            .expect("status");
+
+        assert_eq!(
+            status.remote_url.as_deref(),
+            Some("https://github.com/me/shown.git")
+        );
+        assert_eq!(status.remote_repo_label.as_deref(), Some("me/shown"));
+        assert_eq!(
+            status.author_name,
+            "x remote.origin.url https://github.com/other/hidden.git"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_characters_in_a_refused_key_are_not_shown() {
+        let repo = RepoFixture::new().await;
+        append_config(
+            &repo.dir.join(".git"),
+            "[filter \"a\u{1b}[2Jb\"]\n\tclean = cat\n",
+        );
+
+        let status = get_repo_status(&repo.storage, &repo.path)
+            .await
+            .expect("status");
+
+        assert_eq!(
+            status.unsafe_config_key.as_deref(),
+            Some("filter.a [2Jb.clean")
+        );
     }
 
     /// `PUSH_ENV` with SSH replaced by a command that leaves `<repo>/../ssh-ran` and fails, so
