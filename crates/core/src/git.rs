@@ -1357,8 +1357,13 @@ pub async fn init_dedicated_repo(
         return Ok(current);
     }
 
+    // A folder that is going to be refused must not get a `.git` first.
+    if let Some(key) = work_tree_refusal(&repo_path).await? {
+        return Err(unsafe_repo_config_message(key));
+    }
+
     run_git(&INIT_ARGS, &repo_path).await?;
-    // The work tree is only scanned once there is a repository.
+    // `git init` writes into `.git`, so it is checked again.
     let initialized = get_repo_status(storage, &repo_str).await?;
     ensure_safe_local_config(&initialized)?;
     // `git init` also reports success on a `.git` it cannot repair, such as one with a bad HEAD.
@@ -4047,6 +4052,22 @@ mod tests {
             .expect("status");
 
         assert_eq!(status.unsafe_config_key.as_deref(), Some("gitdir"));
+    }
+
+    #[tokio::test]
+    async fn init_leaves_no_dot_git_in_a_refused_folder() {
+        let tmp = test_tempdir();
+        let storage = test_storage(tmp.path());
+        let dir = tmp.path().join("holds-a-repository");
+        std::fs::create_dir_all(dir.join("sub").join(".git")).expect("create nested .git");
+
+        let err = init_dedicated_repo(&storage, &dir.to_string_lossy())
+            .await
+            .expect_err("refused");
+
+        let key = "a subfolder has its own .git or is a link";
+        assert_eq!(err, unsafe_repo_config_message(key));
+        assert!(!dir.join(".git").exists(), "git init ran");
     }
 
     /// `git init` reports success on a `.git` it cannot turn into a repository.
