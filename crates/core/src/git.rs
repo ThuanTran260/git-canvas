@@ -297,9 +297,13 @@ fn git_command(args: &[&str], cwd: &Path) -> Result<tokio::process::Command, Str
     // opens `.gitattributes` there. Those names come from the repository and may lead to a network
     // share. With a tree as their source no such file is opened. git older than 2.41 ignores this.
     cmd.env("GIT_ATTR_SOURCE", EMPTY_TREE);
+    // `push` sends the real commits, so `status` and `rev-list` must not show what `refs/replace`
+    // puts in their place.
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
     // An inherited location would make git act on a repository whose config was never checked.
-    // `GIT_CONFIG` would also make the `config --local` queries fail.
-    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG"] {
+    // `GIT_CONFIG` would also make the `config --local` queries fail, and `GIT_EXEC_PATH` could
+    // lead the push to the programs of another git than the one whose version is checked.
+    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG", "GIT_EXEC_PATH"] {
         cmd.env_remove(key);
     }
     configure_git_command(&mut cmd);
@@ -1099,11 +1103,15 @@ async fn status_without_index(repo_path: &Path, storage_dir: &Path) -> Option<St
 }
 
 /// Whether `git --version` names a git that takes attributes from `GIT_ATTR_SOURCE`: 2.41 or
-/// newer. An older one ignores the variable, so what cannot be read counts as older.
+/// newer. An older one ignores the variable, so what cannot be read counts as older. So does the
+/// first release candidate of 2.41.0, which is refused together with the later ones.
 fn git_reads_attributes_from_tree(version_output: &str) -> bool {
     let Some(version) = version_output.trim().strip_prefix("git version ") else {
         return false;
     };
+    if version.starts_with("2.41.0.rc") || version.starts_with("2.41.0-rc") {
+        return false;
+    }
     let mut parts = version.split('.').map(str::parse::<u32>);
     matches!((parts.next(), parts.next()), (Some(Ok(major)), Some(Ok(minor))) if (major, minor) >= (2, 41))
 }
@@ -4069,7 +4077,7 @@ mod tests {
             .filter_map(|(key, value)| value.is_none().then_some(key))
             .collect();
 
-        for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG"] {
+        for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG", "GIT_EXEC_PATH"] {
             assert!(removed.contains(&std::ffi::OsStr::new(key)), "{key}");
         }
     }
@@ -5246,11 +5254,33 @@ mod tests {
         assert!(marker.exists(), "info/attributes picked no filter");
     }
 
+    /// `push` sends the real commits, whatever `refs/replace` puts in their place on this computer.
+    #[tokio::test]
+    async fn a_replaced_commit_does_not_hide_the_file_it_holds() {
+        let repo = RepoFixture::new().await;
+        let file = repo.dir.join("not-shown.txt");
+        std::fs::write(&file, "content\n").expect("write file");
+        repo.git(&["add", "not-shown.txt"]).await;
+        let tree = repo.git(&["write-tree"]).await;
+        repo.git(&["rm", "-q", "-f", "not-shown.txt"]).await;
+        let real = repo.git(&["commit-tree", &tree, "-m", "real"]).await;
+        let shown = repo.git(&["commit-tree", EMPTY_TREE, "-m", "shown"]).await;
+        repo.git(&["update-ref", "refs/heads/main", &real]).await;
+        repo.git(&["replace", &real, &shown]).await;
+
+        let status = get_repo_status(&repo.storage, &repo.path)
+            .await
+            .expect("status");
+
+        assert!(status.is_git_repo && !file.exists());
+        assert!(!is_dedicated_empty_repo(&status));
+    }
+
     #[test]
     fn only_git_2_41_or_newer_takes_attributes_from_a_tree() {
         for output in [
             "git version 2.41.0",
-            "git version 2.41.0-rc0",
+            "git version 2.41.0.windows.1",
             "git version 2.52.0.windows.1\n",
             "git version 3.0",
         ] {
@@ -5258,6 +5288,9 @@ mod tests {
         }
         for output in [
             "git version 2.40.1",
+            // The variable came after the first release candidate.
+            "git version 2.41.0.rc0.windows.1",
+            "git version 2.41.0-rc0",
             "git version 2.39.5 (Apple Git-154)",
             "git version 1.9",
             "git version 2",
@@ -5268,5 +5301,4 @@ mod tests {
             assert!(!git_reads_attributes_from_tree(output), "{output}");
         }
     }
-
 }
