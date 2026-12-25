@@ -960,8 +960,12 @@ fn scan_work_tree(root: &Path, max_entries: usize) -> Option<&'static str> {
     let mut pending = vec![root.to_path_buf()];
     let mut seen = 0;
     while let Some(dir) = pending.pop() {
-        // What cannot be read here, git cannot read either.
         let Ok(entries) = std::fs::read_dir(&dir) else {
+            // git cannot list it either, but a folder that may only be passed through still
+            // gives up its `.git` to a lookup by name.
+            if dir != root && std::fs::symlink_metadata(dir.join(".git")).is_ok() {
+                return Some(NESTED_REPO_REFUSAL_KEY);
+            }
             continue;
         };
         for entry in entries.flatten() {
@@ -4648,6 +4652,34 @@ mod tests {
         let message = unsafe_repo_config_message("too many files");
         assert!(message.contains("quá nhiều file"), "{message}");
         assert!(!message.contains("git config"), "{message}");
+    }
+
+    /// git finds `.git` by name, so it needs no permission to list the folder that holds it.
+    #[cfg(windows)]
+    #[test]
+    fn nested_git_entry_is_found_in_a_folder_that_cannot_be_listed() {
+        /// `*S-1-1-0` is everyone, whatever the account and the Windows language are called.
+        fn icacls(dir: &Path, args: &[&str]) {
+            let out = std::process::Command::new("icacls")
+                .arg(dir)
+                .args(args)
+                .output()
+                .expect("run icacls");
+            assert!(out.status.success(), "icacls {args:?} failed");
+        }
+        let tmp = test_tempdir();
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir(&sub).expect("create sub");
+        std::fs::write(sub.join(".git"), "gitdir: elsewhere\n").expect("write gitfile");
+
+        icacls(&sub, &["/deny", "*S-1-1-0:(RD)"]);
+        let listing = std::fs::read_dir(&sub).map(|_| ());
+        let refusal = scan_work_tree(tmp.path(), 10);
+        // Restored before any assert, so the temporary folder can always be removed.
+        icacls(&sub, &["/remove:d", "*S-1-1-0"]);
+
+        listing.expect_err("the folder could still be listed");
+        assert_eq!(refusal, Some("a subfolder has its own .git or is a link"));
     }
 
     #[tokio::test]
