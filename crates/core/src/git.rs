@@ -149,6 +149,12 @@ fn push_refused_message() -> &'static str {
         "The app only pushes a dedicated, empty repository (no tracked, staged or untracked files). There are files in the working tree, so the push was refused."
     )
 }
+fn push_needs_newer_git_message() -> &'static str {
+    t!(
+        "Cần Git 2.41 trở lên để push an toàn. Hãy cập nhật Git rồi thử lại.",
+        "Pushing safely needs Git 2.41 or newer. Update Git and try again."
+    )
+}
 fn execute_refused_message() -> &'static str {
     t!(
         "Tool chỉ cho phép tạo commit trên repository chuyên dụng không có file nào được track; đã từ chối tạo commit.",
@@ -1090,6 +1096,16 @@ async fn status_without_index(repo_path: &Path, storage_dir: &Path) -> Option<St
     run_git_with_timeout(&STATUS_ARGS, repo_path, GIT_COMMAND_TIMEOUT, &env)
         .await
         .ok()
+}
+
+/// Whether `git --version` names a git that takes attributes from `GIT_ATTR_SOURCE`: 2.41 or
+/// newer. An older one ignores the variable, so what cannot be read counts as older.
+fn git_reads_attributes_from_tree(version_output: &str) -> bool {
+    let Some(version) = version_output.trim().strip_prefix("git version ") else {
+        return false;
+    };
+    let mut parts = version.split('.').map(str::parse::<u32>);
+    matches!((parts.next(), parts.next()), (Some(Ok(major)), Some(Ok(minor))) if (major, minor) >= (2, 41))
 }
 
 fn is_allowed_local_config_key(name: &str) -> bool {
@@ -2099,6 +2115,12 @@ async fn push_with_timeout(
     } else {
         0
     };
+
+    // Must stay ahead of `push`: an older git opens what the history names (see `git_command`).
+    let version = try_run_git(&["--version"], &repo_path).await;
+    if !version.is_some_and(|v| git_reads_attributes_from_tree(&v)) {
+        return Err(push_needs_newer_git_message().to_string());
+    }
 
     let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
     let args = push_args(&refspec);
@@ -5223,4 +5245,28 @@ mod tests {
         run_git(&STATUS_ARGS, &repo.dir).await.expect("status");
         assert!(marker.exists(), "info/attributes picked no filter");
     }
+
+    #[test]
+    fn only_git_2_41_or_newer_takes_attributes_from_a_tree() {
+        for output in [
+            "git version 2.41.0",
+            "git version 2.41.0-rc0",
+            "git version 2.52.0.windows.1\n",
+            "git version 3.0",
+        ] {
+            assert!(git_reads_attributes_from_tree(output), "{output}");
+        }
+        for output in [
+            "git version 2.40.1",
+            "git version 2.39.5 (Apple Git-154)",
+            "git version 1.9",
+            "git version 2",
+            "git version next",
+            "2.52.0",
+            "",
+        ] {
+            assert!(!git_reads_attributes_from_tree(output), "{output}");
+        }
+    }
+
 }
