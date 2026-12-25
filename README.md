@@ -193,4 +193,4 @@ This writes a Portable and a Setup `.exe` to `release/` and prints their SHA-256
 
 ## License
 
-[MIT-NC](LICENSE): the MIT License with a non-commercial condition. You may use, change and share the project free of charge. It may not be sold or used commercially without written permission from the owner. Parts by other authors keep their own licenses. Their texts are in the app (Guide → Licenses), in the install folder and in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
+[MIT](LICENSE). You may use, change, share and sell the project, also commercially, as long as the copyright notice and the license text stay with it. Parts by other authors keep their own licenses: `vendor/`, the fonts in `crates/desktop/assets/fonts/`, the skills in `.agents/`, and the libraries compiled into the app. The texts for what is in the app are in the app itself (Guide → Licenses), in the install folder and in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).

@@ -193,4 +193,4 @@ Lệnh này tạo bản Portable và bản Setup trong `release/`, rồi in SHA-
 
 ## Giấy phép
 
-[MIT-NC](LICENSE): giấy phép MIT kèm điều kiện phi thương mại. Bạn được dùng, sửa và chia sẻ project miễn phí. Không được bán hoặc dùng cho mục đích thương mại nếu chưa được chủ sở hữu đồng ý bằng văn bản. Các phần do tác giả khác làm vẫn theo giấy phép riêng của chúng. Văn bản của các giấy phép đó có trong app (Hướng dẫn → Giấy phép), trong thư mục cài đặt và trong [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
+[MIT](LICENSE). Bạn được dùng, sửa, chia sẻ và bán project, kể cả cho mục đích thương mại, miễn là giữ kèm dòng bản quyền và văn bản giấy phép. Các phần do tác giả khác làm vẫn theo giấy phép riêng của chúng: `vendor/`, các font trong `crates/desktop/assets/fonts/`, các skill trong `.agents/`, và những thư viện được biên dịch vào app. Văn bản giấy phép của những gì nằm trong app có ngay trong app (Hướng dẫn → Giấy phép), trong thư mục cài đặt và trong [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
