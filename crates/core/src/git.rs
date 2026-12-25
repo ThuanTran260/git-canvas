@@ -990,6 +990,48 @@ fn scan_work_tree(root: &Path, max_entries: usize) -> Option<&'static str> {
     None
 }
 
+/// Whether there is a link or junction anywhere in `.git`. A file link can name a network share,
+/// and with developer mode an archive can create one without privileges. Links are not followed,
+/// and there is no entry limit: a real repository can hold many loose objects.
+fn may_hold_a_link(git_dir: &Path) -> bool {
+    let mut pending = vec![git_dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                return true;
+            }
+            if kind.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    false
+}
+
+/// Runs a walk of the folder off the async threads.
+async fn walk_off_thread<T: Send + 'static>(
+    walk: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(walk).await.map_err(|e| {
+        tf!(
+            "Không thể kiểm tra thư mục repository: {e}",
+            "Could not check the repository folder: {e}"
+        )
+    })
+}
+
+/// [`scan_work_tree`] of a repository folder, with its limit.
+async fn work_tree_refusal(repo_path: &Path) -> Result<Option<&'static str>, String> {
+    let root = repo_path.to_path_buf();
+    walk_off_thread(move || scan_work_tree(&root, MAX_WORK_TREE_ENTRIES)).await
+}
+
 fn is_allowed_local_config_key(name: &str) -> bool {
     if ALLOWED_LOCAL_CONFIG_KEYS.contains(&name) {
         return true;
@@ -1023,16 +1065,11 @@ async fn check_local_config(repo_path: &Path) -> Result<LocalConfig, String> {
     if !is_own_dir || tokio::fs::symlink_metadata(git_dir.join("commondir")).await.is_ok() {
         return Ok(LocalConfig::Refused(GITFILE_REFUSAL_KEY.to_string()));
     }
-    // Accepted limit: only these top-level entries are checked. Deeper links inside `.git`
-    // (for example `refs/heads` as a junction) are not refused. They run no code, and the
-    // attacker must already know the target path on this machine.
-    for entry in ["config", "objects", "refs"] {
-        let is_link = tokio::fs::symlink_metadata(git_dir.join(entry))
-            .await
-            .is_ok_and(|m| m.is_symlink());
-        if is_link {
-            return Ok(LocalConfig::Refused(GITFILE_REFUSAL_KEY.to_string()));
-        }
+    // git opens what a link in here names, `HEAD` and `index` with its first commands, so this
+    // comes before any of them.
+    let walked = git_dir.clone();
+    if walk_off_thread(move || may_hold_a_link(&walked)).await? {
+        return Ok(LocalConfig::Refused(GITFILE_REFUSAL_KEY.to_string()));
     }
     // Must run before any git command that reads objects (`status`, `rev-list`): git would
     // open the directories these files name.
@@ -1211,17 +1248,7 @@ async fn inspect_repo(
     }
 
     // Must stay ahead of `status`, which walks the work tree.
-    let root = repo_path.clone();
-    let refusal =
-        tokio::task::spawn_blocking(move || scan_work_tree(&root, MAX_WORK_TREE_ENTRIES))
-            .await
-            .map_err(|e| {
-                tf!(
-                    "Không thể kiểm tra thư mục repository: {e}",
-                    "Could not check the repository folder: {e}"
-                )
-            })?;
-    if let Some(key) = refusal {
+    if let Some(key) = work_tree_refusal(&repo_path).await? {
         let refused = refused_repo_status(repo_path_str, latest_batch, key.to_string());
         return Ok((refused, Vec::new()));
     }
@@ -3972,6 +3999,54 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn junctions_deeper_inside_dot_git_are_refused() {
+        // `index` is not there yet; a junction in its place needs no privilege, unlike a file link.
+        for parts in [&["refs", "heads"][..], &["index"][..]] {
+            let repo = RepoFixture::new().await;
+            let entry = parts
+                .iter()
+                .fold(repo.dir.join(".git"), |dir, part| dir.join(part));
+            let elsewhere = repo.tmp.path().join("elsewhere");
+            if entry.is_dir() {
+                std::fs::rename(&entry, &elsewhere).expect("move directory away");
+            } else {
+                std::fs::create_dir_all(&elsewhere).expect("create target");
+            }
+            link_dir(&elsewhere, &entry);
+
+            let status = get_repo_status(&repo.storage, &repo.path)
+                .await
+                .unwrap_or_else(|err| panic!("{parts:?}: {err}"));
+
+            assert_eq!(
+                status.unsafe_config_key.as_deref(),
+                Some("gitdir"),
+                "{parts:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_file_link_in_place_of_head_is_refused() {
+        let repo = RepoFixture::new().await;
+        let head = repo.dir.join(".git").join("HEAD");
+        let elsewhere = repo.tmp.path().join("HEAD.elsewhere");
+        std::fs::rename(&head, &elsewhere).expect("move HEAD away");
+        if let Err(err) = std::os::windows::fs::symlink_file(&elsewhere, &head) {
+            // Needs developer mode or an elevated process.
+            eprintln!("not tested: this machine does not let the test create a file link: {err}");
+            return;
+        }
+
+        let status = get_repo_status(&repo.storage, &repo.path)
+            .await
+            .expect("status");
+
+        assert_eq!(status.unsafe_config_key.as_deref(), Some("gitdir"));
     }
 
     /// `git init` reports success on a `.git` it cannot turn into a repository.
