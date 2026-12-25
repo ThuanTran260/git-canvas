@@ -990,14 +990,18 @@ fn scan_work_tree(root: &Path, max_entries: usize) -> Option<&'static str> {
     None
 }
 
-/// Whether there is a link or junction anywhere in `.git`. A file link can name a network share,
-/// and with developer mode an archive can create one without privileges. Links are not followed,
-/// and there is no entry limit: a real repository can hold many loose objects.
+/// Whether there is, or may be, a link or junction anywhere in `.git`. A file link can name a
+/// network share, and with developer mode an archive can create one without privileges. Links are
+/// not followed, and there is no entry limit: a real repository can hold many loose objects.
 fn may_hold_a_link(git_dir: &Path) -> bool {
     let mut pending = vec![git_dir.to_path_buf()];
     while let Some(dir) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            // Removed meanwhile, by `git gc` for one.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            // git opens files by name, so it reads a folder that may only be passed through.
+            Err(_) => return true,
         };
         for entry in entries.flatten() {
             let Ok(kind) = entry.file_type() else {
@@ -4750,29 +4754,65 @@ mod tests {
         assert!(!message.contains("git config"), "{message}");
     }
 
+    #[cfg(windows)]
+    fn icacls(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("icacls")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("run icacls");
+        assert!(out.status.success(), "icacls {args:?} failed");
+    }
+
+    /// Files in `dir` can still be opened by name. `*S-1-1-0` is everyone, whatever the account
+    /// and the Windows language are called.
+    #[cfg(windows)]
+    fn deny_listing(dir: &Path) {
+        icacls(dir, &["/deny", "*S-1-1-0:(RD)"]);
+    }
+
+    #[cfg(windows)]
+    fn allow_listing(dir: &Path) {
+        icacls(dir, &["/remove:d", "*S-1-1-0"]);
+    }
+
+    /// git works with such a `.git`, so links in it could not be found before git opened them.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_dot_git_folder_that_cannot_be_listed_is_refused() {
+        for name in ["", "refs"] {
+            let repo = RepoFixture::new().await;
+            let dir = repo.dir.join(".git").join(name);
+
+            deny_listing(&dir);
+            let listing = std::fs::read_dir(&dir).map(|_| ());
+            let status = get_repo_status(&repo.storage, &repo.path).await;
+            // Restored before any assert, so the temporary folder can always be removed.
+            allow_listing(&dir);
+
+            listing.expect_err("the folder could still be listed");
+            assert_eq!(
+                status.expect("status").unsafe_config_key.as_deref(),
+                Some("gitdir"),
+                ".git/{name}"
+            );
+        }
+    }
+
     /// git finds `.git` by name, so it needs no permission to list the folder that holds it.
     #[cfg(windows)]
     #[test]
     fn nested_git_entry_is_found_in_a_folder_that_cannot_be_listed() {
-        /// `*S-1-1-0` is everyone, whatever the account and the Windows language are called.
-        fn icacls(dir: &Path, args: &[&str]) {
-            let out = std::process::Command::new("icacls")
-                .arg(dir)
-                .args(args)
-                .output()
-                .expect("run icacls");
-            assert!(out.status.success(), "icacls {args:?} failed");
-        }
         let tmp = test_tempdir();
         let sub = tmp.path().join("sub");
         std::fs::create_dir(&sub).expect("create sub");
         std::fs::write(sub.join(".git"), "gitdir: elsewhere\n").expect("write gitfile");
 
-        icacls(&sub, &["/deny", "*S-1-1-0:(RD)"]);
+        deny_listing(&sub);
         let listing = std::fs::read_dir(&sub).map(|_| ());
         let refusal = scan_work_tree(tmp.path(), 10);
         // Restored before any assert, so the temporary folder can always be removed.
-        icacls(&sub, &["/remove:d", "*S-1-1-0"]);
+        allow_listing(&sub);
 
         listing.expect_err("the folder could still be listed");
         assert_eq!(refusal, Some("a subfolder has its own .git or is a link"));
