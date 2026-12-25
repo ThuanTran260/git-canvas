@@ -32,10 +32,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// A repository picked by the user must not run programs through its own config or hooks:
 /// hooks and fsmonitor are disabled with `-c`, and program-running settings in repo-local config
-/// are refused by an allowlist. `-c` also drops the untracked cache, folder names kept in the
-/// index that `status` would otherwise open. Limit: only repo-local config is checked, so filter
-/// drivers from the user's global or system config (git-lfs, for one) still run on files the
-/// repository picks.
+/// are refused by an allowlist. Limit: only repo-local config is checked, so filter drivers from
+/// the user's global or system config (git-lfs, for one) still run on files the repository picks.
 const HOOKS_PATH_OVERRIDE: &str = if cfg!(windows) {
     "core.hooksPath=NUL"
 } else {
@@ -278,7 +276,6 @@ fn resolve_git_binary() -> Result<PathBuf, String> {
 fn git_command(args: &[&str], cwd: &Path) -> Result<tokio::process::Command, String> {
     let mut cmd = tokio::process::Command::new(resolve_git_binary()?);
     cmd.args(["-c", "core.fsmonitor=false", "-c", HOOKS_PATH_OVERRIDE])
-        .args(["-c", "core.untrackedCache=false"])
         .args(args)
         .current_dir(cwd)
         .stdout(Stdio::piped())
@@ -1060,6 +1057,24 @@ fn name_leads_out(name: &str) -> bool {
     name.starts_with('/') || name.contains(['\\', ':']) || name.split('/').any(|part| part == "..")
 }
 
+/// Stands for the index in [`status_without_index`], in the app's own folder. Nothing writes it.
+const ABSENT_INDEX_NAME: &str = ".no-git-index";
+
+/// `git status` without the index of the folder. It opens what an index names, and whoever made
+/// the folder wrote that index, so it is not given to git: a missing index file is an empty one.
+/// Tracked files then show as removed and untracked.
+async fn status_without_index(repo_path: &Path, storage_dir: &Path) -> Option<String> {
+    let index = storage_dir.join(ABSENT_INDEX_NAME);
+    // git would look for a relative path inside the folder.
+    if !index.is_absolute() {
+        return None;
+    }
+    let env = [("GIT_INDEX_FILE", index.to_str()?), ("GIT_OPTIONAL_LOCKS", "0")];
+    run_git_with_timeout(&STATUS_ARGS, repo_path, GIT_COMMAND_TIMEOUT, &env)
+        .await
+        .ok()
+}
+
 fn is_allowed_local_config_key(name: &str) -> bool {
     if ALLOWED_LOCAL_CONFIG_KEYS.contains(&name) {
         return true;
@@ -1281,8 +1296,8 @@ async fn inspect_repo(
         return Ok((refused, Vec::new()));
     }
 
-    // `status` looks up on disk every name the index holds, and git does not check them when it
-    // reads an index. So they are listed, and checked, before `status` runs.
+    // git does not check the names when it reads an index. One that leads out of the folder was
+    // put there to mislead, so such a folder is refused before anything else is run on it.
     let ls_files = ["ls-files", "-z"];
     let tracked_out = git_stdout(&ls_files, &repo_path, GIT_COMMAND_TIMEOUT, &[])
         .await
@@ -1300,7 +1315,7 @@ async fn inspect_repo(
         async {
             // Without the list, the names are unchecked.
             tracked_out.as_ref()?;
-            try_run_git(&STATUS_ARGS, &repo_path).await
+            status_without_index(&repo_path, storage.storage_dir()).await
         },
         try_run_git(
             &[
@@ -1358,7 +1373,8 @@ async fn inspect_repo(
         ahead_count,
         behind_count: parsed_status.behind_count,
         has_upstream: parsed_status.has_upstream,
-        is_working_tree_clean: parsed_status.is_working_tree_clean,
+        // With no index, `status` cannot see a file that is in the index and nowhere else.
+        is_working_tree_clean: parsed_status.is_working_tree_clean && tracked_file_count == 0,
         tracked_file_count,
         total_commit_count,
         unsafe_config_key: None,
@@ -2994,7 +3010,9 @@ mod tests {
         ])
         .await;
         let _ = std::fs::remove_file(&fsmonitor_marker);
-        run_git(&STATUS_ARGS, &repo.dir).await.expect("status query");
+        status_without_index(&repo.dir, repo.storage.storage_dir())
+            .await
+            .expect("status query");
         let status = get_repo_status(&repo.storage, &repo.path)
             .await
             .expect("status");
@@ -4424,8 +4442,11 @@ mod tests {
             Some("a subfolder has its own .git or is a link")
         );
 
-        // The app no longer gets this far; the flag is checked on the query itself.
-        run_git(&STATUS_ARGS, &repo.dir).await.expect("status query");
+        // The app no longer gets this far. The query itself does not reach the submodule either,
+        // because it sees no index.
+        status_without_index(&repo.dir, repo.storage.storage_dir())
+            .await
+            .expect("status query");
         assert!(!marker.exists(), "submodule filter was executed");
     }
 
@@ -4496,6 +4517,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn status_does_not_read_the_index_of_the_folder() {
+        let repo = RepoFixture::new().await;
+        std::fs::write(repo.dir.join(".git").join("index"), b"not a git index")
+            .expect("corrupt index");
+        let storage_dir = repo.storage.storage_dir();
+
+        let output = status_without_index(&repo.dir, storage_dir)
+            .await
+            .expect("status query");
+
+        assert!(parse_porcelain_branch_status(Some(&output)).is_working_tree_clean);
+    }
+
+    #[tokio::test]
+    async fn status_writes_no_index() {
+        let repo = RepoFixture::new().await;
+        let tracked = repo.dir.join("notes.txt");
+        std::fs::write(&tracked, "notes\n").expect("write file");
+        repo.git(&["add", "notes.txt"]).await;
+        // A plain `status` would now write the new file time into the index.
+        age_file(&tracked);
+        let index = repo.dir.join(".git").join("index");
+        let before = std::fs::read(&index).expect("read index");
+        // git could write the named file only into a folder that exists.
+        let storage_dir = repo.storage.storage_dir();
+        std::fs::create_dir_all(storage_dir).expect("create storage dir");
+
+        let status = get_repo_status(&repo.storage, &repo.path)
+            .await
+            .expect("status");
+
+        assert_eq!(status.tracked_file_count, 1);
+        assert!(!status.is_working_tree_clean);
+        assert_eq!(std::fs::read(&index).expect("read index"), before);
+        assert!(!storage_dir.join(ABSENT_INDEX_NAME).exists());
+    }
+
+    /// An empty index shows nothing of a file that is only in the real one.
+    #[tokio::test]
+    async fn a_tracked_file_that_is_gone_still_counts_as_not_clean() {
+        let repo = RepoFixture::new().await;
+        let tracked = repo.dir.join("notes.txt");
+        std::fs::write(&tracked, "notes\n").expect("write file");
+        repo.git(&["add", "notes.txt"]).await;
+        std::fs::remove_file(&tracked).expect("remove file");
+
+        let status = get_repo_status(&repo.storage, &repo.path)
+            .await
+            .expect("status");
+
+        assert_eq!(status.tracked_file_count, 1);
+        assert!(!status.is_working_tree_clean);
+    }
+
+    #[tokio::test]
+    async fn a_committed_file_refuses_push_and_execute() {
+        let repo = RepoFixture::new().await;
+        repo.add_bare_origin().await;
+        std::fs::write(repo.dir.join("notes.txt"), "notes\n").expect("write file");
+        repo.git(&["add", "notes.txt"]).await;
+        repo.git(&["commit", "-q", "-m", "notes"]).await;
+
+        let status = get_repo_status(&repo.storage, &repo.path)
+            .await
+            .expect("status");
+        assert_eq!(status.tracked_file_count, 1);
+        assert!(!status.is_working_tree_clean);
+
+        let refused = format!("{} {}", push_refused_message(), history_scan_limit_note());
+        assert_eq!(repo.push(true).await.expect_err("push"), refused);
+        let err = repo.execute(1).await.expect_err("execute");
+        assert_eq!(err, execute_refused_message());
+        let no_batch = "Không có đợt commit nào do tool tạo để hoàn tác cho repository này.";
+        assert_eq!(repo.undo().await.expect_err("undo"), no_batch);
+    }
+
+    #[tokio::test]
     async fn status_query_reports_untracked_files_despite_config() {
         let repo = RepoFixture::new().await;
         std::fs::write(repo.dir.join("notes.txt"), "secret\n").expect("write untracked");
@@ -4503,7 +4601,9 @@ mod tests {
             .await;
 
         // Called directly: the allowlist refuses this local key, a global one still applies.
-        let output = run_git(&STATUS_ARGS, &repo.dir).await.expect("status query");
+        let output = status_without_index(&repo.dir, repo.storage.storage_dir())
+            .await
+            .expect("status query");
 
         assert!(!parse_porcelain_branch_status(Some(&output)).is_working_tree_clean);
     }
@@ -4979,25 +5079,5 @@ mod tests {
             .expect_err("refused");
 
         assert_eq!(err, unsafe_repo_config_message(BAD_INDEX_NAME));
-    }
-
-    /// The untracked cache is a part of the index that holds folder names. git drops it, unused,
-    /// when it is switched off.
-    #[tokio::test]
-    async fn status_drops_the_untracked_cache() {
-        let repo = RepoFixture::new().await;
-        repo.git(&["update-index", "--untracked-cache"]).await;
-        let index = repo.dir.join(".git").join("index");
-        let has_cache = || {
-            let bytes = std::fs::read(&index).expect("read index");
-            bytes.windows(4).any(|tag| tag == b"UNTR")
-        };
-        assert!(has_cache(), "git wrote no untracked cache");
-
-        get_repo_status(&repo.storage, &repo.path)
-            .await
-            .expect("status");
-
-        assert!(!has_cache(), "git kept and used the cache");
     }
 }
