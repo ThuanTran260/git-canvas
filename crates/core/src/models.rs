@@ -70,9 +70,9 @@ pub struct RepoStatus {
     pub tracked_file_count: u32,
     pub total_commit_count: u32,
     /// First repository-local Git config key outside the allowlist, or a fixed text naming what else
-    /// is refused (`gitdir` when `.git` is a file, a link inside it, a nested repository, a bad name
-    /// in the index, too many files). When set, the tool refuses to run any other Git command on
-    /// this repository.
+    /// is refused (`gitdir` when `.git` is a file, a link or another `.git` inside it, a nested
+    /// repository, a bad name in the index, too many files). When set, the tool refuses to run any
+    /// other Git command on this repository.
     #[serde(default)]
     pub unsafe_config_key: Option<String>,
     pub latest_batch: Option<BatchRecord>,
