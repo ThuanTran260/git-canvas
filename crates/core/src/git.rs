@@ -295,7 +295,8 @@ fn git_command(args: &[&str], cwd: &Path) -> Result<tokio::process::Command, Str
         .stderr(Stdio::piped());
     // `push` looks up attributes in the folder of every path in the history that it sends, and
     // opens `.gitattributes` there. Those names come from the repository and may lead to a network
-    // share. With a tree as their source no such file is opened. git older than 2.41 ignores this.
+    // share. With a tree as their source no such file is opened. git older than 2.41, and the
+    // first release candidate of 2.41.0, ignores this.
     cmd.env("GIT_ATTR_SOURCE", EMPTY_TREE);
     // `push` sends the real commits, so `status` and `rev-list` must not show what `refs/replace`
     // puts in their place.
