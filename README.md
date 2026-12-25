@@ -89,7 +89,7 @@ The files have no Windows code-signing certificate, so SmartScreen may warn when
 **To run it you need**
 
 - Windows 10 or 11 (x64)
-- [Git for Windows](https://git-scm.com/download/win), with `git` on your `PATH`
+- [Git for Windows](https://git-scm.com/download/win), with `git` on your `PATH`; pushing needs Git 2.41 or newer
 - [GitHub CLI](https://cli.github.com/), signed in with `gh auth login`
 
 ### Build from source
