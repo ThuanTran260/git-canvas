@@ -79,8 +79,8 @@ pub fn build_push_checklist(status: Option<&RepoStatus>, just_pushed: bool) -> V
         PushCheckItem {
             title: t!("Working tree sạch", "Clean working tree"),
             detail: t!(
-                "Working tree đang có thay đổi chưa dọn sạch",
-                "The working tree has uncommitted changes"
+                "Repo có file hoặc có thay đổi chưa commit",
+                "The repository holds files or uncommitted changes"
             ).to_string(),
             state: PushCheckState::Blocked,
         }

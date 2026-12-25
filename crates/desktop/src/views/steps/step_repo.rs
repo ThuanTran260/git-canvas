@@ -165,7 +165,7 @@ pub fn repo_detail<'a, Message: 'a>(status: Option<&'a RepoStatus>) -> Vec<Eleme
     let tree = if status.is_working_tree_clean {
         t!("Sạch", "Clean")
     } else {
-        t!("Có thay đổi", "Has changes")
+        t!("Không rỗng / có thay đổi", "Not empty / has changes")
     };
 
     vec![grouped_list([

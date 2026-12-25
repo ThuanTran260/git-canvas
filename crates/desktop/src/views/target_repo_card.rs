@@ -460,7 +460,7 @@ pub fn target_repo_card<'a, 'b, Message: Clone + 'a>(
     let (clean_label, clean_color) = if status.is_working_tree_clean {
         (t!("Repo rỗng / sạch", "Empty / clean repo"), role::SUCCESS)
     } else {
-        (t!("Working tree có thay đổi", "Working tree has changes"), role::WARNING)
+        (t!("Repo không rỗng / có thay đổi", "Repo not empty / has changes"), role::WARNING)
     };
 
     let pills_row = row![
