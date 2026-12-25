@@ -59,6 +59,8 @@ const ALLOWED_LOCAL_CONFIG_KEYS: [&str; 14] = [
     "remote.origin.fetch",
 ];
 const GITFILE_REFUSAL_KEY: &str = "gitdir";
+/// Allowed once. A push goes to every address `origin` has, and only one of them is shown.
+const ORIGIN_URL_KEY: &str = "remote.origin.url";
 /// Files that make git read objects from another directory, possibly a UNC path that Windows
 /// opens, and authenticates against, on every read. A dedicated repository never needs them.
 /// They are refused under their own names, which are not config keys.
@@ -139,6 +141,12 @@ fn execute_refused_message() -> &'static str {
         "The app only creates commits in a dedicated repository with no tracked files, so it refused to create them."
     )
 }
+fn push_address_differs_message() -> &'static str {
+    t!(
+        "Địa chỉ Git sẽ push tới khác với địa chỉ đang hiển thị nên tool từ chối push. Hãy kiểm tra remote origin và cấu hình url.insteadOf của Git.",
+        "Git would push to an address that differs from the one shown, so the push was refused. Check the origin remote and Git's url.insteadOf settings."
+    )
+}
 fn history_scan_limit_note() -> &'static str {
     t!(
             "(Giới hạn: chỉ kiểm tra file hiện tại, không quét lịch sử commit.)",
@@ -160,10 +168,17 @@ fn init_not_a_repository_message() -> &'static str {
 
 /// User-facing refusal for a repository whose local Git config is outside the allowlist.
 pub fn unsafe_repo_config_message(key: &str) -> String {
-    let mut message = tf!(
+    let mut message = if key == ORIGIN_URL_KEY {
+        t!(
+            "Repository khai báo nhiều địa chỉ origin, push sẽ gửi tới tất cả; tool từ chối chạy Git trên repo này.",
+            "This repository names several origin addresses, and a push would go to all of them. The app will not run Git here."
+        ).to_string()
+    } else {
+        tf!(
             "Repository có cấu hình Git cục bộ không được hỗ trợ ({key}); tool từ chối chạy Git trên repo này để tránh thực thi lệnh từ cấu hình.",
             "This repository has an unsupported local Git setting ({key}). The app will not run Git here, because the setting could run commands."
-        );
+        )
+    };
     // The repository chooses the key and the user may retype the command into a shell, so it is
     // only suggested for keys without shell syntax. `gitdir` and the alternates files name no
     // setting.
@@ -360,7 +375,8 @@ fn git_timeout_message(timeout: Duration) -> String {
         )
 }
 
-async fn run_git_with_timeout(
+/// What a successful git command printed, untrimmed.
+async fn git_stdout(
     args: &[&str],
     cwd: &Path,
     timeout: Duration,
@@ -368,12 +384,22 @@ async fn run_git_with_timeout(
 ) -> Result<String, String> {
     match spawn_git(args, cwd, timeout, extra_env).await {
         Ok(output) if output.status.success() => {
-            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         }
         Ok(output) => Err(git_failure_message(&output)),
         Err(GitRunError::TimedOut) => Err(git_timeout_message(timeout)),
         Err(GitRunError::Failed(message)) => Err(message),
     }
+}
+
+async fn run_git_with_timeout(
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+    extra_env: &[(&str, &str)],
+) -> Result<String, String> {
+    let stdout = git_stdout(args, cwd, timeout, extra_env).await?;
+    Ok(stdout.trim().to_string())
 }
 
 async fn run_git(args: &[&str], cwd: &Path) -> Result<String, String> {
@@ -1004,12 +1030,16 @@ fn interpret_local_config(result: Result<Output, GitRunError>) -> Result<LocalCo
         Err(GitRunError::Failed(message)) => return Err(message),
     };
     if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout)
+        let names = String::from_utf8_lossy(&output.stdout);
+        let refused = names
             .lines()
             .find(|name| !is_allowed_local_config_key(name))
-            .map_or(LocalConfig::Accepted, |key| {
-                LocalConfig::Refused(redact_config_key(key))
-            }));
+            .map(redact_config_key)
+            .or_else(|| {
+                (names.lines().filter(|name| *name == ORIGIN_URL_KEY).count() > 1)
+                    .then(|| ORIGIN_URL_KEY.to_string())
+            });
+        return Ok(refused.map_or(LocalConfig::Accepted, LocalConfig::Refused));
     }
     let message = git_failure_message(&output);
     if message.contains("fatal: bad ") {
@@ -1751,6 +1781,26 @@ pub async fn undo_last_batch(
     res.map_err(|e| redact_secrets(&e))
 }
 
+/// `listed` is what `git remote get-url --push --all` printed. Every URL must be a safe GitHub one,
+/// and there must be only one, naming the repository the user sees.
+fn ensure_push_goes_where_shown(listed: &str, shown_label: Option<&str>) -> Result<(), String> {
+    // Only the line end git adds is dropped, so anything else in the value shows up below.
+    let listed = listed.strip_suffix('\n').unwrap_or(listed);
+    let mut checked = String::new();
+    for url in listed.split('\n') {
+        checked = validate_safe_remote_url(url)?;
+    }
+    let label = extract_github_repo_label(Some(&checked));
+    let same_repository = label
+        .zip(shown_label)
+        .is_some_and(|(pushed, shown)| pushed.eq_ignore_ascii_case(shown));
+    // With more than one URL, or one with spaces around it, `checked` is not all of `listed`.
+    if checked != listed || !same_repository {
+        return Err(push_address_differs_message().to_string());
+    }
+    Ok(())
+}
+
 /// Pushes a dedicated empty-tree repository to `origin` after passing all 4 safety layers (never `--force`).
 pub async fn push_dedicated_repo(
     storage: &StorageService,
@@ -1830,11 +1880,15 @@ async fn push_with_timeout(
     }
     if !allow_local_remote_for_test {
         // Validate where git will really push: every URL, after `pushurl` and `insteadOf`.
-        let push_urls = run_git(&["remote", "get-url", "--push", "--all", "origin"], &repo_path)
-            .await?;
-        for url in push_urls.split('\n') {
-            validate_safe_remote_url(url.trim_end_matches('\r'))?;
-        }
+        // Asked in the push's environment, so both read the same settings.
+        let push_urls = git_stdout(
+            &["remote", "get-url", "--push", "--all", "origin"],
+            &repo_path,
+            GIT_COMMAND_TIMEOUT,
+            push_env,
+        )
+        .await?;
+        ensure_push_goes_where_shown(&push_urls, status.remote_repo_label.as_deref())?;
     }
 
     // Layer 4: Non-empty commit history & non-force fast-forward-only push
@@ -2798,13 +2852,18 @@ mod tests {
         let github = "git@github.com:octocat/contrib-log.git";
         repo.git(&["remote", "set-url", "origin", github]).await;
 
-        // Every push URL is checked, not only the first one.
-        repo.git(&["config", "--add", "remote.origin.url", &bare_str])
-            .await;
-        let err = repo.push(false).await.expect_err("second push url is local");
+        // Every push URL is checked, not only the first one. A second one can now only come from
+        // outside the repository's config.
+        let err = repo
+            .push_with_setting("remote.origin.url", &bare_str)
+            .await
+            .expect_err("second push url is local");
         assert!(err.contains("GitHub hợp lệ"), "{err}");
-        repo.git(&["config", "--replace-all", "remote.origin.url", github])
-            .await;
+        let err = repo
+            .push_with_setting("remote.origin.url", github)
+            .await
+            .expect_err("two push urls");
+        assert!(err.contains("khác với địa chỉ đang hiển thị"), "{err}");
 
         // Local rewrites of the destination are refused by the config allowlist.
         let insteadof = format!("url.{}.insteadof", bare_str.replace('\\', "/"));
@@ -4290,5 +4349,112 @@ mod tests {
                 .unwrap_or_else(|err| panic!("{name}: {err}"));
             assert!(repaired.is_git_repo, "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn several_origin_urls_are_refused() {
+        let repo = RepoFixture::new().await;
+        repo.set_origin("https://github.com/me/shown.git").await;
+        repo.git(&[
+            "config",
+            "--add",
+            "remote.origin.url",
+            "https://github.com/other/hidden.git",
+        ])
+        .await;
+
+        let status = get_repo_status(&repo.storage, &repo.path)
+            .await
+            .expect("status");
+
+        assert_eq!(status.unsafe_config_key.as_deref(), Some("remote.origin.url"));
+        assert_eq!(status.remote_url, None);
+        let refusal = unsafe_repo_config_message("remote.origin.url");
+        assert!(refusal.contains("nhiều địa chỉ origin"), "{refusal}");
+        assert!(
+            refusal.contains("git config --local --unset-all remote.origin.url "),
+            "{refusal}"
+        );
+        assert_eq!(repo.push(true).await.expect_err("push"), refusal);
+    }
+
+    /// `PUSH_ENV` with SSH replaced by a command that leaves `<repo>/../ssh-ran` and fails, so
+    /// nothing leaves the machine, plus one setting standing in for the user's global config.
+    fn offline_push_env<'a>(key: &'a str, value: &'a str) -> Vec<(&'a str, &'a str)> {
+        let mut env = PUSH_ENV.to_vec();
+        env.extend([
+            ("GIT_SSH_COMMAND", "echo ran > ../ssh-ran; false"),
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", key),
+            ("GIT_CONFIG_VALUE_0", value),
+        ]);
+        env
+    }
+
+    impl RepoFixture {
+        async fn push_with_setting(
+            &self,
+            key: &str,
+            value: &str,
+        ) -> Result<PushRepoResponse, String> {
+            push_with_timeout(
+                &self.storage,
+                &self.mutex,
+                &self.path,
+                false,
+                PUSH_TIMEOUT,
+                &offline_push_env(key, value),
+            )
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn push_refused_when_a_global_rewrite_leads_to_another_repository() {
+        let repo = RepoFixture::new().await;
+        repo.execute(1).await.expect("batch");
+        repo.set_origin("git@github.com:me/shown.git").await;
+
+        let err = repo
+            .push_with_setting(
+                "url.git@github.com:other/hidden.git.insteadOf",
+                "git@github.com:me/shown.git",
+            )
+            .await
+            .expect_err("redirected push");
+
+        assert!(err.contains("khác với địa chỉ đang hiển thị"), "{err}");
+        assert!(!repo.tmp.path().join("ssh-ran").exists(), "push ran");
+    }
+
+    #[tokio::test]
+    async fn push_accepts_a_global_rewrite_to_another_form_of_the_same_repository() {
+        let repo = RepoFixture::new().await;
+        repo.execute(1).await.expect("batch");
+        repo.set_origin("https://github.com/Me/Shown.git").await;
+
+        let err = repo
+            .push_with_setting("url.git@github.com:me/.insteadOf", "https://github.com/Me/")
+            .await
+            .expect_err("the stand-in SSH always fails");
+
+        assert!(repo.tmp.path().join("ssh-ran").exists(), "not pushed: {err}");
+    }
+
+    #[test]
+    fn push_address_must_be_one_clean_url_of_the_shown_repository() {
+        let check = |listed| ensure_push_goes_where_shown(listed, Some("Me/Shown"));
+
+        check("git@github.com:me/shown.git\n").expect("case does not matter");
+        for listed in [
+            "git@github.com:me/shown.git \n",
+            "git@github.com:me/other.git\n",
+            "git@github.com:me/shown.git\ngit@github.com:me/shown.git\n",
+        ] {
+            let err = check(listed).expect_err(listed);
+            assert!(err.contains("khác với địa chỉ đang hiển thị"), "{listed:?}: {err}");
+        }
+        ensure_push_goes_where_shown("git@github.com:me/shown.git\n", None)
+            .expect_err("no address is shown");
     }
 }
