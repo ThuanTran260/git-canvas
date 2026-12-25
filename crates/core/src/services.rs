@@ -1178,6 +1178,13 @@ mod tests {
         );
     }
 
+    /// Makes every status of `repo` fail: git cannot read a directory as its config file.
+    fn break_git_config(repo: &std::path::Path) {
+        let config = repo.join(".git").join("config");
+        std::fs::remove_file(&config).expect("remove config");
+        std::fs::create_dir(&config).expect("put a directory there");
+    }
+
     #[tokio::test]
     async fn boot_config_survives_status_error() {
         let tmp = test_tempdir();
@@ -1186,7 +1193,7 @@ mod tests {
         let bound = repo_init_service(&state, Some(path.clone()))
             .await
             .expect("bind repo");
-        std::fs::remove_file(custom_repo.join(".git").join("config")).expect("remove config");
+        break_git_config(&custom_repo);
 
         let loaded = repo_get_config_service(&state)
             .await
@@ -1226,7 +1233,7 @@ mod tests {
         git::init_dedicated_repo(&state.storage, &broken_str)
             .await
             .expect("init second repo");
-        std::fs::remove_file(broken.join(".git").join("config")).expect("remove config");
+        break_git_config(&broken);
 
         let err = repo_save_config_service(&state, Some(broken_str), None, Some(3), None, None)
             .await
@@ -1243,7 +1250,7 @@ mod tests {
         let bound = repo_init_service(&state, Some(custom_repo.to_string_lossy().into_owned()))
             .await
             .expect("bind repo");
-        std::fs::remove_file(custom_repo.join(".git").join("config")).expect("remove config");
+        break_git_config(&custom_repo);
 
         let saved = repo_save_config_service(&state, None, None, Some(3), None, None)
             .await

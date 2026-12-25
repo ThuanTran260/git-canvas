@@ -10,6 +10,7 @@ on:
       - "packaging/**"
       - "crates/xtask/**"
       - ".github/workflows/release.yml"
+      - ".cargo/**"
 
 # Only the publish job gets more. No concurrency group: the called ci.yml would share it.
 permissions:

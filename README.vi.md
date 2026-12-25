@@ -89,7 +89,7 @@ Các file không có chứng chỉ ký mã của Windows, nên SmartScreen có t
 **Để chạy app**
 
 - Windows 10 hoặc 11 (x64)
-- [Git for Windows](https://git-scm.com/download/win), gọi được `git` từ `PATH`
+- [Git for Windows](https://git-scm.com/download/win), gọi được `git` từ `PATH`; push cần Git 2.41 trở lên
 - [GitHub CLI](https://cli.github.com/), đã đăng nhập bằng `gh auth login`
 
 ### Build từ source

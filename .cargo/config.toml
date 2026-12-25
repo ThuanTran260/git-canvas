@@ -1,2 +1,9 @@
 [alias]
 xtask = "run --package xtask --"
+
+# The C runtime goes into the exe. A fresh Windows may lack vcruntime140.dll, neither the Setup
+# nor the Portable brings it, and the app would not start. For every build, not only the release,
+# so that what is tested is what is shipped. A RUSTFLAGS variable replaces this without a word,
+# so `cargo xtask dist-win` refuses an exe that still names that DLL.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

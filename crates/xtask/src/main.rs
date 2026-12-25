@@ -348,6 +348,25 @@ fn verify_exe_holds_licenses(exe: &Path) -> Result<(), String> {
     }
 }
 
+/// No package goes out that needs the Visual C++ runtime: a fresh Windows may lack it, and no
+/// package brings it. A `RUSTFLAGS` variable silently replaces `+crt-static` of `.cargo/config.toml`.
+fn verify_exe_needs_no_runtime(exe: &Path) -> Result<(), String> {
+    let mut bytes = fs::read(exe)
+        .map_err(|err| format!("Không thể đọc {} để tìm vcruntime140: {err}", exe.display()))?;
+    // Windows ignores the letter case of a DLL name.
+    bytes.make_ascii_lowercase();
+    let name = b"vcruntime140";
+    if bytes.windows(name.len()).any(|window| window == name) {
+        Err(format!(
+            "{} cần vcruntime140.dll, thứ một máy Windows mới có thể thiếu, nên không được phát hành. \
+             Kiểm tra biến môi trường RUSTFLAGS: nó thay thế cấu hình trong .cargo/config.toml.",
+            exe.display()
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// Reads the literal `[package] version` of the desktop crate.
 fn desktop_version(workspace_root: &Path) -> Result<String, String> {
     let manifest = workspace_root
@@ -426,6 +445,7 @@ fn run_dist_win() -> Result<(), String> {
             )
         })?;
         verify_exe_holds_licenses(&portable_dst)?;
+        verify_exe_needs_no_runtime(&portable_dst)?;
 
         let setup_dst = stage.join(setup_exe_name(&version));
         let nsis_status = nsis_command(makensis.as_os_str(), &workspace_root, &version, &portable_dst, &setup_dst)
@@ -787,6 +807,28 @@ mod tests {
 
         fs::write(&exe, [b"MZ\0\0".as_slice(), title, b"\r\n"].concat()).expect("write");
         verify_exe_holds_licenses(&exe).expect("holds the text");
+    }
+
+    #[test]
+    fn a_portable_exe_that_needs_the_c_runtime_dll_is_refused() {
+        let tmp = TempDir::new().expect("temp dir");
+        let exe = tmp.path().join("portable.exe");
+        // As the import table has it, and in other letter cases: Windows ignores the case.
+        for name in ["VCRUNTIME140.dll", "vcruntime140.dll", "VcRuntime140_1.dll"] {
+            fs::write(&exe, [b"MZ\0\0".as_slice(), name.as_bytes(), b"\0"].concat()).expect("write");
+            let err = verify_exe_needs_no_runtime(&exe).expect_err(name);
+            assert!(err.contains("portable.exe"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_portable_exe_with_the_c_runtime_inside_is_accepted() {
+        let tmp = TempDir::new().expect("temp dir");
+        let exe = tmp.path().join("portable.exe");
+        assert!(verify_exe_needs_no_runtime(&exe).is_err(), "no file");
+
+        fs::write(&exe, b"MZ\0\0KERNEL32.dll\0VCRUNTIME\0").expect("write");
+        verify_exe_needs_no_runtime(&exe).expect("needs no runtime DLL");
     }
 
     #[test]
