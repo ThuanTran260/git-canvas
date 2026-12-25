@@ -79,15 +79,24 @@ const STATUS_ARGS: [&str; 5] = [
     "--ignore-submodules=dirty",
 ];
 
-/// `--git-dir` keeps git from falling back to a parent repository when `.git` is not valid.
-const LOCAL_CONFIG_ARGS: [&str; 6] = [
-    "--git-dir=.git",
+/// Git reads the config of the repository it works in early and for itself, includes and all,
+/// even for `config --no-includes`. So it is pointed at no repository and only given the file.
+const LOCAL_CONFIG_ARGS: [&str; 7] = [
+    if cfg!(windows) {
+        "--git-dir=NUL"
+    } else {
+        "--git-dir=/dev/null"
+    },
     "config",
-    "--local",
+    "--file",
+    ".git/config",
     "--no-includes",
     "--name-only",
     "--list",
 ];
+
+/// Needs a valid repository and, with `--git-dir`, never looks for one in a parent folder.
+const REPOSITORY_PROBE_ARGS: [&str; 3] = ["--git-dir=.git", "rev-parse", "--git-dir"];
 
 /// The formats are pinned because a global default (`reftable`, `sha256`) would write
 /// `extensions.*` keys, which the allowlist refuses.
@@ -919,8 +928,8 @@ enum LocalConfig {
     NotARepository,
 }
 
-/// Only `git config` runs here: it reads the file without executing anything the file names.
-/// Fails when git could not answer for a reason unrelated to what the config says.
+/// The config is listed before git treats `.git` as its repository, and nothing the file names is
+/// executed or opened. Fails when git could not answer for a reason unrelated to what it says.
 async fn check_local_config(repo_path: &Path) -> Result<LocalConfig, String> {
     // A gitfile, a link or `commondir` points git at a directory elsewhere.
     // `symlink_metadata` does not follow links, junctions included.
@@ -951,9 +960,41 @@ async fn check_local_config(repo_path: &Path) -> Result<LocalConfig, String> {
     }
     // The C locale keeps the messages `interpret_local_config` matches.
     let env = [("LC_ALL", "C")];
-    interpret_local_config(
-        spawn_git(&LOCAL_CONFIG_ARGS, repo_path, GIT_COMMAND_TIMEOUT, &env).await,
+    // A repository without a config file is valid and has nothing to refuse.
+    let no_config = tokio::fs::symlink_metadata(git_dir.join("config"))
+        .await
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    if !no_config {
+        let listed = spawn_git(&LOCAL_CONFIG_ARGS, repo_path, GIT_COMMAND_TIMEOUT, &env).await;
+        let config = interpret_local_config(listed)?;
+        if config != LocalConfig::Accepted {
+            return Ok(config);
+        }
+    }
+    // Discovery from a half-made `.git` would walk up into a parent repository and read its
+    // config, so it only runs once this succeeds.
+    interpret_repository_probe(
+        spawn_git(&REPOSITORY_PROBE_ARGS, repo_path, GIT_COMMAND_TIMEOUT, &env).await,
     )
+}
+
+fn interpret_repository_probe(
+    result: Result<Output, GitRunError>,
+) -> Result<LocalConfig, String> {
+    let output = match result {
+        Ok(output) => output,
+        Err(GitRunError::TimedOut) => return Err(git_timeout_message(GIT_COMMAND_TIMEOUT)),
+        Err(GitRunError::Failed(message)) => return Err(message),
+    };
+    if output.status.success() {
+        return Ok(LocalConfig::Accepted);
+    }
+    let message = git_failure_message(&output);
+    if message.contains("not a git repository") || message.contains("Expected git repo version") {
+        Ok(LocalConfig::NotARepository)
+    } else {
+        Err(message)
+    }
 }
 
 fn interpret_local_config(result: Result<Output, GitRunError>) -> Result<LocalConfig, String> {
@@ -971,9 +1012,7 @@ fn interpret_local_config(result: Result<Output, GitRunError>) -> Result<LocalCo
             }));
     }
     let message = git_failure_message(&output);
-    if message.contains("--local can only be used inside a git repository") {
-        Ok(LocalConfig::NotARepository)
-    } else if message.contains("fatal: bad ") {
+    if message.contains("fatal: bad ") {
         Ok(LocalConfig::Refused(
             unreadable_config_refusal_key().to_string(),
         ))
@@ -1177,7 +1216,7 @@ pub async fn init_dedicated_repo(
     }
 
     run_git(&INIT_ARGS, &repo_path).await?;
-    // `git init` keeps the config of a half-made `.git`, which could not be checked before.
+    // Not every check of a repository can run before `git init`.
     let initialized = get_repo_status(storage, &repo_str).await?;
     ensure_safe_local_config(&initialized)?;
     // `git init` also reports success on a `.git` it cannot repair, such as one with a bad HEAD.
@@ -3686,15 +3725,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_local_config_reports_the_git_error() {
+    async fn missing_local_config_is_not_a_refusal() {
         let repo = RepoFixture::new().await;
         std::fs::remove_file(repo.dir.join(".git").join("config")).expect("remove config");
 
-        let err = get_repo_status(&repo.storage, &repo.path)
+        let status = get_repo_status(&repo.storage, &repo.path)
             .await
-            .expect_err("not a refusal of the config's content");
+            .expect("a repository without a config file is valid");
 
-        assert!(err.contains("unable to read config file"), "{err}");
+        assert_eq!(status.unsafe_config_key, None);
+        assert!(status.is_git_repo);
     }
 
     #[test]
@@ -3898,9 +3938,9 @@ mod tests {
         assert!(status.exists && !status.is_git_repo);
     }
 
-    /// `git init` keeps the config it finds in a half-made `.git`, which no check has seen.
+    /// `git init` keeps the config it finds in a half-made `.git`, so that config is checked too.
     #[tokio::test]
-    async fn init_rechecks_the_config_of_a_half_made_git_dir() {
+    async fn init_refuses_the_config_of_a_half_made_git_dir() {
         let repo = RepoFixture::new().await;
         let child = repo.dir.join("child");
         std::fs::create_dir_all(child.join(".git")).expect("create .git without HEAD");
@@ -3912,7 +3952,7 @@ mod tests {
 
         let err = init_dedicated_repo(&repo.storage, &child.to_string_lossy())
             .await
-            .expect_err("the initialized repository is refused");
+            .expect_err("the config is refused");
 
         assert_eq!(err, unsafe_repo_config_message("filter.evil.clean"));
     }
@@ -4171,5 +4211,84 @@ mod tests {
         let output = run_git(&STATUS_ARGS, &repo.dir).await.expect("status query");
 
         assert!(!parse_porcelain_branch_status(Some(&output)).is_working_tree_clean);
+    }
+
+    fn append_config(git_dir: &Path, section: &str) {
+        let config = git_dir.join("config");
+        let mut text = std::fs::read_to_string(&config).unwrap_or_default();
+        text.push_str(section);
+        std::fs::write(config, text).expect("write config");
+    }
+
+    /// Adds an include that is not valid config: any git command that follows it dies naming it.
+    fn plant_probe_include(git_dir: &Path, probe: &Path) {
+        std::fs::write(probe, "[[[bad\n").expect("write probe");
+        let probe = probe.to_string_lossy().replace('\\', "/");
+        append_config(git_dir, &format!("[include]\n\tpath = \"{probe}\"\n"));
+    }
+
+    #[tokio::test]
+    async fn include_is_listed_without_being_followed() {
+        let repo = RepoFixture::new().await;
+        plant_probe_include(&repo.dir.join(".git"), &repo.tmp.path().join("probe.inc"));
+
+        let status = get_repo_status(&repo.storage, &repo.path)
+            .await
+            .expect("status");
+
+        assert_eq!(status.unsafe_config_key.as_deref(), Some("include.path"));
+    }
+
+    #[tokio::test]
+    async fn refused_config_of_a_half_made_git_dir_stops_init() {
+        let tmp = test_tempdir();
+        let storage = test_storage(tmp.path());
+        let dir = tmp.path().join("half-made");
+        std::fs::create_dir_all(dir.join(".git")).expect("create .git");
+        plant_probe_include(&dir.join(".git"), &tmp.path().join("probe.inc"));
+        let path = dir.to_string_lossy().into_owned();
+
+        let status = get_repo_status(&storage, &path).await.expect("status");
+        assert_eq!(status.unsafe_config_key.as_deref(), Some("include.path"));
+
+        let err = init_dedicated_repo(&storage, &path)
+            .await
+            .expect_err("refused");
+        assert_eq!(err, unsafe_repo_config_message("include.path"));
+        assert!(!dir.join(".git").join("HEAD").exists(), "git init ran");
+    }
+
+    #[tokio::test]
+    async fn half_made_git_dir_does_not_read_the_parents_includes() {
+        let repo = RepoFixture::new().await;
+        // `repo_toplevel` only passes on errors that name `safe.directory`, so the file does.
+        let probe = repo.tmp.path().join("safe.directory.probe");
+        plant_probe_include(&repo.dir.join(".git"), &probe);
+
+        for (name, config) in [("no-config", ""), ("clean-config", "[core]\n\tbare = false\n")] {
+            let child = repo.dir.join(name);
+            std::fs::create_dir_all(child.join(".git")).expect("create .git");
+            if !config.is_empty() {
+                append_config(&child.join(".git"), config);
+            }
+            let path = child.to_string_lossy().into_owned();
+
+            assert_eq!(
+                check_local_config(&child).await,
+                Ok(LocalConfig::NotARepository),
+                "{name}"
+            );
+            let status = get_repo_status(&repo.storage, &path)
+                .await
+                .unwrap_or_else(|err| panic!("{name}: {err}"));
+            assert_eq!(status.unsafe_config_key, None, "{name}");
+            assert!(status.exists && !status.is_git_repo, "{name}");
+
+            // Repairing it stays possible.
+            let repaired = init_dedicated_repo(&repo.storage, &path)
+                .await
+                .unwrap_or_else(|err| panic!("{name}: {err}"));
+            assert!(repaired.is_git_repo, "{name}");
+        }
     }
 }
