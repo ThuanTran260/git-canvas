@@ -72,6 +72,7 @@ const ALTERNATES_REFUSAL_KEYS: [&str; 2] =
 const NESTED_REPO_REFUSAL_KEY: &str = "a subfolder has its own .git or is a link";
 const TOO_MANY_FILES_REFUSAL_KEY: &str = "too many files";
 const INDEX_NAME_REFUSAL_KEY: &str = "a tracked file name leads out of the folder";
+const GIT_DIR_LINK_REFUSAL_KEY: &str = "the .git folder holds a link or an unreadable folder";
 /// A dedicated repository is empty, so only a folder that is not one comes near this.
 const MAX_WORK_TREE_ENTRIES: usize = 20_000;
 fn unreadable_config_refusal_key() -> &'static str {
@@ -187,6 +188,12 @@ pub fn unsafe_repo_config_message(key: &str) -> String {
             "Thư mục có quá nhiều file (hơn {MAX_WORK_TREE_ENTRIES}); repository chuyên dụng phải trống. Hãy chọn thư mục khác.",
             "This folder has too many files (more than {MAX_WORK_TREE_ENTRIES}). A dedicated repository is empty, so choose another folder."
         );
+    }
+    if key == GIT_DIR_LINK_REFUSAL_KEY {
+        return t!(
+            "Thư mục .git chứa liên kết (link, junction) hoặc thư mục không đọc được; tool từ chối chạy Git trên repo này. Hãy gỡ mục đó hoặc chọn thư mục khác.",
+            "The .git folder of this repository holds a link or junction, or a folder that cannot be read. The app will not run Git here. Remove it or choose another folder."
+        ).to_string();
     }
     if key == INDEX_NAME_REFUSAL_KEY {
         return t!(
@@ -1090,7 +1097,7 @@ async fn check_local_config(repo_path: &Path) -> Result<LocalConfig, String> {
     // comes before any of them.
     let walked = git_dir.clone();
     if walk_off_thread(move || may_hold_a_link(&walked)).await? {
-        return Ok(LocalConfig::Refused(GITFILE_REFUSAL_KEY.to_string()));
+        return Ok(LocalConfig::Refused(GIT_DIR_LINK_REFUSAL_KEY.to_string()));
     }
     // Must run before any git command that reads objects (`status`, `rev-list`): git would
     // open the directories these files name.
@@ -3924,6 +3931,15 @@ mod tests {
     }
 
     #[test]
+    fn link_inside_dot_git_has_its_own_message() {
+        let message =
+            unsafe_repo_config_message("the .git folder holds a link or an unreadable folder");
+        assert!(message.contains("Thư mục .git chứa liên kết"), "{message}");
+        assert!(!message.contains("thực thi lệnh"), "{message}");
+        assert!(!message.contains("git config"), "{message}");
+    }
+
+    #[test]
     fn refusal_message_tells_how_to_remove_the_key() {
         assert_eq!(
             unsafe_repo_config_message("filter.x.clean"),
@@ -4036,7 +4052,7 @@ mod tests {
 
             assert_eq!(
                 status.unsafe_config_key.as_deref(),
-                Some("gitdir"),
+                Some("the .git folder holds a link or an unreadable folder"),
                 "{name}"
             );
         }
@@ -4064,7 +4080,7 @@ mod tests {
 
             assert_eq!(
                 status.unsafe_config_key.as_deref(),
-                Some("gitdir"),
+                Some("the .git folder holds a link or an unreadable folder"),
                 "{parts:?}"
             );
         }
@@ -4087,7 +4103,7 @@ mod tests {
             .await
             .expect("status");
 
-        assert_eq!(status.unsafe_config_key.as_deref(), Some("gitdir"));
+        assert_eq!(status.unsafe_config_key.as_deref(), Some("the .git folder holds a link or an unreadable folder"));
     }
 
     #[tokio::test]
@@ -4826,7 +4842,7 @@ mod tests {
             listing.expect_err("the folder could still be listed");
             assert_eq!(
                 status.expect("status").unsafe_config_key.as_deref(),
-                Some("gitdir"),
+                Some("the .git folder holds a link or an unreadable folder"),
                 ".git/{name}"
             );
         }
