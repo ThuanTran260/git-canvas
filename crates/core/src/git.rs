@@ -34,9 +34,9 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// hooks and fsmonitor are disabled with `-c`, and program-running settings in repo-local config
 /// are refused by an allowlist. Limit: only repo-local config is checked. A filter driver from the
 /// user's global or system config (git-lfs, for one) runs when git reads the content of a file that
-/// attributes give to it. `.gitattributes` in the folder gives none (see [`EMPTY_TREE`]),
-/// `.git/info/attributes` still does. No command of the app reads content: `status` has no index,
-/// and nothing adds or checks out files.
+/// attributes give to it. `.git/info/attributes` can, and so can `.gitattributes` in the folder
+/// with a git older than 2.41 (see [`EMPTY_TREE`]). No command of the app reads content: `status`
+/// has no index, and nothing adds or checks out files.
 const HOOKS_PATH_OVERRIDE: &str = if cfg!(windows) {
     "core.hooksPath=NUL"
 } else {
