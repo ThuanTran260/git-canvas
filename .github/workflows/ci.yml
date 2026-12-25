@@ -44,8 +44,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/registry/index
             target
-          key: desktop-tests-${{ hashFiles('rust-toolchain.toml', '.github/workflows/ci.yml') }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: desktop-tests-${{ hashFiles('rust-toolchain.toml', '.github/workflows/ci.yml') }}-
+          key: desktop-tests-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', '.github/workflows/ci.yml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: desktop-tests-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', '.github/workflows/ci.yml') }}-
 
       - name: cargo test (desktop)
         # Optimized dependencies draw and lay out more than twice as fast. Our own code, its
