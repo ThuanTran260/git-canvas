@@ -32,8 +32,10 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// A repository picked by the user must not run programs through its own config or hooks:
 /// hooks and fsmonitor are disabled with `-c`, and program-running settings in repo-local config
-/// are refused by an allowlist. Limit: only repo-local config is checked, so filter drivers from
-/// the user's global or system config (git-lfs, for one) still run on files the repository picks.
+/// are refused by an allowlist. `-c` also drops the untracked cache, folder names kept in the
+/// index that `status` would otherwise open. Limit: only repo-local config is checked, so filter
+/// drivers from the user's global or system config (git-lfs, for one) still run on files the
+/// repository picks.
 const HOOKS_PATH_OVERRIDE: &str = if cfg!(windows) {
     "core.hooksPath=NUL"
 } else {
@@ -69,6 +71,7 @@ const ALTERNATES_REFUSAL_KEYS: [&str; 2] =
 /// Refusals of what is in the folder. The space keeps them apart from any config name.
 const NESTED_REPO_REFUSAL_KEY: &str = "a subfolder has its own .git or is a link";
 const TOO_MANY_FILES_REFUSAL_KEY: &str = "too many files";
+const INDEX_NAME_REFUSAL_KEY: &str = "a tracked file name leads out of the folder";
 /// A dedicated repository is empty, so only a folder that is not one comes near this.
 const MAX_WORK_TREE_ENTRIES: usize = 20_000;
 fn unreadable_config_refusal_key() -> &'static str {
@@ -185,6 +188,12 @@ pub fn unsafe_repo_config_message(key: &str) -> String {
             "This folder has too many files (more than {MAX_WORK_TREE_ENTRIES}). A dedicated repository is empty, so choose another folder."
         );
     }
+    if key == INDEX_NAME_REFUSAL_KEY {
+        return t!(
+            "Danh sách file của Git (.git/index) có tên trỏ ra ngoài thư mục; tool từ chối chạy Git trên repo này. Hãy chọn thư mục khác.",
+            "Git's list of files (.git/index) holds a name that leads out of the folder. The app will not run Git here. Choose another folder."
+        ).to_string();
+    }
     let mut message = if key == ORIGIN_URL_KEY {
         t!(
             "Repository khai báo nhiều địa chỉ origin, push sẽ gửi tới tất cả; tool từ chối chạy Git trên repo này.",
@@ -262,6 +271,7 @@ fn resolve_git_binary() -> Result<PathBuf, String> {
 fn git_command(args: &[&str], cwd: &Path) -> Result<tokio::process::Command, String> {
     let mut cmd = tokio::process::Command::new(resolve_git_binary()?);
     cmd.args(["-c", "core.fsmonitor=false", "-c", HOOKS_PATH_OVERRIDE])
+        .args(["-c", "core.untrackedCache=false"])
         .args(args)
         .current_dir(cwd)
         .stdout(Stdio::piped())
@@ -1036,6 +1046,12 @@ async fn work_tree_refusal(repo_path: &Path) -> Result<Option<&'static str>, Str
     walk_off_thread(move || scan_work_tree(&root, MAX_WORK_TREE_ENTRIES)).await
 }
 
+/// Whether a name from the index is anything but a path below the top of the work tree. One that
+/// starts with two separators is a network share to Windows.
+fn name_leads_out(name: &str) -> bool {
+    name.starts_with('/') || name.contains(['\\', ':']) || name.split('/').any(|part| part == "..")
+}
+
 fn is_allowed_local_config_key(name: &str) -> bool {
     if ALLOWED_LOCAL_CONFIG_KEYS.contains(&name) {
         return true;
@@ -1257,8 +1273,27 @@ async fn inspect_repo(
         return Ok((refused, Vec::new()));
     }
 
-    let (porcelain_out, config_out, tracked_out, count_str) = tokio::join!(
-        try_run_git(&STATUS_ARGS, &repo_path),
+    // `status` looks up on disk every name the index holds, and git does not check them when it
+    // reads an index. So they are listed, and checked, before `status` runs.
+    let ls_files = ["ls-files", "-z"];
+    let tracked_out = git_stdout(&ls_files, &repo_path, GIT_COMMAND_TIMEOUT, &[])
+        .await
+        .ok();
+    let tracked_names = tracked_out.as_deref().map(|out| {
+        out.split('\0').filter(|name| !name.is_empty())
+    });
+    if tracked_names.clone().is_some_and(|mut names| names.any(name_leads_out)) {
+        let key = INDEX_NAME_REFUSAL_KEY.to_string();
+        let refused = refused_repo_status(repo_path_str, latest_batch, key);
+        return Ok((refused, Vec::new()));
+    }
+
+    let (porcelain_out, config_out, count_str) = tokio::join!(
+        async {
+            // Without the list, the names are unchecked.
+            tracked_out.as_ref()?;
+            try_run_git(&STATUS_ARGS, &repo_path).await
+        },
         try_run_git(
             &[
                 "config",
@@ -1268,17 +1303,13 @@ async fn inspect_repo(
             ],
             &repo_path
         ),
-        try_run_git(&["ls-files"], &repo_path),
         try_run_git(&["rev-list", "--count", "HEAD"], &repo_path),
     );
 
     let parsed_status = parse_porcelain_branch_status(porcelain_out.as_deref());
     let (author_name, author_email, remote_url) = parse_git_config_output(config_out.as_deref());
 
-    let tracked_file_count: u32 = tracked_out
-        .as_deref()
-        .map(|s| s.lines().filter(|line| !line.trim().is_empty()).count() as u32)
-        .unwrap_or(0);
+    let tracked_file_count = tracked_names.map_or(0, |names| names.count() as u32);
 
     let total_commit_count: u32 = if parsed_status.head_sha.is_some() {
         count_str
@@ -4693,6 +4724,7 @@ mod tests {
         assert!(status.is_git_repo && status.branch.is_none(), "{what}");
         let refusal = unsafe_repo_config_message(key);
         assert!(!refusal.contains("git config"), "{refusal}");
+        assert!(!refusal.contains("thực thi lệnh"), "{refusal}");
         assert_eq!(repo.execute(1).await.expect_err(what), refusal);
     }
 
@@ -4834,5 +4866,101 @@ mod tests {
         assert_eq!(status.branch.as_deref(), Some("main"));
         assert!(status.is_git_repo && !status.is_working_tree_clean);
         assert_eq!(status.tracked_file_count, 0);
+    }
+
+    /// A version 2 index with one entry. git checks no check sum when it reads an index, and writes
+    /// zeros itself under `index.skipHash`, so it is left as zeros.
+    fn write_index(git_dir: &Path, mode: u32, name: &str) {
+        let mut index = b"DIRC".to_vec();
+        index.extend(2u32.to_be_bytes());
+        index.extend(1u32.to_be_bytes());
+        // ctime, mtime, dev and ino.
+        index.extend([0; 24]);
+        index.extend(mode.to_be_bytes());
+        // uid, gid and size.
+        index.extend([0; 12]);
+        // Any object name.
+        index.extend([0x11; 20]);
+        index.extend((name.len() as u16).to_be_bytes());
+        index.extend(name.as_bytes());
+        // An entry ends with 1 to 8 NULs, at a multiple of 8 bytes.
+        index.extend(std::iter::repeat_n(0, 8 - (62 + name.len()) % 8));
+        index.extend([0; 20]);
+        std::fs::write(git_dir.join("index"), index).expect("write index");
+    }
+
+    #[test]
+    fn names_that_lead_out_of_the_folder() {
+        for name in [
+            "//host.invalid/share/x",
+            "/x",
+            r"\\host.invalid\share\x",
+            r"a\b",
+            "C:/x",
+            "c:x",
+            "..",
+            "../x",
+            "a/../x",
+            "a/..",
+        ] {
+            assert!(name_leads_out(name), "{name}");
+        }
+        for name in ["docs/ok.txt", "a..b/c", "..x", "x..", ".../x", "Thư mục/tệp.txt", ""] {
+            assert!(!name_leads_out(name), "{name}");
+        }
+    }
+
+    const BAD_INDEX_NAME: &str = "a tracked file name leads out of the folder";
+
+    #[tokio::test]
+    async fn index_names_that_lead_out_of_the_folder_are_refused() {
+        for (mode, name) in [
+            (0o100_644, "//host.invalid/share/x"),
+            // A gitlink.
+            (0o160_000, "//host.invalid/share/x"),
+            (0o100_644, r"\\host.invalid\share\x"),
+            (0o100_644, "../x"),
+        ] {
+            let repo = RepoFixture::new().await;
+            write_index(&repo.dir.join(".git"), mode, name);
+
+            let what = format!("{mode:o} {name}");
+            assert_work_tree_refused(&repo, BAD_INDEX_NAME, &what).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn init_refuses_a_half_made_git_dir_holding_such_an_index() {
+        let tmp = test_tempdir();
+        let storage = test_storage(tmp.path());
+        let dir = tmp.path().join("only-an-index");
+        std::fs::create_dir_all(dir.join(".git")).expect("create .git");
+        write_index(&dir.join(".git"), 0o100_644, "//host.invalid/share/x");
+
+        let err = init_dedicated_repo(&storage, &dir.to_string_lossy())
+            .await
+            .expect_err("refused");
+
+        assert_eq!(err, unsafe_repo_config_message(BAD_INDEX_NAME));
+    }
+
+    /// The untracked cache is a part of the index that holds folder names. git drops it, unused,
+    /// when it is switched off.
+    #[tokio::test]
+    async fn status_drops_the_untracked_cache() {
+        let repo = RepoFixture::new().await;
+        repo.git(&["update-index", "--untracked-cache"]).await;
+        let index = repo.dir.join(".git").join("index");
+        let has_cache = || {
+            let bytes = std::fs::read(&index).expect("read index");
+            bytes.windows(4).any(|tag| tag == b"UNTR")
+        };
+        assert!(has_cache(), "git wrote no untracked cache");
+
+        get_repo_status(&repo.storage, &repo.path)
+            .await
+            .expect("status");
+
+        assert!(!has_cache(), "git kept and used the cache");
     }
 }
