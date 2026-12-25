@@ -2,3 +2,4 @@
 #
 # One base64 minisign key per line (the second line of the .pub file). It must be an Ed25519 key:
 # make it with `minisign -G -E`. While there is no key here, no build asks for updates.
+RWRM6gvG0DUsTyNOhaqgfbp4ItT0UoC+1FDL5h5QT3IAShEL1G3f6j8P
