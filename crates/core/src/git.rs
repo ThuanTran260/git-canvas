@@ -4094,7 +4094,12 @@ mod tests {
         let elsewhere = repo.tmp.path().join("HEAD.elsewhere");
         std::fs::rename(&head, &elsewhere).expect("move HEAD away");
         if let Err(err) = std::os::windows::fs::symlink_file(&elsewhere, &head) {
-            // Needs developer mode or an elevated process.
+            // Needs developer mode or an elevated process. CI has to be able to, or nothing
+            // ever tests this.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI cannot create a file link: {err}"
+            );
             eprintln!("not tested: this machine does not let the test create a file link: {err}");
             return;
         }
