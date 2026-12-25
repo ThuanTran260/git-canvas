@@ -32,13 +32,19 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// A repository picked by the user must not run programs through its own config or hooks:
 /// hooks and fsmonitor are disabled with `-c`, and program-running settings in repo-local config
-/// are refused by an allowlist. Limit: only repo-local config is checked, so filter drivers from
-/// the user's global or system config (git-lfs, for one) still run on files the repository picks.
+/// are refused by an allowlist. Limit: only repo-local config is checked. A filter driver from the
+/// user's global or system config (git-lfs, for one) runs when git reads the content of a file that
+/// attributes give to it. `.gitattributes` in the folder gives none (see [`EMPTY_TREE`]),
+/// `.git/info/attributes` still does. No command of the app reads content: `status` has no index,
+/// and nothing adds or checks out files.
 const HOOKS_PATH_OVERRIDE: &str = if cfg!(windows) {
     "core.hooksPath=NUL"
 } else {
     "core.hooksPath=/dev/null"
 };
+
+/// The tree with no entries, which git knows without having it.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// The only repo-local config names accepted besides `branch.<name>.{remote,merge}`, spelled as
 /// `git config --name-only --list` prints them.
@@ -281,6 +287,10 @@ fn git_command(args: &[&str], cwd: &Path) -> Result<tokio::process::Command, Str
         .current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // `push` looks up attributes in the folder of every path in the history that it sends, and
+    // opens `.gitattributes` there. Those names come from the repository and may lead to a network
+    // share. With a tree as their source no such file is opened. git older than 2.41 ignores this.
+    cmd.env("GIT_ATTR_SOURCE", EMPTY_TREE);
     // An inherited location would make git act on a repository whose config was never checked.
     // `GIT_CONFIG` would also make the `config --local` queries fail.
     for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG"] {
@@ -3747,11 +3757,16 @@ mod tests {
 
     /// Makes the file's stat data differ from the index, so git has to re-read its content.
     fn age_file(path: &Path) {
+        age_file_by(path, 3600);
+    }
+
+    /// git compares whole seconds, so a file aged a second time needs another age.
+    fn age_file_by(path: &Path, seconds: u64) {
         std::fs::File::options()
             .write(true)
             .open(path)
             .expect("open file")
-            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(seconds))
             .expect("set mtime");
     }
 
@@ -5129,5 +5144,83 @@ mod tests {
             .expect_err("refused");
 
         assert_eq!(err, unsafe_repo_config_message(BAD_INDEX_NAME));
+    }
+
+    /// `push` sends every commit, and looks up attributes in the folder of every path in them. A
+    /// tree may name a path outside the repository, a network share for one. A folder of this
+    /// computer stands in for it: git warns about the line in its `.gitattributes` if it reads it.
+    #[tokio::test]
+    async fn push_opens_no_attributes_file_that_history_names() {
+        let repo = RepoFixture::new().await;
+        repo.add_bare_origin().await;
+        let outside = repo.tmp.path().join("outside");
+        std::fs::create_dir(&outside).expect("create outside");
+        std::fs::write(outside.join(".gitattributes"), "!x delta\n").expect("write attributes");
+        let blob_file = repo.tmp.path().join("blob");
+        std::fs::write(&blob_file, "content\n").expect("write blob");
+        let blob = repo
+            .git(&["hash-object", "-w", &blob_file.to_string_lossy()])
+            .await;
+
+        // One entry, named by the whole path of a file in that folder.
+        let name = outside.join("x").to_string_lossy().replace('\\', "/");
+        let mut tree = format!("100644 {name}\0").into_bytes();
+        tree.extend((0..20).map(|i| u8::from_str_radix(&blob[2 * i..][..2], 16).expect("hex")));
+        let tree_file = repo.tmp.path().join("tree");
+        std::fs::write(&tree_file, tree).expect("write tree");
+        let tree_path = tree_file.to_string_lossy().into_owned();
+        let args = ["hash-object", "--literally", "-t", "tree", "-w", &tree_path];
+        let tree = repo.git(&args).await;
+        let old = repo.git(&["commit-tree", &tree, "-m", "old"]).await;
+        let new = repo
+            .git(&["commit-tree", EMPTY_TREE, "-p", &old, "-m", "new"])
+            .await;
+        repo.git(&["update-ref", "refs/heads/main", &new]).await;
+        // Only history holds the name, so the app takes the repository for an empty one.
+        let status = get_repo_status(&repo.storage, &repo.path)
+            .await
+            .expect("status");
+        assert!(is_dedicated_empty_repo(&status) && status.unsafe_config_key.is_none());
+
+        let args = push_args("refs/heads/main:refs/heads/main");
+        let Ok(output) = spawn_git(&args, &repo.dir, PUSH_TIMEOUT, &PUSH_ENV).await else {
+            panic!("git push did not run");
+        };
+
+        let printed = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{printed}");
+        assert!(!printed.contains("Negative patterns"), "{printed}");
+    }
+
+    /// Filter drivers of the user's own config run on the files that attributes give them to.
+    /// `.gitattributes` in the folder gives none any more, `.git/info/attributes` still does.
+    #[tokio::test]
+    async fn only_info_attributes_of_the_folder_pick_a_filter() {
+        let repo = RepoFixture::new().await;
+        let tracked = repo.dir.join("notes.txt");
+        std::fs::write(&tracked, "notes\n").expect("write file");
+        repo.git(&["add", "notes.txt"]).await;
+        let marker = repo.tmp.path().join("filter-ran");
+        repo.git(&["config", "filter.mark.clean", "echo ran > ../filter-ran; cat"])
+            .await;
+        std::fs::write(repo.dir.join(".gitattributes"), "* filter=mark\n")
+            .expect("write attributes");
+
+        // A `status` that reads the index, unlike the app's, compares the content of the file.
+        age_file(&tracked);
+        run_git(&STATUS_ARGS, &repo.dir).await.expect("status");
+        assert!(!marker.exists(), ".gitattributes picked a filter");
+
+        let info = repo.dir.join(".git").join("info");
+        std::fs::create_dir_all(&info).expect("create info");
+        std::fs::write(info.join("attributes"), "* filter=mark\n").expect("write attributes");
+        age_file_by(&tracked, 7200);
+        status_without_index(&repo.dir, repo.storage.storage_dir())
+            .await
+            .expect("status query");
+        assert!(!marker.exists(), "status without the index ran a filter");
+
+        run_git(&STATUS_ARGS, &repo.dir).await.expect("status");
+        assert!(marker.exists(), "info/attributes picked no filter");
     }
 }
