@@ -979,10 +979,11 @@ fn scan_work_tree(root: &Path, max_entries: usize) -> Option<&'static str> {
             continue;
         };
         for entry in entries.flatten() {
-            let is_dot_git = entry.file_name().eq_ignore_ascii_case(".git");
-            if is_dot_git && dir == root {
+            // git knows its own folder only as exactly `.git` when `core.ignorecase` is off.
+            if entry.file_name() == ".git" && dir == root {
                 continue;
             }
+            let is_dot_git = entry.file_name().eq_ignore_ascii_case(".git");
             seen += 1;
             if seen > max_entries {
                 return Some(TOO_MANY_FILES_REFUSAL_KEY);
@@ -4829,6 +4830,21 @@ mod tests {
                 ".git/{name}"
             );
         }
+    }
+
+    /// Windows opens `.GIT` as `.git`, but with `core.ignorecase` off git sees an untracked folder
+    /// there, and opens what its `.git` names.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn top_git_folder_in_another_spelling_is_refused() {
+        let repo = RepoFixture::new().await;
+        // A rename that only changes the case goes through a third name.
+        let other = repo.dir.join("third-name");
+        std::fs::rename(repo.dir.join(".git"), &other).expect("rename away");
+        std::fs::rename(&other, repo.dir.join(".GIT")).expect("rename back");
+
+        let key = "a subfolder has its own .git or is a link";
+        assert_work_tree_refused(&repo, key, ".GIT at the top").await;
     }
 
     /// git finds `.git` by name, so it needs no permission to list the folder that holds it.
