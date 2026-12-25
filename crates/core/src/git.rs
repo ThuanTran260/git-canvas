@@ -66,6 +66,11 @@ const ORIGIN_URL_KEY: &str = "remote.origin.url";
 /// They are refused under their own names, which are not config keys.
 const ALTERNATES_REFUSAL_KEYS: [&str; 2] =
     ["objects/info/alternates", "objects/info/http-alternates"];
+/// Refusals of what is in the folder. The space keeps them apart from any config name.
+const NESTED_REPO_REFUSAL_KEY: &str = "a subfolder has its own .git or is a link";
+const TOO_MANY_FILES_REFUSAL_KEY: &str = "too many files";
+/// A dedicated repository is empty, so only a folder that is not one comes near this.
+const MAX_WORK_TREE_ENTRIES: usize = 20_000;
 fn unreadable_config_refusal_key() -> &'static str {
     t!("(không đọc được .git/config)", "(.git/config is unreadable)")
 }
@@ -168,6 +173,18 @@ fn init_not_a_repository_message() -> &'static str {
 
 /// User-facing refusal for a repository whose local Git config is outside the allowlist.
 pub fn unsafe_repo_config_message(key: &str) -> String {
+    if key == NESTED_REPO_REFUSAL_KEY {
+        return t!(
+            "Trong repository có thư mục con chứa .git riêng, hoặc có liên kết (link, junction); tool từ chối chạy Git trên repo này. Hãy gỡ mục đó hoặc chọn thư mục khác.",
+            "A subfolder of this repository has its own .git, or something in it is a link or junction. The app will not run Git here. Remove it or choose another folder."
+        ).to_string();
+    }
+    if key == TOO_MANY_FILES_REFUSAL_KEY {
+        return tf!(
+            "Thư mục có quá nhiều file (hơn {MAX_WORK_TREE_ENTRIES}); repository chuyên dụng phải trống. Hãy chọn thư mục khác.",
+            "This folder has too many files (more than {MAX_WORK_TREE_ENTRIES}). A dedicated repository is empty, so choose another folder."
+        );
+    }
     let mut message = if key == ORIGIN_URL_KEY {
         t!(
             "Repository khai báo nhiều địa chỉ origin, push sẽ gửi tới tất cả; tool từ chối chạy Git trên repo này.",
@@ -936,6 +953,39 @@ async fn is_same_directory(left: PathBuf, right: PathBuf) -> bool {
     .unwrap_or(false)
 }
 
+/// `git status` opens every `.git` below the top of the work tree, and the directory it names, and
+/// goes through junctions; any of these can lead to a network share. Returns the refusal key.
+/// Links are not followed.
+fn scan_work_tree(root: &Path, max_entries: usize) -> Option<&'static str> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut seen = 0;
+    while let Some(dir) = pending.pop() {
+        // What cannot be read here, git cannot read either.
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let is_dot_git = entry.file_name().eq_ignore_ascii_case(".git");
+            if is_dot_git && dir == root {
+                continue;
+            }
+            seen += 1;
+            if seen > max_entries {
+                return Some(TOO_MANY_FILES_REFUSAL_KEY);
+            }
+            let kind = entry.file_type();
+            // `is_symlink` covers junctions, but not other reparse points such as cloud files.
+            if is_dot_git || kind.as_ref().is_ok_and(|kind| kind.is_symlink()) {
+                return Some(NESTED_REPO_REFUSAL_KEY);
+            }
+            if kind.is_ok_and(|kind| kind.is_dir()) {
+                pending.push(entry.path());
+            }
+        }
+    }
+    None
+}
+
 fn is_allowed_local_config_key(name: &str) -> bool {
     if ALLOWED_LOCAL_CONFIG_KEYS.contains(&name) {
         return true;
@@ -1083,10 +1133,23 @@ fn ensure_safe_local_config(status: &RepoStatus) -> Result<(), String> {
     }
 }
 
+/// Nothing git says about a refused repository is reported.
+fn refused_repo_status(
+    repo_path: String,
+    latest_batch: Option<BatchRecord>,
+    key: String,
+) -> RepoStatus {
+    RepoStatus {
+        is_git_repo: true,
+        unsafe_config_key: Some(key),
+        ..empty_repo_status(repo_path, true, latest_batch)
+    }
+}
+
 /// Inspects repository status using canonical `SA-01` toplevel verification and concurrent git queries.
 /// Failed queries fall back to empty values, which is only acceptable for display.
-/// A repository refused by the config allowlist is reported with `unsafe_config_key` set and
-/// nothing else read from git. Fails when git cannot check the repository at all (git missing,
+/// A repository refused for its config or its work tree is reported with `unsafe_config_key` set
+/// and nothing else read from git. Fails when git cannot check the repository at all (git missing,
 /// timeout, unreadable config file, `safe.directory`).
 pub async fn get_repo_status(
     storage: &StorageService,
@@ -1128,11 +1191,7 @@ async fn inspect_repo(
             return Ok((empty_repo_status(repo_path_str, true, latest_batch), Vec::new()));
         }
         LocalConfig::Refused(key) => {
-            let refused = RepoStatus {
-                is_git_repo: true,
-                unsafe_config_key: Some(key),
-                ..empty_repo_status(repo_path_str, true, latest_batch)
-            };
+            let refused = refused_repo_status(repo_path_str, latest_batch, key);
             return Ok((refused, Vec::new()));
         }
     }
@@ -1145,6 +1204,22 @@ async fn inspect_repo(
         || !is_same_directory(PathBuf::from(toplevel_trimmed), repo_path.clone()).await
     {
         return Ok((empty_repo_status(repo_path_str, true, latest_batch), Vec::new()));
+    }
+
+    // Must stay ahead of `status`, which walks the work tree.
+    let root = repo_path.clone();
+    let refusal =
+        tokio::task::spawn_blocking(move || scan_work_tree(&root, MAX_WORK_TREE_ENTRIES))
+            .await
+            .map_err(|e| {
+                tf!(
+                    "Không thể kiểm tra thư mục repository: {e}",
+                    "Could not check the repository folder: {e}"
+                )
+            })?;
+    if let Some(key) = refusal {
+        let refused = refused_repo_status(repo_path_str, latest_batch, key.to_string());
+        return Ok((refused, Vec::new()));
     }
 
     let (porcelain_out, config_out, tracked_out, count_str) = tokio::join!(
@@ -1252,7 +1327,7 @@ pub async fn init_dedicated_repo(
     }
 
     run_git(&INIT_ARGS, &repo_path).await?;
-    // Not every check of a repository can run before `git init`.
+    // The work tree is only scanned once there is a repository.
     let initialized = get_repo_status(storage, &repo_str).await?;
     ensure_safe_local_config(&initialized)?;
     // `git init` also reports success on a `.git` it cannot repair, such as one with a bad HEAD.
@@ -4187,10 +4262,14 @@ mod tests {
         let status = get_repo_status(&repo.storage, &repo.path)
             .await
             .expect("status");
+        assert_eq!(
+            status.unsafe_config_key.as_deref(),
+            Some("a subfolder has its own .git or is a link")
+        );
 
-        assert_eq!(status.unsafe_config_key, None);
+        // The app no longer gets this far; the flag is checked on the query itself.
+        run_git(&STATUS_ARGS, &repo.dir).await.expect("status query");
         assert!(!marker.exists(), "submodule filter was executed");
-        assert_eq!(status.tracked_file_count, 1, "the gitlink still blocks writes");
     }
 
     /// A global config may ask `push` to recurse, which would run git inside a submodule under
@@ -4227,30 +4306,24 @@ mod tests {
             repo.git(&["commit", "--allow-empty", "-m", "base"]).await;
             repo.git(&["add", "sub"]).await;
             repo.git(&["commit", "-m", "add gitlink"]).await;
-            // Only history holds the gitlink now, and the leftover directory is hidden, so the
-            // dedicated-repo guard lets the push through.
+            // Only history holds the gitlink now, and the leftover directory is hidden.
             repo.git(&["rm", "--cached", "sub"]).await;
             repo.git(&["commit", "-m", "remove gitlink"]).await;
             std::fs::write(repo.dir.join(".git").join("info").join("exclude"), "sub/\n")
                 .expect("write exclude");
 
-            // The setting reaches only the push, standing in for the user's global config.
+            // The setting reaches only the push, standing in for the user's global config. The
+            // app refuses a repository with a nested one, so the push arguments are run directly.
             let mut env = PUSH_ENV.to_vec();
             env.extend([
                 ("GIT_CONFIG_COUNT", "1"),
                 ("GIT_CONFIG_KEY_0", key),
                 ("GIT_CONFIG_VALUE_0", value),
             ]);
-            push_with_timeout(
-                &repo.storage,
-                &repo.mutex,
-                &repo.path,
-                true,
-                PUSH_TIMEOUT,
-                &env,
-            )
-            .await
-            .expect("push");
+            let args = push_args("refs/heads/main:refs/heads/main");
+            run_git_with_timeout(&args, &repo.dir, PUSH_TIMEOUT, &env)
+                .await
+                .expect("push");
 
             assert_eq!(
                 run_test_git(&["rev-parse", "main"], &bare).await,
@@ -4504,5 +4577,94 @@ mod tests {
         }
         ensure_push_goes_where_shown("git@github.com:me/shown.git\n", None)
             .expect_err("no address is shown");
+    }
+
+    /// The refusal of a work tree, seen by the status and by a write.
+    async fn assert_work_tree_refused(repo: &RepoFixture, key: &str, what: &str) {
+        let status = get_repo_status(&repo.storage, &repo.path)
+            .await
+            .unwrap_or_else(|err| panic!("{what}: {err}"));
+
+        assert_eq!(status.unsafe_config_key.as_deref(), Some(key), "{what}");
+        assert!(status.is_git_repo && status.branch.is_none(), "{what}");
+        let refusal = unsafe_repo_config_message(key);
+        assert!(!refusal.contains("git config"), "{refusal}");
+        assert_eq!(repo.execute(1).await.expect_err(what), refusal);
+    }
+
+    #[tokio::test]
+    async fn nested_git_entries_are_refused() {
+        for (parents, name, is_dir) in [
+            (&["sub"][..], ".git", false),
+            (&["a", "b"][..], ".git", true),
+            (&["sub"][..], ".GIT", true),
+        ] {
+            let repo = RepoFixture::new().await;
+            let parent = parents.iter().fold(repo.dir.clone(), |dir, part| dir.join(part));
+            std::fs::create_dir_all(&parent).expect("create parent");
+            if is_dir {
+                std::fs::create_dir(parent.join(name)).expect("create nested dir");
+            } else {
+                std::fs::write(parent.join(name), "gitdir: elsewhere\n").expect("write gitfile");
+            }
+
+            let message =
+                unsafe_repo_config_message("a subfolder has its own .git or is a link");
+            assert!(message.contains("thư mục con"), "{message}");
+            let what = format!("{parents:?} {name}");
+            assert_work_tree_refused(&repo, "a subfolder has its own .git or is a link", &what)
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn links_in_the_work_tree_are_refused() {
+        for parents in [&[][..], &["a", "b"][..]] {
+            let repo = RepoFixture::new().await;
+            let target = repo.tmp.path().join("elsewhere");
+            std::fs::create_dir_all(&target).expect("create target");
+            let parent = parents.iter().fold(repo.dir.clone(), |dir, part| dir.join(part));
+            std::fs::create_dir_all(&parent).expect("create parent");
+            link_dir(&target, &parent.join("link"));
+
+            let what = format!("{parents:?}");
+            assert_work_tree_refused(&repo, "a subfolder has its own .git or is a link", &what)
+                .await;
+        }
+    }
+
+    #[test]
+    fn work_tree_scan_stops_at_its_entry_limit() {
+        let tmp = test_tempdir();
+        // The top `.git` is not part of the work tree.
+        std::fs::create_dir_all(tmp.path().join(".git").join("objects")).expect("create .git");
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir(&sub).expect("create sub");
+        std::fs::write(sub.join("one"), "").expect("write file");
+        std::fs::write(sub.join("two"), "").expect("write file");
+
+        assert_eq!(scan_work_tree(tmp.path(), 3), None);
+        assert_eq!(scan_work_tree(tmp.path(), 2), Some("too many files"));
+        let message = unsafe_repo_config_message("too many files");
+        assert!(message.contains("quá nhiều file"), "{message}");
+        assert!(!message.contains("git config"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn ordinary_files_are_not_a_refusal() {
+        let repo = RepoFixture::new().await;
+        let docs = repo.dir.join("docs").join("deep");
+        std::fs::create_dir_all(&docs).expect("create docs");
+        std::fs::write(docs.join(".gitignore"), "*.tmp\n").expect("write ignore file");
+        std::fs::write(docs.join("notes.txt"), "notes\n").expect("write file");
+
+        let status = get_repo_status(&repo.storage, &repo.path)
+            .await
+            .expect("status");
+
+        assert_eq!(status.unsafe_config_key, None);
+        assert_eq!(status.branch.as_deref(), Some("main"));
+        assert!(status.is_git_repo && !status.is_working_tree_clean);
+        assert_eq!(status.tracked_file_count, 0);
     }
 }
