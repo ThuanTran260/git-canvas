@@ -73,7 +73,9 @@ Bước 1 và 3 là chốt chặn: thiếu chúng, ai có quyền ghi vào repos
 
 Khóa thứ hai, không bắt buộc, là **tag ruleset**: **Settings → Rules → Rulesets → New ruleset → New tag ruleset**. Đặt **Enforcement status** là **Active**, thêm **Repository admin** (chính bạn) vào **Bypass list**, ở **Target tags** chọn **Include by pattern** và nhập `v*`, rồi bật **Restrict creations**, **Restrict updates** và **Restrict deletions**. Khi đó chỉ admin tạo, dời hay xóa được tag `v*`.
 
-Nên thêm một **branch ruleset** cho `main` (**New branch ruleset**, **Active**, **Repository admin** trong **Bypass list**, target **Include default branch**, bật **Restrict updates**, **Restrict deletions** và **Block force pushes**). Khi đó người chỉ có quyền ghi không đẩy hay merge được vào `main`.
+Nhánh `main` được khóa bằng **branch ruleset** tên `Protect main` (**Settings → Rules → Rulesets**), nên mọi thay đổi phải đi qua pull request, kể cả của bạn. Nếu phải tạo lại: **New branch ruleset**, **Active**, để trống **Bypass list**, target **Include default branch**, bật **Restrict deletions**, **Block force pushes** và **Require a pull request before merging** với **Required approvals** là 0. Đừng tăng số này khi chỉ có một mình bạn: GitHub không cho tự duyệt pull request của mình, nên bạn sẽ không merge được.
+
+Ruleset này không cản người có quyền ghi tự merge pull request của họ. Trước khi thêm người như vậy, bật thêm **Restrict updates** và đưa **Repository admin** vào **Bypass list** với chế độ **For pull requests only**: khi đó chỉ admin merge được, và vẫn phải qua pull request.
 
 Sau đó thêm hai **environment secrets** (đừng dùng repository secrets, vì mọi workflow đọc được chúng):
 
