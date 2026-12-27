@@ -43,6 +43,8 @@ mod tree;
 #[cfg(test)]
 mod app_tests;
 #[cfg(test)]
+mod hostile_tests;
+#[cfg(test)]
 mod seam_tests;
 
 use card_source::SectionText;

@@ -1,0 +1,502 @@
+//! Texts of strangers on the whole way they take: the reply of `gh`, the loader, the tree, the
+//! cards, the sidebar and the shaper with the bundled fonts.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::time::{Duration, Instant};
+
+use git_canvas_core::browse::patch::{mask_unassigned, parse_patch, unsafe_to_draw};
+use git_canvas_core::browse::{FileDiff, FileStatus};
+use git_canvas_core::gh_cli::{GhRunError, GhRunner, GhService};
+use iced::widget::{column, scrollable};
+use iced::{Element, Length};
+
+use super::diff_text::{Columns, DiffText, Wrapped};
+use super::shaped::{Cut, ShapedText};
+use super::*;
+use crate::glass;
+use crate::theme::{MONO_FONT as CODE, UI_FONT};
+use crate::widgets::test_rig::Rig;
+
+/// What the texts are made of.
+const PIECES: &[&str] = &[
+    "a", "word ", " ", "/", ".", "(", "\"", "\\", "0", "-", "+", "@@", "@@ -1 +1 @@", "…", "ệ",
+    "\t", "\r", "\n", "\r\n", "\0", "\u{1b}[31m", "\u{7f}", "\u{85}", "\u{1c}", "\u{1d}", "\u{1e}",
+    "\u{1f}", "\u{2028}", "\u{2029}", "\u{a0}", "\u{3000}", "\u{2003}", "\u{ad}", "\u{34f}",
+    "\u{301}", "\u{323}\u{302}", "\u{200d}", "\u{200c}", "\u{200b}", "\u{2060}", "\u{feff}",
+    "\u{fe0f}", "\u{fe0e}", "\u{20e3}", "\u{180e}", "👨\u{200d}👩\u{200d}👧", "🇻", "🇻🇳",
+    "\u{1f3fb}", "🏴\u{e0067}\u{e0062}\u{e007f}", "🚀", "א", "ש\u{5b0}\u{5bc}", "مرحبا ", "\u{644}\u{627}",
+    "\u{600}", "\u{202e}", "\u{202c}", "\u{2066}", "\u{2069}", "\u{200e}", "\u{200f}", "\u{61c}",
+    "漢", "한", "\u{1100}", "\u{1161}", "\u{11a8}", "ｱ", "क्षि", "\u{94d}", "ทำ", "\u{e33}", "ᠮᠣ",
+    "\u{e000}", "\u{f8ff}", "\u{100000}", "\u{378}", "\u{e0001}", "\u{fffd}", "\u{ffff}",
+    "\u{fdfd}", "\u{fdfa}", "𒐫", "𝒳", "\u{110bd}", "\u{1d173}", "ꙮ", "٣", "１",
+];
+
+fn text(rng: &mut fastrand::Rng, most: usize) -> String {
+    let mut text = String::new();
+    for _ in 0..rng.usize(0..=most) {
+        let piece = PIECES[rng.usize(..PIECES.len())];
+        // Mostly alone, sometimes in a run without end.
+        let times = [1, 1, 1, 1, 2, 3, 7, 40][rng.usize(..8)];
+        text.extend(std::iter::repeat_n(piece, times));
+    }
+    text
+}
+
+fn json(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+const PAGE: &str = r#""pageInfo":{"hasNextPage":false,"endCursor":null}"#;
+
+/// The replies about one repository of a stranger.
+struct Stranger {
+    history: String,
+    files: String,
+    extras: String,
+    comments: String,
+}
+
+impl Stranger {
+    fn new(rng: &mut fastrand::Rng) -> Self {
+        let commits: Vec<String> = (0..12)
+            .map(|n| {
+                let years = ["0001-01-01", "2026-12-26", "2026-12-27", "9999-12-31"];
+                format!(
+                    r#"{{"oid":"{n:040x}","messageHeadline":{},"committedDate":"{}T23:59:59Z","additions":{},"deletions":0,"url":"u","parents":{{"totalCount":1}},"statusCheckRollup":null,"author":{{"name":{},"user":null}}}}"#,
+                    json(&text(rng, 14)),
+                    years[n % 4],
+                    u32::MAX,
+                    json(&text(rng, 6)),
+                )
+            })
+            .collect();
+        let files: Vec<String> = (0..10)
+            .map(|n| {
+                let mut patch = ["@@ -1 +1 @@\n", "@@ -4294967295,9 +0,0 @@\n", "@@ -0 +999999999999 @@\n", "@@"][n % 4].to_string();
+                for _ in 0..14 {
+                    patch.push_str(["-", "+", " ", "\\", ""][rng.usize(..5)]);
+                    patch.push_str(&text(rng, 10));
+                    patch.push('\n');
+                }
+                // Two files may have the same name, or none.
+                let name = if n < 2 { String::new() } else { text(rng, 8) };
+                format!(
+                    r#"{{"filename":{},"previous_filename":{},"status":"renamed","additions":{},"deletions":{},"patch":{},"blob_url":null}}"#,
+                    json(&name), json(&text(rng, 8)), u32::MAX, u32::MAX, json(&patch),
+                )
+            })
+            .collect();
+        let comment = |rng: &mut fastrand::Rng, n: usize| {
+            format!(
+                r#"{{"__typename":"IssueComment","id":"c{n}","author":{{"login":{}}},"body":{},"createdAt":"2026-12-01T12:00:00Z","url":"u"}}"#,
+                json("some-login"), json(&text(rng, 60)),
+            )
+        };
+        let own: Vec<String> = (0..6).map(|n| comment(rng, n)).collect();
+        let on_pr: Vec<String> = (10..16).map(|n| comment(rng, n)).collect();
+        let prs: Vec<String> = (0..4)
+            .map(|n| {
+                format!(
+                    r#"{{"number":{},"title":{},"body":{},"state":"OPEN","isDraft":false,"url":"u","author":null,"comments":{{"totalCount":0}}}}"#,
+                    if n == 0 { u64::MAX } else { n }, json(&text(rng, 14)), json(&text(rng, 60)),
+                )
+            })
+            .collect();
+        Self {
+            history: format!(
+                r#"{{"data":{{"repository":{{"defaultBranchRef":{{"target":{{"history":{{{PAGE},"nodes":[{}]}}}}}}}}}}}}"#,
+                commits.join(",")
+            ),
+            files: format!(r#"{{"html_url":"u","parents":[1,2],"files":[{}]}}"#, files.join(",")),
+            extras: format!(
+                r#"{{"data":{{"repository":{{"object":{{"associatedPullRequests":{{{PAGE},"nodes":[{}]}},"comments":{{{PAGE},"nodes":[{}]}}}}}}}}}}"#,
+                prs.join(","), own.join(",")
+            ),
+            comments: format!(
+                r#"{{"data":{{"repository":{{"pullRequest":{{"timelineItems":{{{PAGE},"nodes":[{}]}}}}}}}}}}"#,
+                on_pr.join(",")
+            ),
+        }
+    }
+}
+
+impl GhRunner for Stranger {
+    fn run<'a>(
+        &'a self,
+        args: &'a [String],
+    ) -> Pin<Box<dyn Future<Output = Result<String, GhRunError>> + Send + 'a>> {
+        Box::pin(async move {
+            let asked = args.join(" ");
+            Ok(if asked.starts_with("api user/repos") {
+                r#"[{"full_name":"me/r","private":true,"html_url":"u"}]"#.to_string()
+            } else if asked.starts_with("api repos/") {
+                self.files.clone()
+            } else if asked.contains("history(") {
+                self.history.clone()
+            } else if asked.contains("associatedPullRequests") {
+                self.extras.clone()
+            } else {
+                self.comments.clone()
+            })
+        })
+    }
+}
+
+/// Runs what the loader asks for until it asks for nothing.
+fn answer(explore: &mut Explore, gh: &GhService, tickets: Vec<Ticket>) {
+    let runtime = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+    let mut line = tickets;
+    for _ in 0..200 {
+        let Some(ticket) = line.pop() else { return };
+        let reply = runtime.block_on(load::run(gh, ticket.request));
+        line.extend(explore.receive(ticket.id, reply));
+        line.extend(explore.follow_choice());
+    }
+    panic!("the loader never comes to rest");
+}
+
+fn screen(explore: &Explore) -> Element<'_, Message> {
+    let props = ViewProps {
+        still: true,
+        awake: true,
+        has_account: true,
+        on_sign_in: Message::Refresh,
+        wrap: |message| message,
+    };
+    let list = explore.chosen(|message| message).expect("an account");
+    iced::widget::row![
+        scrollable(column![list]).width(232).style(glass::scrollable_style),
+        iced::widget::container(explore.view(props)).width(Length::Fill),
+    ]
+    .into()
+}
+
+/// One stranger's repository, opened, chosen and looked at from near and far.
+fn look_at(seed: u64) {
+    let mut rng = fastrand::Rng::with_seed(seed);
+    let gh = GhService::with_runner(Arc::new(Stranger::new(&mut rng)));
+    let mut explore = Explore::new();
+    explore.open = true;
+    explore.login = Some("me".into());
+    let tickets = explore.connect();
+    answer(&mut explore, &gh, tickets);
+    for kind in [Kind::Repo, Kind::Commit, Kind::Pr] {
+        let nodes = explore.tree.nodes().iter().filter(|node| node.kind == kind);
+        let keys: Vec<Key> = nodes.take(3).map(|node| node.key.clone()).collect();
+        for key in keys {
+            explore.tree.set_open(&key, true);
+            let tickets = explore.loader.open(&key, &mut explore.tree);
+            answer(&mut explore, &gh, tickets);
+        }
+    }
+    for node in explore.tree.nodes() {
+        assert!(!node.title.chars().any(unsafe_to_draw), "title {:?}", node.title);
+        assert!(!node.detail.chars().any(unsafe_to_draw), "detail {:?}", node.detail);
+        for shown in [&node.title, &node.detail] {
+            assert_eq!(*mask_unassigned(shown), **shown, "a character no font can be counted on to have");
+        }
+    }
+    let days: Vec<Key> = explore.tree.nodes().iter().map(|node| node.key.clone()).collect();
+    days.iter().for_each(|key| explore.tree.set_open(key, true));
+    let items: Vec<Key> = days.into_iter().filter(Key::is_item).collect();
+    assert!(items.len() > 20, "{}", items.len());
+
+    let mut rig = Rig::new(1100.0, 700.0);
+    rig.frame(0, screen(&explore));
+    for (round, some) in items.chunks(12).enumerate() {
+        explore.state.borrow_mut().cards.toggle_all(some);
+        let tickets = explore.follow_choice();
+        answer(&mut explore, &gh, tickets);
+        explore.state.borrow_mut().command(&explore.tree, Command::Show(some[0].clone()));
+        for (step, scale) in [1.0, 0.3, 2.5].into_iter().enumerate() {
+            explore.state.borrow_mut().command(&explore.tree, Command::ZoomTo(scale));
+            {
+                let state = &mut *explore.state.borrow_mut();
+                let id = state.cards.all().next().map(|card| card.id);
+                if let Some(id) = id {
+                    if let Some(card) = state.cards.get_mut(id) {
+                        card.two = step % 2 == 1;
+                    }
+                    state.bodies.reflow(&mut state.cards);
+                    state.bodies.scroll_by(&mut state.cards, id, rng.f32() * 3000.0);
+                }
+            }
+            rig.point(300.0 + rng.f32() * 700.0, rng.f32() * 700.0);
+            rig.frame((round * 3 + step) as u64 * 500 + 500, screen(&explore));
+        }
+    }
+}
+
+fn set(name: &str) -> Option<u64> {
+    std::env::var(name).ok()?.parse().ok()
+}
+
+/// How long a random test may run; set `HOSTILE_SECS` for longer.
+fn allowed() -> Duration {
+    Duration::from_secs(set("HOSTILE_SECS").unwrap_or(2))
+}
+
+/// The first seed; set `HOSTILE_FROM` to run other texts at the same time.
+fn first_seed() -> u64 {
+    set("HOSTILE_FROM").unwrap_or(0)
+}
+
+#[test]
+fn texts_of_a_stranger_never_end_or_hang_the_map() {
+    crate::theme::register_bundled_fonts_for_test();
+    let start = Instant::now();
+    let mut slowest = (Duration::ZERO, 0);
+    let mut done = 0;
+    for seed in (first_seed()..).take(10_000) {
+        if start.elapsed() > allowed() {
+            break;
+        }
+        println!("seed {seed}");
+        let one = Instant::now();
+        look_at(seed);
+        slowest = slowest.max((one.elapsed(), seed));
+        done += 1;
+    }
+    // 12 titles and names, 10 files with 2 names and 14 lines, 4 pull requests, 12 comments.
+    println!("{done} repositories, about {} texts, slowest {slowest:?}", done * 240);
+}
+
+/// The cuts and the wrapping alone, on many more texts.
+#[test]
+fn cuts_and_rows_take_any_text() {
+    crate::theme::register_bundled_fonts_for_test();
+    let start = Instant::now();
+    let texts = ShapedText::new();
+    let mut slowest = (Duration::ZERO, 0);
+    let mut done = 0;
+    for seed in (first_seed()..).take(1_000_000) {
+        if start.elapsed() > allowed() {
+            break;
+        }
+        println!("seed {seed}");
+        let mut rng = fastrand::Rng::with_seed(seed);
+        let one = Instant::now();
+        let shown = super::tree::one_line(&text(&mut rng, 20));
+        for cut in [Cut::End, Cut::Start] {
+            for font in [UI_FONT, CODE] {
+                texts.fit(&shown, font, 12.0, rng.f32() * 300.0, cut);
+            }
+        }
+        let mut patch = String::from("@@ -1 +1 @@\n");
+        for sign in ["-", "+", " "] {
+            patch.push_str(sign);
+            patch.push_str(&text(&mut rng, 20).replace('\n', ""));
+            patch.push('\n');
+        }
+        let diff = DiffText::new(&diff_of(&patch));
+        for two in [false, true] {
+            let room = rng.f32() * 60.0;
+            let wrapped = Wrapped::new(&diff, Columns { two, left: room, right: room / 2.0 });
+            for (at, line) in diff.lines().iter().enumerate() {
+                let pieces = wrapped.pieces(&diff, at, two);
+                let joined: String = pieces.iter().map(|p| &line.text[p.bytes.clone()]).collect();
+                assert_eq!(joined, line.text);
+                assert!(diff.mark(at).is_none_or(|mark| line.text.get(mark).is_some()));
+            }
+        }
+        slowest = slowest.max((one.elapsed(), seed));
+        done += 1;
+    }
+    println!("{done} texts, slowest {slowest:?}");
+}
+
+fn diff_of(patch: &str) -> FileDiff {
+    FileDiff {
+        path: "a".into(),
+        old_path: None,
+        status: FileStatus::Modified,
+        added: 1,
+        removed: 1,
+        lines: Some(parse_patch(patch)),
+        url: String::new(),
+    }
+}
+
+/// `count` different characters from `from` on, 60 to a line.
+fn distinct(from: u32, count: u32) -> String {
+    let mut patch = String::from("@@ -1 +1 @@\n");
+    let all: Vec<char> = (from..).filter_map(char::from_u32).take(count as usize).collect();
+    for line in all.chunks(60) {
+        patch.push('+');
+        patch.extend(line);
+        patch.push('\n');
+    }
+    patch
+}
+
+/// How long the window stands still when a card opens on a file of `patch`, and when it is laid
+/// out again.
+fn opening(patch: &str) -> (Duration, Duration) {
+    let columns = |left| Columns { two: false, left, right: left };
+    let start = Instant::now();
+    let text = DiffText::new(&diff_of(patch));
+    Wrapped::new(&text, columns(60.0));
+    let first = start.elapsed();
+    let start = Instant::now();
+    Wrapped::new(&text, columns(50.0));
+    (first, start.elapsed())
+}
+
+/// Not a check: prints how long files take whose characters are in no bundled font.
+#[test]
+#[ignore = "a measurement"]
+fn how_long_characters_without_a_glyph_take() {
+    super::diff_text::width("中🚀");
+    let kinds = [
+        ("private use (icon fonts)", 0xe000),
+        ("no font has them", 0xf0000),
+        ("Yi", 0xa000),
+        ("cuneiform", 0x12000),
+        ("Hebrew and Arabic", 0x5d0),
+    ];
+    for (name, from) in kinds {
+        for count in [100, 400] {
+            println!("{name}, {count} different characters: {:?}", opening(&distinct(from, count)));
+        }
+    }
+    for marks in [200, 2000] {
+        let zalgo = format!("@@ -1 +1 @@\n+a{}\n", "\u{301}".repeat(marks));
+        println!("{marks} marks on one letter: {:?}", opening(&zalgo));
+    }
+}
+
+/// A line of a megabyte and a file of 100 000 lines are read, wrapped, and wrapped again. The
+/// limit is wide, as a debug build is slow.
+#[test]
+fn a_megabyte_line_and_a_hundred_thousand_lines_end_soon() {
+    crate::theme::register_bundled_fonts_for_test();
+    let start = Instant::now();
+    let head = "@@ -1 +1 @@\n+";
+    let cases = [
+        ("a megabyte of a", format!("{head}{}\n", "a".repeat(1 << 20))),
+        ("a megabyte of tabs", format!("{head}{}\n", "\t".repeat(1 << 20))),
+        ("a megabyte of marks on one letter", format!("{head}a{}\n", "\u{301}".repeat(1 << 19))),
+        ("a megabyte of joined emoji", format!("{head}{}\n", "👩\u{200d}".repeat(150_000))),
+        ("a megabyte of CR alone", format!("{head}{}\n", "\r".repeat(1 << 20))),
+        ("100 000 lines", format!("{head}{}", "x\u{2029}א\n+".repeat(100_000))),
+        ("100 000 empty lines", format!("{head}{}", "\n+".repeat(100_000))),
+    ];
+    for (name, patch) in cases {
+        let (first, second) = opening(&patch);
+        println!("{name}: {first:?}, again {second:?}");
+    }
+    assert!(start.elapsed() < Duration::from_secs(60), "{:?}", start.elapsed());
+}
+
+/// `count` different clusters, 100 to a line. `HOSTILE_TEXT` picks them: characters from
+/// `HOSTILE_FROM` on (the default), `marks` for a letter with two marks, `emoji` for the common
+/// emoji and flags, `chinese` for the harmless control.
+fn hostile_body(count: usize) -> String {
+    let clusters: Vec<String> = match std::env::var("HOSTILE_TEXT").unwrap_or_default().as_str() {
+        "marks" => (0..count)
+            .map(|n| {
+                let letter = char::from(b'a' + (n % 26) as u8);
+                let mark = |n: usize| char::from_u32(0x300 + (n % 112) as u32).expect("a mark");
+                format!("{letter}{}{}", mark(n / 26), mark(n / 26 / 112))
+            })
+            .collect(),
+        "emoji" => {
+            let blocks = [0x2600..0x27c0, 0x1f300..0x1f650, 0x1f680..0x1f700, 0x1f900..0x1fa00, 0x1fa70..0x1fb00];
+            let flag = |n: u32| char::from_u32(0x1f1e6 + n).expect("a letter");
+            let flags = (0..26 * 26).map(|n| format!("{}{}", flag(n / 26), flag(n % 26)));
+            let singles = blocks.into_iter().flatten().filter_map(char::from_u32).map(String::from);
+            singles.chain(flags).collect()
+        }
+        kind => {
+            let (from, block) = if kind == "chinese" {
+                (0x4e00, 20_000)
+            } else {
+                (set("HOSTILE_FROM").unwrap_or(0xf0000) as u32, 65_000)
+            };
+            (0..count).filter_map(|n| char::from_u32(from + (n % block) as u32)).map(String::from).collect()
+        }
+    };
+    clusters.chunks(100).map(|line| line.concat()).collect::<Vec<_>>().join("\n")
+}
+
+/// Not a check: how long the window stands still when a comment of a stranger, or with
+/// `HOSTILE_FILE` a changed file, is opened that is made of `HOSTILE_CHARS` different clusters,
+/// and then when its card is laid out again. A comment on GitHub can have 65536.
+#[test]
+#[ignore = "a measurement"]
+fn how_long_one_comment_stops_the_window() {
+    crate::theme::register_bundled_fonts_for_test();
+    let body = hostile_body(set("HOSTILE_CHARS").unwrap_or(8000) as usize);
+    let file = std::env::var("HOSTILE_FILE").is_ok();
+    let mut stranger = Stranger::new(&mut fastrand::Rng::with_seed(1));
+    let mut comments = String::new();
+    if file {
+        let patch = format!("@@ -1 +1 @@\n+{}\n", body.replace('\n', "\n+"));
+        stranger.files = format!(
+            r#"{{"html_url":"u","parents":[1],"files":[{{"filename":"a.txt","status":"modified","additions":1,"deletions":0,"patch":{},"blob_url":null}}]}}"#,
+            json(&patch)
+        );
+    } else {
+        comments = format!(
+            r#"{{"__typename":"CommitComment","id":"c1","author":{{"login":"a"}},"body":{},"createdAt":"2026-12-01T12:00:00Z","url":"u"}}"#,
+            json(&body)
+        );
+    }
+    stranger.extras = format!(
+        r#"{{"data":{{"repository":{{"object":{{"associatedPullRequests":{{{PAGE},"nodes":[]}},"comments":{{{PAGE},"nodes":[{comments}]}}}}}}}}}}"#
+    );
+    let gh = GhService::with_runner(Arc::new(stranger));
+    let mut explore = Explore::new();
+    explore.open = true;
+    explore.login = Some("me".into());
+    let tickets = explore.connect();
+    answer(&mut explore, &gh, tickets);
+    for kind in [Kind::Repo, Kind::Commit] {
+        let keys: Vec<Key> =
+            explore.tree.nodes().iter().filter(|n| n.kind == kind).take(1).map(|n| n.key.clone()).collect();
+        for key in keys {
+            explore.tree.set_open(&key, true);
+            let tickets = explore.loader.open(&key, &mut explore.tree);
+            answer(&mut explore, &gh, tickets);
+        }
+    }
+    let keys: Vec<Key> = explore.tree.nodes().iter().map(|n| n.key.clone()).collect();
+    keys.iter().for_each(|key| explore.tree.set_open(key, true));
+    let kind = if file { Kind::File } else { Kind::Comment };
+    let chosen = explore.tree.nodes().iter().find(|n| n.kind == kind).expect("an item").key.clone();
+    let mut rig = Rig::new(1100.0, 700.0);
+    rig.draw(0, screen(&explore));
+    let start = Instant::now();
+    explore.state.borrow_mut().cards.toggle_all(&[chosen]);
+    let tickets = explore.follow_choice();
+    answer(&mut explore, &gh, tickets);
+    println!("{} bytes, chosen: {:?}", body.len(), start.elapsed());
+    for frame in 1..4 {
+        let start = Instant::now();
+        rig.draw(frame * 1000, screen(&explore));
+        println!("frame {frame}: {:?}", start.elapsed());
+    }
+    let start = Instant::now();
+    {
+        let state = &mut *explore.state.borrow_mut();
+        let id = state.cards.all().next().expect("a card").id;
+        let hand = super::frame::HandSize { width: Some(700.0), height: None };
+        state.cards.get_mut(id).expect("the card").frame.set_hand(hand);
+        state.bodies.reflow(&mut state.cards);
+    }
+    // What is left of the time below is shaping the lines that show.
+    println!("rows cut again: {:?}", start.elapsed());
+    rig.draw(5000, screen(&explore));
+    println!("after the card is made wider: {:?}", start.elapsed());
+}
