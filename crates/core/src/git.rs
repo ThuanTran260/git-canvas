@@ -419,8 +419,10 @@ fn git_failure_message(output: &Output) -> String {
             "git exited with code {:?}.", output.status.code()
         ),
     };
-    // git repeats names and values of the repository in what it says.
-    let lines: Vec<String> = combined.lines().map(printable).collect();
+    // git repeats names and values of the repository in what it says. Secrets are hidden before
+    // the cleaning, which would cut a password in two, and again after it.
+    let said = redact_secrets(&combined);
+    let lines: Vec<String> = said.lines().map(printable).collect();
     redact_secrets(&lines.join("\n"))
 }
 
@@ -683,17 +685,15 @@ fn parse_git_config_output(output: Option<&str>) -> (String, String, Option<Stri
         let Some((key, value)) = entry.split_once('\n') else {
             continue;
         };
-        let value = printable(value);
-        let value = value.trim();
+        let cleaned = printable(value);
+        let cleaned = cleaned.trim();
         match key {
-            "user.name" => author_name = value.to_string(),
-            "user.email" => author_email = value.to_string(),
+            "user.name" => author_name = cleaned.to_string(),
+            "user.email" => author_email = cleaned.to_string(),
             ORIGIN_URL_KEY => {
-                remote_url = if value.is_empty() {
-                    None
-                } else {
-                    Some(redact_secrets(value))
-                };
+                // Hidden before the cleaning, as in the errors, and again after it.
+                remote_url = (!cleaned.is_empty())
+                    .then(|| redact_secrets(printable(&redact_secrets(value)).trim()));
             }
             _ => {}
         }
@@ -5471,6 +5471,27 @@ mod tests {
         let refused = get_repo_status(&repo.storage, &repo.path).await.expect("refused");
         let key = refused.unsafe_config_key.expect("key");
         assert!(!key.chars().any(crate::browse::patch::unsafe_to_draw), "{key:?}");
+    }
+
+    /// A mark pasted into a password becomes a space when the text is cleaned, and the pattern
+    /// that hides credentials ends at a space.
+    #[test]
+    fn a_hidden_character_in_a_password_does_not_switch_its_hiding_off() {
+        for mark in ['\u{200e}', '\u{202c}', '\u{1f}'] {
+            let url = format!("https://me:hunter{mark}2@github.com/o/r.git");
+            let config = format!("remote.origin.url\n{url}\0");
+            let origin = parse_git_config_output(Some(&config)).2.expect("origin");
+            assert_eq!(origin, "https://<REDACTED>@github.com/o/r.git", "{mark:?}");
+            let said = git_failure_message(&Output {
+                status: Default::default(),
+                stdout: Vec::new(),
+                stderr: format!("fatal: unable to access '{url}/': x").into_bytes(),
+            });
+            assert_eq!(said, "fatal: unable to access 'https://<REDACTED>@github.com/o/r.git/': x");
+        }
+        // An address stays one line.
+        let origin = parse_git_config_output(Some("remote.origin.url\nhttps://a/b\nc\0")).2;
+        assert_eq!(origin.as_deref(), Some("https://a/b c"));
     }
 
     #[test]
