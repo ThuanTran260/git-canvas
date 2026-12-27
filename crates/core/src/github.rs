@@ -619,4 +619,52 @@ mod tests {
         .expect_err("graphql errors rejected");
         assert_eq!(gql_err, "API rate limit exceeded; Try again later");
     }
+
+    /// A page GitHub changed or the network cut never ends the app: each reply becomes data the
+    /// grid takes, or an error.
+    #[test]
+    fn a_cut_or_changed_page_is_data_or_an_error() {
+        use crate::calendar::{build_calendar_grid, YearOption};
+        let page = r#"<h2 class="f4" id="js-contribution-activity-description"> 1,362
+            contributions in 2026 </h2><table><tr>
+            <td data-level="2" id="c1" data-date="2026-05-01" class="day"></td>
+            <td data-level="99999999999" id="c2" data-date="2026-05-02"></td>
+            <td data-level="-7" data-date="0000-00-00"></td>
+            <td data-level="4" id="é" data-date="ngày 1"></td></tr></table>
+            <tool-tip for="c1">99,999,999,999 contributions on May 1.</tool-tip>
+            <tool-tip for="c2">4,294,967,295 contributions on May 2.</tool-tip>
+            <tool-tip for="é">, contributions</tool-tip>"#;
+        let check = |html: &str| {
+            let Ok(read) = parse_public_contributions_html(html, "octocat", "2026") else { return false };
+            assert!(!read.days.is_empty() && read.days.values().all(|day| day.level <= 4));
+            let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 27).expect("date");
+            for year in [YearOption::Specific(2026), YearOption::LastYear] {
+                let grid = build_calendar_grid(year, today, &read.days, &BTreeMap::new(), true);
+                assert!(grid.weeks.len() >= 52);
+            }
+            true
+        };
+        assert!(check(page));
+        assert!(!check(""), "a page without a cell is an error");
+        assert!(!check("<table><tr></tr></table>"), "a year without a cell is an error");
+        let places: Vec<usize> = page.char_indices().map(|(at, _)| at).collect();
+        for &at in &places {
+            check(&page[..at]);
+            check(&page[at..]);
+        }
+        // Pieces of the page taken out and put elsewhere, 3000 times.
+        let mut seed = 1_u64;
+        let mut next = |most: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % most
+        };
+        let mut read = 0;
+        for _ in 0..3000 {
+            let (a, b) = (places[next(places.len())], places[next(places.len())]);
+            let (from, to) = (a.min(b), a.max(b));
+            let at = places[next(places.len())];
+            read += usize::from(check(&format!("{}{}{}", &page[..at], &page[from..to], &page[at..])));
+        }
+        assert!(read > 1000, "{read}");
+    }
 }
