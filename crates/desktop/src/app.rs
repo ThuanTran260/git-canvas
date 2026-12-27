@@ -4564,7 +4564,7 @@ impl App {
             toast_stack(&self.toasts, Message::DismissToast),
             measured.map(|card| card.map(Message::Update)),
         ));
-        wave_scope(root, &self.waves)
+        crate::widgets::safe_paste::safe_paste(wave_scope(root, &self.waves))
     }
 }
 

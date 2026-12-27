@@ -7,6 +7,7 @@ pub mod hold_button;
 pub mod moving_list;
 pub mod notice;
 pub mod overlay;
+pub mod safe_paste;
 pub mod selection_bar;
 pub mod switch;
 pub mod step_light;
