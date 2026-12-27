@@ -18,6 +18,8 @@ concurrency:
 env:
   CARGO_INCREMENTAL: 0
 
+# The ruleset of main requires `Desktop tests`, `Clippy, core and xtask tests` and `cargo audit` by
+# these names. Rename one here and there together, or no pull request can be merged.
 jobs:
   # `desktop` and `checks` together run what `cargo test --workspace` runs.
   desktop:
