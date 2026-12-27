@@ -1,5 +1,6 @@
 use git_canvas_core::lang::{self, Lang};
 use git_canvas_core::{t, tf};
+use git_canvas_core::browse::patch::{drawable, unsafe_to_draw};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -176,6 +177,11 @@ pub struct DecodedAvatar {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+}
+
+/// One line made safe to draw: some characters end the text shaper.
+fn clean_line(text: &mut String) {
+    *text = text.replace(unsafe_to_draw, " ");
 }
 
 fn avatar_decode_limits() -> ::image::Limits {
@@ -2624,7 +2630,16 @@ impl App {
                     return Self::load_account_task(&self.services, true);
                 }
             }
-            Message::AccountStatusLoaded(account) => {
+            Message::AccountStatusLoaded(mut account) => {
+                // Its texts are shown, and some go into fields.
+                let texts = [
+                    &mut account.login,
+                    &mut account.name,
+                    &mut account.noreply_email,
+                    &mut account.error,
+                ];
+                let emails = &mut account.verified_emails;
+                texts.into_iter().flatten().chain(emails).for_each(clean_line);
                 self.account_loading = false;
                 let key_before = self.current_preview_input_key();
                 // `None` until a first account status exists: nothing to replace yet.
@@ -2891,7 +2906,8 @@ impl App {
                     }
                     Err(err) => {
                         self.config_loaded = false;
-                        self.config_error = Some(err);
+                        // Drawn as it is, not through a toast or a notice.
+                        self.config_error = Some(drawable(&err));
                         self.maybe_settle_startup();
                     }
                 }
@@ -3152,7 +3168,16 @@ impl App {
                 }
                 self.repos_loading = false;
                 match result {
-                    Ok(repos) => {
+                    Ok(mut repos) => {
+                        for repo in &mut repos {
+                            let texts = [
+                                &mut repo.full_name,
+                                &mut repo.name,
+                                &mut repo.default_branch,
+                                &mut repo.clone_url,
+                            ];
+                            texts.into_iter().for_each(clean_line);
+                        }
                         self.repos = repos;
                         self.repos_error = None;
                     }

@@ -37,7 +37,7 @@ pub struct Notice {
 
 impl Notice {
     pub fn new(text: impl Into<String>, accent: Color) -> Self {
-        Self { text: text.into(), accent }
+        Self { text: git_canvas_core::browse::patch::drawable(&text.into()), accent }
     }
 }
 
