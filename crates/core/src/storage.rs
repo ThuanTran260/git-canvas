@@ -75,7 +75,7 @@ async fn run_blocking<T: Send + 'static>(
 
 /// Copies unparsable storage bytes to `<file>.corrupt-<unixSeconds>`. Content that is already
 /// backed up is skipped, so repeated reads do not pile up copies.
-fn backup_corrupt_file(file_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn backup_corrupt_file(file_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let file_name = file_path
         .file_name()
         .and_then(|n| n.to_str())
