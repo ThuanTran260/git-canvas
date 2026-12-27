@@ -447,16 +447,22 @@ impl World {
 
     /// Sends one message, as the view or a finished task would.
     fn say(&mut self, message: Message) {
+        let saves = matches!(
+            message,
+            Message::WindowUnfocused | Message::SaveDays(_) | Message::ExecuteCommits
+        );
         self.send(message);
-        self.follow();
+        self.follow(saves);
     }
 
-    /// What a message did that the model cannot know before it: the days of a note the app has
-    /// only now read are painted, and the days of a batch may no longer be in the note.
-    fn follow(&mut self) {
-        let seen = self.unseen.iter().any(|(day, count)| {
-            !self.draft.contains_key(day) && self.app.draft_counts.get(day) == Some(count)
-        });
+    /// What a message did that the model cannot know before it: with a write, the days of a note
+    /// the app has only now read are painted; and the days of a batch may no longer be in the
+    /// note.
+    fn follow(&mut self, saves: bool) {
+        let seen = saves
+            && self.unseen.keys().any(|day| {
+                !self.draft.contains_key(day) && self.app.draft_counts.contains_key(day)
+            });
         if seen {
             for (day, count) in std::mem::take(&mut self.unseen) {
                 self.draft.entry(day).or_insert(count);
@@ -1043,7 +1049,7 @@ impl World {
             self.restored.clear();
         }
         self.draft = after;
-        self.follow();
+        self.follow(false);
         self.tally.filled += 1;
         self.say(Message::CloseAutoFillModal);
     }
@@ -1104,7 +1110,7 @@ impl World {
     /// Presses close, and says whether the window goes.
     fn press_close(&mut self) -> bool {
         let task = self.app.update(Message::CloseRequested(window::Id::unique()));
-        self.follow();
+        self.follow(true);
         let mut closes = false;
         if let Some(mut stream) = task::into_stream(task) {
             self.runtime.block_on(async {
