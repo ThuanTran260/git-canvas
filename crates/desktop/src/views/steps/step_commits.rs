@@ -698,10 +698,6 @@ pub fn step_commits<'a, Message: Clone + 'a>(
                             .font(theme::MONO_FONT)
                             .size(11)
                             .color(role::SECONDARY_LABEL),
-                        text("git push -u origin main")
-                            .font(theme::MONO_FONT)
-                            .size(11)
-                            .color(role::SECONDARY_LABEL),
                     ]
                     .spacing(3),
                 )

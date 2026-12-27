@@ -2275,7 +2275,7 @@ const MONO_DATA_SITES: &[(&str, &str, usize)] = &[
     ("views/autofill_modal.rs", "autofill_modal_overlay", 2),
     // Schedule hours and templates, the commit table and the manual git commands.
     ("views/steps/step_commits.rs", "commits_detail", 7),
-    ("views/steps/step_commits.rs", "step_commits", 3),
+    ("views/steps/step_commits.rs", "step_commits", 2),
     // Planned dates and counts.
     ("views/steps/step_paint.rs", "day_rows", 2),
     ("views/steps/step_paint.rs", "stat_row", 1),

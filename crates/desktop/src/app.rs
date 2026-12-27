@@ -8130,6 +8130,19 @@ pub mod tests {
     }
 
     #[test]
+    fn the_commands_to_check_by_hand_do_not_push() {
+        let mut app = synced_ready_app();
+        app.repo_status = Some(sample_repo_status_for_app(3));
+        let _ = app.update(Message::SelectStep(StepId::Commits));
+        tick_frames(&mut app, 45);
+        let size = Size::new(1360.0, 860.0);
+        let (_, op, _) = crate::ui_audit_tests::measure_and_audit(app.view(), size, "commands");
+        let said = |wanted: &str| op.texts.iter().any(|(_, text)| text == wanted);
+        assert!(said("git status") && said("git log -n 5 --oneline"), "the checks are there");
+        assert!(!said("git push -u origin main"), "a push is no check");
+    }
+
+    #[test]
     fn push_success_keeps_counts_until_sync_catches_up() {
         let mut app = synced_ready_app();
         let d = days_ago(&app, 1);
