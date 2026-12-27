@@ -1,6 +1,7 @@
 use git_canvas_core::lang::{self, Lang};
 use git_canvas_core::{t, tf};
 use git_canvas_core::browse::patch::{drawable, ends_the_shaper, unsafe_to_draw};
+use git_canvas_core::update::{note_path, SavedDraft};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -169,6 +170,9 @@ const ACTION_HOLD_DURATION: Duration = Duration::from_millis(1100);
 /// Two clicks within this time are a double click (the default of Windows).
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
+/// How often the app looks whether unsaved painted days are due to be written.
+const SAVE_TICK: Duration = Duration::from_millis(500);
+
 const AVATAR_MAX_DIM: u32 = 36;
 const MAX_AVATAR_DECODE_DIM: u32 = 4096;
 
@@ -282,6 +286,8 @@ pub enum Message {
     WindowOpened(iced::window::Id),
     WindowRescaled(f32),
     CloseRequested(iced::window::Id),
+    /// Sent while painted days wait to be written into the note, with the time.
+    SaveDays(Instant),
     /// The logical size of the monitor the window opened on.
     MonitorMeasured(Option<Size>),
     HeatmapPaint(String, PaintOrigin),
@@ -462,6 +468,8 @@ pub struct App {
     pub executing_counts: BTreeMap<String, u32>,
     /// What undoing put on days of the draft that have not been painted since.
     restored_counts: BTreeMap<String, u32>,
+    /// The `grid_revision` whose painted days, year and switch the update has been told.
+    watched_revision: u64,
     /// Commits created locally but not pushed yet, plus pushed days GitHub has not shown.
     pub pending_push: PendingPush,
     /// Days whose commits are queued for the next push; drawn with a pending marker.
@@ -578,6 +586,7 @@ fn from_the_person(message: &Message) -> bool {
             | Message::WindowOpened(_)
             | Message::WindowRescaled(_)
             | Message::CloseRequested(_)
+            | Message::SaveDays(_)
             | Message::MonitorMeasured(_)
             | Message::AccountStatusLoaded(_)
             | Message::AvatarDecoded(..)
@@ -826,6 +835,7 @@ impl App {
             draft_counts,
             executing_counts: BTreeMap::new(),
             restored_counts: BTreeMap::new(),
+            watched_revision: 1,
             pending_push: PendingPush::default(),
             pending_dates: BTreeSet::new(),
             brush_count: 4,
@@ -1728,6 +1738,74 @@ impl App {
             .map_or(0, |status| status.ahead_count)
     }
 
+    /// The painted days, year and switch as the note is to hold them.
+    fn painted(&self) -> Option<SavedDraft> {
+        update::as_saved(self.year_option, &self.draft_counts, self.only_empty_cells)
+    }
+
+    fn note_file(&self) -> String {
+        note_path(self.services.storage.storage_dir()).display().to_string()
+    }
+
+    /// Days of a note this run could not read at its start are painted too, before anything is
+    /// written over it; days painted since win. `Err` as `save_days`.
+    fn paint_unseen_days(&mut self, now: Instant) -> Result<(), bool> {
+        // With nothing painted nothing is written.
+        if self.draft_counts.is_empty() {
+            return Ok(());
+        }
+        let storage_dir = self.services.storage.storage_dir();
+        let Some(unseen) = self.updates.read_unseen(storage_dir, self.today, now)? else {
+            return Ok(());
+        };
+        for (date, count) in unseen.counts {
+            self.draft_counts.entry(date).or_insert(count);
+        }
+        self.invalidate_preview();
+        self.rebuild_heatmap_grid();
+        Ok(())
+    }
+
+    /// Writes what is painted into the note, if that holds something else. `Err` when it could
+    /// not, with `true` if that has not been said yet.
+    fn save_days(&mut self, now: Instant) -> Result<(), bool> {
+        // Nothing is written while commits are made: the days of the batch are out of the file.
+        if self.session.running_activity() == Some(ActivityKind::Execute) {
+            return Ok(());
+        }
+        self.paint_unseen_days(now)?;
+        let painted = self.painted();
+        self.updates.save(self.services.storage.storage_dir(), painted, now)
+    }
+
+    /// As `save_days`, and says so once when it does not work.
+    fn save_days_or_say(&mut self, now: Instant) {
+        if self.save_days(now) == Err(true) {
+            let file = self.note_file();
+            self.toasts.push(
+                ToastKind::Error,
+                tf!(
+                    "Chưa lưu được ngày đã tô vào {file}. Ngày vẫn còn trên màn hình, app sẽ \
+                     thử lại.",
+                    "Could not save the painted days to {file}. They are still on screen, and \
+                     the app will try again."
+                ),
+                Instant::now(),
+            );
+        }
+    }
+
+    /// The days that are about to become commits leave the note. `false` when they may still be
+    /// in it.
+    fn take_batch_out_of_note(&mut self, now: Instant) -> bool {
+        if self.paint_unseen_days(now).is_err() {
+            return false;
+        }
+        let painted = self.painted();
+        let storage_dir = self.services.storage.storage_dir();
+        self.updates.before_commits(storage_dir, painted, &self.executing_counts, now)
+    }
+
     /// Days of an undone batch, to be made again: painted as before, except where something else
     /// has been painted since. A day that still holds what an earlier undo put there gets this
     /// batch on top.
@@ -2081,6 +2159,10 @@ impl App {
         if self.boot_takes_enter() {
             subs.push(iced::event::listen_with(boot::key_event));
         }
+        let creating = self.session.running_activity() == Some(ActivityKind::Execute);
+        if self.updates.days_wait() && !creating {
+            subs.push(iced::time::every(SAVE_TICK).map(Message::SaveDays));
+        }
         if self.commit_ticks.as_ref().is_some_and(|ticks| !ticks.is_over()) {
             subs.push(iced::event::listen_with(commit_ticks_event));
         }
@@ -2121,6 +2203,12 @@ impl App {
             self.end_commit_ticks();
         }
         let mut task = self.handle_message(message);
+        // Every change of the painted days, the year or the switch builds the grid anew.
+        if self.grid_revision != self.watched_revision {
+            self.watched_revision = self.grid_revision;
+            let painted = self.painted();
+            self.updates.watch(painted, Instant::now());
+        }
         self.settle_flights();
         // The map takes the keys when the drawer goes, and when it replaces the panel that asks
         // for an account.
@@ -2230,6 +2318,12 @@ impl App {
                     // The person brought the card back, to press it.
                     update::Message::Open => self.card_put_away = None,
                     _ => {}
+                }
+                use update::Message as Press;
+                if matches!(message, Press::Install | Press::Downloaded(Ok(_))) {
+                    // Days of a note not read yet are painted before the hand-over writes it.
+                    // If it cannot be read, the hand-over says so.
+                    let _ = self.paint_unseen_days(Instant::now());
                 }
                 let unseen = self.update_card_unseen();
                 let context = update::Context {
@@ -2355,7 +2449,11 @@ impl App {
                 self.window_focused = true;
                 self.apply_today(chrono::Local::now().date_naive());
             }
-            Message::WindowUnfocused => self.window_focused = false,
+            Message::WindowUnfocused => {
+                self.window_focused = false;
+                // A shutdown brings no close message, and mostly starts with a click elsewhere.
+                self.save_days_or_say(Instant::now());
+            }
             Message::WindowResized(size) => {
                 let minimized = size.width < 1.0 || size.height < 1.0;
                 // The places the squares fly between have moved.
@@ -2375,6 +2473,11 @@ impl App {
                 }
                 self.window_minimized = minimized;
             }
+            Message::SaveDays(now) => {
+                if self.updates.save_is_due(now) {
+                    self.save_days_or_say(now);
+                }
+            }
             Message::CloseRequested(id) => {
                 // Quitting mid-operation can leave commits without undo history or kill a push.
                 if self.session.is_repo_busy() {
@@ -2386,16 +2489,19 @@ impl App {
                         ),
                         Instant::now(),
                     );
+                } else if self.save_days(Instant::now()).is_err() && self.updates.hold_close() {
+                    let file = self.note_file();
+                    self.toasts.push(
+                        ToastKind::Error,
+                        tf!(
+                            "Chưa lưu được ngày đã tô vào {file}. Bấm đóng lần nữa để thoát \
+                             mà không lưu.",
+                            "Could not save the painted days to {file}. Close again to leave \
+                             without saving them."
+                        ),
+                        Instant::now(),
+                    );
                 } else {
-                    self.updates.closing(&update::Context {
-                        storage_dir: self.services.storage.storage_dir(),
-                        busy: false,
-                        unseen: self.update_card_unseen(),
-                        today: self.today,
-                        year: self.year_option,
-                        draft: &self.draft_counts,
-                        only_empty_cells: self.only_empty_cells,
-                    });
                     return iced::window::close(id);
                 }
             }
@@ -3432,7 +3538,21 @@ impl App {
                     *self.executing_counts.entry(commit.date.clone()).or_insert(0) += 1;
                 }
                 let repo_path = self.bound_repo_path().to_string();
-                self.updates.before_commits(self.services.storage.storage_dir());
+                if !self.take_batch_out_of_note(Instant::now()) {
+                    self.executing_counts.clear();
+                    let file = self.note_file();
+                    self.toasts.push(
+                        ToastKind::Error,
+                        tf!(
+                            "Chưa tạo commit: không sửa được {file}, file còn có thể giữ ngày \
+                             của đợt này. Đóng chương trình đang giữ file rồi thử lại.",
+                            "No commits were made: {file} may still hold days of this batch and \
+                             cannot be changed. Close what holds the file and try again."
+                        ),
+                        Instant::now(),
+                    );
+                    return Task::none();
+                }
                 self.handover.arm(StepId::Commits);
                 self.session.activity_start(ActivityKind::Execute);
                 let services = Arc::clone(&self.services);
@@ -4640,15 +4760,26 @@ pub mod tests {
     use git_canvas_core::models::{ContributionsSource, PlannedCommit};
     use git_canvas_core::storage::{StoragePaths, StorageService};
 
+    /// A storage folder that no other test sees, removed when the test's thread ends: the app
+    /// writes the painted days into it.
+    fn own_storage_dir() -> PathBuf {
+        thread_local!(static FOLDERS: std::cell::RefCell<Vec<tempfile::TempDir>> = Default::default());
+        let folder = tempfile::tempdir().expect("temp dir");
+        let path = folder.path().to_path_buf();
+        FOLDERS.with_borrow_mut(|folders| folders.push(folder));
+        path
+    }
+
     pub fn test_services() -> Arc<AppServices> {
+        let storage_dir = own_storage_dir();
         let storage = StorageService::new(
             StoragePaths {
-                config_file: PathBuf::from(r"C:\ContribFillerTests\app-data\.tool-config.json"),
-                history_file: PathBuf::from(r"C:\ContribFillerTests\app-data\.tool-history.json"),
+                config_file: storage_dir.join(".tool-config.json"),
+                history_file: storage_dir.join(".tool-history.json"),
                 default_repo_path: PathBuf::from(r"C:\ContribFillerTests\default-repo"),
             },
             PathBuf::from(r"C:\ContribFillerTests\app-root"),
-            vec![PathBuf::from(r"C:\ContribFillerTests\app-data")],
+            vec![storage_dir],
         );
         Arc::new(AppServices {
             storage,

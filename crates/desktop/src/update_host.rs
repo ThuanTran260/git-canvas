@@ -102,7 +102,7 @@ fn setup_command(setup: &Path) -> Command {
 }
 
 /// What the last run left, read once at start. The file stays as it is until the app is on
-/// screen, so that a version that does not get that far loses nothing.
+/// screen, so that a version that does not get that far says the same at its next start.
 pub fn read_note(storage_dir: &Path, today: NaiveDate) -> UpdateNote {
     let mut note = load_note(storage_dir);
     remove_setup(storage_dir);
@@ -110,12 +110,11 @@ pub fn read_note(storage_dir: &Path, today: NaiveDate) -> UpdateNote {
     note
 }
 
-/// Takes the painted days and the version being installed out of the file, so that they are used
-/// once. When it cannot be saved it goes altogether: deleting works on a full disk too. `false`
-/// when neither worked, and they are still in it.
-pub fn take_days(storage_dir: &Path, shown: Option<(Version, NaiveDate)>) -> bool {
-    save_note(storage_dir, &UpdateNote { shown, ..Default::default() }).is_ok()
-        || remove_note(storage_dir).is_ok()
+/// Changes the version being installed and leaves the rest of the note as it is. `false` when
+/// the file cannot be read or written.
+pub fn set_installing(storage_dir: &Path, installing: Option<Version>) -> bool {
+    let Ok(note) = try_load_note(storage_dir) else { return false };
+    save_note(storage_dir, &UpdateNote { installing, ..note }).is_ok()
 }
 
 /// Deletes the downloaded installer. `false` when it is there and stays, as while it runs.
@@ -126,22 +125,24 @@ pub fn remove_setup(storage_dir: &Path) -> bool {
     }
 }
 
-/// Writes the painted days back for an installer that waits for this app to close. `false` when
-/// the file cannot be written.
+/// Writes the note as it should be now. With nothing painted, deleting the file does too, which
+/// works where a new one cannot be written. `false` when the days in the file stay as they were.
 pub fn keep_days(
     storage_dir: &Path,
     installing: Option<Version>,
     draft: Option<SavedDraft>,
     shown: Option<(Version, NaiveDate)>,
 ) -> bool {
+    let empty = draft.is_none();
     save_note(storage_dir, &UpdateNote { installing, draft, shown }).is_ok()
+        || empty && remove_note(storage_dir).is_ok()
 }
 
 /// The file says nothing about today. A year that has not come becomes this one, and days that
 /// cannot have been painted are dropped. One day after today stays, as "today" may have been
 /// painted further east. Days of other years stay: a draft holds every year that was painted, and
 /// only the viewed one is drawn and committed.
-fn paintable(mut draft: SavedDraft, today: NaiveDate) -> SavedDraft {
+pub fn paintable(mut draft: SavedDraft, today: NaiveDate) -> SavedDraft {
     if matches!(draft.year, YearOption::Specific(year) if year > today.year()) {
         draft.year = YearOption::Specific(today.year());
     }
@@ -150,15 +151,10 @@ fn paintable(mut draft: SavedDraft, today: NaiveDate) -> SavedDraft {
     draft
 }
 
-/// Saves when the card was shown, and leaves the rest of the note as it is now. `taken` says that
-/// this run holds the painted days: they are not written back, even if the file still has them.
-pub fn remember_shown(storage_dir: &Path, shown: (Version, NaiveDate), taken: bool) {
+/// Saves when the card was shown, and leaves the rest of the note as it is now.
+pub fn remember_shown(storage_dir: &Path, shown: (Version, NaiveDate)) {
     // Written over a file that could not be read, this would lose what it holds.
     let Ok(mut note) = try_load_note(storage_dir) else { return };
-    if taken {
-        note.draft = None;
-        note.installing = None;
-    }
     note.shown = Some(shown);
     // Not saved, the card opens once more at the next start.
     let _ = save_note(storage_dir, &note);
@@ -167,9 +163,6 @@ pub fn remember_shown(storage_dir: &Path, shown: (Version, NaiveDate), taken: bo
 /// What a hand-over that failed leaves to be known besides its error.
 #[derive(Debug, Default)]
 pub struct Left {
-    /// The days of this run, written for an installer that did not start, could not be taken out
-    /// again.
-    pub days_in_file: bool,
     /// Another program holds the installer's file, so it could not be written.
     pub setup_in_use: bool,
 }
@@ -178,8 +171,10 @@ pub struct Left {
 const SHARING_VIOLATION: i32 = 32;
 
 /// Writes the installer and the note, then starts the installer. A step that fails undoes the ones
-/// before it. `note_was_read` says whether this run holds the painted days or the version in the
-/// file; if not, the file may hold days nobody has seen, and they go along.
+/// before it. `note_was_read` says whether this run has seen the painted days of the file; if not,
+/// the file may hold days nobody has seen, and they go along. `waiting` is the version another
+/// run's installer still waits to put here.
+#[allow(clippy::too_many_arguments)]
 pub fn hand_over(
     host: &Host,
     storage_dir: &Path,
@@ -187,6 +182,7 @@ pub fn hand_over(
     draft: Option<SavedDraft>,
     shown: Option<(Version, NaiveDate)>,
     note_was_read: bool,
+    waiting: Option<Version>,
     left: &mut Left,
 ) -> Result<(), UpdateError> {
     let file = storage_dir.join(SETUP_FILE);
@@ -210,21 +206,15 @@ pub fn hand_over(
     };
     let note = UpdateNote {
         installing: Some(setup.version()),
-        draft: together(unseen.clone(), draft),
+        draft: together(unseen, draft),
         shown,
     };
     if let Err(err) = save_note(storage_dir, &note) {
         return failed(UpdateError::Write(err));
     }
     if let Err(err) = (host.start)(&file) {
-        match unseen {
-            // Never on screen: they stay, whether or not this is written.
-            Some(draft) => {
-                let note = UpdateNote { installing: None, draft: Some(draft), shown };
-                let _ = save_note(storage_dir, &note);
-            }
-            None => left.days_in_file = !take_days(storage_dir, shown),
-        }
+        // The days stay; no installer of this run is on its way.
+        let _ = save_note(storage_dir, &UpdateNote { installing: waiting, ..note });
         return failed(UpdateError::Start(err.to_string()));
     }
     Ok(())

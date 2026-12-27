@@ -16,6 +16,11 @@ use crate::storage::{backup_corrupt_file, write_file_atomic};
 use crate::tf;
 
 const FILE_NAME: &str = ".tool-update.json";
+
+/// Where the note is, for a message that names it.
+pub fn note_path(storage_dir: &Path) -> std::path::PathBuf {
+    storage_dir.join(FILE_NAME)
+}
 /// A virus scanner or a backup tool can hold the file for a moment.
 const MAX_READ_RETRIES: usize = 5;
 const READ_RETRY_WAIT: Duration = Duration::from_millis(50);

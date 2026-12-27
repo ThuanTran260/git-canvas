@@ -3,13 +3,14 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use chrono::NaiveDate;
 use git_canvas_core::calendar::YearOption;
 use git_canvas_core::tf;
 use git_canvas_core::update::{
-    try_load_note, Offer, SavedDraft, UpdateClient, UpdateError, UpdateNote, VerifiedSetup,
-    Version, RELEASES_PAGE,
+    remove_note, try_load_note, Offer, SavedDraft, UpdateClient, UpdateError, UpdateNote,
+    VerifiedSetup, Version, RELEASES_PAGE,
 };
 use iced::futures::channel::mpsc;
 use iced::futures::{SinkExt, Stream};
@@ -57,6 +58,48 @@ pub enum Effect {
     OpenUrl(&'static str),
 }
 
+/// Painted days that differ from the note are written this long after the last change,
+const SETTLE: Duration = Duration::from_secs(2);
+/// and, while the changes go on, at the latest this long after the first. A write that failed is
+/// tried again after this long.
+const AT_LATEST: Duration = Duration::from_secs(10);
+
+/// When the painted days are next written.
+#[derive(Debug, Clone, Copy)]
+struct Due {
+    first: Instant,
+    last: Instant,
+    failed: Option<Instant>,
+}
+
+impl Due {
+    /// After a change at `now`, with `before` already waiting.
+    fn changed(before: Option<Due>, now: Instant) -> Due {
+        Due {
+            first: before.map_or(now, |due| due.first),
+            last: now,
+            failed: before.and_then(|due| due.failed),
+        }
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        match self.failed {
+            Some(failed) => now >= failed + AT_LATEST,
+            None => now >= self.last + SETTLE || now >= self.first + AT_LATEST,
+        }
+    }
+}
+
+/// The painted days as the note holds them: none when nothing is painted.
+pub fn as_saved(
+    year: YearOption,
+    counts: &BTreeMap<String, u32>,
+    only_empty_cells: bool,
+) -> Option<SavedDraft> {
+    (!counts.is_empty())
+        .then(|| SavedDraft { year, counts: counts.clone(), only_empty_cells })
+}
+
 /// What the update needs to know about the app, as it is right now.
 pub struct Context<'a> {
     pub storage_dir: &'a Path,
@@ -81,11 +124,21 @@ pub struct Updates {
     card_open: bool,
     /// The day the card last opened by itself, and for which version.
     shown: Option<(Version, NaiveDate)>,
-    /// This run holds the painted days or the version in the note: its start saw them, or it
-    /// wrote them itself and could not take them out again.
+    /// This run has seen the painted days of the note: its start read them, or it has read or
+    /// written the file since. Until then what the file holds is not to be written over.
     note_was_read: bool,
-    /// The days this run holds could not be taken out of the note.
-    days_left_in_file: bool,
+    /// The painted days the note holds, as far as this run knows.
+    saved: Option<SavedDraft>,
+    /// The painted days as the last change left them.
+    seen: Option<SavedDraft>,
+    /// The version being installed, as the note has it.
+    installing_saved: Option<Version>,
+    /// Painted days wait to be written.
+    due: Option<Due>,
+    /// A write has failed since the last one that worked, which has been said.
+    failing: bool,
+    /// The window stayed open once because the painted days could not be written.
+    close_held: bool,
     /// The version an installer started by another run waits to put here.
     installer: Option<Version>,
     /// The failure shown is that this installer still holds the file of the new one.
@@ -117,7 +170,12 @@ impl Updates {
             card_open: false,
             shown: None,
             note_was_read: false,
-            days_left_in_file: false,
+            saved: None,
+            seen: None,
+            installing_saved: None,
+            due: None,
+            failing: false,
+            close_held: false,
             installer: None,
             last_installer_runs: false,
             updated: false,
@@ -145,13 +203,26 @@ impl Updates {
 
     /// What every build takes from the note, one that looks for no update too.
     pub fn with_note(self, running: Version, note: &UpdateNote) -> Self {
+        let draft = note.draft.clone().filter(|draft| !draft.counts.is_empty());
         Self {
             running,
             shown: note.shown,
             note_was_read: note.draft.is_some() || note.installing.is_some(),
+            saved: draft.clone(),
+            seen: draft,
+            installing_saved: note.installing,
             installer: note.installing.filter(|&version| version > running),
             ..self
         }
+    }
+
+    /// Whether painted days wait to be written into the note.
+    pub fn days_wait(&self) -> bool {
+        self.due.is_some()
+    }
+
+    pub fn save_is_due(&self, now: Instant) -> bool {
+        self.due.is_some_and(|due| due.is_due(now))
     }
 
     pub fn phase(&self) -> &Phase {
@@ -179,15 +250,21 @@ impl Updates {
         self.leaving
     }
 
-    /// Called whenever the app is on screen. The first time: the painted days leave the file,
-    /// and, in a build that looks for updates, what to say about the last one and the one check of
-    /// this run.
+    /// Called whenever the app is on screen. The first time: the version being installed leaves
+    /// the note, while the painted days stay in it, and, in a build that looks for updates, what
+    /// to say about the last one and the one check of this run.
     pub fn app_shown(&mut self, storage_dir: &Path) -> Option<(Option<String>, Task<Message>)> {
         if std::mem::replace(&mut self.started, true) {
             return None;
         }
         if self.note_was_read {
-            self.days_left_in_file = !update_host::take_days(storage_dir, self.shown);
+            // Used once, unless its installer still waits for this app to close.
+            let waiting = self.waiting_installer(storage_dir);
+            if waiting != self.installing_saved
+                && update_host::set_installing(storage_dir, waiting)
+            {
+                self.installing_saved = waiting;
+            }
         }
         // The installer that opened the app has ended by now.
         update_host::remove_setup(storage_dir);
@@ -198,38 +275,147 @@ impl Updates {
         Some((words, self.check()))
     }
 
-    /// Commits are about to be made. Days that could not be taken out of the note are tried
-    /// again now: left there, an app that ends without closing would paint them at the next start.
-    pub fn before_commits(&mut self, storage_dir: &Path) {
-        if self.days_left_in_file {
-            self.days_left_in_file = !update_host::take_days(storage_dir, self.shown);
+    /// The version of another run's installer that still waits. One that has gone updates nothing.
+    fn waiting_installer(&self, storage_dir: &Path) -> Option<Version> {
+        self.installer.filter(|_| !update_host::remove_setup(storage_dir))
+    }
+
+    /// Whether the note, as far as this run knows it, holds other painted days than `draft`. A
+    /// note not seen yet is left alone while nothing is painted.
+    fn differs(&self, draft: &Option<SavedDraft>) -> bool {
+        if self.note_was_read {
+            *draft != self.saved
+        } else {
+            draft.is_some()
         }
     }
 
-    /// The window closes. While an installer started by another run waits for that, the painted
-    /// days go back into the note, so that the new version has them. Days that could not be taken
-    /// out of the note before are taken out now, unless they have just been written over.
-    pub fn closing(&self, context: &Context<'_>) {
-        // Not taken yet, they are still in the file, as they should be.
-        if !self.started {
-            return;
+    /// Notes what is painted now, after a message that may have changed it.
+    pub fn watch(&mut self, draft: Option<SavedDraft>, now: Instant) {
+        if !self.differs(&draft) {
+            self.due = None;
+        } else if self.due.is_none() || draft != self.seen {
+            self.due = Some(Due::changed(self.due, now));
         }
-        let storage_dir = context.storage_dir;
-        // An installer that has gone updates nothing.
-        let waiting = self.installer.filter(|_| !update_host::remove_setup(storage_dir));
-        let mut draft = painted(context);
-        // Days this run never read may be in the file: they go beside the ones painted since.
+        self.seen = draft;
+    }
+
+    /// The painted days of a note this run has not seen, for the app to paint them before it
+    /// writes over the file. `Err` when the file cannot be read, with `true` if no failed write
+    /// has been said yet.
+    pub fn read_unseen(
+        &mut self,
+        storage_dir: &Path,
+        today: NaiveDate,
+        now: Instant,
+    ) -> Result<Option<SavedDraft>, bool> {
+        if self.note_was_read {
+            return Ok(None);
+        }
+        let Ok(note) = try_load_note(storage_dir) else { return Err(self.failed(now)) };
+        self.note_was_read = true;
+        self.installer = note.installing.filter(|&version| version > self.running);
+        self.installing_saved = note.installing;
+        self.saved = note.draft.clone().filter(|draft| !draft.counts.is_empty());
+        Ok(note.draft.map(|draft| update_host::paintable(draft, today)))
+    }
+
+    /// Writes the painted days, year and switch into the note, unless it holds them already.
+    /// `Err` when they are not in it, with `true` if no failed write has been said yet.
+    pub fn save(
+        &mut self,
+        storage_dir: &Path,
+        draft: Option<SavedDraft>,
+        now: Instant,
+    ) -> Result<(), bool> {
+        // Before the app is on screen the file is as the last run left it; once the installer
+        // is started it is the installer's.
+        if !self.started || self.leaving {
+            return Ok(());
+        }
         if !self.note_was_read && draft.is_some() {
-            // Still not readable: written over, they would be lost.
-            let Ok(note) = try_load_note(storage_dir) else { return };
-            draft = update_host::together(note.draft, draft);
+            return Err(self.failed(now));
         }
-        // Without an installer they are kept too, for the next start.
-        let written = (waiting.is_some() || draft.is_some())
-            && update_host::keep_days(storage_dir, waiting, draft, self.shown);
-        if !written && self.days_left_in_file {
-            update_host::take_days(storage_dir, self.shown);
+        let waiting = self.waiting_installer(storage_dir);
+        if !self.differs(&draft) && waiting == self.installing_saved {
+            self.due = None;
+            return Ok(());
         }
+        if update_host::keep_days(storage_dir, waiting, draft.clone(), self.shown) {
+            self.holds(draft, waiting);
+            return Ok(());
+        }
+        // Only the version being installed could not be changed.
+        if !self.differs(&draft) {
+            self.due = None;
+            return Ok(());
+        }
+        Err(self.failed(now))
+    }
+
+    /// The note has just been written.
+    fn holds(&mut self, draft: Option<SavedDraft>, installing: Option<Version>) {
+        self.note_was_read = true;
+        self.saved = draft.clone();
+        self.seen = draft;
+        self.installing_saved = installing;
+        self.due = None;
+        self.failing = false;
+        self.close_held = false;
+    }
+
+    /// A write did not work. `true` the first time since one did.
+    fn failed(&mut self, now: Instant) -> bool {
+        self.due.get_or_insert(Due::changed(None, now)).failed = Some(now);
+        !std::mem::replace(&mut self.failing, true)
+    }
+
+    /// `true` once: the window stays open for a close that could not save the painted days.
+    pub fn hold_close(&mut self) -> bool {
+        !std::mem::replace(&mut self.close_held, true)
+    }
+
+    /// Takes the days of a batch out of the note before their commits are made, so that no later
+    /// start paints them again. `false` when they may still be in it: then the commits are not to
+    /// be made.
+    pub fn before_commits(
+        &mut self,
+        storage_dir: &Path,
+        draft: Option<SavedDraft>,
+        batch: &BTreeMap<String, u32>,
+        now: Instant,
+    ) -> bool {
+        // What a note that was never read holds is not known.
+        if !self.note_was_read {
+            return false;
+        }
+        let mut kept = draft;
+        if let Some(draft) = &mut kept {
+            draft.counts.retain(|day, _| !batch.contains_key(day));
+        }
+        let kept = kept.filter(|draft| !draft.counts.is_empty());
+        if kept != self.saved {
+            let waiting = self.waiting_installer(storage_dir);
+            if update_host::keep_days(storage_dir, waiting, kept.clone(), self.shown) {
+                self.holds(kept, waiting);
+            } else {
+                // The file cannot be written. That does no harm while it holds none of these
+                // days, and a file that is gone holds none.
+                let holds_none = try_load_note(storage_dir).is_ok_and(|note| {
+                    let days = note.draft.iter().flat_map(|draft| draft.counts.keys());
+                    !days.into_iter().any(|day| batch.contains_key(day))
+                });
+                if !holds_none {
+                    if remove_note(storage_dir).is_err() {
+                        return false;
+                    }
+                    self.holds(None, None);
+                }
+            }
+        }
+        // Written again after the reply, whatever is painted by then.
+        self.due = Some(Due::changed(None, now));
+        true
     }
 
     pub fn update(
@@ -313,7 +499,7 @@ impl Updates {
         if self.shown != Some(now) {
             self.card_open = true;
             self.shown = Some(now);
-            update_host::remember_shown(context.storage_dir, now, self.note_was_read);
+            update_host::remember_shown(context.storage_dir, now);
         }
     }
 
@@ -390,7 +576,8 @@ impl Updates {
         let (Some(host), Some(setup)) = (&self.host, &self.setup) else {
             return Task::none();
         };
-        let draft = painted(context);
+        let draft = as_saved(context.year, context.draft, context.only_empty_cells);
+        let waiting = self.waiting_installer(context.storage_dir);
         let mut left = Left::default();
         let handed = update_host::hand_over(
             host,
@@ -399,19 +586,20 @@ impl Updates {
             draft,
             self.shown,
             self.note_was_read,
+            waiting,
             &mut left,
         );
-        // Not to be read back as days nobody has seen; the close tries again to take them out.
-        if left.days_in_file {
-            self.note_was_read = true;
-            self.days_left_in_file = true;
-        }
         match handed {
             Ok(()) => {
                 self.leaving = true;
                 iced::exit()
             }
             Err(error) => {
+                // What the file holds now decides whether a write is due.
+                if let Ok(note) = try_load_note(context.storage_dir) {
+                    self.saved = note.draft.filter(|draft| !draft.counts.is_empty());
+                    self.installing_saved = note.installing;
+                }
                 self.fail(error);
                 // The installer another run started waits for this app to close, and it runs
                 // from the file that was to be written.
@@ -427,15 +615,6 @@ impl Updates {
         self.card_open = true;
         self.setup = None;
     }
-}
-
-/// The painted days as the next version gets them.
-fn painted(context: &Context<'_>) -> Option<SavedDraft> {
-    (!context.draft.is_empty()).then(|| SavedDraft {
-        year: context.year,
-        counts: context.draft.clone(),
-        only_empty_cells: context.only_empty_cells,
-    })
 }
 
 /// The percentages of a download and then its result.
@@ -472,6 +651,7 @@ mod tests {
 
     use chrono::{Datelike, NaiveDate};
     use git_canvas_core::calendar::YearOption;
+    use git_canvas_core::models::{PlannedCommit, PreviewResponse};
     use git_canvas_core::gh_cli::{GhFailure, GhRunError, GhRunner, GhService};
     use git_canvas_core::github::build_http_client;
     use git_canvas_core::lang::{with_lang, Lang};
@@ -490,8 +670,9 @@ mod tests {
 
     use crate::app::tests::{
         app_with_ready_repo_and_draft, execute_through_preview, gh_account,
-        sample_config_and_status, tick_frames,
+        sample_config_and_status, sample_preview_with_commit, synced_ready_app, tick_frames,
     };
+    use crate::cell_fx::PaintOrigin;
     use crate::app::{App, Message as AppMessage};
     use crate::update_host::{is_installed_copy, running_version, Host};
     use crate::views::guide_zone::overlay_harness;
@@ -1503,7 +1684,8 @@ mod tests {
         assert_eq!(app.draft_counts, painted);
         assert!(!dir.path().join(SETUP_FILE).exists());
         let note = load_note(dir.path());
-        assert_eq!((note.installing, note.draft), (None, None));
+        assert_eq!(note.installing, None);
+        assert_eq!(note.draft.expect("the painted days stay").counts, painted);
         assert_eq!(note.shown, Some((version("9.9.9"), app.today)));
     }
 
@@ -1664,7 +1846,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_note_that_cannot_be_put_back_after_a_refused_installer_is_deleted() {
+    fn a_note_that_cannot_be_put_back_after_a_refused_installer_keeps_the_days() {
         let dir = folder();
         let (url, _) = serve(SETUP);
         // Such a file is read and deleted, but not replaced.
@@ -1674,22 +1856,22 @@ mod tests {
             std::fs::set_permissions(note, permissions).expect("read only");
         });
         let mut app = booted(dir.path(), host);
-        paint(&mut app);
+        let (_, painted) = paint(&mut app);
         assert_eq!(download(&mut app), 0, "the app stays open");
-        let file = dir.path().join(NOTE_FILE);
-        assert!(!file.exists(), "the days would come back: {:?}", load_note(dir.path()));
+        assert_eq!(load_note(dir.path()).draft.expect("the days").counts, painted);
     }
 
-    /// Days nobody has seen were never taken: they stay, whatever becomes of the installer.
+    /// Days nobody has seen are painted before the hand-over: they stay, whatever becomes of the
+    /// installer.
     #[cfg(windows)]
     #[test]
-    fn days_nobody_has_seen_stay_in_the_note_after_a_refused_installer() {
+    fn days_nobody_has_seen_are_painted_and_stay_after_a_refused_installer() {
         let dir = folder();
         let unseen = |dir: &Path| {
             unseen_days(dir);
         };
         let mut app = refused_while_held(dir.path(), unseen);
-        app.draft_counts.clear();
+        assert_eq!(app.draft_counts.get("2025-02-02"), Some(&7));
         close(&mut app);
         let kept = load_note(dir.path()).draft.expect("still in the file").counts;
         assert_eq!(kept.get("2025-02-02"), Some(&7), "{kept:?}");
@@ -1743,12 +1925,12 @@ mod tests {
         assert_eq!((next.year_option, &next.draft_counts), (year, &painted));
         assert_eq!(next.heatmap_grid.total_planned, 53);
         let note = load_note(dir.path());
-        assert_eq!((note.installing, note.draft), (None, None));
+        assert_eq!(note.installing, None);
+        assert_eq!(note.draft.expect("they stay in the file").counts, painted);
         assert!(note.shown.is_some());
 
         let (third, _) = App::boot_with(services_in(dir.path()), Some(host(&url).0));
-        assert!(third.draft_counts.is_empty());
-        assert_eq!(third.year_option, YearOption::Specific(third.today.year()));
+        assert_eq!((third.year_option, &third.draft_counts), (year, &painted));
     }
 
     #[test]
@@ -1900,7 +2082,7 @@ mod tests {
     }
 
     #[test]
-    fn the_days_stay_in_the_file_until_the_boot_screen_is_down() {
+    fn the_version_being_installed_leaves_the_note_once_the_boot_screen_is_down() {
         for with_host in [true, false] {
             let dir = folder();
             let draft = handed_over(dir.path(), "999.0.0");
@@ -1916,7 +2098,8 @@ mod tests {
 
             let _ = app.update(AppMessage::AccountStatusLoaded(gh_account(None)));
             let note = load_note(dir.path());
-            assert_eq!((note.installing, note.draft), (None, None), "host: {with_host}");
+            assert_eq!(note.installing, None, "host: {with_host}");
+            assert_eq!(note.draft, Some(draft.clone()), "host: {with_host}");
             assert_eq!(app.draft_counts, draft.counts, "host: {with_host}");
         }
     }
@@ -1938,9 +2121,9 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn a_note_that_cannot_be_saved_once_the_app_is_shown_is_deleted() {
+    fn a_note_that_cannot_be_saved_once_the_app_is_shown_keeps_its_days() {
         let dir = folder();
-        handed_over(dir.path(), "999.0.0");
+        let draft = handed_over(dir.path(), "999.0.0");
         let file = dir.path().join(NOTE_FILE);
         // Such a file is read and deleted, but not replaced.
         let mut permissions = std::fs::metadata(&file).expect("note").permissions();
@@ -1949,25 +2132,24 @@ mod tests {
 
         let (mut app, _) = App::boot_with(services_in(dir.path()), None);
         settle(&mut app);
-        assert!(!file.exists(), "the days would come back: {:?}", load_note(dir.path()));
+        assert_eq!(load_note(dir.path()).draft, Some(draft));
         assert_eq!(app.draft_counts.len(), 2);
     }
 
     #[cfg(windows)]
     #[test]
-    fn days_already_taken_are_not_written_back_with_the_day_the_card_was_shown() {
+    fn the_day_the_card_was_shown_is_saved_beside_the_painted_days() {
         let dir = folder();
-        handed_over(dir.path(), "0.0.1");
+        let draft = handed_over(dir.path(), "0.0.1");
         let file = dir.path().join(NOTE_FILE);
         let (url, _) = serve(SETUP);
         let held = hold(&file, READ_ONLY_SHARE);
         let mut app = booted(dir.path(), host(&url).0);
         drop(held);
-        assert!(load_note(dir.path()).draft.is_some(), "neither saved nor deleted");
 
         send(&mut app, found());
         let note = load_note(dir.path());
-        assert_eq!((note.installing, note.draft), (None, None));
+        assert_eq!(note.draft, Some(draft));
         assert_eq!(note.shown, Some((version("9.9.9"), app.today)));
     }
 
@@ -2018,7 +2200,10 @@ mod tests {
             assert_eq!(load_note(dir.path()).draft, Some(draft.clone()), "host: {with_host}");
 
             settle(&mut app);
-            assert_eq!(load_note(dir.path()).draft, None, "taken, host: {with_host}");
+            let note = load_note(dir.path());
+            assert_eq!(note.draft, Some(draft.clone()), "they stay, host: {with_host}");
+            assert_eq!(note.installing, Some(version("999.0.0")), "host: {with_host}");
+            let at_start = draft.clone();
             let extra = format!("{}-08-08", last_year());
             app.draft_counts.insert(extra.clone(), 9);
             draft.counts.insert(extra, 9);
@@ -2027,7 +2212,8 @@ mod tests {
 
             app.session.activity_start(ActivityKind::Push);
             close(&mut app);
-            assert_eq!(load_note(dir.path()).draft, None, "the app stays, host: {with_host}");
+            let stays = load_note(dir.path()).draft;
+            assert_eq!(stays, Some(at_start), "the app stays, host: {with_host}");
             app.session.activity_end(ActivityKind::Push, true);
 
             close(&mut app);
@@ -2349,6 +2535,294 @@ mod tests {
         }
     }
 
+    // ---- the painted days are in the file while the app runs -----------------------------
+
+    /// The app on screen, without a host.
+    fn on_screen(dir: &Path) -> App {
+        let (mut app, _) = App::boot_with(services_in(dir), None);
+        settle(&mut app);
+        app
+    }
+
+    fn date(days_back: i64) -> String {
+        let day = chrono::Local::now().date_naive() - chrono::Duration::days(days_back);
+        day.format("%Y-%m-%d").to_string()
+    }
+
+    fn click(app: &mut App, day: &str) {
+        let _ = app.update(AppMessage::HeatmapPaint(day.to_string(), PaintOrigin::Press));
+    }
+
+    fn erase(app: &mut App, day: &str) {
+        let _ = app.update(AppMessage::HeatmapErase(day.to_string()));
+    }
+
+    fn in_file(dir: &Path) -> BTreeMap<String, u32> {
+        load_note(dir).draft.map(|draft| draft.counts).unwrap_or_default()
+    }
+
+    /// The focus goes elsewhere, as to the Start menu before a shutdown.
+    fn leave(app: &mut App) {
+        let _ = app.update(AppMessage::WindowUnfocused);
+    }
+
+    /// The timer of unsaved days fires `seconds` from now.
+    fn later(app: &mut App, seconds: u64) {
+        let at = Instant::now() + Duration::from_secs(seconds);
+        let _ = app.update(AppMessage::SaveDays(at));
+    }
+
+    fn errors(app: &App) -> Vec<String> {
+        let all = app.toasts.items().iter();
+        let errors = all.filter(|toast| toast.kind == ToastKind::Error);
+        errors.map(|toast| toast.message.clone()).collect()
+    }
+
+    #[test]
+    fn saved_days_outlive_a_run_that_ends_without_a_close() {
+        let dir = folder();
+        let draft = handed_over(dir.path(), "0.0.1");
+        let app = on_screen(dir.path());
+        assert_eq!(app.draft_counts, draft.counts);
+        drop(app);
+
+        let note = load_note(dir.path());
+        assert_eq!((note.installing, note.draft), (None, Some(draft.clone())));
+        assert_eq!(on_screen(dir.path()).draft_counts, draft.counts);
+    }
+
+    #[test]
+    fn painted_days_are_saved_when_the_window_loses_the_focus() {
+        let dir = folder();
+        let mut app = on_screen(dir.path());
+        let (one, two) = (date(1), date(2));
+        click(&mut app, &one);
+        click(&mut app, &two);
+        assert!(!dir.path().join(NOTE_FILE).exists(), "not at once");
+
+        leave(&mut app);
+        let draft = load_note(dir.path()).draft.expect("written");
+        assert_eq!(draft.counts, app.draft_counts);
+        assert_eq!(draft.year, app.year_option);
+        assert!(draft.only_empty_cells);
+
+        let _ = app.update(AppMessage::ToggleOnlyEmptyCells);
+        leave(&mut app);
+        assert!(!load_note(dir.path()).draft.expect("written").only_empty_cells);
+
+        erase(&mut app, &one);
+        erase(&mut app, &two);
+        leave(&mut app);
+        assert_eq!(load_note(dir.path()).draft, None);
+    }
+
+    #[test]
+    fn painted_days_are_saved_a_moment_after_the_last_change() {
+        let dir = folder();
+        let mut app = on_screen(dir.path());
+        assert!(!app.updates.days_wait(), "nothing is painted");
+        let day = date(1);
+        click(&mut app, &day);
+        assert!(app.updates.days_wait());
+        later(&mut app, 1);
+        assert_eq!(in_file(dir.path()), BTreeMap::new());
+        later(&mut app, 3);
+        assert_eq!(in_file(dir.path()), app.draft_counts);
+        assert!(!app.updates.days_wait());
+
+        // Held to clear: the days go with a frame, not with a press.
+        let _ = app.update(AppMessage::ClearDraftHoldStart);
+        tick_frames(&mut app, 200);
+        assert!(app.draft_counts.is_empty());
+        assert!(app.updates.days_wait());
+        later(&mut app, 60);
+        assert_eq!(load_note(dir.path()).draft, None);
+    }
+
+    #[test]
+    fn the_save_waits_for_a_pause_in_the_painting_but_not_for_long() {
+        let start = Instant::now();
+        let at = |millis: u64| start + Duration::from_millis(millis);
+        let mut due = Due::changed(None, at(0));
+        assert!(!due.is_due(at(1_900)));
+        assert!(due.is_due(at(2_000)));
+        // A change every second and a half.
+        for change in 1..=6 {
+            due = Due::changed(Some(due), at(change * 1_500));
+            assert!(!due.is_due(at(change * 1_500 + 900)), "{change}");
+        }
+        assert!(due.is_due(at(10_000)), "ten seconds after the first");
+
+        due.failed = Some(at(10_000));
+        assert!(!due.is_due(at(19_900)));
+        assert!(due.is_due(at(20_000)));
+        let due = Due::changed(Some(due), at(12_000));
+        assert!(!due.is_due(at(14_500)), "a change does not bring the next try forward");
+    }
+
+    /// The app with two painted days that the note holds, and a preview of the first.
+    fn about_to_commit(dir: &Path) -> (App, String, String) {
+        let mut app = synced_ready_app();
+        app.services = services_in(dir);
+        app.only_empty_cells = false;
+        let year = app.today.year();
+        let (made, left) = (format!("{year}-03-02"), format!("{year}-03-09"));
+        click(&mut app, &left);
+        click(&mut app, &made);
+        preview_of(&mut app, &made);
+        (app, made, left)
+    }
+
+    /// The preview that would commit the painted day `made` alone.
+    fn preview_of(app: &mut App, made: &str) {
+        let _ = app.update(AppMessage::GeneratePreview);
+        let commit = PlannedCommit {
+            date: made.to_string(),
+            ..sample_preview_with_commit().commits[0].clone()
+        };
+        let preview = PreviewResponse {
+            total_commits: 1,
+            commits: vec![commit],
+            ..sample_preview_with_commit()
+        };
+        let _ = app.update(AppMessage::PreviewCompleted(Ok(preview)));
+    }
+
+    fn creating(app: &App) -> bool {
+        app.session.running_activity() == Some(ActivityKind::Execute)
+    }
+
+    #[test]
+    fn the_days_of_a_batch_leave_the_note_before_its_commits_are_made() {
+        let dir = folder();
+        let (mut app, made, left) = about_to_commit(dir.path());
+        leave(&mut app);
+        assert_eq!(in_file(dir.path()).len(), 2);
+
+        let _ = app.update(AppMessage::ExecuteCommits);
+        assert!(creating(&app));
+        assert_eq!(in_file(dir.path()), BTreeMap::from([(left.clone(), 4)]));
+
+        // Nothing is written while they are made, though the day is still painted.
+        leave(&mut app);
+        later(&mut app, 60);
+        assert_eq!(in_file(dir.path()), BTreeMap::from([(left.clone(), 4)]));
+
+        // They were not made: what is painted is written again.
+        let _ = app.update(AppMessage::ExecuteCommitsCompleted(Err("no".to_string())));
+        later(&mut app, 60);
+        assert_eq!(in_file(dir.path()), BTreeMap::from([(left, 4), (made, 4)]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn commits_wait_while_the_note_holds_their_days_and_cannot_be_changed() {
+        let dir = folder();
+        let (mut app, made, _) = about_to_commit(dir.path());
+        leave(&mut app);
+        let held = hold(&dir.path().join(NOTE_FILE), READ_ONLY_SHARE);
+        let _ = app.update(AppMessage::ExecuteCommits);
+        assert!(!creating(&app));
+        assert!(app.draft_counts.contains_key(&made));
+        let said = errors(&app);
+        assert!(said.iter().any(|words| words.contains(NOTE_FILE)), "{said:?}");
+        drop(held);
+
+        let _ = app.update(AppMessage::ExecuteCommits);
+        assert!(creating(&app), "the file is free again");
+        assert!(!in_file(dir.path()).contains_key(&made));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_held_note_without_days_of_the_batch_does_not_stop_the_commits() {
+        let dir = folder();
+        let mut app = synced_ready_app();
+        app.services = services_in(dir.path());
+        app.only_empty_cells = false;
+        let year = app.today.year();
+        let (made, left) = (format!("{year}-03-02"), format!("{year}-03-09"));
+        click(&mut app, &left);
+        leave(&mut app);
+        click(&mut app, &made);
+        preview_of(&mut app, &made);
+        let held = hold(&dir.path().join(NOTE_FILE), READ_ONLY_SHARE);
+        let _ = app.update(AppMessage::ExecuteCommits);
+        assert!(creating(&app));
+        drop(held);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn days_of_a_note_that_was_locked_at_the_start_are_painted_before_it_is_written() {
+        let dir = folder();
+        let old = handed_over(dir.path(), "0.0.1");
+        let held = hold(&dir.path().join(NOTE_FILE), NO_READ_SHARE);
+        let mut app = on_screen(dir.path());
+        assert!(app.draft_counts.is_empty());
+        let new = date(1);
+        click(&mut app, &new);
+
+        later(&mut app, 3);
+        later(&mut app, 30);
+        leave(&mut app);
+        assert_eq!(errors(&app).len(), 1, "said once: {:?}", errors(&app));
+        drop(held);
+        assert_eq!(load_note(dir.path()).draft, Some(old.clone()), "not written over");
+
+        leave(&mut app);
+        let mut both = old.counts.clone();
+        both.insert(new, 4);
+        assert_eq!(app.draft_counts, both);
+        assert_eq!(in_file(dir.path()), both);
+    }
+
+    #[test]
+    fn a_save_that_fails_is_said_once_until_one_works_again() {
+        let dir = folder();
+        let mut app = on_screen(dir.path());
+        let file = dir.path().join(NOTE_FILE);
+        // A folder in its place: it can be neither read nor written.
+        std::fs::create_dir(&file).expect("folder");
+        let dismiss = |app: &mut App| {
+            let shown: Vec<u64> = app.toasts.items().iter().map(|toast| toast.id).collect();
+            shown.into_iter().for_each(|id| assert!(app.toasts.dismiss(id)));
+        };
+        click(&mut app, &date(1));
+        leave(&mut app);
+        assert_eq!(errors(&app).len(), 1, "{:?}", errors(&app));
+        dismiss(&mut app);
+        click(&mut app, &date(2));
+        leave(&mut app);
+        later(&mut app, 30);
+        assert_eq!(errors(&app), Vec::<String>::new(), "said already");
+        assert!(app.updates.days_wait(), "tried again later");
+
+        std::fs::remove_dir(&file).expect("free");
+        later(&mut app, 60);
+        assert_eq!(in_file(dir.path()), app.draft_counts);
+        std::fs::remove_file(&file).expect("free");
+        std::fs::create_dir(&file).expect("folder");
+        click(&mut app, &date(3));
+        leave(&mut app);
+        assert_eq!(errors(&app).len(), 1, "a new failure: {:?}", errors(&app));
+    }
+
+    #[test]
+    fn a_close_that_cannot_save_the_days_keeps_the_window_once() {
+        let dir = folder();
+        let mut app = on_screen(dir.path());
+        std::fs::create_dir(dir.path().join(NOTE_FILE)).expect("folder");
+        click(&mut app, &date(1));
+        let id = iced::window::Id::unique();
+        let task = app.update(AppMessage::CloseRequested(id));
+        assert_eq!(task.units(), 0, "the window stays");
+        let said = errors(&app);
+        assert!(said.len() == 1 && said[0].contains(NOTE_FILE), "{said:?}");
+        let task = app.update(AppMessage::CloseRequested(id));
+        assert_eq!(task.units(), 1, "the second press leaves");
+    }
+
     // ---- never write over what may not have been read ------------------------------------
 
     #[test]
@@ -2401,13 +2875,10 @@ mod tests {
             download(&mut app);
 
             let kept = load_note(dir.path()).draft.expect("the days are still there");
-            if refusal.is_none() {
-                let mut both = painted;
-                both.extend(unseen.counts);
-                assert_eq!(kept, SavedDraft { year, counts: both, only_empty_cells: true });
-            } else {
-                assert_eq!(kept, unseen, "as it was before the attempt");
-            }
+            let mut both = painted;
+            both.extend(unseen.counts);
+            let both = SavedDraft { year, counts: both, only_empty_cells: true };
+            assert_eq!(kept, both, "refused: {refusal:?}");
         }
     }
 
