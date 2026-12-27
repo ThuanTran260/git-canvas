@@ -8,7 +8,8 @@ use chrono::NaiveDate;
 use git_canvas_core::calendar::YearOption;
 use git_canvas_core::tf;
 use git_canvas_core::update::{
-    Offer, SavedDraft, UpdateClient, UpdateError, UpdateNote, VerifiedSetup, Version, RELEASES_PAGE,
+    try_load_note, Offer, SavedDraft, UpdateClient, UpdateError, UpdateNote, VerifiedSetup,
+    Version, RELEASES_PAGE,
 };
 use iced::futures::channel::mpsc;
 use iced::futures::{SinkExt, Stream};
@@ -216,7 +217,13 @@ impl Updates {
         let storage_dir = context.storage_dir;
         // An installer that has gone updates nothing.
         let waiting = self.installer.filter(|_| !update_host::remove_setup(storage_dir));
-        let draft = painted(context);
+        let mut draft = painted(context);
+        // Days this run never read may be in the file: they go beside the ones painted since.
+        if !self.note_was_read && draft.is_some() {
+            // Still not readable: written over, they would be lost.
+            let Ok(note) = try_load_note(storage_dir) else { return };
+            draft = update_host::together(note.draft, draft);
+        }
         // Without an installer they are kept too, for the next start.
         let written = (waiting.is_some() || draft.is_some())
             && update_host::keep_days(storage_dir, waiting, draft, self.shown);
@@ -2450,5 +2457,43 @@ mod tests {
         app.draft_counts.clear();
         execute_through_preview(&mut app, "b1", &day, count);
         assert_eq!(load_note(dir.path()).draft, None);
+    }
+
+    /// Two days of last year in the note, the app started while another program kept it from
+    /// being read, and one more day painted since.
+    #[cfg(windows)]
+    fn started_past_a_locked_note(dir: &Path) -> (App, SavedDraft, String) {
+        let old = handed_over(dir, "0.0.1");
+        let held = hold(&dir.join(NOTE_FILE), NO_READ_SHARE);
+        let (mut app, _) = App::boot_with(services_in(dir), None);
+        settle(&mut app);
+        drop(held);
+        assert!(app.draft_counts.is_empty(), "the days were not read");
+        assert_eq!(load_note(dir).draft.as_ref(), Some(&old), "still in the file");
+        let new = format!("{}-07-09", last_year());
+        app.draft_counts.insert(new.clone(), 5);
+        (app, old, new)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_close_keeps_days_that_could_not_be_read_at_the_start() {
+        let dir = folder();
+        let (mut app, old, new) = started_past_a_locked_note(dir.path());
+        close(&mut app);
+        let mut both = old.counts.clone();
+        both.insert(new, 5);
+        assert_eq!(load_note(dir.path()).draft.map(|draft| draft.counts), Some(both));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_close_leaves_a_note_that_still_cannot_be_read() {
+        let dir = folder();
+        let (mut app, old, _) = started_past_a_locked_note(dir.path());
+        let held = hold(&dir.path().join(NOTE_FILE), NO_READ_SHARE);
+        close(&mut app);
+        drop(held);
+        assert_eq!(load_note(dir.path()).draft, Some(old));
     }
 }

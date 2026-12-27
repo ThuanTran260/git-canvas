@@ -231,7 +231,7 @@ pub fn hand_over(
 }
 
 /// The days of both, those of `now` winning, under the year of `now`.
-fn together(before: Option<SavedDraft>, now: Option<SavedDraft>) -> Option<SavedDraft> {
+pub fn together(before: Option<SavedDraft>, now: Option<SavedDraft>) -> Option<SavedDraft> {
     let (Some(before), Some(now)) = (&before, &now) else {
         return now.or(before);
     };
