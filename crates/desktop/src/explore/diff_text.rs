@@ -1,8 +1,8 @@
 //! Pairing, marking and wrapping the lines of a diff.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::{LazyLock, Mutex};
 
 use git_canvas_core::browse::{FileDiff, Line, LineKind};
 use iced::advanced::text::{self, Paragraph as _};
@@ -20,15 +20,47 @@ const MEASURE_SIZE: f32 = 100.0;
 /// What rounding may add to a sum of advances.
 const SLACK: f32 = 1e-3;
 
-/// Most widths of clusters that are kept. Few texts have more than some hundred clusters the
-/// font lacks, but a file may be made of nothing else.
-const MOST_WIDTHS: usize = 4096;
+/// Most widths of clusters that are kept. A comment has fewer characters than this.
+const MOST_WIDTHS: usize = 65_536;
+/// Measuring a cluster that no font has takes about a millisecond, on the thread of the window.
+/// So one cut of a text into rows measures no more new clusters than this,
+const MEASURED_PER_TEXT: usize = 256;
+/// and all of them in one run of the app no more than this.
+const MOST_MEASURED: usize = 4096;
+/// The advances of a cluster that is not measured: rather too wide, so that a line stays in its
+/// card.
+const UNMEASURED: f32 = 2.0;
 
-/// The clusters measured so far.
+/// The widths known so far, and how many of them were measured.
 #[derive(Default)]
-struct Widths(HashMap<Box<str>, f32>);
+struct Widths(HashMap<Box<str>, f32>, usize);
+
+thread_local! {
+    /// Of the thread that draws: the app has one, and each test has its own.
+    static MEASURED: RefCell<Widths> = Default::default();
+}
 
 impl Widths {
+    /// The width of `key`. A new one is measured while `left`, what its text may still measure,
+    /// and [`MOST_MEASURED`] allow it; `None` for a key that stands for many, which always is.
+    /// Either way it is kept, so that the next layout gives the same rows and costs nothing.
+    fn of(&mut self, key: &str, left: Option<&mut usize>, measure: impl FnOnce(&str) -> f32) -> f32 {
+        if let Some(&wide) = self.0.get(key) {
+            return wide;
+        }
+        let wide = match left {
+            None => measure(key),
+            Some(left) if *left > 0 && self.1 < MOST_MEASURED => {
+                *left -= 1;
+                self.1 += 1;
+                measure(key)
+            }
+            Some(_) => UNMEASURED,
+        };
+        self.keep(key, wide);
+        wide
+    }
+
     fn keep(&mut self, cluster: &str, wide: f32) {
         if self.0.len() >= MOST_WIDTHS {
             // Starting over costs a few measurements; what is on screen is wrapped already.
@@ -39,11 +71,12 @@ impl Widths {
 }
 
 /// Width of one cluster as it is drawn, in advances of one [`MONO_FONT`] character. Fallback
-/// fonts differ between PCs, so what the bundled font does not cover is measured, and kept.
-fn cluster_width(cluster: &str) -> f32 {
+/// fonts differ between PCs, so what the bundled font does not cover is measured, and kept;
+/// `left` is how many new ones the text at hand may still measure.
+fn cluster_width(cluster: &str, left: &mut usize) -> f32 {
     let mut chars = cluster.chars();
     let Some(first) = chars.next() else { return 0.0 };
-    let mut key = cluster;
+    let (mut key, mut left) = (cluster, Some(left));
     if chars.next().is_none() {
         // ASCII, Latin and Vietnamese are all in the font, one advance each.
         if matches!(first, '\0'..='\u{ac}' | '\u{ae}'..='\u{24f}' | '\u{1e00}'..='\u{1eff}' | '₫')
@@ -53,21 +86,13 @@ fn cluster_width(cluster: &str) -> f32 {
         // Every ideograph or syllable of a block is as wide as the next one.
         match first {
             '\u{2e80}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}' => {
-                key = "中";
+                (key, left) = ("中", None);
             }
-            '\u{ac00}'..='\u{d7a3}' => key = "한",
+            '\u{ac00}'..='\u{d7a3}' => (key, left) = ("한", None),
             _ => {}
         }
     }
-    static MEASURED: LazyLock<Mutex<Widths>> = LazyLock::new(Default::default);
-    let cached = || MEASURED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let known = cached().0.get(key).copied();
-    known.unwrap_or_else(|| {
-        // Not under the lock: shaping takes the font system's.
-        let wide = measure(key);
-        cached().keep(key, wide);
-        wide
-    })
+    MEASURED.with_borrow_mut(|widths| widths.of(key, left, measure))
 }
 
 /// What iced's text shaping gives for `content`, in advances of "0".
@@ -105,7 +130,8 @@ fn clusters(text: &str) -> impl Iterator<Item = (usize, &str)> {
 
 /// Width of `text` in character advances: where a mark or a piece of a line starts and ends.
 pub fn width(text: &str) -> f32 {
-    clusters(text).map(|(_, cluster)| cluster_width(cluster)).sum()
+    let mut left = MEASURED_PER_TEXT;
+    clusters(text).map(|(_, cluster)| cluster_width(cluster, &mut left)).sum()
 }
 
 /// The rows of the two-column view, as line indices for the left and the right side: a run of
@@ -252,14 +278,15 @@ pub struct Piece {
 }
 
 /// Cuts `line` into pieces no wider than `room`: after a space or punctuation and around CJK
-/// characters, or anywhere in a word that is longer than a row.
-fn wrap(line: &str, room: f32, mut piece: impl FnMut(Range<usize>, f32)) {
+/// characters, or anywhere in a word that is longer than a row. `left` is as for
+/// [`cluster_width`].
+fn wrap(line: &str, room: f32, left: &mut usize, mut piece: impl FnMut(Range<usize>, f32)) {
     if line.len() as f32 <= room && line.is_ascii() {
         return piece(0..line.len(), 0.0);
     }
     let leading: f32 = clusters(line)
         .take_while(|(_, cluster)| cluster.starts_with(char::is_whitespace))
-        .map(|(_, cluster)| cluster_width(cluster))
+        .map(|(_, cluster)| cluster_width(cluster, left))
         .sum();
     let hanging = leading.min(room / 2.0);
     let (mut start, mut used, mut indent) = (0, 0.0_f32, 0.0);
@@ -274,7 +301,7 @@ fn wrap(line: &str, room: f32, mut piece: impl FnMut(Range<usize>, f32)) {
             matches!(c, '\u{2e80}'..='\u{9fff}' | '\u{ac00}'..='\u{d7a3}' | '\u{f900}'..='\u{faff}'
                 | '\u{ff00}'..='\u{ff60}' | '\u{20000}'..='\u{3ffff}')
         });
-        let wide = cluster_width(cluster);
+        let wide = cluster_width(cluster, left);
         if cjk && word_seen && at > start {
             breakable = Some((at, used));
         }
@@ -299,9 +326,9 @@ fn wrap(line: &str, room: f32, mut piece: impl FnMut(Range<usize>, f32)) {
     piece(start..line.len(), indent);
 }
 
-fn rows_of(line: &str, room: f32) -> usize {
+fn rows_of(line: &str, room: f32, left: &mut usize) -> usize {
     let mut rows = 0;
-    wrap(line, room, |_, _| rows += 1);
+    wrap(line, room, left, |_, _| rows += 1);
     rows
 }
 
@@ -369,14 +396,15 @@ impl Wrapped {
         let columns = Columns { left: room(columns.left), right: room(columns.right), ..columns };
         let mut wrapped =
             Self { columns, rows: Vec::new(), line_rows: vec![0; text.lines.len()] };
-        let mut top = 0;
+        let (mut top, mut unmeasured) = (0, MEASURED_PER_TEXT);
         for (left, right) in sides {
             if top >= enough {
                 break;
             }
-            let tall = |line: Option<usize>, on_right| {
+            let mut tall = |line: Option<usize>, on_right| {
                 line.map_or(0, |line| {
-                    rows_of(&text.lines[line].text, wrapped.room(&text.lines[line], on_right))
+                    let room = wrapped.room(&text.lines[line], on_right);
+                    rows_of(&text.lines[line].text, room, &mut unmeasured)
                 })
             };
             let height = tall(left, false).max(tall(right, true));
@@ -427,8 +455,8 @@ impl Wrapped {
     /// new side of two columns; it makes no difference to a hunk line or with one column.
     pub fn pieces(&self, text: &DiffText, line: usize, right: bool) -> Vec<Piece> {
         let line = &text.lines[line];
-        let mut pieces = Vec::new();
-        wrap(&line.text, self.room(line, right), |bytes, indent| {
+        let (mut pieces, mut unmeasured) = (Vec::new(), MEASURED_PER_TEXT);
+        wrap(&line.text, self.room(line, right), &mut unmeasured, |bytes, indent| {
             pieces.push(Piece { bytes, indent });
         });
         pieces
@@ -489,7 +517,7 @@ mod tests {
 
     /// Advance of `c`, drawn on its own.
     fn advance(c: char) -> f32 {
-        cluster_width(c.encode_utf8(&mut [0; 4]))
+        width(c.encode_utf8(&mut [0; 4]))
     }
 
     #[test]
@@ -500,6 +528,87 @@ mod tests {
             assert!(widths.0.len() <= MOST_WIDTHS);
             assert_eq!(widths.0.get(n.to_string().as_str()), Some(&(n as f32)));
         }
+    }
+
+    /// How many clusters this test had measured one by one.
+    fn measured() -> usize {
+        MEASURED.with_borrow(|widths| widths.1)
+    }
+
+    #[test]
+    fn one_text_and_the_whole_run_measure_a_limited_number_of_clusters() {
+        let mut widths = Widths::default();
+        let calls = std::cell::Cell::new(0);
+        let ask = |widths: &mut Widths, n: usize, left: &mut usize| {
+            widths.of(&n.to_string(), Some(left), |_| {
+                calls.set(calls.get() + 1);
+                1.5
+            })
+        };
+        let mut left = MEASURED_PER_TEXT;
+        for n in 0..1000 {
+            let wanted = if n < MEASURED_PER_TEXT { 1.5 } else { UNMEASURED };
+            assert_eq!(ask(&mut widths, n, &mut left), wanted, "{n}");
+        }
+        assert_eq!((calls.get(), left), (MEASURED_PER_TEXT, 0));
+        // The same text again: the same widths, and nothing is measured.
+        let mut left = MEASURED_PER_TEXT;
+        for n in 0..1000 {
+            let wanted = if n < MEASURED_PER_TEXT { 1.5 } else { UNMEASURED };
+            assert_eq!(ask(&mut widths, n, &mut left), wanted, "{n}");
+        }
+        assert_eq!((calls.get(), left), (MEASURED_PER_TEXT, MEASURED_PER_TEXT));
+        // Further texts, until the run of the app has had its share.
+        for (n, at) in (1000..3 * MOST_MEASURED).enumerate() {
+            if n % MEASURED_PER_TEXT == 0 {
+                left = MEASURED_PER_TEXT;
+            }
+            ask(&mut widths, at, &mut left);
+        }
+        assert_eq!(calls.get(), MOST_MEASURED);
+        let mut left = MEASURED_PER_TEXT;
+        assert_eq!(ask(&mut widths, usize::MAX, &mut left), UNMEASURED);
+        // What stands for a whole block of characters is measured all the same.
+        assert_eq!(widths.of("中", None, |_| 1.7), 1.7);
+    }
+
+    #[test]
+    fn latin_vietnamese_and_cjk_never_count() {
+        width("fn abc() { } Tiếng Việt ₫ 中文語あア한글𠀋");
+        assert_eq!(measured(), 0);
+        width("\u{5d0}");
+        assert_eq!(measured(), 1);
+        // Also when nothing more may be measured.
+        MEASURED.with_borrow_mut(|widths| *widths = Widths(HashMap::new(), MOST_MEASURED));
+        for c in ['中', '한'] {
+            assert!((1.2..1.99).contains(&advance(c)), "{c:?}: {}", advance(c));
+        }
+        assert_eq!(advance('\u{5d0}'), UNMEASURED);
+    }
+
+    #[test]
+    fn a_second_layout_gives_the_same_lines_and_measures_nothing() {
+        // Different clusters of a letter and two marks, 30 to a line.
+        let mark = |n: usize| char::from_u32(0x300 + n as u32).expect("a mark");
+        let lines: Vec<Line> = (0..30)
+            .map(|at| {
+                let letter = |n: usize| char::from(b'a' + n as u8 % 26);
+                let cluster = |n| format!("{}{}{}", letter(n), mark(n / 26), mark(at));
+                line(Add, &(0..30).map(cluster).collect::<String>())
+            })
+            .collect();
+        let text = diff(lines);
+        let layout = || {
+            let wrapped = Wrapped::new(&text, one(20.0));
+            let pieces = |at| wrapped.pieces(&text, at, false);
+            (0..text.lines().len()).map(pieces).collect::<Vec<_>>()
+        };
+        let first = layout();
+        assert_eq!(measured(), MEASURED_PER_TEXT);
+        // Past the limit a cluster counts two advances: 10 of the 30 to a row of 20.
+        assert_eq!(first[29].len(), 3);
+        assert_eq!(layout(), first);
+        assert_eq!(measured(), MEASURED_PER_TEXT);
     }
 
     #[test]
