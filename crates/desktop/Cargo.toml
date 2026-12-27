@@ -24,6 +24,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 tokio = { version = "1", features = ["sync", "time", "rt-multi-thread"] }
 # The default features serve Linux only and bring 44 crates into Cargo.lock, zbus with
 # RUSTSEC-2026-0724 among them. A build for Linux needs a backend here: `xdg-portal` or `gtk3`.
+# `xdg-portal` also needs `tokio` or `async-std`, and brings zbus back.
 rfd = { version = "0.15", default-features = false }
 open = { version = "5", features = ["shellexecute-on-windows"] }
 single-instance = "0.3"
