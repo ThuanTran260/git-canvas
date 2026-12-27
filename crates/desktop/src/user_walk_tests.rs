@@ -501,7 +501,8 @@ impl World {
         }
         if !syncing && self.app.sync_loading && self.app.auth_mode != AuthMode::Gh {
             let reply = self.public_chart();
-            self.flights.push(Flight { work: Work::Said(Box::new(Message::SyncCompleted(reply))), of: None });
+            let work = Work::Said(Box::new(Message::SyncCompleted(reply)));
+            self.flights.push(Flight { work, of: None });
             return;
         }
         let of = started.map(|kind| (kind, self.bound()));
@@ -717,7 +718,8 @@ impl World {
         if status.remote_url.is_some() {
             let waiting = log.iter().filter(|commit| !remote.contains(commit)).count();
             if status.ahead_count as usize != waiting {
-                self.fail(&format!("{waiting} commits wait for a push, and the app says {status:?}"));
+                let said = format!("{waiting} commits wait for a push, and the app says {status:?}");
+                self.fail(&said);
             }
         }
     }
@@ -1057,7 +1059,8 @@ impl World {
     /// The operation under way ends and is heard of.
     fn land_operation(&mut self) {
         for _ in 0..4 {
-            let Some(at) = self.flights.iter().position(|flight| flight.of.is_some()) else { return };
+            let at = self.flights.iter().position(|flight| flight.of.is_some());
+            let Some(at) = at else { return };
             self.land(at);
         }
     }
@@ -1330,7 +1333,8 @@ impl World {
                 Trouble::BadConfig => {
                     let config = path.join(".git/config");
                     let text = std::fs::read_to_string(&config).expect("config");
-                    std::fs::write(&config, text.replace("[alias]\n\tx = y\n", "")).expect("config");
+                    let text = text.replace("[alias]\n\tx = y\n", "");
+                    std::fs::write(&config, text).expect("config");
                 }
             }
             self.repos[at].trouble = None;
@@ -1339,8 +1343,8 @@ impl World {
         if operating {
             return;
         }
-        let trouble =
-            [Trouble::Away, Trouble::BadHead, Trouble::StrayFile, Trouble::BadConfig][self.rng.usize(..4)];
+        let kinds = [Trouble::Away, Trouble::BadHead, Trouble::StrayFile, Trouble::BadConfig];
+        let trouble = kinds[self.rng.usize(..4)];
         self.note(format!("{} is in trouble: {trouble:?}", REPOS[at]));
         match trouble {
             Trouble::Away => {

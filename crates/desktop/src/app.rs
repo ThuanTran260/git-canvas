@@ -4763,7 +4763,8 @@ pub mod tests {
     /// A storage folder that no other test sees, removed when the test's thread ends: the app
     /// writes the painted days into it.
     fn own_storage_dir() -> PathBuf {
-        thread_local!(static FOLDERS: std::cell::RefCell<Vec<tempfile::TempDir>> = Default::default());
+        type Folders = std::cell::RefCell<Vec<tempfile::TempDir>>;
+        thread_local!(static FOLDERS: Folders = Default::default());
         let folder = tempfile::tempdir().expect("temp dir");
         let path = folder.path().to_path_buf();
         FOLDERS.with_borrow_mut(|folders| folders.push(folder));
