@@ -167,7 +167,7 @@ Settings (`.tool-config.json`), the history used for undo (`.tool-history.json`)
 - Portable, installed and other release builds: `%APPDATA%\com.thuantran.github-contribution-filler\`
 - Debug builds: `%APPDATA%\com.thuantran.github-contribution-filler-dev\`
 
-When you close the app, the days you painted and did not commit go into `.tool-update.json` in the same folder. The next start, of an installed, Portable or other build that uses the folder, brings them back and removes them from the file. The installed app also keeps there the version being installed and when the update card was last shown.
+The days you painted and did not commit are kept in `.tool-update.json` in the same folder. The app writes it when its window loses the focus, a few seconds after you change the days, and when you close it, so they are there again after a shutdown too. The next start, of an installed, Portable or other build that uses the folder, paints them again. Days that become commits leave the file. The installed app also keeps there the version being installed and when the update card was last shown.
 
 ## Development
 
