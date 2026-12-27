@@ -14,7 +14,7 @@ use git_canvas_core::draft::{
     adjust_cell, auto_fill_changed_nothing, boot_fetch_request, contribution_lock_from, form_value,
     is_author_save_disabled, is_batch_pushed, is_large_batch_confirmed, is_origin_save_disabled,
     keep_for_repo, paint_cell, preview_input_key, startup_identity, validate_schedule,
-    visible_plan_from, BootFetchParams, ContributionLock,
+    visible_plan_from, BootFetchParams, ContributionLock, MAX_PLANNED_COUNT,
 };
 use git_canvas_core::gh_cli::evaluate_email_match;
 use git_canvas_core::git::SAFE_BATCH_WARNING_THRESHOLD;
@@ -460,6 +460,8 @@ pub struct App {
     /// Commits per day sent to the in-flight Execute; cleared from the draft and
     /// recorded as pending once it succeeds.
     pub executing_counts: BTreeMap<String, u32>,
+    /// What undoing put on days of the draft that have not been painted since.
+    restored_counts: BTreeMap<String, u32>,
     /// Commits created locally but not pushed yet, plus pushed days GitHub has not shown.
     pub pending_push: PendingPush,
     /// Days whose commits are queued for the next push; drawn with a pending marker.
@@ -823,6 +825,7 @@ impl App {
             fetched_days,
             draft_counts,
             executing_counts: BTreeMap::new(),
+            restored_counts: BTreeMap::new(),
             pending_push: PendingPush::default(),
             pending_dates: BTreeSet::new(),
             brush_count: 4,
@@ -1725,6 +1728,23 @@ impl App {
             .map_or(0, |status| status.ahead_count)
     }
 
+    /// Days of an undone batch, to be made again: painted as before, except where something else
+    /// has been painted since. A day that still holds what an earlier undo put there gets this
+    /// batch on top.
+    fn paint_again(&mut self, days: BTreeMap<String, u32>) {
+        for (date, count) in days {
+            let count = match self.draft_counts.get(&date) {
+                None => count,
+                Some(now) if self.restored_counts.get(&date) == Some(now) => {
+                    (now + count).min(MAX_PLANNED_COUNT)
+                }
+                Some(_) => continue,
+            };
+            self.draft_counts.insert(date.clone(), count);
+            self.restored_counts.insert(date, count);
+        }
+    }
+
     fn apply_config_and_status(&mut self, resp: ConfigAndStatusResponse, clear_drafts: bool) {
         let was_unconfigured = self.saved_config.is_none();
         let prev_repo_path = self.bound_repo_path().to_string();
@@ -2391,6 +2411,7 @@ impl App {
                     brush,
                     self.session.is_repo_busy(),
                 ) {
+                    self.restored_counts.remove(&date);
                     self.handover.arm(StepId::Paint);
                     self.invalidate_preview();
                     self.rebuild_heatmap_grid();
@@ -2415,6 +2436,7 @@ impl App {
                 self.focused_date = Some(date.clone());
                 let before = self.visible_cell(&date);
                 if paint_cell(&mut self.draft_counts, &date, 0, self.session.is_repo_busy()) {
+                    self.restored_counts.remove(&date);
                     self.invalidate_preview();
                     self.rebuild_heatmap_grid();
                     if let Some((cell, old_level)) = before {
@@ -2437,6 +2459,7 @@ impl App {
                 let before = self.visible_cell(&date);
                 if !self.session.is_repo_busy() && adjust_cell(&mut self.draft_counts, &date, delta)
                 {
+                    self.restored_counts.remove(&date);
                     self.handover.arm(StepId::Paint);
                     self.invalidate_preview();
                     self.rebuild_heatmap_grid();
@@ -2605,6 +2628,7 @@ impl App {
                             );
                         } else {
                             self.draft_counts = plan.next_draft;
+                            self.restored_counts.clear();
                             self.handover.arm(StepId::Paint);
                             self.invalidate_preview();
                             self.autofill_modal.open = false;
@@ -3427,6 +3451,7 @@ impl App {
                     let count = resp.batch.commit_count;
                     let executed = std::mem::take(&mut self.executing_counts);
                     self.draft_counts.retain(|date, _| !executed.contains_key(date));
+                    self.restored_counts.retain(|date, _| self.draft_counts.contains_key(date));
                     self.pending_push.record_batch(&resp.batch.id, executed);
                     // Step 4 stays for its ticks if it was seen when the reply came.
                     let seen = self.session.selected_step_id == StepId::Commits
@@ -3494,12 +3519,8 @@ impl App {
                 Ok(resp) => {
                     self.session.activity_end(ActivityKind::Undo, true);
                     let count = resp.undone_batch.commit_count;
-                    // Undone to be made again: the days are painted as before, except where
-                    // something else has been painted since.
                     let undone = self.pending_push.undo_batch(&resp.undone_batch.id);
-                    for (date, count) in undone.into_iter().flatten() {
-                        self.draft_counts.entry(date).or_insert(count);
-                    }
+                    self.paint_again(undone.unwrap_or_default());
                     self.invalidate_preview();
                     self.rebuild_heatmap_grid();
                     self.last_created_batch = None;
@@ -3699,6 +3720,7 @@ impl App {
                     self.draft_counts.retain(|date, _| {
                         date.as_str() < start.as_str() || date.as_str() > end.as_str()
                     });
+                    self.restored_counts.retain(|date, _| self.draft_counts.contains_key(date));
                     self.invalidate_preview();
                     self.rebuild_heatmap_grid();
                     let cleared = drafted
@@ -8057,6 +8079,43 @@ pub mod tests {
         app.session.activity_start(ActivityKind::Undo);
         let _ = app.update(undo_reply("from before", 7, 0));
         assert_eq!(app.draft_counts.len(), 1);
+    }
+
+    /// Two batches on one day, undone one after the other; the day holds at most 50.
+    #[test]
+    fn two_batches_of_one_day_give_their_sum_back() {
+        for (first, second, sum) in [(3, 2, 5), (30, 30, 50)] {
+            let mut app = synced_ready_app();
+            app.only_empty_cells = false;
+            let day = days_ago(&app, 1);
+            execute_through_preview(&mut app, "b1", &day, first);
+            execute_through_preview(&mut app, "b2", &day, second);
+            app.session.activity_start(ActivityKind::Undo);
+            let _ = app.update(undo_reply("b2", second, first));
+            assert_eq!(app.draft_counts.get(&day).copied(), Some(second));
+            app.session.activity_start(ActivityKind::Undo);
+            let _ = app.update(undo_reply("b1", first, 0));
+            assert_eq!(app.draft_counts.get(&day).copied(), Some(sum));
+        }
+    }
+
+    /// Painted again between the two, also with the same number, the day is the user's.
+    #[test]
+    fn a_day_painted_between_two_undos_is_not_added_to() {
+        let mut app = synced_ready_app();
+        app.only_empty_cells = false;
+        let day = days_ago(&app, 1);
+        execute_through_preview(&mut app, "b1", &day, 3);
+        execute_through_preview(&mut app, "b2", &day, 2);
+        app.session.activity_start(ActivityKind::Undo);
+        let _ = app.update(undo_reply("b2", 2, 3));
+        let _ = app.update(Message::HeatmapErase(day.clone()));
+        let _ = app.update(Message::SetBrushCount(2));
+        let _ = app.update(Message::HeatmapPaint(day.clone(), PaintOrigin::Press));
+        assert_eq!(app.draft_counts.get(&day).copied(), Some(2));
+        app.session.activity_start(ActivityKind::Undo);
+        let _ = app.update(undo_reply("b1", 3, 0));
+        assert_eq!(app.draft_counts.get(&day).copied(), Some(2));
     }
 
     #[test]
