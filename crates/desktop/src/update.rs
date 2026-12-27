@@ -127,8 +127,8 @@ pub struct Updates {
     /// This run has seen the painted days of the note: its start read them, or it has read or
     /// written the file since. Until then what the file holds is not to be written over.
     note_was_read: bool,
-    /// The painted days the note holds, as far as this run knows.
-    saved: Option<SavedDraft>,
+    /// The painted days the note holds; `None` when that is not known.
+    saved: Option<Option<SavedDraft>>,
     /// The painted days as the last change left them.
     seen: Option<SavedDraft>,
     /// The version being installed, as the note has it.
@@ -170,7 +170,7 @@ impl Updates {
             card_open: false,
             shown: None,
             note_was_read: false,
-            saved: None,
+            saved: Some(None),
             seen: None,
             installing_saved: None,
             due: None,
@@ -208,7 +208,7 @@ impl Updates {
             running,
             shown: note.shown,
             note_was_read: note.draft.is_some() || note.installing.is_some(),
-            saved: draft.clone(),
+            saved: Some(draft.clone()),
             seen: draft,
             installing_saved: note.installing,
             installer: note.installing.filter(|&version| version > running),
@@ -280,11 +280,11 @@ impl Updates {
         self.installer.filter(|_| !update_host::remove_setup(storage_dir))
     }
 
-    /// Whether the note, as far as this run knows it, holds other painted days than `draft`. A
-    /// note not seen yet is left alone while nothing is painted.
+    /// Whether the note may hold other painted days than `draft`. A note not seen yet is left
+    /// alone while nothing is painted.
     fn differs(&self, draft: &Option<SavedDraft>) -> bool {
         if self.note_was_read {
-            *draft != self.saved
+            self.saved.as_ref() != Some(draft)
         } else {
             draft.is_some()
         }
@@ -316,7 +316,7 @@ impl Updates {
         self.note_was_read = true;
         self.installer = note.installing.filter(|&version| version > self.running);
         self.installing_saved = note.installing;
-        self.saved = note.draft.clone().filter(|draft| !draft.counts.is_empty());
+        self.saved = Some(note.draft.clone().filter(|draft| !draft.counts.is_empty()));
         Ok(note.draft.map(|draft| update_host::paintable(draft, today)))
     }
 
@@ -356,7 +356,7 @@ impl Updates {
     /// The note has just been written.
     fn holds(&mut self, draft: Option<SavedDraft>, installing: Option<Version>) {
         self.note_was_read = true;
-        self.saved = draft.clone();
+        self.saved = Some(draft.clone());
         self.seen = draft;
         self.installing_saved = installing;
         self.due = None;
@@ -394,7 +394,7 @@ impl Updates {
             draft.counts.retain(|day, _| !batch.contains_key(day));
         }
         let kept = kept.filter(|draft| !draft.counts.is_empty());
-        if kept != self.saved {
+        if self.saved.as_ref() != Some(&kept) {
             let waiting = self.waiting_installer(storage_dir);
             if update_host::keep_days(storage_dir, waiting, kept.clone(), self.shown) {
                 self.holds(kept, waiting);
@@ -596,10 +596,12 @@ impl Updates {
             }
             Err(error) => {
                 // What the file holds now decides whether a write is due.
-                if let Ok(note) = try_load_note(context.storage_dir) {
-                    self.saved = note.draft.filter(|draft| !draft.counts.is_empty());
+                let note = try_load_note(context.storage_dir).ok();
+                if let Some(note) = &note {
                     self.installing_saved = note.installing;
                 }
+                self.saved =
+                    note.map(|note| note.draft.filter(|draft| !draft.counts.is_empty()));
                 self.fail(error);
                 // The installer another run started waits for this app to close, and it runs
                 // from the file that was to be written.
@@ -1875,6 +1877,32 @@ mod tests {
         close(&mut app);
         let kept = load_note(dir.path()).draft.expect("still in the file").counts;
         assert_eq!(kept.get("2025-02-02"), Some(&7), "{kept:?}");
+    }
+
+    /// The hand-over wrote the note and nothing could read it afterwards: what it holds is not
+    /// known, so what is painted is written again.
+    #[cfg(windows)]
+    #[test]
+    fn a_note_held_after_a_refused_installer_is_written_again() {
+        let dir = folder();
+        let held: Arc<Mutex<Option<std::fs::File>>> = Arc::default();
+        let holding = held.clone();
+        let (url, _) = serve(SETUP);
+        let host = host_refusing_once(&url, move |note| {
+            *holding.lock().expect("held") = Some(hold(note, 0));
+        });
+        let mut app = booted(dir.path(), host);
+        let (one, two) = (date(1), date(2));
+        click(&mut app, &one);
+        leave(&mut app);
+        click(&mut app, &two);
+        assert_eq!(download(&mut app), 0, "the app stays open");
+        drop(held.lock().expect("held").take());
+        assert!(in_file(dir.path()).contains_key(&two), "handed over");
+
+        erase(&mut app, &two);
+        leave(&mut app);
+        assert_eq!(in_file(dir.path()), BTreeMap::from([(one, 4)]));
     }
 
     #[test]
