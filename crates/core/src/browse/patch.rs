@@ -1,5 +1,10 @@
 //! Turning a unified patch into numbered lines.
 
+use std::borrow::Cow;
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 use super::{Line, LineKind};
 
 /// The most characters of a line that are shown.
@@ -74,15 +79,27 @@ pub fn drawable(text: &str) -> String {
     text.replace(|c| c != '\n' && unsafe_to_draw(c), " ")
 }
 
+/// `text` with U+FFFD for each private-use or unassigned character. No font can be counted on to
+/// have them, and the shaper takes about a millisecond for each to find that out. Only for what
+/// is shown: such a character is no danger to what is written back.
+pub fn mask_unassigned(text: &str) -> Cow<'_, str> {
+    static NO_FONT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[\p{Cn}\p{Co}]").expect("valid character classes"));
+    if text.is_ascii() {
+        return Cow::Borrowed(text);
+    }
+    NO_FONT.replace_all(text, "\u{fffd}")
+}
+
 /// One line made safe to draw: tabs reach the next multiple of 4, characters
-/// that could break or reorder the screen become U+FFFD, and no more than
-/// [`LINE_LIMIT`] characters are kept. `full` holds `code` whenever `text`
-/// differs from it.
+/// that could break or reorder the screen become U+FFFD, as do those of
+/// [`mask_unassigned`], and no more than [`LINE_LIMIT`] characters are kept.
+/// `full` holds `code` whenever `text` differs from it.
 fn line(kind: LineKind, old: Option<u32>, new: Option<u32>, code: &str) -> Line {
     let mut text = String::with_capacity(code.len().min(LINE_LIMIT));
     let mut count = 0;
     let mut cut = false;
-    for c in code.chars() {
+    for c in mask_unassigned(code).chars() {
         let (shown, times) = match c {
             '\t' => (' ', 4 - count % 4),
             c if unsafe_to_draw(c) => ('\u{fffd}', 1),
@@ -202,6 +219,25 @@ mod tests {
                 assert_eq!(lines[0].text, "@@ -1 +1 @@ h\u{fffd}", "{bad:?}");
             }
         }
+    }
+
+    #[test]
+    fn private_and_unassigned_characters_are_replaced_in_text_and_kept_in_full() {
+        // Unassigned: U+0378, U+FFFF, U+E0080. The others are for private use.
+        let bad = "\u{378}\u{ffff}\u{e0080}\u{e000}\u{f8ff}\u{f0000}\u{10fffd}";
+        for bad in bad.chars() {
+            let lines = parse_patch(&format!("@@ -1 +1 @@ h{bad}\n+a{bad}b\n"));
+            assert_eq!(lines[0].text, "@@ -1 +1 @@ h\u{fffd}", "{bad:?}");
+            assert_eq!(lines[1].text, "a\u{fffd}b", "{bad:?}");
+            assert_eq!(lines[1].full, Some(format!("a{bad}b")), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn text_made_of_assigned_characters_is_not_copied() {
+        let usual = "a\tb Tiếng Việt 中文 한글 אב 👨\u{200d}👩\u{fe0f} \u{2029}\u{202e}";
+        assert!(matches!(mask_unassigned(usual), Cow::Borrowed(text) if text == usual));
+        assert_eq!(mask_unassigned("é\u{e000}中\u{378}"), "é\u{fffd}中\u{fffd}");
     }
 
     #[test]
