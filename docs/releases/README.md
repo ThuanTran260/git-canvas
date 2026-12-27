@@ -73,9 +73,9 @@ Bước 1 và 3 là chốt chặn: thiếu chúng, ai có quyền ghi vào repos
 
 Khóa thứ hai, không bắt buộc, là **tag ruleset**: **Settings → Rules → Rulesets → New ruleset → New tag ruleset**. Đặt **Enforcement status** là **Active**, thêm **Repository admin** (chính bạn) vào **Bypass list**, ở **Target tags** chọn **Include by pattern** và nhập `v*`, rồi bật **Restrict creations**, **Restrict updates** và **Restrict deletions**. Khi đó chỉ admin tạo, dời hay xóa được tag `v*`.
 
-Nhánh `main` được khóa bằng **branch ruleset** tên `Protect main` (**Settings → Rules → Rulesets**), nên mọi thay đổi phải đi qua pull request, kể cả của bạn. Nếu phải tạo lại: **New branch ruleset**, **Active**, để trống **Bypass list**, target **Include default branch**, bật **Restrict deletions**, **Block force pushes** và **Require a pull request before merging** với **Required approvals** là 0. Đừng tăng số này khi chỉ có một mình bạn: GitHub không cho tự duyệt pull request của mình, nên bạn sẽ không merge được.
+Nhánh `main` được khóa bằng **branch ruleset** tên `Protect main` (**Settings → Rules → Rulesets**), nên mọi thay đổi phải đi qua pull request, kể cả của bạn. Nếu phải tạo lại: **New branch ruleset**, **Active**, để trống **Bypass list**, target **Include default branch**, bật **Restrict deletions**, **Block force pushes** và **Require a pull request before merging** với **Required approvals** là 0. Đừng tăng số này khi chỉ có một mình bạn: GitHub không cho tự duyệt pull request của mình, nên bạn sẽ không merge được. Bật thêm **Require status checks to pass** với ba check `Desktop tests`, `Clippy, core and xtask tests` và `cargo audit`, bỏ chọn ô **Require branches to be up to date before merging** (bật nó thì mỗi lần merge, các pull request khác phải chạy lại test). Đừng thêm `Build` hay `Rehearse signing`: không phải pull request nào cũng chạy chúng, và một check bắt buộc không báo kết quả sẽ chặn merge mãi.
 
-Ruleset này không cản người có quyền ghi tự merge pull request của họ. Trước khi thêm người như vậy, bật thêm **Restrict updates** và đưa **Repository admin** vào **Bypass list** với chế độ **For pull requests only**: khi đó chỉ admin merge được, và vẫn phải qua pull request.
+Ruleset này không cản người có quyền ghi tự merge pull request của họ. Trước khi thêm người như vậy, bật thêm **Restrict updates** và đưa **Repository admin** vào **Bypass list** với chế độ **For pull requests only**: khi đó chỉ admin merge được, và vẫn phải qua pull request. Lưu ý: khi có tên trong **Bypass list**, bạn cũng merge được cả khi check đỏ, nên hãy tự nhìn check trước.
 
 Sau đó thêm hai **environment secrets** (đừng dùng repository secrets, vì mọi workflow đọc được chúng):
 
@@ -175,8 +175,8 @@ Ví dụ phát hành 1.1.0.
    **Sau khi Reject một lần chạy bạn không hiểu vì sao có** (ví dụ tag đã bị dời sang commit khác, hoặc có commit hay khóa lạ): người đẩy nó có quyền ghi vào repository. Xem lại **Settings → Collaborators** và các token, đổi mật khẩu, bật xác thực hai lớp, và xem `main` có commit lạ không. Nếu có, revert nó qua pull request trước khi đặt lại tag. Sau đó xem version của tag đó đã có release công khai chưa:
 
    - **Chưa có**: xóa tag trên GitHub (`git push origin --delete v1.1.0`). Nếu đó là version bạn đang phát hành, chạy thêm `git tag -d v1.1.0` rồi làm lại bước 5.
-   - **Đã có**: đừng xóa tag, vì GitHub có thể đưa release đó về bản nháp và app đã cài không còn thấy nó. Đẩy tag về lại commit cũ (`git push --force origin v1.1.0`, từ máy còn tag đúng), rồi Reject lần chạy mà việc đó tạo ra.
-8. Mở trang **Releases**: phải có 3 file (Setup, Setup `.minisig`, Portable) và nhãn **Latest**. Mở một bản đã cài cũ hơn để xem thẻ cập nhật hiện ra.
+   - **Đã có**: đừng xóa tag. Với release sau 1.1.1, GitHub đã khóa tag nên nó không dời được, bạn không phải sửa gì ở tag. Chỉ `v1.1.0` và `v1.1.1` không bị khóa: xóa tag của chúng thì GitHub có thể đưa release về bản nháp và app đã cài không còn thấy nó. Nếu tag của một trong hai bản này bị dời, đẩy nó về lại commit cũ (`git push --force origin v1.1.0`, từ máy còn tag đúng), rồi Reject lần chạy mà việc đó tạo ra.
+8. Mở trang **Releases**: phải có 3 file (Setup, Setup `.minisig`, Portable), nhãn **Latest**, và hình ổ khóa kèm chữ **Immutable** dưới tiêu đề. Không thấy chữ đó thì bật **Settings → General → Releases → Enable release immutability**; nó chỉ có tác dụng với các release sau. Mở một bản đã cài cũ hơn để xem thẻ cập nhật hiện ra.
 
 ### Khi workflow báo lỗi
 
@@ -190,6 +190,7 @@ Mở job màu đỏ, đọc dòng lỗi rồi chọn đúng cách. Mỗi lần c
   git tag -d v1.1.0
   ```
 
+- **`cargo audit` đỏ**: một lỗ hổng vừa được công bố. Sửa trên một branch mới theo mục F, merge, xóa tag cũ rồi làm lại bước 5. Chỉ làm khi version đó **chưa** có release công khai.
 - **`apps installed from vX.Y.Z would refuse this release`**: chữ ký không được khóa nào trong `packaging/update-keys.txt` của release mới nhất chấp nhận, nên app đã cài sẽ từ chối bản này. Thường là secrets đã đổi quá sớm khi thay khóa: đặt lại hai secrets bằng khóa cũ (mục A.5) rồi **Re-run failed jobs**. Thay khóa đúng cách ở mục C.
 - **`none is marked latest`**: mở trang **Releases**, **Edit** release mới nhất không phải pre-release, chọn **Set as the latest release**, lưu rồi **Re-run failed jobs**.
 - **Bước `Sign the Setup exe` báo `holds no key` hoặc `no key of ... accepts`**: so dòng khóa công khai ở mục A.4 với `packaging/update-keys.txt`. File trong source thiếu hoặc sai: làm như mục trên. File đúng: secret `MINISIGN_SECRET_KEY` đang chứa khóa khác, sửa secret rồi **Re-run failed jobs**.
@@ -220,6 +221,7 @@ Ai còn ở bản cũ hơn N khi N+1 ra sẽ thấy lỗi chữ ký. Họ tải 
 
 - Phát hành **version cao hơn** (ví dụ 1.1.1). App không quay về bản cũ.
 - Đừng thay file trong release cũ và đừng dùng lại số version.
+- Với release sau 1.1.1, GitHub không cho đổi file và tag đã công khai. Xóa release cũng không lấy lại được số version: tag đó không bao giờ dùng lại được. Tiêu đề, release notes, dấu pre-release và latest vẫn sửa được, nên cách ở dòng dưới vẫn làm được.
 - Nếu bản lỗi nguy hiểm, trong lúc chờ bản sửa: mở release đó, **Edit**, chọn **Set as a pre-release**, lưu. App ngừng mời cập nhật lên nó. Người đã cài vẫn cần bản sửa. Đừng thay khóa trong bản sửa đó: khi mọi release đều là pre-release, workflow không còn danh sách nào để kiểm tra và chỉ in cảnh báo.
 
 ## E. Không được đổi sau release công khai đầu tiên
@@ -233,3 +235,56 @@ Ai còn ở bản cũ hơn N khi N+1 ra sẽ thấy lỗi chữ ký. Họ tải 
 - **File `.tool-update.json`**: các trường `installing`, `draft` (`year`, `counts`, `only_empty_cells`) và `shown`. Được thêm trường mới, không đổi tên hay đổi nghĩa trường cũ.
 
 Test trong `crates/core/tests/release_files.rs` báo lỗi khi app và `installer.nsi` lệch nhau về mutex, registry hoặc `/UPDATE`. Đổi cả hai phía cùng lúc thì test không biết.
+
+## F. Giữa hai lần phát hành
+
+**Pull request `actions` của Dependabot.** Mỗi tuần, Dependabot gom các bản mới của GitHub Actions vào một pull request. Đọc phần thay đổi: chỉ được có các dòng `uses:` đổi mã commit và số version, và tên action giữ nguyên. Rồi merge khi các check đã xanh.
+
+**Pull request vá lỗi crate.** Dependabot chỉ mở pull request cho crate khi có bản vá bảo mật. Test giấy phép sẽ đỏ cho tới khi bạn tạo lại `THIRD-PARTY-LICENSES.txt`. Ví dụ với pull request số 20 (đổi `20` thành số của bạn):
+
+```powershell
+gh pr checkout 20
+cargo xtask licenses
+git add THIRD-PARTY-LICENSES.txt crates/xtask/src/licenses.rs
+git commit -m "chore: update the license list"
+git push
+```
+
+Nếu `cargo xtask licenses` dừng và nhắc tới một bảng (`PARTS`, `UPSTREAM`, `LEFT_OUT` hoặc `FONTS`) trong `crates/xtask/src/licenses.rs`, hãy xem các file giấy phép trong source của bản crate mới trước. Sau đó mới sửa bảng và chạy lại lệnh. Nếu bạn sửa file trong `packaging/licenses`, thêm cả thư mục đó vào `git add`.
+
+Có nhiều pull request loại này thì làm xong và merge từng cái một. Dependabot tự cập nhật những cái bạn chưa đẩy commit vào.
+
+Merge xong thì app đã cài vẫn còn lỗi đó: người dùng chỉ nhận bản vá khi bạn phát hành bản mới (mục B).
+
+**`cargo audit` đỏ.** Một lỗ hổng vừa công bố làm đỏ mọi pull request đang mở, dù bạn không đổi crate nào. Sửa ngay trong pull request bạn muốn merge trước. Ví dụ crate bị nêu tên là `tokio`:
+
+```powershell
+cargo update -p tokio
+cargo xtask licenses
+git add Cargo.lock THIRD-PARTY-LICENSES.txt crates/xtask/src/licenses.rs
+git commit -m "fix: update tokio for a security advisory"
+git push
+```
+
+Nếu chưa có bản vá (`No fixed upgrade is available!`), hoặc `cargo update` không lên tới phiên bản nêu ở dòng `Solution` vì một crate khác giữ bản cũ, hãy tự đánh giá rủi ro. Chấp nhận được thì cũng trong pull request đó, thêm ID kèm lý do và ngày vào `.cargo/audit.toml` (chưa có file thì tạo mới):
+
+```toml
+[advisories]
+ignore = ["RUSTSEC-2026-0000"] # reason, date
+```
+
+Merge xong, các pull request khác vẫn đỏ. **Re-run** không giúp được, vì nó chạy lại trên commit cũ. Đưa `main` mới vào từng cái, ví dụ số 21: `gh pr update-branch 21`.
+
+**Crate nằm trong `vendor`.** Không công cụ nào ở trên kiểm tra `vendor/iced_tiny_skia`. Khi cập nhật `iced`, hãy tự xem bản gốc có vá lỗi bảo mật nào không.
+
+**Cảnh báo CodeQL.** Xem tại https://github.com/ThuanTran260/git-canvas/security/code-scanning. Cảnh báo đúng thì sửa code. Cảnh báo sai thì bấm **Dismiss alert** và chọn lý do.
+
+**Kẹt không merge được.** Đừng tắt ruleset ngay. Xem check bắt buộc đang ở trạng thái nào:
+
+- **Đỏ hoặc bị hủy**: mở lần chạy và đọc lỗi. Lỗi mạng hay bị hủy thì bấm **Re-run all jobs**. Lỗi thật thì sửa trong pull request. Đừng bao giờ tắt ruleset để merge một check đỏ.
+- **Chưa báo kết quả, pull request từ fork**: GitHub chờ bạn cho phép chạy. Đọc kỹ phần thay đổi, nhất là trong `.github`, rồi bấm **Approve workflows to run**.
+- **Chưa báo kết quả, pull request có conflict**: GitHub không chạy workflow cho tới khi bạn sửa xong conflict.
+- **Chưa báo kết quả, commit cuối có `[skip ci]`**: đẩy thêm một commit không có chữ đó.
+- **Tên job trong `ci.yml` đã đổi**: sửa tên check trong **Settings → Rules → Rulesets → Protect main** cho khớp.
+
+Chỉ khi không rơi vào trường hợp nào ở trên và bạn đã tự chạy test trên máy: vào ruleset đó, đổi **Enforcement status** thành **Disabled**, merge, rồi đặt lại **Active** ngay.

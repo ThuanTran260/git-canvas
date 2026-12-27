@@ -1,0 +1,22 @@
+# What to do with these pull requests: docs/releases/README.md, part F.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # A new version waits a week: a hijacked one is usually found within days.
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # Security fixes only (limit 0 turns the routine updates off): most updates need a person, who
+  # writes the license list again and, for some crates, checks a table in crates/xtask by hand.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    versioning-strategy: increase-if-necessary
