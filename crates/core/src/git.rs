@@ -5466,6 +5466,22 @@ mod tests {
         assert_eq!((undone.commit_count, status.total_commit_count), (3, 2));
     }
 
+    /// Pushed in a terminal, while the app still says that the commits wait. Without `-u` the
+    /// branch has no upstream that would tell.
+    #[tokio::test]
+    async fn undo_keeps_commits_that_were_pushed_by_hand() {
+        for args in [&["push", "-u", "origin", "HEAD"][..], &["push", "origin", "HEAD"]] {
+            let repo = RepoFixture::new().await;
+            repo.add_bare_origin().await;
+            repo.execute(3).await.expect("batch");
+            repo.git(args).await;
+            let head = repo.git(&["rev-parse", "HEAD"]).await;
+
+            repo.undo().await.expect_err("the commits are at the remote");
+            assert_eq!(repo.git(&["rev-parse", "HEAD"]).await, head, "{args:?}");
+        }
+    }
+
     /// Right-to-left names hold marks that do no harm to the shaper.
     #[tokio::test]
     async fn direction_marks_of_a_name_go_into_the_commits() {
