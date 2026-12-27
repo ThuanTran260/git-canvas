@@ -297,6 +297,10 @@ impl Updates {
         } else if self.due.is_none() || draft != self.seen {
             self.due = Some(Due::changed(self.due, now));
         }
+        if draft != self.seen {
+            // What the held close said was about other days.
+            self.close_held = false;
+        }
         self.seen = draft;
     }
 
@@ -2849,6 +2853,21 @@ mod tests {
         assert!(said.len() == 1 && said[0].contains(NOTE_FILE), "{said:?}");
         let task = app.update(AppMessage::CloseRequested(id));
         assert_eq!(task.units(), 1, "the second press leaves");
+    }
+
+    /// What the first press said was about the days painted by then.
+    #[test]
+    fn a_close_after_more_painting_is_held_again() {
+        let dir = folder();
+        let mut app = on_screen(dir.path());
+        std::fs::create_dir(dir.path().join(NOTE_FILE)).expect("folder");
+        click(&mut app, &date(1));
+        let id = iced::window::Id::unique();
+        assert_eq!(app.update(AppMessage::CloseRequested(id)).units(), 0, "held");
+        click(&mut app, &date(2));
+        later(&mut app, 60);
+        assert_eq!(app.update(AppMessage::CloseRequested(id)).units(), 0, "held for the new day");
+        assert_eq!(app.update(AppMessage::CloseRequested(id)).units(), 1, "the next press leaves");
     }
 
     // ---- never write over what may not have been read ------------------------------------
