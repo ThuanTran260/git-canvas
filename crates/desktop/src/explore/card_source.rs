@@ -3,7 +3,7 @@
 use git_canvas_core::t;
 use std::sync::Arc;
 
-use git_canvas_core::browse::patch::LINE_LIMIT;
+use git_canvas_core::browse::patch::{mask_unassigned, LINE_LIMIT};
 use git_canvas_core::browse::{FileDiff, FileStatus, Line, LineKind};
 
 use super::diff_text::DiffText;
@@ -187,9 +187,10 @@ impl Source {
     }
 }
 
-/// Replaces what could break or reorder the screen, and cuts what is very long.
+/// Replaces what could break or reorder the screen, and what no font can be counted on to have,
+/// and cuts what is very long.
 fn clean(text: &str) -> String {
-    text.chars().take(TITLE_LIMIT).map(safe).collect()
+    mask_unassigned(text).chars().take(TITLE_LIMIT).map(safe).collect()
 }
 
 fn safe(c: char) -> char {
@@ -216,14 +217,58 @@ fn diff_of(lines: Vec<Line>) -> DiffText {
 }
 
 /// A pull request or comment body as lines that wrap like code; a very long paragraph ends in
-/// "…".
+/// "…". Only the lines are cleaned here: a copy gives `text` itself.
 fn prose(text: &str) -> DiffText {
     let lines = text.lines().map(|line| {
-        let mut shown: String = line.chars().take(LINE_LIMIT).map(safe).collect();
+        let mut shown: String =
+            mask_unassigned(line).chars().take(LINE_LIMIT).map(safe).collect();
         if line.chars().nth(LINE_LIMIT).is_some() {
             shown.push('…');
         }
         Line { kind: LineKind::Context, old: None, new: None, text: shown, full: None }
     });
     diff_of(lines.collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use git_canvas_core::browse::{RepoId, Sha};
+
+    fn file_key(path: &str) -> Key {
+        let repo = RepoId::parse("me/r").expect("a repository");
+        let sha = Sha::parse(&"0".repeat(40)).expect("a commit");
+        Key::File(repo, sha, path.into())
+    }
+
+    /// No font can be counted on for these, so none reaches the shaper; a copy still has them.
+    #[test]
+    fn private_and_unassigned_characters_are_not_drawn_and_are_copied() {
+        let body: Arc<str> = "a\u{f0000}b\n\u{378}c".into();
+        let raw = SectionText::Prose {
+            title: "t\u{e000}".into(),
+            text: body.clone(),
+            url: String::new(),
+        };
+        let source = Source::new(&file_key("x"), raw);
+        let lines: Vec<&str> = source.text.lines().iter().map(|line| line.text.as_str()).collect();
+        assert_eq!((source.title.as_str(), lines), ("t\u{fffd}", vec!["a\u{fffd}b", "\u{fffd}c"]));
+        assert_eq!(source.copy().as_deref(), Some(&*body));
+
+        let file = FileDiff {
+            path: "p\u{e000}".into(),
+            old_path: Some("o\u{378}".into()),
+            status: FileStatus::Renamed,
+            added: 1,
+            removed: 0,
+            lines: Some(git_canvas_core::browse::patch::parse_patch("@@ -0 +1 @@\n+z\u{f0000}")),
+            url: String::new(),
+        };
+        let source = Source::new(&file_key(&file.path), SectionText::Diff(Arc::new(file)));
+        assert_eq!((source.title.as_str(), source.old_path.as_deref()), ("p\u{fffd}", Some("o\u{fffd}")));
+        assert_eq!(source.text.lines()[1].text, "z\u{fffd}");
+        assert_eq!(source.copy().as_deref(), Some("@@ -0 +1 @@\n+z\u{f0000}\n"));
+        let waiting = Source::new(&file_key("w\u{e000}"), SectionText::Loading);
+        assert_eq!(waiting.title, "w\u{fffd}");
+    }
 }

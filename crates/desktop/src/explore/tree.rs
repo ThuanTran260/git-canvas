@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{FixedOffset, NaiveDate};
-use git_canvas_core::browse::patch::unsafe_to_draw;
+use git_canvas_core::browse::patch::{mask_unassigned, unsafe_to_draw};
 use git_canvas_core::browse::{
     Ci, CommentEntry, CommentPage, CommitDetail, FileDiff, Gap, History, PrState, RepoEntry,
     RepoId, Sha,
@@ -560,8 +560,9 @@ fn date_of(key: &Key) -> Option<NaiveDate> {
 }
 
 /// Characters unsafe to draw become U+FFFD, so text from GitHub can never break or reorder
-/// what is around it.
+/// what is around it; so do those no font can be counted on to have.
 fn clean(text: &str) -> String {
+    let text = mask_unassigned(text);
     text.chars().map(|c| if unsafe_to_draw(c) { '\u{fffd}' } else { c }).collect()
 }
 
@@ -593,6 +594,12 @@ pub(super) fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_and_unassigned_characters_are_replaced_in_names_and_titles() {
+        assert_eq!(clean("a\u{e000}/\u{378}.rs"), "a\u{fffd}/\u{fffd}.rs");
+        assert_eq!(one_line("x \u{f0000}\n\u{ffff} 中"), "x \u{fffd} \u{fffd} 中");
+    }
     use chrono::{TimeZone, Utc};
     use git_canvas_core::browse::{BrowseError, BrowseErrorKind, CommitEntry, FileStatus, Gap, PrEntry};
 
