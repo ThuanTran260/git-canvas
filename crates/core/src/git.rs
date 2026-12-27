@@ -1449,7 +1449,8 @@ async fn status_after_change(
     expected: RepoStatus,
 ) -> RepoStatus {
     match inspect_repo(storage, repo_str).await {
-        Ok((status, failed_queries)) if failed_queries.is_empty() => status,
+        // Said to be no repository: git did not answer the question where the work tree is.
+        Ok((status, failed_queries)) if failed_queries.is_empty() && status.is_git_repo => status,
         Ok((_, failed_queries)) => {
             eprintln!("Status after the change is not complete: {failed_queries:?}");
             expected
@@ -5542,27 +5543,34 @@ mod tests {
         }
     }
 
+    /// Without a number git gives an error.
+    const BAD_CONFIG: (&str, &str) = ("config", "[core]\n\trepositoryformatversion = x\n");
+    /// Without a branch or a commit in it, the folder is no repository to git.
+    const BAD_HEAD: (&str, &str) = ("HEAD", "x\n");
+
     /// Runs `change`, and makes the repository unreadable for git as soon as `done` says that the
     /// change is made. The status read that follows it fails, as on a PC that is too busy.
     async fn with_unreadable_end<T>(
         repo: &RepoFixture,
+        (file, bad): (&str, &str),
         done: impl Fn() -> bool,
         change: impl std::future::Future<Output = T>,
     ) -> T {
-        let config = repo.dir.join(".git/config");
+        let file = repo.dir.join(".git").join(file);
         let mut good = None;
         let mut change = std::pin::pin!(change);
         let answer = std::future::poll_fn(|cx| {
             let polled = change.as_mut().poll(cx);
             if polled.is_pending() && good.is_none() && done() {
-                good = Some(std::fs::read(&config).expect("config"));
-                std::fs::write(&config, "[core]\n\trepositoryformatversion = x\n").expect("break");
+                good = Some(std::fs::read(&file).expect("read"));
+                std::fs::write(&file, bad).expect("break");
             }
             polled
         })
         .await;
-        get_repo_status(&repo.storage, &repo.path).await.expect_err("git cannot read it");
-        std::fs::write(&config, good.expect("the end of the change was seen")).expect("mend");
+        let status = get_repo_status(&repo.storage, &repo.path).await;
+        assert!(!status.is_ok_and(|status| status.is_git_repo), "git cannot read it");
+        std::fs::write(&file, good.expect("the end of the change was seen")).expect("mend");
         answer
     }
 
@@ -5578,18 +5586,25 @@ mod tests {
         repo.add_bare_origin().await;
         let real = || get_repo_status(&repo.storage, &repo.path);
 
-        let made = with_unreadable_end(&repo, || batches_on_disk(&repo) == 1, repo.execute(2)).await;
+        let done = || batches_on_disk(&repo) == 1;
+        let made = with_unreadable_end(&repo, BAD_CONFIG, done, repo.execute(2)).await;
         let (first, status) = made.expect("the first commits of the branch are there");
         assert_eq!(repo.main_sha().await, first.after_head_sha);
         assert_eq!(status.ahead_count, 2);
         assert_eq!(status, real().await.expect("status"));
 
         repo.push(true).await.expect("push");
-        let made = with_unreadable_end(&repo, || batches_on_disk(&repo) == 2, repo.execute(3)).await;
+        let done = || batches_on_disk(&repo) == 2;
+        let made = with_unreadable_end(&repo, BAD_CONFIG, done, repo.execute(3)).await;
         let (second, status) = made.expect("the commits are there");
         assert_eq!(repo.storage.read_history().await, vec![first, second]);
         assert_eq!((status.total_commit_count, status.ahead_count), (5, 3));
         assert_eq!(status, real().await.expect("status"));
+
+        let done = || batches_on_disk(&repo) == 3;
+        let made = with_unreadable_end(&repo, BAD_HEAD, done, repo.execute(1)).await;
+        let (_, status) = made.expect("the commit is there");
+        assert_eq!(status, real().await.expect("status"), "not said to be no repository");
     }
 
     #[tokio::test]
@@ -5598,7 +5613,8 @@ mod tests {
         repo.add_bare_origin().await;
         let real = || get_repo_status(&repo.storage, &repo.path);
         repo.execute(2).await.expect("first batch");
-        let undone = with_unreadable_end(&repo, || batches_on_disk(&repo) == 0, repo.undo()).await;
+        let done = || batches_on_disk(&repo) == 0;
+        let undone = with_unreadable_end(&repo, BAD_CONFIG, done, repo.undo()).await;
         let (_, status) = undone.expect("back to an unborn branch");
         assert_eq!((status.head_sha.as_ref(), status.total_commit_count), (None, 0));
         assert_eq!(status, real().await.expect("status"));
@@ -5606,7 +5622,8 @@ mod tests {
         let (first, _) = repo.execute(2).await.expect("first batch again");
         repo.push(true).await.expect("push");
         repo.execute(3).await.expect("second batch");
-        let undone = with_unreadable_end(&repo, || batches_on_disk(&repo) == 1, repo.undo()).await;
+        let done = || batches_on_disk(&repo) == 1;
+        let undone = with_unreadable_end(&repo, BAD_CONFIG, done, repo.undo()).await;
         let (_, status) = undone.expect("back to the first batch");
         assert_eq!(status.latest_batch.as_ref(), Some(&first));
         assert_eq!((status.total_commit_count, status.ahead_count), (2, 0));
@@ -5621,13 +5638,33 @@ mod tests {
         for count in [2, 3] {
             let (batch, _) = repo.execute(count).await.expect("batch");
             let done = || at_remote().is_ok_and(|sha| sha.trim() == batch.after_head_sha);
-            let pushed = with_unreadable_end(&repo, done, repo.push(true)).await;
+            let pushed = with_unreadable_end(&repo, BAD_CONFIG, done, repo.push(true)).await;
             let pushed = pushed.expect("the commits are at the remote");
             assert_eq!(pushed.pushed_commit_count, count as u32);
             assert_eq!((pushed.status.has_upstream, pushed.status.ahead_count), (true, 0));
             let real = get_repo_status(&repo.storage, &repo.path).await.expect("status");
             assert_eq!(pushed.status, real);
         }
+    }
+
+    /// The history could not be written after the branch had moved back. The app must let the
+    /// user undo again, which takes the record away and gives the painted days back.
+    #[tokio::test]
+    async fn an_undo_without_its_record_removed_can_be_repeated_on_a_pushed_branch() {
+        let repo = RepoFixture::new().await;
+        repo.add_bare_origin().await;
+        let (first, _) = repo.execute(2).await.expect("first batch");
+        repo.push(true).await.expect("push");
+        let (second, _) = repo.execute(3).await.expect("second batch");
+        repo.git(&["update-ref", "refs/heads/main", &first.after_head_sha]).await;
+
+        let status = get_repo_status(&repo.storage, &repo.path).await.expect("status");
+        assert_eq!((status.has_upstream, status.ahead_count), (true, 0));
+        assert_eq!(status.latest_batch.as_ref(), Some(&second));
+        assert!(!crate::draft::is_batch_pushed(Some(&status)));
+        let (undone, status) = repo.undo().await.expect("the record is left to remove");
+        assert_eq!((undone, status.latest_batch.as_ref()), (second, Some(&first)));
+        assert!(crate::draft::is_batch_pushed(Some(&status)), "the first one is at the remote");
     }
 
     /// Right-to-left names hold marks that do no harm to the shaper.
