@@ -7,7 +7,7 @@ use crate::theme::{self, role};
 use crate::views::paint_toolbar::{brush_controls, BrushProps};
 use crate::views::steps::{grouped_list, staggered_notice, sub_card_faded, Stagger};
 use crate::widgets::moving_list::{moving_list_or, row_key, Cell, Look, Row};
-use crate::widgets::notice::Notice;
+use crate::widgets::notice::{with_notice, Notice};
 
 pub struct StepPaintProps<Message> {
     pub brush: BrushProps<Message>,
@@ -16,13 +16,28 @@ pub struct StepPaintProps<Message> {
     /// The largest visible draft count on any one day.
     pub max_cell_count: u32,
     pub lock_unverified: bool,
+    /// Commits of an earlier run that are not pushed, while "Empty days only" is on; 0 else.
+    pub earlier_run_commits: u32,
     pub stagger: Stagger,
 }
 
 /// Step 3's inspector body: the brush, then what the draft holds so far.
 pub fn step_paint<'a, Message: Clone + 'a>(props: StepPaintProps<Message>) -> Element<'a, Message> {
     let stagger = props.stagger;
-    let mut blocks = column![stagger.block(0, brush_controls(props.brush))].spacing(12);
+    // Under the switch: only commits made in this run lock their days.
+    let count = props.earlier_run_commits;
+    let earlier = (count > 0).then(|| {
+        Notice::new(
+            tf!(
+                "Có {count} commit chưa push từ lần chạy trước; 'Chỉ tô ô trống' không khóa các ngày đó.";
+                "Not pushed yet from an earlier run: {}. 'Empty days only' does not lock those days.",
+                lang::plural(count, "commit")
+            ),
+            role::WARNING,
+        )
+    });
+    let brush = with_notice(Some(brush_controls(props.brush)), earlier, 8.0);
+    let mut blocks = column![stagger.block(0, brush)].spacing(12);
 
     if props.planned_commit_total > 0 {
         blocks = blocks.push(stagger.block(

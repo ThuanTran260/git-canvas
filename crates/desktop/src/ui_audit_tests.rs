@@ -544,6 +544,15 @@ pub(crate) fn build_audit_states() -> Vec<(&'static str, App)> {
         states.push(("step3_paint_exceeds_max", app));
     }
 
+    // step3_paint_earlier_run: commits that are not pushed, and not of this run.
+    {
+        let mut app = configure_synced_app("ThuanTran260", &[], 1234);
+        let _ = app.update(Message::HeatmapPaint(days_ago(&app, 3), PaintOrigin::Press));
+        let _ = app.update(Message::SelectStep(StepId::Paint));
+        tick_frames(&mut app, 45);
+        states.push(("step3_paint_earlier_run", app));
+    }
+
     // 12. step4_commits_no_preview
     {
         let mut app = configure_synced_app("ThuanTran260", &[], 0);
@@ -892,7 +901,7 @@ fn public_mode_long_username_keeps_the_sync_label_on_one_line() {
 #[test]
 fn layout_bounds_pass_across_all_states_and_viewports() {
     let states = build_audit_states();
-    assert_eq!(states.len(), if cfg!(windows) { 37 } else { 36 });
+    assert_eq!(states.len(), if cfg!(windows) { 38 } else { 37 });
     // Each update state shows what it is named for.
     for (name, app) in &states {
         let wanted = match *name {

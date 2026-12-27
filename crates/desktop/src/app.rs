@@ -1711,8 +1711,18 @@ impl App {
             planned_day_count: planned_entries.len(),
             max_cell_count: counts.max().unwrap_or(0),
             lock_unverified: lock.lock_unverified,
+            earlier_run_commits: self.earlier_run_commits(),
             stagger: Stagger::from_anim(&self.anim),
         }
+    }
+
+    /// The commits that wait for a push and that "Empty days only" knows nothing of: none of
+    /// this run is pending.
+    fn earlier_run_commits(&self) -> u32 {
+        self.repo_status
+            .as_ref()
+            .filter(|_| self.only_empty_cells && self.pending_push.is_empty())
+            .map_or(0, |status| status.ahead_count)
     }
 
     fn apply_config_and_status(&mut self, resp: ConfigAndStatusResponse, clear_drafts: bool) {
@@ -8085,6 +8095,38 @@ pub mod tests {
         let _ = app.update(Message::ToggleOnlyEmptyCells);
         assert!(!app.effective_locked_dates().contains(&d));
         assert_eq!(grid_cell(&app, &d).planned_count, 5);
+    }
+
+    /// "Empty days only" locks the days of commits made in this run only. The others are named
+    /// next to the switch.
+    #[test]
+    fn unpushed_commits_of_an_earlier_run_are_named_in_step_3() {
+        let said = |app: &App| {
+            let size = Size::new(1360.0, 860.0);
+            let (_, op, _) = crate::ui_audit_tests::measure_and_audit(app.view(), size, "earlier");
+            let start = "Có 3 commit chưa push từ lần chạy trước";
+            op.texts.iter().any(|(_, text)| text.starts_with(start))
+        };
+        let with_ahead = |ahead| {
+            let mut app = synced_ready_app();
+            app.repo_status = Some(sample_repo_status_for_app(ahead));
+            let _ = app.update(Message::SelectStep(StepId::Paint));
+            tick_frames(&mut app, 45);
+            app
+        };
+
+        let mut app = with_ahead(3);
+        assert!(said(&app));
+        let _ = app.update(Message::ToggleOnlyEmptyCells);
+        tick_frames(&mut app, 45);
+        assert!(!said(&app), "the switch is off");
+
+        assert!(!said(&with_ahead(0)), "nothing waits for a push");
+
+        // A batch of this run: its days are locked.
+        let mut app = with_ahead(3);
+        app.pending_push.record_batch("b1", BTreeMap::from([(days_ago(&app, 1), 3)]));
+        assert!(!said(&app), "the commits are this run's");
     }
 
     #[test]
