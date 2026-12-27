@@ -557,3 +557,104 @@ fn how_long_one_comment_stops_the_window() {
     rig.draw(5000, screen(&explore));
     println!("after the card is made wider: {:?}", start.elapsed());
 }
+
+/// Not a check: how long the window stands still for titles made of 200 different characters no
+/// installed font has, as many as one commit shows at once: 50 comments, 10 pull requests and
+/// `HOSTILE_FILES` files, in a window `HOSTILE_WIDTH` wide. `HOSTILE_FROM=19968` (Chinese) is the
+/// harmless control.
+#[test]
+#[ignore = "a measurement"]
+fn how_long_titles_stop_the_window() {
+    crate::theme::register_bundled_fonts_for_test();
+    let files = set("HOSTILE_FILES").unwrap_or(100) as usize;
+    let from = set("HOSTILE_FROM").unwrap_or(0x17000) as u32;
+    let title = |n: usize| -> String {
+        (0..200).filter_map(|c| char::from_u32(from + ((n * 200 + c) % 6000) as u32)).collect()
+    };
+    let mut stranger = Stranger::new(&mut fastrand::Rng::with_seed(1));
+    let named: Vec<String> = (0..files)
+        .map(|n| {
+            format!(
+                r#"{{"filename":{},"status":"modified","additions":1,"deletions":0,"patch":"@@ -1 +1 @@\n+a","blob_url":null}}"#,
+                json(&format!("{n}{}", title(n)))
+            )
+        })
+        .collect();
+    stranger.files = format!(r#"{{"html_url":"u","parents":[1],"files":[{}]}}"#, named.join(","));
+    let prs: Vec<String> = (0..10)
+        .map(|n| {
+            format!(
+                r#"{{"number":{n},"title":{},"body":"b","state":"OPEN","isDraft":false,"url":"u","author":null,"comments":{{"totalCount":0}}}}"#,
+                json(&title(1000 + n))
+            )
+        })
+        .collect();
+    let comments: Vec<String> = (0..50)
+        .map(|n| {
+            format!(
+                r#"{{"__typename":"CommitComment","id":"c{n}","author":{{"login":"a"}},"body":{},"createdAt":"2026-12-01T12:00:00Z","url":"u"}}"#,
+                json(&title(2000 + n))
+            )
+        })
+        .collect();
+    stranger.extras = format!(
+        r#"{{"data":{{"repository":{{"object":{{"associatedPullRequests":{{{PAGE},"nodes":[{}]}},"comments":{{{PAGE},"nodes":[{}]}}}}}}}}}}"#,
+        prs.join(","),
+        comments.join(",")
+    );
+    let gh = GhService::with_runner(Arc::new(stranger));
+    let mut explore = Explore::new();
+    explore.open = true;
+    explore.login = Some("me".into());
+    let tickets = explore.connect();
+    answer(&mut explore, &gh, tickets);
+    for kind in [Kind::Repo, Kind::Commit] {
+        let first = explore.tree.nodes().iter().find(|n| n.kind == kind).expect("one").key.clone();
+        explore.tree.set_open(&first, true);
+        let tickets = explore.loader.open(&first, &mut explore.tree);
+        let start = Instant::now();
+        answer(&mut explore, &gh, tickets);
+        println!("{kind:?} read into the map: {:.2?}", start.elapsed());
+    }
+    let keys: Vec<Key> = explore.tree.nodes().iter().map(|n| n.key.clone()).collect();
+    keys.iter().for_each(|key| explore.tree.set_open(key, true));
+    let items: Vec<Key> =
+        explore.tree.nodes().iter().filter(|n| n.key.is_item()).map(|n| n.key.clone()).collect();
+    let size = set("HOSTILE_WIDTH").unwrap_or(1900) as f32;
+    let mut rig = Rig::new(size, size * 0.55);
+    let mut ms = 0;
+    let mut frames = |explore: &Explore, what: &str| {
+        let mut slowest = Duration::ZERO;
+        let all = Instant::now();
+        for _ in 0..8 {
+            ms += 200;
+            let one = Instant::now();
+            rig.draw(ms, screen(explore));
+            slowest = slowest.max(one.elapsed());
+        }
+        println!("{what}: slowest frame {slowest:.2?}, eight frames {:.2?}", all.elapsed());
+    };
+    println!("{} items", items.len());
+    frames(&explore, "opened");
+    let show = |explore: &Explore, command: Command| {
+        explore.state.borrow_mut().command(&explore.tree, command);
+    };
+    show(&explore, Command::Show(items[0].clone()));
+    frames(&explore, "the first item");
+    for scale in [0.45, 1.0, 0.45, 0.6] {
+        show(&explore, Command::ZoomTo(scale));
+        frames(&explore, &format!("zoom {scale}"));
+    }
+    for at in [items.len() / 3, items.len() * 2 / 3, items.len() - 1, 0] {
+        show(&explore, Command::Show(items[at].clone()));
+        frames(&explore, &format!("item {at}"));
+    }
+    show(&explore, Command::ZoomTo(0.45));
+    frames(&explore, "zoom 0.45 again");
+    explore.state.borrow_mut().cards.toggle_all(&items);
+    let tickets = explore.follow_choice();
+    answer(&mut explore, &gh, tickets);
+    frames(&explore, "all chosen");
+    show(&explore, Command::Fit);
+    frames(&explore, "fit");
+}
