@@ -157,7 +157,7 @@ Bản cài bằng file Setup tìm bản mới mỗi lần khởi động. Khi c�
 - **Kiểm tra đường dẫn.** Đường dẫn tương đối, UNC, device path, tên Windows dành riêng và thư mục hệ thống đều bị từ chối làm repo đích.
 - **Gọi Git an toàn.** `git` và `gh` chạy không qua shell, push không bao giờ dùng `--force`, và token bị ẩn khỏi thông báo lỗi.
 - **Token chỉ ở trong bộ nhớ.** Personal access token bạn nhập không bao giờ được ghi ra đĩa.
-- **Release bị khóa.** Với mọi release sau 1.1.1, GitHub khóa các file và tag. Kiểm tra file bạn tải về bằng [GitHub CLI](https://cli.github.com): `gh release verify-asset vX.Y.Z <file> --repo ThuanTran260/git-canvas`.
+- **Release bị khóa.** Với mọi release sau 1.1.1, GitHub khóa các file và tag. Kiểm tra file bạn tải về bằng [GitHub CLI](https://cli.github.com): `gh release verify-asset vX.Y.Z <file> --repo ThuanTran260/git-canvas`. Bản 1.1.1 trở về trước không có dữ liệu này nên lệnh sẽ báo lỗi.
 - **Báo lỗi riêng tư.** Bạn tìm thấy lỗ hổng bảo mật? Xem [SECURITY.md](SECURITY.md).
 
 ## Dữ liệu được lưu ở đâu

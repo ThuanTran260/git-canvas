@@ -157,7 +157,7 @@ For this, only the installed build contacts `api.github.com` and `github.com` (w
 - **Guarded paths.** Relative, UNC and device paths, reserved Windows names, and system folders are refused as a target repository.
 - **Careful Git.** `git` and `gh` run without a shell, pushes never use `--force`, and tokens are removed from error messages.
 - **Tokens stay in memory.** A personal access token you enter is never written to disk.
-- **Locked releases.** For every release after 1.1.1, GitHub locks the files and the tag. Check a download with the [GitHub CLI](https://cli.github.com): `gh release verify-asset vX.Y.Z <file> --repo ThuanTran260/git-canvas`.
+- **Locked releases.** For every release after 1.1.1, GitHub locks the files and the tag. Check a download with the [GitHub CLI](https://cli.github.com): `gh release verify-asset vX.Y.Z <file> --repo ThuanTran260/git-canvas`. Version 1.1.1 and older have no such record, so the command reports an error for them.
 - **Private reports.** Found a vulnerability? See [SECURITY.md](SECURITY.md).
 
 ## Where your data is stored
