@@ -85,7 +85,7 @@ gh api "$R/code-scanning/alerts?state=open" --jq '.[]|"\(.rule.security_severity
 - Modify: `README.md` and `README.vi.md` (part Security / Bảo mật), `docs/releases/README.md` (A.5, B.7, B.8, D, new part F), `.github/workflows/ci.yml` (one comment)
 - Add: this plan
 
-- [ ] **Step 1: `.github/dependabot.yml`** (already valid against `json.schemastore.org/dependabot-2.0.json`; two wrong controls were refused)
+- [ ] **Step 1: `.github/dependabot.yml`** (valid against `json.schemastore.org/dependabot-2.0.json`, which is not enough: it does not know what each ecosystem allows. GitHub refused the first version because `cargo` takes only `lockfile-only` and `auto` as `versioning-strategy`; the default already changes `Cargo.toml` only when it must. The proof is a run of Dependabot, Task 4, Step 3)
 
 ```yaml
 # What to do with these pull requests: docs/releases/README.md, part F.
@@ -109,7 +109,6 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 0
-    versioning-strategy: increase-if-necessary
 ```
 
 - [ ] **Step 2: `SECURITY.md`**
