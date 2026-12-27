@@ -41,6 +41,8 @@ mod lang_audit_tests;
 mod ui_audit_tests;
 #[cfg(test)]
 mod shaper_sources_tests;
+#[cfg(test)]
+mod user_walk_tests;
 pub mod views;
 pub mod widgets;
 
