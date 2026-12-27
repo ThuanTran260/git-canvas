@@ -54,8 +54,9 @@ const REPOS: [&str; 3] = ["alpha", "beta", "gamma"];
 const APART: &str = "USER_WALK_APART";
 /// The note that carries the painted days to the next start.
 const NOTE: &str = ".tool-update.json";
-/// Every wait for one task ends by then.
-const PATIENCE: Duration = Duration::from_secs(60);
+/// Every wait for one task ends by then. One task runs several git commands, each with a limit of
+/// its own, and on a busy machine all of them can be slow.
+const PATIENCE: Duration = Duration::from_secs(300);
 
 type Days = BTreeMap<String, u32>;
 
@@ -1047,9 +1048,7 @@ impl World {
             self.fail("Auto-fill painted while the repository was busy");
         }
         self.note(format!("auto-fill {mode:?}: {} -> {} days", before.len(), after.len()));
-        if after != before {
-            self.restored.clear();
-        }
+        self.restored.retain(|day, _| after.get(day) == before.get(day));
         self.draft = after;
         self.follow(false);
         self.tally.filled += 1;

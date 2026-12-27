@@ -2733,8 +2733,11 @@ impl App {
                                 Instant::now(),
                             );
                         } else {
+                            let before = &self.draft_counts;
+                            self.restored_counts.retain(|date, _| {
+                                plan.next_draft.get(date) == before.get(date)
+                            });
                             self.draft_counts = plan.next_draft;
-                            self.restored_counts.clear();
                             self.handover.arm(StepId::Paint);
                             self.invalidate_preview();
                             self.autofill_modal.open = false;
@@ -8247,6 +8250,28 @@ pub mod tests {
         app.session.activity_start(ActivityKind::Undo);
         let _ = app.update(undo_reply("b1", 3, 0));
         assert_eq!(app.draft_counts.get(&day).copied(), Some(2));
+    }
+
+    /// Auto-fill of other days in between leaves the day as the first undo put it back.
+    #[test]
+    fn undoing_two_batches_of_a_day_gives_the_sum_across_an_auto_fill() {
+        let mut app = synced_ready_app();
+        app.only_empty_cells = false;
+        let day = days_ago(&app, 1);
+        execute_through_preview(&mut app, "b1", &day, 3);
+        execute_through_preview(&mut app, "b2", &day, 2);
+        app.session.activity_start(ActivityKind::Undo);
+        let _ = app.update(undo_reply("b2", 2, 3));
+        app.only_empty_cells = true;
+        app.rebuild_heatmap_grid();
+        let _ = app.update(Message::OpenAutoFillModal);
+        let _ = app.update(Message::AutoFillToDateInput(days_ago(&app, 5)));
+        let _ = app.update(Message::AutoFillDensitySlider(100));
+        let _ = app.update(Message::ApplyAutoFill);
+        assert!(app.draft_counts.len() > 1, "Auto-fill painted something");
+        app.session.activity_start(ActivityKind::Undo);
+        let _ = app.update(undo_reply("b1", 3, 0));
+        assert_eq!(app.draft_counts.get(&day).copied(), Some(5));
     }
 
     #[test]
