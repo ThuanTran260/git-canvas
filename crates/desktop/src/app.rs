@@ -3399,6 +3399,7 @@ impl App {
                     *self.executing_counts.entry(commit.date.clone()).or_insert(0) += 1;
                 }
                 let repo_path = self.bound_repo_path().to_string();
+                self.updates.before_commits(self.services.storage.storage_dir());
                 self.handover.arm(StepId::Commits);
                 self.session.activity_start(ActivityKind::Execute);
                 let services = Arc::clone(&self.services);
@@ -7490,6 +7491,25 @@ pub mod tests {
         app.session.activity_end(ActivityKind::Execute, true);
         let task = app.update(Message::CloseRequested(id));
         assert_eq!(task.units(), 1, "window is closed");
+    }
+
+    /// Painted days are kept over a close; what became commits is not painted again.
+    #[test]
+    fn days_that_became_commits_are_not_painted_again_at_the_next_start() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut app = synced_ready_app();
+        app.services = crate::views::update_card::test_support::services_in(dir.path());
+        // A past year: the next start drops days that are after its own today.
+        let year = app.today.year() - 1;
+        app.year_option = YearOption::Specific(year);
+        app.only_empty_cells = false;
+        let (made, left) = (format!("{year}-03-02"), format!("{year}-07-09"));
+        app.draft_counts.insert(left.clone(), 4);
+        execute_through_preview(&mut app, "b1", &made, 3);
+        let _ = app.update(Message::CloseRequested(iced::window::Id::unique()));
+
+        let (next, _) = App::boot(Arc::clone(&app.services));
+        assert_eq!(next.draft_counts, BTreeMap::from([(left, 4)]));
     }
 
     #[test]

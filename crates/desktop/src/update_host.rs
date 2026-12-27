@@ -128,13 +128,13 @@ pub fn remove_setup(storage_dir: &Path) -> bool {
 
 /// Writes the painted days back for an installer that waits for this app to close. `false` when
 /// the file cannot be written.
-pub fn keep_for_installer(
+pub fn keep_days(
     storage_dir: &Path,
-    installing: Version,
+    installing: Option<Version>,
     draft: Option<SavedDraft>,
     shown: Option<(Version, NaiveDate)>,
 ) -> bool {
-    save_note(storage_dir, &UpdateNote { installing: Some(installing), draft, shown }).is_ok()
+    save_note(storage_dir, &UpdateNote { installing, draft, shown }).is_ok()
 }
 
 /// The file says nothing about today. A year that has not come becomes this one, and days that

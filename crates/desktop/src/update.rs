@@ -197,6 +197,14 @@ impl Updates {
         Some((words, self.check()))
     }
 
+    /// Commits are about to be made. Days that could not be taken out of the note are tried
+    /// again now: left there, an app that ends without closing would paint them at the next start.
+    pub fn before_commits(&mut self, storage_dir: &Path) {
+        if self.days_left_in_file {
+            self.days_left_in_file = !update_host::take_days(storage_dir, self.shown);
+        }
+    }
+
     /// The window closes. While an installer started by another run waits for that, the painted
     /// days go back into the note, so that the new version has them. Days that could not be taken
     /// out of the note before are taken out now, unless they have just been written over.
@@ -208,10 +216,10 @@ impl Updates {
         let storage_dir = context.storage_dir;
         // An installer that has gone updates nothing.
         let waiting = self.installer.filter(|_| !update_host::remove_setup(storage_dir));
-        let written = waiting.is_some_and(|installing| {
-            let draft = painted(context);
-            update_host::keep_for_installer(storage_dir, installing, draft, self.shown)
-        });
+        let draft = painted(context);
+        // Without an installer they are kept too, for the next start.
+        let written = (waiting.is_some() || draft.is_some())
+            && update_host::keep_days(storage_dir, waiting, draft, self.shown);
         if !written && self.days_left_in_file {
             update_host::take_days(storage_dir, self.shown);
         }
@@ -474,7 +482,8 @@ mod tests {
     use iced_runtime::Action;
 
     use crate::app::tests::{
-        app_with_ready_repo_and_draft, gh_account, sample_config_and_status, tick_frames,
+        app_with_ready_repo_and_draft, execute_through_preview, gh_account,
+        sample_config_and_status, tick_frames,
     };
     use crate::app::{App, Message as AppMessage};
     use crate::update_host::{is_installed_copy, running_version, Host};
@@ -2023,7 +2032,7 @@ mod tests {
     }
 
     #[test]
-    fn closing_without_a_waiting_installer_drops_the_paint() {
+    fn closing_without_a_waiting_installer_keeps_the_paint_for_the_next_start() {
         let dir = folder();
         handed_over(dir.path(), "999.0.0");
         let (url, _) = serve(SETUP);
@@ -2032,14 +2041,17 @@ mod tests {
         std::fs::write(dir.path().join(SETUP_FILE), "left behind").expect("write");
         close(&mut app);
         let note = load_note(dir.path());
-        assert_eq!((note.installing, note.draft), (None, None));
+        assert_eq!(note.installing, None, "nothing is waited for any more");
+        assert_eq!(note.draft.expect("kept").counts, app.draft_counts);
 
         // No update under way at all.
         let dir = folder();
         let mut app = booted(dir.path(), host(&url).0);
-        paint(&mut app);
+        let (_, painted) = paint(&mut app);
         close(&mut app);
-        assert!(!dir.path().join(NOTE_FILE).exists());
+        let note = load_note(dir.path());
+        assert_eq!(note.installing, None);
+        assert_eq!(note.draft.expect("kept").counts, painted);
     }
 
     /// What held the note when the app came up has let go by the time it closes: what was
@@ -2390,5 +2402,53 @@ mod tests {
                 assert_eq!(kept, unseen, "as it was before the attempt");
             }
         }
+    }
+
+    #[test]
+    fn painted_days_survive_an_ordinary_close() {
+        for with_host in [true, false] {
+            let dir = folder();
+            let (url, _) = serve(SETUP);
+            let start = || {
+                let (mut app, _) =
+                    App::boot_with(services_in(dir.path()), with_host.then(|| host(&url).0));
+                settle(&mut app);
+                app
+            };
+            let mut app = start();
+            let (year, painted) = paint(&mut app);
+            close(&mut app);
+            let mut next = start();
+            let found = (next.year_option, &next.draft_counts);
+            assert_eq!(found, (year, &painted), "host: {with_host}");
+
+            // Cleared and closed again: no file may still hold the old days.
+            next.draft_counts.clear();
+            close(&mut next);
+            assert!(start().draft_counts.is_empty(), "host: {with_host}");
+        }
+    }
+
+    /// The note could not be emptied when the app came up. It is tried again before the days
+    /// become commits: an app that ends without closing would else paint them again.
+    #[cfg(windows)]
+    #[test]
+    fn days_about_to_become_commits_are_taken_out_of_the_note_first() {
+        let dir = folder();
+        let draft = handed_over(dir.path(), "0.0.1");
+        let held = hold(&dir.path().join(NOTE_FILE), READ_ONLY_SHARE);
+        let (mut app, _) = App::boot_with(services_in(dir.path()), None);
+        let ready = sample_config_and_status(r"C:\ContribFillerTests\default-repo", 0);
+        let _ = app.update(AppMessage::RepoConfigLoaded(Ok(ready)));
+        let _ = app.update(AppMessage::AccountStatusLoaded(gh_account(None)));
+        tick_frames(&mut app, 45);
+        drop(held);
+        assert!(load_note(dir.path()).draft.is_some(), "neither saved nor deleted");
+
+        app.only_empty_cells = false;
+        let (day, count) = draft.counts.into_iter().next().expect("a day");
+        app.draft_counts.clear();
+        execute_through_preview(&mut app, "b1", &day, count);
+        assert_eq!(load_note(dir.path()).draft, None);
     }
 }
