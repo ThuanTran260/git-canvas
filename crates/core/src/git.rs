@@ -180,6 +180,12 @@ fn already_pushed_message() -> &'static str {
             "This batch of commits has already been pushed and cannot be undone."
         )
 }
+fn on_another_remote_branch_message() -> &'static str {
+    t!(
+        "Đợt commit này đã có trên GitHub dưới một nhánh khác; không thể hoàn tác.",
+        "These commits are already at GitHub under another branch and cannot be undone."
+    )
+}
 fn init_not_a_repository_message() -> &'static str {
     t!(
         "Không thể khởi tạo Git repository tại thư mục này vì thư mục .git có sẵn không hợp lệ. Hãy sửa hoặc xóa thư mục .git, hoặc chọn thư mục khác.",
@@ -1919,6 +1925,13 @@ async fn is_in_upstream(repo_path: &Path, sha: &str) -> Result<bool, String> {
     }
 }
 
+/// Whether a branch of a remote holds `sha`, whatever its name: renamed there, the upstream of
+/// the branch is gone and the commits are at the remote all the same. An error stops the undo.
+async fn is_on_a_remote_branch(repo_path: &Path, sha: &str) -> Result<bool, String> {
+    let args = ["for-each-ref", "--count=1", "--contains", sha, "refs/remotes/"];
+    Ok(!run_git(&args, repo_path).await?.is_empty())
+}
+
 /// Safely reverts the most recent tool-created batch with a compare-and-swap `git update-ref`.
 pub async fn undo_last_batch(
     storage: &StorageService,
@@ -1987,6 +2000,12 @@ pub async fn undo_last_batch(
             }
             if is_in_upstream(&repo_path, &latest.after_head_sha).await? {
                 return Err(already_pushed_message().to_string());
+            }
+            // The oldest of the batch: whatever holds any of its commits holds that one.
+            let back = latest.commit_count.saturating_sub(1);
+            let oldest = format!("{}~{back}", latest.after_head_sha);
+            if is_on_a_remote_branch(&repo_path, &oldest).await? {
+                return Err(on_another_remote_branch_message().to_string());
             }
             move_branch_ref(
                 &repo_path,
@@ -5408,6 +5427,41 @@ mod tests {
         assert_eq!(gone.ahead_count, 3, "nothing of it is at the remote");
         let again = repo.push(true).await.expect("push again");
         assert_eq!((again.pushed_commit_count, again.status.ahead_count), (3, 0));
+    }
+
+    /// The branch is renamed at GitHub: after a fetch with --prune the upstream is gone, and the
+    /// commits are there under the new name.
+    #[tokio::test]
+    async fn commits_on_a_renamed_branch_of_the_remote_are_not_undone() {
+        let repo = RepoFixture::new().await;
+        let bare = repo.add_bare_origin().await;
+        repo.execute(2).await.expect("batch");
+        repo.push(true).await.expect("push");
+        run_test_git(&["branch", "-m", "main", "trunk"], &bare).await;
+        repo.git(&["fetch", "--prune", "origin"]).await;
+        let head = repo.git(&["rev-parse", "HEAD"]).await;
+
+        let refused = repo.undo().await.expect_err("the commits are at the remote");
+        assert_eq!(refused, on_another_remote_branch_message());
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]).await, head);
+    }
+
+    /// Only the oldest commit of the batch is at the remote, and that is enough. A batch that is
+    /// not there at all is undone, also with an older one on the remote.
+    #[tokio::test]
+    async fn undo_looks_at_every_branch_of_the_remote_for_the_batch() {
+        let repo = RepoFixture::new().await;
+        repo.add_bare_origin().await;
+        repo.execute(2).await.expect("first batch");
+        repo.push(true).await.expect("push");
+        repo.execute(3).await.expect("second batch");
+        repo.git(&["push", "origin", "HEAD~2:refs/heads/elsewhere"]).await;
+        let refused = repo.undo().await.expect_err("one commit of the batch is there");
+        assert_eq!(refused, on_another_remote_branch_message());
+
+        repo.git(&["push", "origin", "--delete", "elsewhere"]).await;
+        let (undone, status) = repo.undo().await.expect("only the first batch is there");
+        assert_eq!((undone.commit_count, status.total_commit_count), (3, 2));
     }
 
     /// One such character beside text of another direction ends the app in the text shaper.
