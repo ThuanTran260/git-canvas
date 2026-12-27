@@ -1501,7 +1501,12 @@ impl World {
                 "GitHub"
             }
             162..=167 => {
-                let at = self.rng.usize(..self.repos.len());
+                let mut at = self.rng.usize(..self.repos.len());
+                // A new folder made where one is away would take commits the model cannot see.
+                // Only one folder is in trouble at a time, so the next one is there.
+                if self.repos[at].trouble == Some(Trouble::Away) {
+                    at = (at + 1) % self.repos.len();
+                }
                 let path = self.repos[at].path.clone();
                 let picked = validate_picked_folder_path(&self.app.services.storage, Some(path));
                 self.say(Message::FolderPicked(picked));
