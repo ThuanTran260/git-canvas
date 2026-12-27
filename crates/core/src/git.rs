@@ -182,8 +182,8 @@ fn already_pushed_message() -> &'static str {
 }
 fn on_another_remote_branch_message() -> &'static str {
     t!(
-        "Đợt commit này đã có trên GitHub dưới một nhánh khác; không thể hoàn tác.",
-        "These commits are already at GitHub under another branch and cannot be undone."
+        "Đợt commit này đã có trên GitHub dưới một nhánh khác; không thể hoàn tác. Nếu nhánh đó đã bị xóa trên GitHub, hãy chạy `git fetch --prune` trong thư mục rồi thử lại.",
+        "These commits are already at GitHub under another branch and cannot be undone. If that branch has been deleted at GitHub, run `git fetch --prune` in the folder and try again."
     )
 }
 fn init_not_a_repository_message() -> &'static str {
@@ -5464,6 +5464,20 @@ mod tests {
         repo.git(&["push", "origin", "--delete", "elsewhere"]).await;
         let (undone, status) = repo.undo().await.expect("only the first batch is there");
         assert_eq!((undone.commit_count, status.total_commit_count), (3, 2));
+    }
+
+    /// The refusal names `git fetch --prune`, which is what helps when the branch is gone there.
+    #[tokio::test]
+    async fn undo_works_after_a_branch_deleted_at_the_remote_is_pruned() {
+        let repo = RepoFixture::new().await;
+        let bare = repo.add_bare_origin().await;
+        repo.execute(2).await.expect("batch");
+        repo.git(&["push", "origin", "HEAD:refs/heads/elsewhere"]).await;
+        run_test_git(&["update-ref", "-d", "refs/heads/elsewhere"], &bare).await;
+        let refused = repo.undo().await.expect_err("the old ref still holds the commits");
+        assert_eq!(refused, on_another_remote_branch_message());
+        repo.git(&["fetch", "--prune", "origin"]).await;
+        repo.undo().await.expect("undone");
     }
 
     /// Pushed in a terminal, while the app still says that the commits wait. Without `-u` the
