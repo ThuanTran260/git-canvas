@@ -566,6 +566,53 @@ fn how_long_one_comment_stops_the_window() {
     println!("after the card is made wider: {:?}", start.elapsed());
 }
 
+/// The list beside the map is drawn by widgets, whose shaping no limit reaches, so its words go
+/// through the limit before.
+#[test]
+fn the_list_of_chosen_files_shows_strange_words_only_while_there_is_time() {
+    crate::theme::register_bundled_fonts_for_test();
+    let mut stranger = Stranger::new(&mut fastrand::Rng::with_seed(1));
+    stranger.history = format!(
+        r#"{{"data":{{"repository":{{"defaultBranchRef":{{"target":{{"history":{{{PAGE},"nodes":[{{"oid":"{}","messageHeadline":{},"committedDate":"2026-12-01T12:00:00Z","additions":1,"deletions":0,"url":"u","parents":{{"totalCount":1}},"statusCheckRollup":null,"author":{{"name":"a","user":null}}}}]}}}}}}}}}}}}"#,
+        "0".repeat(40),
+        json("c\u{5d0}")
+    );
+    let path = "a\u{5d0}.rs";
+    stranger.files = format!(
+        r#"{{"html_url":"u","parents":[1],"files":[{{"filename":{},"status":"modified","additions":1,"deletions":0,"patch":"@@ -1 +1 @@\n+a","blob_url":null}}]}}"#,
+        json(path)
+    );
+    stranger.extras = format!(
+        r#"{{"data":{{"repository":{{"object":{{"associatedPullRequests":{{{PAGE},"nodes":[]}},"comments":{{{PAGE},"nodes":[]}}}}}}}}}}"#
+    );
+    let gh = GhService::with_runner(Arc::new(stranger));
+    let mut explore = Explore::new();
+    explore.open = true;
+    explore.login = Some("me".into());
+    let tickets = explore.connect();
+    answer(&mut explore, &gh, tickets);
+    for kind in [Kind::Repo, Kind::Commit] {
+        let first = explore.tree.nodes().iter().find(|n| n.kind == kind).expect("one").key.clone();
+        explore.tree.set_open(&first, true);
+        let tickets = explore.loader.open(&first, &mut explore.tree);
+        answer(&mut explore, &gh, tickets);
+    }
+    let file = explore.tree.nodes().iter().find(|n| n.kind == Kind::File).expect("the file");
+    let file = file.key.clone();
+    explore.state.borrow_mut().cards.toggle_all(std::slice::from_ref(&file));
+    let tickets = explore.follow_choice();
+    answer(&mut explore, &gh, tickets);
+    let shown = |explore: &Explore| {
+        let group = &explore.chosen_groups()[0];
+        assert_eq!(group.rows[0].key, file, "what is asked for stays as it came");
+        (group.title.clone(), group.rows[0].name.clone())
+    };
+    assert_eq!(shown(&explore), ("c\u{5d0}".to_string(), path.to_string()));
+    explore.state.borrow_mut().texts = ShapedText::new();
+    explore.state.borrow().texts.use_up();
+    assert_eq!(shown(&explore), ("c\u{fffd}".to_string(), "a\u{fffd}.rs".to_string()));
+}
+
 /// The first covered character of some pages that Windows has a font for only in part, and the
 /// characters of those pages that no font has.
 fn partly_covered() -> (String, Vec<char>) {

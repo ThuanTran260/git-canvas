@@ -6,6 +6,7 @@ use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 
 use super::chrome::{label, row_style};
+use super::shaped::ShapedText;
 use super::key::Key;
 use crate::theme::{explore as palette, radii, role, type_scale, MONO_FONT};
 use crate::views::shell_stage::SIDEBAR_W;
@@ -121,6 +122,12 @@ fn keep_end(name: &str, room: usize) -> String {
         .last()
         .map_or(name.len(), |(at, _)| at);
     format!("…{}", &name[start..])
+}
+
+/// What a row shows of `name`, taken through the limit of the map's texts: all of it, or the end
+/// of one too long for a line.
+pub(super) fn row_name(texts: &ShapedText, name: &str) -> String {
+    texts.listed(&keep_end(name, (ROW_W / COLUMN_W) as usize), MONO_FONT).to_string()
 }
 
 /// Whether a name can share a line with its mark and numbers. Widths are estimates on the

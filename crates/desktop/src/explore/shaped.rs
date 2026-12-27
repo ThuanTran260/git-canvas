@@ -3,11 +3,13 @@
 //! A text is shaped once, at one size, and drawn at any other by scaling: the size on screen
 //! follows the zoom without steps, and zooming shapes nothing.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use iced::advanced::graphics::core::Transformation;
 use iced::advanced::text::{self, Paragraph as _, Renderer as _};
@@ -27,6 +29,8 @@ const SHAPED_PX: f32 = 16.0;
 const KEPT: usize = 2000;
 /// No node or label has room for more characters than this, so a longer text is not shaped whole.
 const CUT_LIMIT: usize = 300;
+/// What shaping text that is not [`plain`] may take at once.
+const MOST: Duration = Duration::from_millis(500);
 
 /// The id of a text for [`ShapedText::draw`].
 pub fn text_id(content: &str) -> u64 {
@@ -93,10 +97,83 @@ impl<K: Clone + Eq + Hash, V: Clone> Recent<K, V> {
 /// What a text was cut to: its id, font, size, room and side.
 type CutKey = (u64, Font, u32, u32, Cut);
 
-/// The texts drawn lately, known by content and font.
+/// What was taken out of [`MOST`] for such text, and when that was last asked.
+#[derive(Default)]
+struct Store {
+    used: Duration,
+    asked: Duration,
+}
+
+impl Store {
+    /// What is left at `now`: a third of the time that has passed is back.
+    fn left(&mut self, now: Duration) -> Duration {
+        self.used = self.used.saturating_sub(now.saturating_sub(self.asked) / 3);
+        self.asked = now;
+        MOST.saturating_sub(self.used)
+    }
+
+    /// Takes what a shaping took. The time it ran does not count as time that passed, or half a
+    /// second of work would not empty the store. More than was left is a debt, paid before
+    /// anything is left again.
+    fn take(&mut self, took: Duration) {
+        self.used += took;
+        self.asked += took;
+    }
+}
+
+/// Whether a mix of such characters never makes the shaper search all fonts: the letters of
+/// usual texts, without separate marks, and the signs the app draws itself.
+fn plain(c: char) -> bool {
+    matches!(
+        c,
+        ' '..='~' | '\u{a0}'..='\u{ac}' | '\u{ae}'..='\u{17f}' | 'Ơ' | 'ơ' | 'Ư' | 'ư'
+            | '\u{391}'..='\u{3c9}' | '\u{400}'..='\u{45f}' | '\u{1ea0}'..='\u{1ef9}'
+            | '\u{2010}'..='\u{2027}' | '€' | '←'..='↓'
+            | '\u{3001}'..='\u{3029}' | '\u{3030}'..='\u{3098}' | '\u{309b}'..='\u{30ff}'
+            | '\u{4e00}'..='\u{9fa5}' | '\u{ac00}'..='\u{d7a3}' | '\u{ff01}'..='\u{ff5e}' | '\u{fffd}'
+            | '↗' | '⇤' | '−' | '▸' | '▾' | '✓' | '✕' | '⤢' | '⧉'
+    )
+}
+
+/// `make` of `content`, its time on `clock` taken out of `store`. When nothing is left, or `make`
+/// gives up because its time ran out, which it learns from `in_time`, then `make` of `content`
+/// with U+FFFD for what is not plain, and that is not timed. Plain text is neither.
+fn spend<T>(
+    store: &mut Store,
+    clock: &dyn Fn() -> Duration,
+    content: &str,
+    make: impl Fn(&str, &dyn Fn() -> bool) -> Option<T>,
+) -> T {
+    if !content.chars().all(plain) {
+        let start = clock();
+        let left = store.left(start);
+        if !left.is_zero() {
+            let made = make(content, &|| clock() - start < left);
+            store.take(clock() - start);
+            if let Some(made) = made {
+                return made;
+            }
+        }
+    }
+    make(&only_plain(content), &|| true).expect("all the time it needs")
+}
+
+fn only_plain(content: &str) -> Cow<'_, str> {
+    if content.chars().all(plain) {
+        return Cow::Borrowed(content);
+    }
+    Cow::Owned(content.chars().map(|c| if plain(c) { c } else { '\u{fffd}' }).collect())
+}
+
+/// The texts drawn lately, known by content and font. Text of a stranger can cost the shaper
+/// much, so what is not [`plain`] gets [`MOST`] at once and then a third of the time that passes,
+/// and shows as U+FFFD when that is used up; it stays so while it is kept here.
 pub struct ShapedText {
     texts: RefCell<Recent<(u64, Font), Arc<Paragraph>>>,
     cuts: RefCell<Recent<CutKey, Arc<str>>>,
+    store: RefCell<Store>,
+    /// The start of the clock of `store`.
+    born: Instant,
 }
 
 impl Default for ShapedText {
@@ -114,6 +191,8 @@ impl ShapedText {
         Self {
             texts: RefCell::new(Recent::new(limit)),
             cuts: RefCell::new(Recent::new(limit)),
+            store: RefCell::default(),
+            born: Instant::now(),
         }
     }
 
@@ -159,12 +238,44 @@ impl ShapedText {
     /// not even the "…" fits.
     pub fn fit(&self, content: &str, font: Font, px: f32, room: f32, cut: Cut) -> Arc<str> {
         let key = (text_id(content), font, px.to_bits(), room.to_bits(), cut);
-        let fitted = || fit_text(content, font, px, room, cut).into();
+        let fitted = || {
+            let cut_to_room = |text: &str, in_time: &dyn Fn() -> bool| {
+                fit_text(text, font, px, room, cut, in_time)
+            };
+            self.within(content, cut_to_room).into()
+        };
         self.cuts.borrow_mut().get(&key, fitted)
     }
 
     fn shaped(&self, id: u64, content: &str, font: Font) -> Arc<Paragraph> {
-        self.texts.borrow_mut().get(&(id, font), || Arc::new(shape(content, font)))
+        let shaped = || Arc::new(self.within(content, |text, _| Some(shape(text, font))));
+        self.texts.borrow_mut().get(&(id, font), shaped)
+    }
+
+    /// `content` as a label beside the map may show it. The limit cannot reach into the widget,
+    /// which shapes the text once more, so a text that is not plain is shaped here first and
+    /// takes its time twice; with no time left it has U+FFFD.
+    pub fn listed(&self, content: &str, font: Font) -> Arc<str> {
+        if content.chars().all(plain) {
+            return content.into();
+        }
+        let before = self.store.borrow().used;
+        let shaped = self.shaped(text_id(content), content, font);
+        let mut store = self.store.borrow_mut();
+        let took = store.used.saturating_sub(before);
+        store.take(took);
+        shaped.buffer().lines.first().map(|line| line.text()).unwrap_or_default().into()
+    }
+
+    /// As if all the time for strange text were gone.
+    #[cfg(test)]
+    pub fn use_up(&self) {
+        self.store.borrow_mut().used = Duration::from_secs(3600);
+    }
+
+    /// [`spend`] of this map's time.
+    fn within<T>(&self, content: &str, make: impl Fn(&str, &dyn Fn() -> bool) -> Option<T>) -> T {
+        spend(&mut self.store.borrow_mut(), &|| self.born.elapsed(), content, make)
     }
 
     #[cfg(test)]
@@ -190,8 +301,16 @@ pub(super) fn shape(content: &str, font: Font) -> Paragraph {
 
 /// Shapes the whole text once, reads from it about where to cut, and tries a few cuts there:
 /// titles come into view many at a time. The trials are not kept. Cuts between what a reader
-/// sees as characters, so an emoji or a letter with its marks is kept or dropped whole.
-fn fit_text(content: &str, font: Font, px: f32, room: f32, cut: Cut) -> String {
+/// sees as characters, so an emoji or a letter with its marks is kept or dropped whole. `None`
+/// when `in_time` says that the time for it has run out.
+fn fit_text(
+    content: &str,
+    font: Font,
+    px: f32,
+    room: f32,
+    cut: Cut,
+    in_time: &dyn Fn() -> bool,
+) -> Option<String> {
     let characters: Vec<&str> = match cut {
         Cut::End => content.graphemes(true).take(CUT_LIMIT + 1).collect(),
         Cut::Start => {
@@ -207,9 +326,13 @@ fn fit_text(content: &str, font: Font, px: f32, room: f32, cut: Cut) -> String {
         Cut::Start => characters[count - kept..].concat(),
     };
     let whole = shape(&part(count), font);
+    // A title that took the time as a whole is not shaped again and again for its cut.
+    if !in_time() {
+        return None;
+    }
     let scale = px / SHAPED_PX;
     if count <= CUT_LIMIT && whole.min_width() * scale <= room {
-        return content.to_string();
+        return Some(content.to_string());
     }
     let marked = |kept: usize| match cut {
         Cut::End => format!("{}…", part(kept).trim_end()),
@@ -235,7 +358,7 @@ fn fit_text(content: &str, font: Font, px: f32, room: f32, cut: Cut) -> String {
     }
     // Only a guess: positions do not grow in text that runs right to left, and letters may join.
     // From there, steps that double find a cut that fits and one that does not.
-    let holds = |kept: usize| width(&marked(kept)) <= room;
+    let holds = |kept: usize| in_time() && width(&marked(kept)) <= room;
     let (mut low, mut high) = (kept, kept + 1);
     let mut step = 1;
     if holds(kept) {
@@ -249,7 +372,7 @@ fn fit_text(content: &str, font: Font, px: f32, room: f32, cut: Cut) -> String {
         high = kept;
         loop {
             if high == 0 {
-                return String::new();
+                return in_time().then(String::new);
             }
             low = high.saturating_sub(step);
             if holds(low) {
@@ -267,7 +390,7 @@ fn fit_text(content: &str, font: Font, px: f32, room: f32, cut: Cut) -> String {
             high = middle;
         }
     }
-    marked(low)
+    in_time().then(|| marked(low))
 }
 
 #[cfg(test)]
@@ -393,6 +516,167 @@ mod tests {
         }
         // Clipped where it was asked to be, not where the scaled clip would be.
         assert!((115..120).contains(&inked[0][1]), "{inked:?}");
+    }
+
+    fn ms(milliseconds: u64) -> Duration {
+        Duration::from_millis(milliseconds)
+    }
+
+    #[test]
+    fn the_time_for_strange_text_starts_full_and_comes_back_at_a_third() {
+        let mut store = Store::default();
+        assert_eq!(store.left(ms(0)), ms(500));
+        store.take(ms(500));
+        assert_eq!(store.left(ms(500)), ms(0));
+        assert_eq!(store.left(ms(800)), ms(100));
+        assert_eq!(store.left(ms(1400)), ms(300));
+        assert_eq!(store.left(ms(60_000)), ms(500), "never more");
+        // What took more than was left is paid back first.
+        store.take(ms(800));
+        assert_eq!(store.left(ms(60_800)), ms(0));
+        assert_eq!(store.left(ms(61_700)), ms(0));
+        assert_eq!(store.left(ms(62_000)), ms(100));
+    }
+
+    #[test]
+    fn the_time_spent_shaping_does_not_count_as_time_that_passed() {
+        let mut store = Store::default();
+        for text in 0..5 {
+            let now = ms(100 * text);
+            assert!(!store.left(now).is_zero(), "{text}");
+            store.take(ms(100));
+        }
+        assert_eq!(store.left(ms(500)), ms(0), "half a second of work and nothing is back");
+    }
+
+    /// A store with nothing left, however long the test then takes.
+    fn spent() -> Store {
+        Store { used: Duration::from_secs(3600), asked: Duration::ZERO }
+    }
+
+    /// What `spend` gives for `content`, and the texts it made something of, when anything but
+    /// plain text takes `cost` milliseconds.
+    fn spent_on(store: &mut Store, content: &str, cost: u64) -> (String, Vec<String>) {
+        let now = std::cell::Cell::new(Duration::ZERO);
+        let made = RefCell::new(Vec::new());
+        let result = spend(store, &|| now.get(), content, |text, in_time| {
+            made.borrow_mut().push(text.to_string());
+            if !text.chars().all(plain) {
+                now.set(now.get() + ms(cost));
+            }
+            in_time().then(|| text.to_string())
+        });
+        (result, made.into_inner())
+    }
+
+    #[test]
+    fn plain_text_is_neither_timed_nor_changed() {
+        let text = "Tiếng Việt đầy đủ: Đường ở Ơ Ư € 中文漢字, 日本語のテキスト。、カタカナ 한국어 \
+                    Привет, мир Ελληνικά — “…” ← → ！～ ↗⇤−▸▾✓✕⤢⧉ \u{fffd}";
+        let mut store = spent();
+        let made = spend(&mut store, &|| panic!("timed"), text, |text, _| Some(text.to_string()));
+        assert_eq!(made, text);
+        // Letters with separate marks, and other scripts, are not plain.
+        for strange in "\u{301}\u{ad}\u{5d0}\u{627}\u{915}\u{e01}\u{780}\u{3099}\u{302a}\u{1f600}".chars() {
+            assert!(!plain(strange), "U+{:04X}", u32::from(strange));
+        }
+    }
+
+    #[test]
+    fn strange_text_takes_its_time_out_of_what_is_left() {
+        let mut store = Store::default();
+        let (result, made) = spent_on(&mut store, "a\u{780}b", 300);
+        assert_eq!((result.as_str(), made.len()), ("a\u{780}b", 1));
+        assert_eq!(store.used, ms(300));
+    }
+
+    #[test]
+    fn a_text_that_takes_all_that_is_left_is_made_again_of_plain_characters() {
+        let mut store = Store::default();
+        let (result, made) = spent_on(&mut store, "a\u{780}b", 600);
+        assert_eq!(result, "a\u{fffd}b");
+        assert_eq!(made, ["a\u{780}b", "a\u{fffd}b"]);
+        assert_eq!(store.used, ms(600));
+        // With nothing left the strange one is not even tried.
+        let (result, made) = spent_on(&mut store, "c\u{780}", 600);
+        assert_eq!((result.as_str(), made), ("c\u{fffd}", vec!["c\u{fffd}".to_string()]));
+        assert_eq!(store.used, ms(600));
+    }
+
+    #[test]
+    fn a_title_is_given_up_after_the_whole_of_it_when_that_took_the_time() {
+        theme::register_bundled_fonts_for_test();
+        let asked = std::cell::Cell::new(0);
+        let in_time = || {
+            asked.set(asked.get() + 1);
+            false
+        };
+        let title = "a long title ".repeat(20);
+        assert_eq!(fit_text(&title, UI_FONT, 13.0, 60.0, Cut::End, &in_time), None);
+        assert_eq!(asked.get(), 1, "no cut was tried");
+    }
+
+    #[test]
+    fn with_no_time_left_a_strange_text_shows_replaced_when_cut_and_when_drawn() {
+        theme::register_bundled_fonts_for_test();
+        let texts = ShapedText::new();
+        let content = "a\u{5d0}b";
+        let drawn = |texts: &ShapedText| {
+            texts.shaped(text_id(content), content, UI_FONT).buffer().lines[0].text().to_string()
+        };
+        assert_eq!(&*texts.fit(content, UI_FONT, 13.0, 200.0, Cut::End), content);
+        assert_eq!(drawn(&texts), content);
+
+        let texts = ShapedText::new();
+        *texts.store.borrow_mut() = spent();
+        assert_eq!(&*texts.fit(content, UI_FONT, 13.0, 200.0, Cut::End), "a\u{fffd}b");
+        assert_eq!(drawn(&texts), "a\u{fffd}b");
+    }
+
+    #[test]
+    fn a_label_beside_the_map_takes_the_same_time_and_is_replaced_without_it() {
+        theme::register_bundled_fonts_for_test();
+        let texts = ShapedText::new();
+        assert_eq!(&*texts.listed("Sửa lỗi 中文.rs", UI_FONT), "Sửa lỗi 中文.rs");
+        assert_eq!(texts.store.borrow().used, Duration::ZERO, "plain text is free");
+        assert_eq!(&*texts.listed("a\u{5d0}b", UI_FONT), "a\u{5d0}b");
+        assert!(texts.store.borrow().used > Duration::ZERO);
+
+        let texts = ShapedText::new();
+        texts.use_up();
+        assert_eq!(&*texts.listed("a\u{5d0}b", UI_FONT), "a\u{fffd}b");
+        assert_eq!(&*texts.listed("Sửa lỗi 中文.rs", UI_FONT), "Sửa lỗi 中文.rs");
+    }
+
+    /// Not a check: what usual texts of scripts that are not plain take of the time: 60 titles of
+    /// 50 characters and a screen of diff rows.
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_much_time_usual_texts_of_other_scripts_take() {
+        theme::register_bundled_fonts_for_test();
+        let samples = [
+            ("Arabic", "مرحبا بالعالم هذا نص عربي "),
+            ("Hebrew", "שלום עולם זהו טקסט בעברית "),
+            ("Hindi", "नमस्ते दुनिया यह हिन्दी पाठ है "),
+            ("Thai", "สวัสดีชาวโลกนี่คือข้อความไทย "),
+            ("emoji", "fix 🚀 the bug 🐛 and ship ✨ it 🎉 "),
+        ];
+        for (name, words) in samples {
+            let texts = ShapedText::new();
+            let start = Instant::now();
+            for n in 0..60 {
+                let title: String = format!("{n} {words}{words}").chars().take(50).collect();
+                let cut = texts.fit(&title, UI_FONT, 13.0, 190.0, Cut::End);
+                texts.shaped(text_id(&cut), &cut, UI_FONT);
+            }
+            let titles = texts.store.borrow().used;
+            for n in 0..40 {
+                let row = format!("{n}  {}", words.repeat(3));
+                texts.shaped(text_id(&row), &row, MONO_FONT);
+            }
+            let used = texts.store.borrow().used;
+            println!("{name}: titles {titles:.2?}, with 40 rows {used:.2?} of {MOST:?}; {:.2?} in all", start.elapsed());
+        }
     }
 
     #[test]

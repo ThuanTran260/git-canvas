@@ -12,7 +12,7 @@ use super::chrome::{breadcrumb, label, refresh_button, zoom_bar, ZoomBarMessages
 use super::key::Key;
 use super::map::map;
 use super::minimap::minimap;
-use super::side::{chosen_list, ChosenGroup, ChosenRow};
+use super::side::{chosen_list, row_name, ChosenGroup, ChosenRow};
 use super::state::Command;
 use super::{Explore, Message};
 use crate::theme::{role, type_scale};
@@ -128,7 +128,7 @@ impl Explore {
                     .unwrap_or_default();
                 groups[at].rows.push(ChosenRow {
                     key: section.key.clone(),
-                    name: name.unwrap_or_default(),
+                    name: row_name(&state.texts, &name.unwrap_or_default()),
                     added,
                     removed,
                     pulled: !card.shared,
@@ -146,8 +146,10 @@ impl Explore {
         };
         let node = self.tree.get(commit);
         let day = node.and_then(|node| node.parent).map(|day| &self.tree.nodes()[day].title);
+        let title = node.map_or("Commit", |node| &node.title);
+        let font = type_scale::CALLOUT.font;
         ChosenGroup {
-            title: node.map_or("Commit", |node| &node.title).to_string(),
+            title: self.state.borrow().texts.listed(title, font).to_string(),
             meta: day.map_or(sha.to_string(), |day| format!("{sha} · {day}")),
             ci: node.map_or(Ci::None, |node| node.ci),
             rows: Vec::new(),
