@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use crate::browse::patch::unsafe_to_draw;
+use crate::browse::patch::ends_the_shaper;
 use crate::models::{BatchRecord, ToolConfig, ToolConfigPatch};
 use crate::path_guard::{
     is_valid_branch_name, is_valid_git_sha, normalize_for_compare, normalize_windows_verbatim,
@@ -329,10 +329,10 @@ impl StorageService {
         };
 
         // The name and the templates are shown, and some characters end the text shaper: a
-        // settings file with one would end every start.
+        // settings file with one would end every start. Direction marks do not, and they stay.
         let github_username = raw
             .github_username
-            .map(|u| u.replace(unsafe_to_draw, " ").trim().to_string())
+            .map(|u| u.replace(ends_the_shaper, " ").trim().to_string())
             .unwrap_or(defaults.github_username);
 
         let start_hour: u8 = raw
@@ -351,7 +351,7 @@ impl StorageService {
             .into_iter()
             .map(|item| {
                 let line = NEWLINE_RUNS_RE.replace_all(&item, " ");
-                line.replace(unsafe_to_draw, " ").trim().to_string()
+                line.replace(ends_the_shaper, " ").trim().to_string()
             })
             .filter(|item| !item.is_empty())
             .collect();
@@ -1066,6 +1066,21 @@ mod tests {
     }
 
     /// A settings file with such a text would end every start when it is drawn.
+    #[tokio::test]
+    async fn direction_marks_in_the_settings_file_stay() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let service = test_service(tmp.path());
+        let config_file = service.paths().config_file.clone();
+        std::fs::create_dir_all(config_file.parent().expect("state dir")).expect("create dir");
+        let text = "\u{5d3}\u{5d5}\u{5d3}\u{200f} (Dev) \u{200e}{date}";
+        let stored = serde_json::json!({ "githubUsername": text, "messageTemplates": [text] });
+        std::fs::write(&config_file, stored.to_string()).expect("write config");
+
+        let config = service.read_config().await;
+        assert_eq!(config.github_username, text);
+        assert_eq!(config.message_templates, [text]);
+    }
+
     #[tokio::test]
     async fn texts_of_the_settings_file_are_safe_to_draw() {
         let tmp = tempfile::tempdir().expect("tempdir");

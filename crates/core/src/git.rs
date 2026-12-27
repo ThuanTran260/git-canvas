@@ -11,7 +11,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Child;
 use tokio::sync::{Mutex, MutexGuard};
 
-use crate::browse::patch::unsafe_to_draw;
+use crate::browse::patch::{ends_the_shaper, unsafe_to_draw};
 use crate::models::{
     BatchRecord, CommitEntryInput, ParsedPorcelainBranchStatus, PlannedCommit, PushRepoResponse,
     RepoStatus,
@@ -691,11 +691,13 @@ fn parse_git_config_output(output: Option<&str>) -> (String, String, Option<Stri
         let Some((key, value)) = entry.split_once('\n') else {
             continue;
         };
+        // The name and the address go into the commits: a direction mark is part of them.
+        let identity = || value.replace(ends_the_shaper, " ").trim().to_string();
         let cleaned = printable(value);
         let cleaned = cleaned.trim();
         match key {
-            "user.name" => author_name = cleaned.to_string(),
-            "user.email" => author_email = cleaned.to_string(),
+            "user.name" => author_name = identity(),
+            "user.email" => author_email = identity(),
             ORIGIN_URL_KEY => {
                 // Hidden before the cleaning, as in the errors, and again after it.
                 remote_url = (!cleaned.is_empty())
@@ -5462,6 +5464,19 @@ mod tests {
         repo.git(&["push", "origin", "--delete", "elsewhere"]).await;
         let (undone, status) = repo.undo().await.expect("only the first batch is there");
         assert_eq!((undone.commit_count, status.total_commit_count), (3, 2));
+    }
+
+    /// Right-to-left names hold marks that do no harm to the shaper.
+    #[tokio::test]
+    async fn direction_marks_of_a_name_go_into_the_commits() {
+        let repo = RepoFixture::new().await;
+        let name = "\u{5d3}\u{5d5}\u{5d3}\u{200f} (Dev)";
+        let email = "\u{200e}dev@example.com";
+        repo.git(&["config", "user.name", name]).await;
+        repo.git(&["config", "user.email", email]).await;
+        let (_, status) = repo.execute(1).await.expect("batch");
+        assert_eq!((status.author_name.as_str(), status.author_email.as_str()), (name, email));
+        assert_eq!(repo.git(&["log", "-1", "--format=%an|%ae"]).await, format!("{name}|{email}"));
     }
 
     /// One such character beside text of another direction ends the app in the text shaper.
