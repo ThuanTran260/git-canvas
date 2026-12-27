@@ -63,6 +63,17 @@ pub fn unsafe_to_draw(c: char) -> bool {
         || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+/// Whether a character splits a line into paragraphs for the text shaper only, which ends the
+/// program when their directions differ. The direction marks do not.
+pub fn ends_the_shaper(c: char) -> bool {
+    c.is_control() || c == '\u{2029}'
+}
+
+/// A text of more than one line made safe to draw.
+pub fn drawable(text: &str) -> String {
+    text.replace(|c| c != '\n' && unsafe_to_draw(c), " ")
+}
+
 /// One line made safe to draw: tabs reach the next multiple of 4, characters
 /// that could break or reorder the screen become U+FFFD, and no more than
 /// [`LINE_LIMIT`] characters are kept. `full` holds `code` whenever `text`

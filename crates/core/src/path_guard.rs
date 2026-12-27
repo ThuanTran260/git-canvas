@@ -1,3 +1,4 @@
+use crate::browse::patch::ends_the_shaper;
 use crate::{t, tf};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -282,7 +283,8 @@ pub fn validate_safe_repo_path(
     workspace_root: &Path,
     extra_roots: &[PathBuf],
 ) -> Result<PathBuf, String> {
-    if raw.bytes().any(|b| b <= 0x1f) {
+    // The path is shown, and some characters end the text shaper.
+    if raw.chars().any(ends_the_shaper) {
         return Err(t!(
             "Đường dẫn repository chứa ký tự điều khiển không hợp lệ.",
             "The repository path contains invalid control characters."
@@ -338,6 +340,8 @@ pub fn validate_safe_repo_path(
         || has_non_disk_prefix(&resolved)
         || has_alternate_data_stream_colon(&resolved_str)
         || has_reserved_device_segment(&resolved_str)
+        // A link can lead to a name that the typed path does not hold.
+        || resolved_str.chars().any(ends_the_shaper)
     {
         return Err(t!(
             "Đường dẫn đích sau khi phân giải không an toàn.",
@@ -983,5 +987,33 @@ mod tests {
             .is_ok(),
             "user folders next to release exe must not be treated as internal tool subdirs"
         );
+    }
+
+    /// The path a link leads to is what gets saved and shown.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_to_a_folder_that_cannot_be_drawn_is_refused() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp-path-tests");
+        std::fs::create_dir_all(&base).expect("base");
+        let tmp = tempfile::tempdir_in(base.canonicalize().expect("base")).expect("dir");
+        let dir = PathBuf::from(tmp.path().to_string_lossy().trim_start_matches(r"\\?\"));
+        let target = dir.join("a\u{2029}\u{5d0}");
+        std::fs::create_dir(&target).expect("target");
+        let link = dir.join("plain");
+        // cmd.exe cannot take the separator in a command line; PowerShell reads it from a variable.
+        let made = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg("New-Item -ItemType Junction -Path $env:LINK -Target $env:TARGET")
+            .env("LINK", &link)
+            .env("TARGET", &target)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run PowerShell");
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let _cleanup = JunctionCleanup(link.clone());
+
+        let workspace = dir.join("app-root");
+        let checked = validate_safe_repo_path(&link.to_string_lossy(), &workspace, &[]);
+        assert!(checked.is_err(), "{checked:?}");
     }
 }

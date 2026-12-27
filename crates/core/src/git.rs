@@ -11,6 +11,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Child;
 use tokio::sync::{Mutex, MutexGuard};
 
+use crate::browse::patch::unsafe_to_draw;
 use crate::models::{
     BatchRecord, CommitEntryInput, ParsedPorcelainBranchStatus, PlannedCommit, PushRepoResponse,
     RepoStatus,
@@ -418,7 +419,9 @@ fn git_failure_message(output: &Output) -> String {
             "git exited with code {:?}.", output.status.code()
         ),
     };
-    redact_secrets(&combined)
+    // git repeats names and values of the repository in what it says.
+    let lines: Vec<String> = combined.lines().map(printable).collect();
+    redact_secrets(&lines.join("\n"))
 }
 
 fn git_timeout_message(timeout: Duration) -> String {
@@ -659,9 +662,11 @@ pub fn parse_porcelain_branch_status(output: Option<&str>) -> ParsedPorcelainBra
     }
 }
 
-/// Text from a repository must not break lines or drive a terminal where it is shown.
+/// Text from a repository must not break lines, drive a terminal or end the text shaper where it
+/// is shown. A space takes the place of a character: left out, a branch name could become the
+/// name of another branch.
 fn printable(text: &str) -> String {
-    text.replace(char::is_control, " ")
+    text.replace(unsafe_to_draw, " ")
 }
 
 fn parse_git_config_output(output: Option<&str>) -> (String, String, Option<String>) {
@@ -1407,7 +1412,7 @@ async fn inspect_repo(
         repo_path: repo_path_str,
         exists: true,
         is_git_repo: true,
-        branch: parsed_status.branch,
+        branch: parsed_status.branch.as_deref().map(printable),
         is_detached_head: parsed_status.is_detached_head,
         head_sha: parsed_status.head_sha,
         author_name,
@@ -5403,5 +5408,78 @@ mod tests {
         assert_eq!(gone.ahead_count, 3, "nothing of it is at the remote");
         let again = repo.push(true).await.expect("push again");
         assert_eq!((again.pushed_commit_count, again.status.ahead_count), (3, 0));
+    }
+
+    /// One such character beside text of another direction ends the app in the text shaper.
+    const BREAKS_THE_SHAPER: &str = "a\u{2029}\u{5d0}";
+
+    fn drawn_texts(status: &RepoStatus) -> Vec<String> {
+        [
+            status.branch.clone(),
+            Some(status.author_name.clone()),
+            Some(status.author_email.clone()),
+            status.remote_url.clone(),
+            status.unsafe_config_key.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    async fn status_of_a_folder_that_says(text: &str) -> RepoStatus {
+        let repo = RepoFixture::new().await;
+        std::fs::write(repo.dir.join(".git/HEAD"), format!("ref: refs/heads/{text}\n"))
+            .expect("HEAD");
+        repo.git(&["config", "user.name", text]).await;
+        repo.git(&["config", "user.email", text]).await;
+        repo.git(&["config", "remote.origin.url", text]).await;
+        get_repo_status(&repo.storage, &repo.path).await.expect("status")
+    }
+
+    #[tokio::test]
+    async fn texts_of_a_folder_are_safe_to_draw() {
+        // Control: text of two directions without the separator stays as it is.
+        let plain = status_of_a_folder_that_says("a-\u{5d0}").await;
+        assert_eq!(drawn_texts(&plain), ["a-\u{5d0}"; 4]);
+
+        let status = status_of_a_folder_that_says(BREAKS_THE_SHAPER).await;
+        assert!(status.is_git_repo && status.unsafe_config_key.is_none(), "it is accepted");
+        let texts = drawn_texts(&status);
+        assert_eq!(texts.len(), 4);
+        for text in &texts {
+            assert!(!text.chars().any(crate::browse::patch::unsafe_to_draw), "{text:?}");
+        }
+        // The cleaned name is no name that a commit or a push accepts.
+        assert!(!is_valid_branch_name(status.branch.as_deref().expect("branch")));
+    }
+
+    #[tokio::test]
+    async fn what_git_says_of_a_folder_is_safe_to_draw() {
+        let repo = RepoFixture::new().await;
+        let config = repo.dir.join(".git/config");
+        std::fs::write(
+            &config,
+            format!("[core]\n\trepositoryformatversion = {BREAKS_THE_SHAPER}\n"),
+        )
+        .expect("config");
+        // git quotes the value in what it says.
+        let said = get_repo_status(&repo.storage, &repo.path).await.expect_err("bad number");
+        assert!(said.contains("a \u{5d0}"), "{said:?}");
+        let bad = |c| c != '\n' && crate::browse::patch::unsafe_to_draw(c);
+        assert!(!said.chars().any(bad), "{said:?}");
+        std::fs::write(&config, format!("[a \"{BREAKS_THE_SHAPER}\"]\n\tb = c\n")).expect("config");
+        let refused = get_repo_status(&repo.storage, &repo.path).await.expect("refused");
+        let key = refused.unsafe_config_key.expect("key");
+        assert!(!key.chars().any(crate::browse::patch::unsafe_to_draw), "{key:?}");
+    }
+
+    #[test]
+    fn a_folder_name_that_cannot_be_drawn_is_refused() {
+        let tmp = test_tempdir();
+        let storage = test_storage(tmp.path());
+        let path = |name: &str| tmp.path().join(name).to_string_lossy().into_owned();
+        assert!(storage.validate_path(&path("a-\u{5d0}")).is_ok());
+        assert!(storage.validate_path(&path("a\u{200f}\u{5d0}")).is_ok(), "a mark does no harm");
+        assert!(storage.validate_path(&path(BREAKS_THE_SHAPER)).is_err());
     }
 }
