@@ -174,6 +174,9 @@ pub struct ShapedText {
     store: RefCell<Store>,
     /// The start of the clock of `store`.
     born: Instant,
+    /// The clock stands still.
+    #[cfg(test)]
+    stopped: std::cell::Cell<bool>,
 }
 
 impl Default for ShapedText {
@@ -193,6 +196,8 @@ impl ShapedText {
             cuts: RefCell::new(Recent::new(limit)),
             store: RefCell::default(),
             born: Instant::now(),
+            #[cfg(test)]
+            stopped: Default::default(),
         }
     }
 
@@ -273,9 +278,23 @@ impl ShapedText {
         self.store.borrow_mut().used = Duration::from_secs(3600);
     }
 
+    /// Shaping takes no time from now on, so that a slow PC does not change what a test sees.
+    #[cfg(test)]
+    pub fn stop_clock(&self) {
+        self.stopped.set(true);
+    }
+
+    fn now(&self) -> Duration {
+        #[cfg(test)]
+        if self.stopped.get() {
+            return Duration::ZERO;
+        }
+        self.born.elapsed()
+    }
+
     /// [`spend`] of this map's time.
     fn within<T>(&self, content: &str, make: impl Fn(&str, &dyn Fn() -> bool) -> Option<T>) -> T {
-        spend(&mut self.store.borrow_mut(), &|| self.born.elapsed(), content, make)
+        spend(&mut self.store.borrow_mut(), &|| self.now(), content, make)
     }
 
     #[cfg(test)]
@@ -403,7 +422,9 @@ mod tests {
     }
 
     fn fit(content: &str, font: Font, px: f32, room: f32, cut: Cut) -> String {
-        ShapedText::new().fit(content, font, px, room, cut).to_string()
+        let texts = ShapedText::new();
+        texts.stop_clock();
+        texts.fit(content, font, px, room, cut).to_string()
     }
 
     #[test]
@@ -620,6 +641,7 @@ mod tests {
     fn with_no_time_left_a_strange_text_shows_replaced_when_cut_and_when_drawn() {
         theme::register_bundled_fonts_for_test();
         let texts = ShapedText::new();
+        texts.stop_clock();
         let content = "a\u{5d0}b";
         let drawn = |texts: &ShapedText| {
             texts.shaped(text_id(content), content, UI_FONT).buffer().lines[0].text().to_string()

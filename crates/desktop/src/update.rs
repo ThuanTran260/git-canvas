@@ -2653,7 +2653,8 @@ mod tests {
         let dir = folder();
         let mut app = on_screen(dir.path());
         assert!(!app.updates.days_wait(), "nothing is painted");
-        let day = date(1);
+        // Today: on 1 January, yesterday is not in the year on screen, which is what is cleared.
+        let day = date(0);
         click(&mut app, &day);
         assert!(app.updates.days_wait());
         later(&mut app, 1);

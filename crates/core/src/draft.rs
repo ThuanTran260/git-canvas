@@ -287,7 +287,8 @@ pub fn is_batch_pushed(status: Option<&RepoStatus>) -> bool {
     let Some(batch) = &s.latest_batch else {
         return false;
     };
-    if !s.has_upstream {
+    // Back at the commit before the batch: an undo that could not remove the record.
+    if !s.has_upstream || s.head_sha == batch.before_head_sha {
         return false;
     }
     s.ahead_count < batch.commit_count
