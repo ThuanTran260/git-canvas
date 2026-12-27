@@ -399,9 +399,16 @@ fn a_megabyte_line_and_a_hundred_thousand_lines_end_soon() {
     assert!(start.elapsed() < Duration::from_secs(60), "{:?}", start.elapsed());
 }
 
+/// The `n`th word of a text that makes the shaper search all fonts, though each of its characters
+/// has one: a Devanagari letter with a Hebrew point, and a space.
+fn mixed_word(n: usize) -> [char; 3] {
+    let at = |first: u32, n: usize| char::from_u32(first + n as u32).expect("a character");
+    [at(0x915, n % 37), at(0x5b0, n / 37 % 10), ' ']
+}
+
 /// `count` different clusters, 100 to a line. `HOSTILE_TEXT` picks them: characters from
 /// `HOSTILE_FROM` on (the default), `marks` for a letter with two marks, `emoji` for the common
-/// emoji and flags, `chinese` for the harmless control. `pairs` is a letter with two marks that
+/// emoji and flags, `chinese` for the harmless control, `mixed` for [`mixed_word`]s. `pairs` is a letter with two marks that
 /// no usual font has, and `stack` one such letter with 1990 of them to a line: both start at the
 /// `first`th such cluster, so that no two files or comments share one.
 fn hostile_body(count: usize, first: usize) -> String {
@@ -424,6 +431,7 @@ fn hostile_body(count: usize, first: usize) -> String {
                 format!("{letter}{}{}", mark(n / 26), mark(n / 26 / 112))
             })
             .collect(),
+        "mixed" => numbers.map(|n| mixed_word(n).iter().collect()).collect(),
         "emoji" => {
             let blocks = [0x2600..0x27c0, 0x1f300..0x1f650, 0x1f680..0x1f700, 0x1f900..0x1fa00, 0x1fa70..0x1fb00];
             let flag = |n: u32| char::from_u32(0x1f1e6 + n).expect("a letter");
@@ -558,18 +566,63 @@ fn how_long_one_comment_stops_the_window() {
     println!("after the card is made wider: {:?}", start.elapsed());
 }
 
+/// The first covered character of some pages that Windows has a font for only in part, and the
+/// characters of those pages that no font has.
+fn partly_covered() -> (String, Vec<char>) {
+    let (mut firsts, mut missing) = (String::new(), Vec::new());
+    for page in [0x1b0_u32, 0xfd, 0x134, 0xfc, 0x101, 0x124, 0x113, 0x105] {
+        let mut first = true;
+        for c in (page << 8..(page + 1) << 8).filter_map(char::from_u32) {
+            let alone = c.to_string();
+            if mask_unassigned(&alone) != alone || unsafe_to_draw(c) {
+                continue;
+            }
+            let text = super::shaped::shape(&alone, UI_FONT);
+            let mut glyphs = text.buffer().layout_runs().flat_map(|run| run.glyphs.iter());
+            if glyphs.any(|glyph| glyph.glyph_id == 0) {
+                missing.push(c);
+            } else if std::mem::take(&mut first) {
+                firsts.push(c);
+            }
+        }
+    }
+    (firsts, missing)
+}
+
 /// Not a check: how long the window stands still for titles made of 200 different characters no
 /// installed font has, as many as one commit shows at once: 50 comments, 10 pull requests and
 /// `HOSTILE_FILES` files, in a window `HOSTILE_WIDTH` wide. `HOSTILE_FROM=19968` (Chinese) is the
-/// harmless control.
+/// harmless control. `HOSTILE_KIND` picks other titles: `mixed` for [`mixed_word`]s, `one` for one
+/// character of a usual script that no font has, `partly` for characters of pages that a font has
+/// only in part, `arabic` for a second control.
 #[test]
 #[ignore = "a measurement"]
 fn how_long_titles_stop_the_window() {
     crate::theme::register_bundled_fonts_for_test();
     let files = set("HOSTILE_FILES").unwrap_or(100) as usize;
     let from = set("HOSTILE_FROM").unwrap_or(0x17000) as u32;
+    let kind = std::env::var("HOSTILE_KIND").unwrap_or_default();
+    let (firsts, missing) = if kind == "partly" { partly_covered() } else { Default::default() };
     let title = |n: usize| -> String {
-        (0..200).filter_map(|c| char::from_u32(from + ((n * 200 + c) % 6000) as u32)).collect()
+        let text: String = match kind.as_str() {
+            "mixed" => (0..67).flat_map(|w| mixed_word(n * 67 + w)).collect(),
+            // Thaana.
+            "one" => format!("{n} {}", "\u{780} ".repeat(100)),
+            "partly" => {
+                let more = (0..192).map(|c| missing[(n * 192 + c) % missing.len()]);
+                firsts.chars().chain(more).collect()
+            }
+            "arabic" => (0..200)
+                .map(|c| match c % 6 {
+                    5 => ' ',
+                    _ => char::from_u32(0x627 + ((n * 7 + c) % 28) as u32).expect("a letter"),
+                })
+                .collect(),
+            _ => (0..200)
+                .filter_map(|c| char::from_u32(from + ((n * 200 + c) % 6000) as u32))
+                .collect(),
+        };
+        text.chars().take(200).collect()
     };
     let mut stranger = Stranger::new(&mut fastrand::Rng::with_seed(1));
     let named: Vec<String> = (0..files)
@@ -624,15 +677,17 @@ fn how_long_titles_stop_the_window() {
     let mut rig = Rig::new(size, size * 0.55);
     let mut ms = 0;
     let mut frames = |explore: &Explore, what: &str| {
-        let mut slowest = Duration::ZERO;
         let all = Instant::now();
-        for _ in 0..8 {
+        let mut taken = [Duration::ZERO; 8];
+        for frame in &mut taken {
             ms += 200;
             let one = Instant::now();
             rig.draw(ms, screen(explore));
-            slowest = slowest.max(one.elapsed());
+            *frame = one.elapsed();
         }
-        println!("{what}: slowest frame {slowest:.2?}, eight frames {:.2?}", all.elapsed());
+        taken.sort_unstable_by(|a, b| b.cmp(a));
+        let all = all.elapsed();
+        println!("{what}: slowest frame {:.2?}, next {:.2?}, eight frames {all:.2?}", taken[0], taken[1]);
     };
     println!("{} items", items.len());
     frames(&explore, "opened");
