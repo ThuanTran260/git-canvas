@@ -587,6 +587,7 @@ fn the_list_of_chosen_files_shows_strange_words_only_while_there_is_time() {
     );
     let gh = GhService::with_runner(Arc::new(stranger));
     let mut explore = Explore::new();
+    explore.state.borrow().texts.stop_clock();
     explore.open = true;
     explore.login = Some("me".into());
     let tickets = explore.connect();

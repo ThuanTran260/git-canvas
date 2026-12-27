@@ -670,6 +670,7 @@ mod tests {
 
     #[test]
     fn wide_characters_are_measured() {
+        costs(0);
         for c in ['中', '語', 'あ', '한', '😀', '🚀'] {
             let wide = advance(c);
             assert!((1.2..3.0).contains(&wide), "{c:?}: {wide}");
@@ -708,6 +709,7 @@ mod tests {
 
     #[test]
     fn a_cluster_is_as_wide_as_what_is_drawn() {
+        costs(0);
         let more = [("skin tone", "👍🏽"), ("emoji style", "❤\u{fe0f}"), ("keycap", "1\u{fe0f}\u{20e3}")];
         for (name, cluster) in CLUSTERS.into_iter().chain(more) {
             let (shown, drawn) = (width(cluster), measure(cluster));

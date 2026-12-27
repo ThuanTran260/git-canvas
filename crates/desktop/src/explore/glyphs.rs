@@ -12,6 +12,9 @@ const TRIES: usize = 4;
 /// What all tries of one run of the app may take together. A page not decided by then counts as
 /// one that no font has.
 const TRYING_TIME: Duration = Duration::from_millis(500);
+/// The most that one try counts for. The first character without a glyph makes the shaper open
+/// every font file, once a run, which alone can take longer than [`TRYING_TIME`] on a slow PC.
+const ONE_TRY: Duration = Duration::from_millis(50);
 
 /// What the tries of a page of 256 characters have shown.
 #[derive(Default)]
@@ -46,7 +49,7 @@ impl Pages {
                 continue;
             }
             let (covered, took) = has(c);
-            *spent += took;
+            *spent += took.min(ONE_TRY);
             if covered {
                 page.covered = true;
             } else {
@@ -61,7 +64,8 @@ impl Pages {
     }
 }
 
-/// The usual scripts and symbols: never tried and never replaced.
+/// The usual scripts and symbols, and the tags and variation selectors, which show nothing by
+/// themselves: never tried and never replaced.
 fn usual(c: char) -> bool {
     matches!(
         u32::from(c),
@@ -73,6 +77,7 @@ fn usual(c: char) -> bool {
             | 0xfe00..=0xffff
             | 0x1f000..=0x1faff
             | 0x20000..=0x3ffff
+            | 0xe0000..=0xe01ef
     )
 }
 
@@ -123,6 +128,11 @@ pub mod tests {
         (first..first + characters).filter_map(char::from_u32).collect()
     }
 
+    /// The first characters of so many pages that are not usual.
+    fn first_of_pages(count: u32) -> String {
+        (0..count).filter_map(|page| char::from_u32(0x17000 + page * 256)).collect()
+    }
+
     #[test]
     fn a_page_is_given_up_after_four_characters_without_a_glyph() {
         let mut pages = Pages::default();
@@ -159,37 +169,49 @@ pub mod tests {
     #[test]
     fn tries_end_when_half_a_second_has_gone_into_them() {
         let mut pages = Pages::default();
-        let ten: String = (0..10).filter_map(|page| char::from_u32(0x17000 + page * 256)).collect();
-        let (shown, tried) = masked(&mut pages, &ten, &ten, 200);
-        let three: String = ten.chars().take(3).collect();
-        assert_eq!(tried, three);
-        assert_eq!(shown, format!("{three}{}", "\u{fffd}".repeat(7)));
+        let all = first_of_pages(15);
+        let (shown, tried) = masked(&mut pages, &all, &all, 50);
+        let ten: String = all.chars().take(10).collect();
+        assert_eq!(tried, ten);
+        assert_eq!(shown, format!("{ten}{}", "\u{fffd}".repeat(5)));
         // What was decided stays decided; nothing new is asked.
-        let (shown, tried) = masked(&mut pages, &ten, &ten, 0);
-        assert_eq!((shown, tried.as_str()), (format!("{three}{}", "\u{fffd}".repeat(7)), ""));
+        let (shown, tried) = masked(&mut pages, &all, &all, 0);
+        assert_eq!((shown, tried.as_str()), (format!("{ten}{}", "\u{fffd}".repeat(5)), ""));
+    }
+
+    #[test]
+    fn a_first_try_that_opens_every_font_leaves_time_for_the_others() {
+        let mut pages = Pages::default();
+        let all = first_of_pages(15);
+        let mut tries = 0;
+        let shown = pages.mask(&all, |c| {
+            tries += 1;
+            let took = if tries == 1 { 3_000 } else { 2 };
+            (!all.starts_with(c), Duration::from_millis(took))
+        });
+        let others: String = all.chars().skip(1).collect();
+        assert_eq!((shown.into_owned(), tries), (format!("\u{fffd}{others}"), 15));
     }
 
     #[test]
     fn usual_scripts_are_neither_tried_nor_changed() {
         let usual = "Tiếng Việt đầy đủ, 中文漢字, 한국어, עברית, العربية, ไทย, हिन्दी, ᄀ\u{11ff}, \
                      \u{1e00}⌘→\u{2bff}, \u{2e80}\u{9fff}, \u{ac00}\u{d7af}, \u{f900}\u{faff}, \
-                     \u{fe0f}\u{fffd}, 🚀👩\u{200d}💻\u{1f000}\u{1faff}, \u{20000}\u{3ffff}";
+                     \u{fe0f}\u{fffd}, 🚀👩\u{200d}💻\u{1f000}\u{1faff}, \u{20000}\u{3ffff}, \
+                     🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f} 葛\u{e0100}\u{e01ef}";
         let mut pages = Pages::default();
         let shown = pages.mask(usual, |c| panic!("tried U+{:04X}", u32::from(c)));
         assert!(matches!(shown, Cow::Borrowed(shown) if shown == usual));
-        for next_to in [0x1200, 0x1dff, 0x2c00, 0x2e7f, 0xa000, 0xabff, 0xd7b0, 0xfb00, 0xfdff, 0x10000, 0x1efff, 0x1fb00, 0x40000] {
+        for next_to in [0x1200, 0x1dff, 0x2c00, 0x2e7f, 0xa000, 0xabff, 0xd7b0, 0xfb00, 0xfdff, 0x10000, 0x1efff, 0x1fb00, 0x40000, 0xe01f0] {
             let c = char::from_u32(next_to).expect("a character");
             let (_, tried) = masked(&mut Pages::default(), &c.to_string(), "", 0);
             assert_eq!(tried, c.to_string(), "U+{next_to:04X}");
         }
     }
 
-    /// A tag of an emoji flag is one that every font can stand in for, and Windows has no font
-    /// for Tangut.
+    /// Windows has a font for Ethiopic and none for Tangut.
     #[test]
     fn the_shaper_says_which_characters_have_a_glyph() {
-        assert_eq!(only_with_a_glyph("a\u{e0067}\u{17000}b"), "a\u{e0067}\u{fffd}b");
-        let flag = "🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f} 葛\u{e0100}";
-        assert_eq!(only_with_a_glyph(flag), flag);
+        assert_eq!(only_with_a_glyph("a\u{17000}b\u{1200}"), "a\u{fffd}b\u{1200}");
     }
 }
