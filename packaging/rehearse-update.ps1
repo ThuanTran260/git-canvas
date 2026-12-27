@@ -96,6 +96,8 @@ function Invoke-Build {
         Invoke-Native $MakeNsis @('/V2', "/DPRODUCT_NAME=$Product", "/DVERSION=$version",
             "/DPORTABLE_SRC=$portable", "/DOUT_SETUP=$(Get-SetupPath $version)",
             "/DICON_FILE=$(Join-Path $Repo 'build\icon.ico')", "/DREPO_ROOT=$Repo",
+            "/DLICENSE_SRC=$(Join-Path $Repo 'LICENSE')",
+            "/DTHIRD_PARTY_SRC=$(Join-Path $Repo 'THIRD-PARTY-LICENSES.txt')",
             "/DAPP_MUTEX=$Mutex", "/DREG_KEY=$RegKey", "/DUNINSTALL_KEY=$UninstallKey",
             (Join-Path $PSScriptRoot 'installer.nsi'))
     }
