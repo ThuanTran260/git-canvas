@@ -1,6 +1,6 @@
 use git_canvas_core::lang::{self, Lang};
 use git_canvas_core::{t, tf};
-use git_canvas_core::browse::patch::{drawable, unsafe_to_draw};
+use git_canvas_core::browse::patch::{drawable, ends_the_shaper, unsafe_to_draw};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -2666,14 +2666,13 @@ impl App {
             }
             Message::AccountStatusLoaded(mut account) => {
                 // Its texts are shown, and some go into fields.
-                let texts = [
-                    &mut account.login,
-                    &mut account.name,
-                    &mut account.noreply_email,
-                    &mut account.error,
-                ];
-                let emails = &mut account.verified_emails;
-                texts.into_iter().flatten().chain(emails).for_each(clean_line);
+                let texts = [&mut account.login, &mut account.error];
+                texts.into_iter().flatten().for_each(clean_line);
+                // The name and the addresses fill the author: their direction marks stay.
+                let author = [&mut account.name, &mut account.noreply_email];
+                for text in author.into_iter().flatten().chain(&mut account.verified_emails) {
+                    *text = text.replace(ends_the_shaper, " ");
+                }
                 self.account_loading = false;
                 let key_before = self.current_preview_input_key();
                 // `None` until a first account status exists: nothing to replace yet.

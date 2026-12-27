@@ -189,6 +189,25 @@ fn errors_of_replies_are_drawn() {
     }
 }
 
+/// The name and the addresses of the account fill the author fields, so their direction marks,
+/// which the shaper takes, stay.
+#[test]
+fn direction_marks_of_the_account_name_and_addresses_stay() {
+    const MARKED: &str = "\u{200f}\u{5d0}\u{5d1}\u{200e} a";
+    let mut app = synced_ready_app();
+    let mut account = gh_account(Some("octo"));
+    account.name = Some(MARKED.to_string());
+    account.noreply_email = Some(MARKED.to_string());
+    account.verified_emails = vec![MARKED.to_string()];
+    let _ = app.update(Message::AccountStatusLoaded(account));
+
+    let account = app.account_status.clone().expect("account");
+    assert_eq!(account.name.as_deref(), Some(MARKED));
+    assert_eq!(account.noreply_email.as_deref(), Some(MARKED));
+    assert_eq!(account.verified_emails, [MARKED]);
+    draw_every_step(&mut app);
+}
+
 /// The account and its repositories, whose texts also go into fields.
 #[test]
 fn texts_of_the_account_and_its_repositories_are_drawn() {
