@@ -29,7 +29,7 @@ const READ_RETRY_WAIT: Duration = Duration::from_millis(50);
 pub struct UpdateNote {
     /// The version whose installer was started.
     pub installing: Option<Version>,
-    /// Days painted and not committed when the app closed for it.
+    /// Days painted and not committed.
     pub draft: Option<SavedDraft>,
     /// The day the card was last shown, and for which version.
     pub shown: Option<(Version, NaiveDate)>,

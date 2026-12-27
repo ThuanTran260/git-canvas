@@ -2118,7 +2118,7 @@ mod tests {
             let host = with_host.then(|| host(&url).0);
             let (mut app, _) = App::boot_with(services_in(dir.path()), host);
             let _ = app.update(AppMessage::RepoConfigLoaded(Err("io err".to_string())));
-            // A version that does not get this far must find them at its next start.
+            // A version that does not get this far says the same at its next start.
             let note = load_note(dir.path());
             assert_eq!(note.draft, Some(draft.clone()), "host: {with_host}");
             assert_eq!(note.installing, Some(version("999.0.0")), "host: {with_host}");
