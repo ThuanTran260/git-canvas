@@ -1440,6 +1440,27 @@ async fn inspect_repo(
     Ok((status, failed_queries))
 }
 
+/// The status after a change that is done and recorded. It is never an error: a change called
+/// failed is made again by the user, and then it is there twice. When git cannot say (it timed out
+/// on a busy PC), this is `expected`: the status read before the change, with the change added.
+async fn status_after_change(
+    storage: &StorageService,
+    repo_str: &str,
+    expected: RepoStatus,
+) -> RepoStatus {
+    match inspect_repo(storage, repo_str).await {
+        Ok((status, failed_queries)) if failed_queries.is_empty() => status,
+        Ok((_, failed_queries)) => {
+            eprintln!("Status after the change is not complete: {failed_queries:?}");
+            expected
+        }
+        Err(err) => {
+            eprintln!("Failed to read the status after the change: {}", redact_secrets(&err));
+            expected
+        }
+    }
+}
+
 /// Holds both repository locks for a mutating operation: the caller's `repo_mutex`, then the
 /// storage-wide lock shared with `init` and `author`. Always acquired in this order.
 async fn lock_repo<'a>(
@@ -1884,7 +1905,14 @@ pub async fn execute_commit_plan(
                 ),
         });
     }
-    let next_status = get_repo_status(storage, &repo_str).await?;
+    let expected = RepoStatus {
+        head_sha: Some(batch.after_head_sha.clone()),
+        total_commit_count: status.total_commit_count.saturating_add(batch.commit_count),
+        ahead_count: status.ahead_count.saturating_add(batch.commit_count),
+        latest_batch: Some(batch.clone()),
+        ..status
+    };
+    let next_status = status_after_change(storage, &repo_str, expected).await;
     Ok((batch, next_status))
 }
 
@@ -1990,6 +2018,7 @@ pub async fn undo_last_batch(
 
         // HEAD already at the pre-batch state (e.g. an earlier undo could not update the
         // history): only the stale record is left to remove.
+        let mut removed_count = 0;
         if status.head_sha != latest.before_head_sha {
             if status.head_sha.as_deref() != Some(latest.after_head_sha.as_str()) {
                 return Err(
@@ -2016,10 +2045,18 @@ pub async fn undo_last_batch(
                 latest.before_head_sha.as_deref(),
             )
             .await?;
+            removed_count = latest.commit_count;
         }
 
         storage.pop_batch_by_id(&latest.id).await?;
-        let next_status = get_repo_status(storage, &repo_str).await?;
+        let expected = RepoStatus {
+            head_sha: latest.before_head_sha.clone(),
+            total_commit_count: status.total_commit_count.saturating_sub(removed_count),
+            ahead_count: status.ahead_count.saturating_sub(removed_count),
+            latest_batch: storage.get_latest_batch_for_repo(&repo_path).await,
+            ..status
+        };
+        let next_status = status_after_change(storage, &repo_str, expected).await;
         Ok((latest, next_status))
     }
     .await;
@@ -2180,11 +2217,20 @@ async fn push_with_timeout(
         return Err(err_msg);
     }
 
+    let pushed_branch = branch.to_string();
+    let remote_repo_label = status.remote_repo_label.clone();
+    // `push -u` has set the upstream, and it only moves a remote that is not ahead.
+    let expected = RepoStatus {
+        has_upstream: true,
+        ahead_count: 0,
+        behind_count: 0,
+        ..status
+    };
     Ok(PushRepoResponse {
-        pushed_branch: branch.to_string(),
+        pushed_branch,
         pushed_commit_count,
-        remote_repo_label: status.remote_repo_label,
-        status: get_repo_status(storage, &repo_str).await?,
+        remote_repo_label,
+        status: status_after_change(storage, &repo_str, expected).await,
     })
 }
 
@@ -5493,6 +5539,94 @@ mod tests {
 
             repo.undo().await.expect_err("the commits are at the remote");
             assert_eq!(repo.git(&["rev-parse", "HEAD"]).await, head, "{args:?}");
+        }
+    }
+
+    /// Runs `change`, and makes the repository unreadable for git as soon as `done` says that the
+    /// change is made. The status read that follows it fails, as on a PC that is too busy.
+    async fn with_unreadable_end<T>(
+        repo: &RepoFixture,
+        done: impl Fn() -> bool,
+        change: impl std::future::Future<Output = T>,
+    ) -> T {
+        let config = repo.dir.join(".git/config");
+        let mut good = None;
+        let mut change = std::pin::pin!(change);
+        let answer = std::future::poll_fn(|cx| {
+            let polled = change.as_mut().poll(cx);
+            if polled.is_pending() && good.is_none() && done() {
+                good = Some(std::fs::read(&config).expect("config"));
+                std::fs::write(&config, "[core]\n\trepositoryformatversion = x\n").expect("break");
+            }
+            polled
+        })
+        .await;
+        get_repo_status(&repo.storage, &repo.path).await.expect_err("git cannot read it");
+        std::fs::write(&config, good.expect("the end of the change was seen")).expect("mend");
+        answer
+    }
+
+    fn batches_on_disk(repo: &RepoFixture) -> usize {
+        std::fs::read_to_string(repo.history_file())
+            .map_or(0, |text| text.matches("\"afterHeadSha\"").count())
+    }
+
+    /// Told that it failed, the user creates the same days again and has them twice.
+    #[tokio::test]
+    async fn commits_that_are_made_are_not_called_failed_when_the_status_cannot_be_read() {
+        let repo = RepoFixture::new().await;
+        repo.add_bare_origin().await;
+        let real = || get_repo_status(&repo.storage, &repo.path);
+
+        let made = with_unreadable_end(&repo, || batches_on_disk(&repo) == 1, repo.execute(2)).await;
+        let (first, status) = made.expect("the first commits of the branch are there");
+        assert_eq!(repo.main_sha().await, first.after_head_sha);
+        assert_eq!(status.ahead_count, 2);
+        assert_eq!(status, real().await.expect("status"));
+
+        repo.push(true).await.expect("push");
+        let made = with_unreadable_end(&repo, || batches_on_disk(&repo) == 2, repo.execute(3)).await;
+        let (second, status) = made.expect("the commits are there");
+        assert_eq!(repo.storage.read_history().await, vec![first, second]);
+        assert_eq!((status.total_commit_count, status.ahead_count), (5, 3));
+        assert_eq!(status, real().await.expect("status"));
+    }
+
+    #[tokio::test]
+    async fn an_undo_that_is_done_is_not_called_failed_when_the_status_cannot_be_read() {
+        let repo = RepoFixture::new().await;
+        repo.add_bare_origin().await;
+        let real = || get_repo_status(&repo.storage, &repo.path);
+        repo.execute(2).await.expect("first batch");
+        let undone = with_unreadable_end(&repo, || batches_on_disk(&repo) == 0, repo.undo()).await;
+        let (_, status) = undone.expect("back to an unborn branch");
+        assert_eq!((status.head_sha.as_ref(), status.total_commit_count), (None, 0));
+        assert_eq!(status, real().await.expect("status"));
+
+        let (first, _) = repo.execute(2).await.expect("first batch again");
+        repo.push(true).await.expect("push");
+        repo.execute(3).await.expect("second batch");
+        let undone = with_unreadable_end(&repo, || batches_on_disk(&repo) == 1, repo.undo()).await;
+        let (_, status) = undone.expect("back to the first batch");
+        assert_eq!(status.latest_batch.as_ref(), Some(&first));
+        assert_eq!((status.total_commit_count, status.ahead_count), (2, 0));
+        assert_eq!(status, real().await.expect("status"));
+    }
+
+    #[tokio::test]
+    async fn a_push_that_is_done_is_not_called_failed_when_the_status_cannot_be_read() {
+        let repo = RepoFixture::new().await;
+        repo.add_bare_origin().await;
+        let at_remote = || std::fs::read_to_string(repo.dir.join(".git/refs/remotes/origin/main"));
+        for count in [2, 3] {
+            let (batch, _) = repo.execute(count).await.expect("batch");
+            let done = || at_remote().is_ok_and(|sha| sha.trim() == batch.after_head_sha);
+            let pushed = with_unreadable_end(&repo, done, repo.push(true)).await;
+            let pushed = pushed.expect("the commits are at the remote");
+            assert_eq!(pushed.pushed_commit_count, count as u32);
+            assert_eq!((pushed.status.has_upstream, pushed.status.ahead_count), (true, 0));
+            let real = get_repo_status(&repo.storage, &repo.path).await.expect("status");
+            assert_eq!(pushed.status, real);
         }
     }
 
