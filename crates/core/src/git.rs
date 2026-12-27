@@ -582,6 +582,7 @@ pub fn parse_porcelain_branch_status(output: Option<&str>) -> ParsedPorcelainBra
     let mut head_sha: Option<String> = None;
     let mut branch: Option<String> = None;
     let mut is_detached_head = false;
+    let mut has_configured_upstream = false;
     let mut has_upstream = false;
     let mut ahead_count: u32 = 0;
     let mut behind_count: u32 = 0;
@@ -629,11 +630,12 @@ pub fn parse_porcelain_branch_status(output: Option<&str>) -> ParsedPorcelainBra
                 is_detached_head = false;
             }
         } else if let Some(rest) = header.strip_prefix("branch.upstream ") {
-            if !rest.trim().is_empty() {
-                has_upstream = true;
-            }
+            has_configured_upstream = !rest.trim().is_empty();
         } else if let Some(rest) = header.strip_prefix("branch.ab ") {
             if let Some(caps) = BRANCH_AB_RE.captures(rest.trim()) {
+                // Only here has git compared the branch with a tracking ref. A clone of an empty
+                // repository names an upstream that is not there, and says nothing of its commits.
+                has_upstream = has_configured_upstream;
                 ahead_count = caps
                     .get(1)
                     .and_then(|m| m.as_str().parse::<u32>().ok())
@@ -5301,5 +5303,105 @@ mod tests {
         ] {
             assert!(!git_reads_attributes_from_tree(output), "{output}");
         }
+    }
+
+    /// What a clone of an empty repository looks like: an upstream, and no tracking ref.
+    #[tokio::test]
+    async fn an_upstream_without_a_tracking_ref_counts_as_not_pushed() {
+        let repo = RepoFixture::new().await;
+        repo.add_bare_origin().await;
+        repo.git(&["config", "branch.main.remote", "origin"]).await;
+        repo.git(&["config", "branch.main.merge", "refs/heads/main"]).await;
+
+        let (_, status) = repo.execute(3).await.expect("batch");
+        assert_eq!(status.ahead_count, 3);
+        assert!(!crate::draft::is_batch_pushed(Some(&status)));
+
+        let pushed = repo.push(true).await.expect("push");
+        assert_eq!(pushed.pushed_commit_count, 3);
+        assert_eq!(pushed.status.ahead_count, 0);
+        assert!(pushed.status.has_upstream);
+        assert!(crate::draft::is_batch_pushed(Some(&pushed.status)));
+    }
+
+    /// The same with a real `git clone` of an empty repository, before and after the commits.
+    #[tokio::test]
+    async fn commits_in_a_clone_of_an_empty_repository_wait_for_the_push() {
+        let repo = RepoFixture::new().await;
+        let bare = repo.add_bare_origin().await;
+        let clone = repo.tmp.path().join("clone");
+        run_test_git(
+            &["clone", &bare.to_string_lossy(), &clone.to_string_lossy()],
+            repo.tmp.path(),
+        )
+        .await;
+        let path = clone.to_string_lossy().into_owned();
+        let status = get_repo_status(&repo.storage, &path).await.expect("status");
+        assert_eq!(status.unsafe_config_key, None, "a clone is accepted");
+        assert_eq!((status.total_commit_count, status.ahead_count), (0, 0));
+        update_local_author(&repo.storage, &path, "Thuan Test", "test@example.com")
+            .await
+            .expect("author");
+        let (_, status) = execute_commit_plan(&repo.storage, &repo.mutex, &path, sample_plan(3))
+            .await
+            .expect("batch");
+        let at_remote = run_test_git(&["for-each-ref"], &bare).await;
+        assert_eq!(at_remote, "", "nothing is at the remote");
+        assert_eq!(status.ahead_count, 3);
+        assert!(!crate::draft::is_batch_pushed(Some(&status)));
+
+        let (_, status) = undo_last_batch(&repo.storage, &repo.mutex, &path).await.expect("undo");
+        assert_eq!((status.total_commit_count, status.ahead_count), (0, 0));
+    }
+
+    /// The other side: with a tracking ref the counts stay what git says.
+    #[tokio::test]
+    async fn a_pushed_behind_or_deleted_upstream_is_counted_as_it_is() {
+        let repo = RepoFixture::new().await;
+        let bare = repo.add_bare_origin().await;
+        repo.execute(2).await.expect("batch");
+        let pushed = repo.push(true).await.expect("push").status;
+        assert_eq!((pushed.has_upstream, pushed.ahead_count, pushed.behind_count), (true, 0, 0));
+        assert!(crate::draft::is_batch_pushed(Some(&pushed)));
+
+        // One local commit more.
+        let (_, ahead) = repo.execute(1).await.expect("second batch");
+        assert_eq!((ahead.has_upstream, ahead.ahead_count), (true, 1));
+        assert!(!crate::draft::is_batch_pushed(Some(&ahead)));
+        repo.push(true).await.expect("second push");
+
+        // Two commits more at the remote, made by another clone.
+        let other = repo.tmp.path().join("other");
+        run_test_git(&["clone", &bare.to_string_lossy(), &other.to_string_lossy()], repo.tmp.path())
+            .await;
+        for _ in 0..2 {
+            run_test_git(
+                &[
+                    "-c", "user.name=O", "-c", "user.email=o@example.com",
+                    "commit", "--allow-empty", "-m", "x",
+                ],
+                &other,
+            )
+            .await;
+        }
+        run_test_git(&["push", "origin", "main"], &other).await;
+        repo.git(&["fetch", "origin"]).await;
+        let behind = get_repo_status(&repo.storage, &repo.path).await.expect("behind");
+        assert_eq!((behind.has_upstream, behind.ahead_count, behind.behind_count), (true, 0, 2));
+        assert!(crate::draft::is_batch_pushed(Some(&behind)));
+
+        // A global setting that turns the counts off does not reach the porcelain format.
+        repo.git(&["config", "status.aheadBehind", "false"]).await;
+        let raw = repo.git(&["status", "--porcelain=v2", "--branch"]).await;
+        assert!(raw.contains("# branch.ab +0 -2"), "{raw}");
+        repo.git(&["config", "--unset", "status.aheadBehind"]).await;
+
+        // The branch is deleted at the remote, and the user fetches with --prune.
+        run_test_git(&["update-ref", "-d", "refs/heads/main"], &bare).await;
+        repo.git(&["fetch", "--prune", "origin"]).await;
+        let gone = get_repo_status(&repo.storage, &repo.path).await.expect("gone");
+        assert_eq!(gone.ahead_count, 3, "nothing of it is at the remote");
+        let again = repo.push(true).await.expect("push again");
+        assert_eq!((again.pushed_commit_count, again.status.ahead_count), (3, 0));
     }
 }
