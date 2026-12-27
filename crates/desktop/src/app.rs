@@ -1,5 +1,7 @@
 use git_canvas_core::lang::{self, Lang};
 use git_canvas_core::{t, tf};
+use git_canvas_core::browse::patch::{drawable, ends_the_shaper, unsafe_to_draw};
+use git_canvas_core::update::{note_path, SavedDraft};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,7 +15,7 @@ use git_canvas_core::draft::{
     adjust_cell, auto_fill_changed_nothing, boot_fetch_request, contribution_lock_from, form_value,
     is_author_save_disabled, is_batch_pushed, is_large_batch_confirmed, is_origin_save_disabled,
     keep_for_repo, paint_cell, preview_input_key, startup_identity, validate_schedule,
-    visible_plan_from, BootFetchParams, ContributionLock,
+    visible_plan_from, BootFetchParams, ContributionLock, MAX_PLANNED_COUNT,
 };
 use git_canvas_core::gh_cli::evaluate_email_match;
 use git_canvas_core::git::SAFE_BATCH_WARNING_THRESHOLD;
@@ -168,6 +170,9 @@ const ACTION_HOLD_DURATION: Duration = Duration::from_millis(1100);
 /// Two clicks within this time are a double click (the default of Windows).
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
+/// How often the app looks whether unsaved painted days are due to be written.
+const SAVE_TICK: Duration = Duration::from_millis(500);
+
 const AVATAR_MAX_DIM: u32 = 36;
 const MAX_AVATAR_DECODE_DIM: u32 = 4096;
 
@@ -176,6 +181,11 @@ pub struct DecodedAvatar {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+}
+
+/// One line made safe to draw: some characters end the text shaper.
+fn clean_line(text: &mut String) {
+    *text = text.replace(unsafe_to_draw, " ");
 }
 
 fn avatar_decode_limits() -> ::image::Limits {
@@ -276,6 +286,8 @@ pub enum Message {
     WindowOpened(iced::window::Id),
     WindowRescaled(f32),
     CloseRequested(iced::window::Id),
+    /// Sent while painted days wait to be written into the note, with the time.
+    SaveDays(Instant),
     /// The logical size of the monitor the window opened on.
     MonitorMeasured(Option<Size>),
     HeatmapPaint(String, PaintOrigin),
@@ -454,6 +466,10 @@ pub struct App {
     /// Commits per day sent to the in-flight Execute; cleared from the draft and
     /// recorded as pending once it succeeds.
     pub executing_counts: BTreeMap<String, u32>,
+    /// What undoing put on days of the draft that have not been painted since.
+    restored_counts: BTreeMap<String, u32>,
+    /// The `grid_revision` whose painted days, year and switch the update has been told.
+    watched_revision: u64,
     /// Commits created locally but not pushed yet, plus pushed days GitHub has not shown.
     pub pending_push: PendingPush,
     /// Days whose commits are queued for the next push; drawn with a pending marker.
@@ -570,6 +586,7 @@ fn from_the_person(message: &Message) -> bool {
             | Message::WindowOpened(_)
             | Message::WindowRescaled(_)
             | Message::CloseRequested(_)
+            | Message::SaveDays(_)
             | Message::MonitorMeasured(_)
             | Message::AccountStatusLoaded(_)
             | Message::AvatarDecoded(..)
@@ -817,6 +834,8 @@ impl App {
             fetched_days,
             draft_counts,
             executing_counts: BTreeMap::new(),
+            restored_counts: BTreeMap::new(),
+            watched_revision: 1,
             pending_push: PendingPush::default(),
             pending_dates: BTreeSet::new(),
             brush_count: 4,
@@ -1705,7 +1724,102 @@ impl App {
             planned_day_count: planned_entries.len(),
             max_cell_count: counts.max().unwrap_or(0),
             lock_unverified: lock.lock_unverified,
+            earlier_run_commits: self.earlier_run_commits(),
             stagger: Stagger::from_anim(&self.anim),
+        }
+    }
+
+    /// The commits that wait for a push and that "Empty days only" knows nothing of: none of
+    /// this run is pending.
+    fn earlier_run_commits(&self) -> u32 {
+        self.repo_status
+            .as_ref()
+            .filter(|_| self.only_empty_cells && self.pending_push.is_empty())
+            .map_or(0, |status| status.ahead_count)
+    }
+
+    /// The painted days, year and switch as the note is to hold them.
+    fn painted(&self) -> Option<SavedDraft> {
+        update::as_saved(self.year_option, &self.draft_counts, self.only_empty_cells)
+    }
+
+    fn note_file(&self) -> String {
+        note_path(self.services.storage.storage_dir()).display().to_string()
+    }
+
+    /// Days of a note this run could not read at its start are painted too, before anything is
+    /// written over it; days painted since win. `Err` as `save_days`.
+    fn paint_unseen_days(&mut self, now: Instant) -> Result<(), bool> {
+        // With nothing painted nothing is written.
+        if self.draft_counts.is_empty() {
+            return Ok(());
+        }
+        let storage_dir = self.services.storage.storage_dir();
+        let Some(unseen) = self.updates.read_unseen(storage_dir, self.today, now)? else {
+            return Ok(());
+        };
+        for (date, count) in unseen.counts {
+            self.draft_counts.entry(date).or_insert(count);
+        }
+        self.invalidate_preview();
+        self.rebuild_heatmap_grid();
+        Ok(())
+    }
+
+    /// Writes what is painted into the note, if that holds something else. `Err` when it could
+    /// not, with `true` if that has not been said yet.
+    fn save_days(&mut self, now: Instant) -> Result<(), bool> {
+        // Nothing is written while commits are made: the days of the batch are out of the file.
+        if self.session.running_activity() == Some(ActivityKind::Execute) {
+            return Ok(());
+        }
+        self.paint_unseen_days(now)?;
+        let painted = self.painted();
+        self.updates.save(self.services.storage.storage_dir(), painted, now)
+    }
+
+    /// As `save_days`, and says so once when it does not work.
+    fn save_days_or_say(&mut self, now: Instant) {
+        if self.save_days(now) == Err(true) {
+            let file = self.note_file();
+            self.toasts.push(
+                ToastKind::Error,
+                tf!(
+                    "Chưa lưu được ngày đã tô vào {file}. Ngày vẫn còn trên màn hình, app sẽ \
+                     thử lại.",
+                    "Could not save the painted days to {file}. They are still on screen, and \
+                     the app will try again."
+                ),
+                Instant::now(),
+            );
+        }
+    }
+
+    /// The days that are about to become commits leave the note. `false` when they may still be
+    /// in it.
+    fn take_batch_out_of_note(&mut self, now: Instant) -> bool {
+        if self.paint_unseen_days(now).is_err() {
+            return false;
+        }
+        let painted = self.painted();
+        let storage_dir = self.services.storage.storage_dir();
+        self.updates.before_commits(storage_dir, painted, &self.executing_counts, now)
+    }
+
+    /// Days of an undone batch, to be made again: painted as before, except where something else
+    /// has been painted since. A day that still holds what an earlier undo put there gets this
+    /// batch on top.
+    fn paint_again(&mut self, days: BTreeMap<String, u32>) {
+        for (date, count) in days {
+            let count = match self.draft_counts.get(&date) {
+                None => count,
+                Some(now) if self.restored_counts.get(&date) == Some(now) => {
+                    (now + count).min(MAX_PLANNED_COUNT)
+                }
+                Some(_) => continue,
+            };
+            self.draft_counts.insert(date.clone(), count);
+            self.restored_counts.insert(date, count);
         }
     }
 
@@ -2045,6 +2159,10 @@ impl App {
         if self.boot_takes_enter() {
             subs.push(iced::event::listen_with(boot::key_event));
         }
+        let creating = self.session.running_activity() == Some(ActivityKind::Execute);
+        if self.updates.days_wait() && !creating {
+            subs.push(iced::time::every(SAVE_TICK).map(Message::SaveDays));
+        }
         if self.commit_ticks.as_ref().is_some_and(|ticks| !ticks.is_over()) {
             subs.push(iced::event::listen_with(commit_ticks_event));
         }
@@ -2085,6 +2203,12 @@ impl App {
             self.end_commit_ticks();
         }
         let mut task = self.handle_message(message);
+        // Every change of the painted days, the year or the switch builds the grid anew.
+        if self.grid_revision != self.watched_revision {
+            self.watched_revision = self.grid_revision;
+            let painted = self.painted();
+            self.updates.watch(painted, Instant::now());
+        }
         self.settle_flights();
         // The map takes the keys when the drawer goes, and when it replaces the panel that asks
         // for an account.
@@ -2194,6 +2318,12 @@ impl App {
                     // The person brought the card back, to press it.
                     update::Message::Open => self.card_put_away = None,
                     _ => {}
+                }
+                use update::Message as Press;
+                if matches!(message, Press::Install | Press::Downloaded(Ok(_))) {
+                    // Days of a note not read yet are painted before the hand-over writes it.
+                    // If it cannot be read, the hand-over says so.
+                    let _ = self.paint_unseen_days(Instant::now());
                 }
                 let unseen = self.update_card_unseen();
                 let context = update::Context {
@@ -2319,7 +2449,11 @@ impl App {
                 self.window_focused = true;
                 self.apply_today(chrono::Local::now().date_naive());
             }
-            Message::WindowUnfocused => self.window_focused = false,
+            Message::WindowUnfocused => {
+                self.window_focused = false;
+                // A shutdown brings no close message, and mostly starts with a click elsewhere.
+                self.save_days_or_say(Instant::now());
+            }
             Message::WindowResized(size) => {
                 let minimized = size.width < 1.0 || size.height < 1.0;
                 // The places the squares fly between have moved.
@@ -2339,6 +2473,11 @@ impl App {
                 }
                 self.window_minimized = minimized;
             }
+            Message::SaveDays(now) => {
+                if self.updates.save_is_due(now) {
+                    self.save_days_or_say(now);
+                }
+            }
             Message::CloseRequested(id) => {
                 // Quitting mid-operation can leave commits without undo history or kill a push.
                 if self.session.is_repo_busy() {
@@ -2350,16 +2489,19 @@ impl App {
                         ),
                         Instant::now(),
                     );
+                } else if self.save_days(Instant::now()).is_err() && self.updates.hold_close() {
+                    let file = self.note_file();
+                    self.toasts.push(
+                        ToastKind::Error,
+                        tf!(
+                            "Chưa lưu được ngày đã tô vào {file}. Bấm đóng lần nữa để thoát \
+                             mà không lưu.",
+                            "Could not save the painted days to {file}. Close again to leave \
+                             without saving them."
+                        ),
+                        Instant::now(),
+                    );
                 } else {
-                    self.updates.closing(&update::Context {
-                        storage_dir: self.services.storage.storage_dir(),
-                        busy: false,
-                        unseen: self.update_card_unseen(),
-                        today: self.today,
-                        year: self.year_option,
-                        draft: &self.draft_counts,
-                        only_empty_cells: self.only_empty_cells,
-                    });
                     return iced::window::close(id);
                 }
             }
@@ -2375,6 +2517,7 @@ impl App {
                     brush,
                     self.session.is_repo_busy(),
                 ) {
+                    self.restored_counts.remove(&date);
                     self.handover.arm(StepId::Paint);
                     self.invalidate_preview();
                     self.rebuild_heatmap_grid();
@@ -2399,6 +2542,7 @@ impl App {
                 self.focused_date = Some(date.clone());
                 let before = self.visible_cell(&date);
                 if paint_cell(&mut self.draft_counts, &date, 0, self.session.is_repo_busy()) {
+                    self.restored_counts.remove(&date);
                     self.invalidate_preview();
                     self.rebuild_heatmap_grid();
                     if let Some((cell, old_level)) = before {
@@ -2421,6 +2565,7 @@ impl App {
                 let before = self.visible_cell(&date);
                 if !self.session.is_repo_busy() && adjust_cell(&mut self.draft_counts, &date, delta)
                 {
+                    self.restored_counts.remove(&date);
                     self.handover.arm(StepId::Paint);
                     self.invalidate_preview();
                     self.rebuild_heatmap_grid();
@@ -2588,6 +2733,10 @@ impl App {
                                 Instant::now(),
                             );
                         } else {
+                            let before = &self.draft_counts;
+                            self.restored_counts.retain(|date, _| {
+                                plan.next_draft.get(date) == before.get(date)
+                            });
                             self.draft_counts = plan.next_draft;
                             self.handover.arm(StepId::Paint);
                             self.invalidate_preview();
@@ -2624,7 +2773,15 @@ impl App {
                     return Self::load_account_task(&self.services, true);
                 }
             }
-            Message::AccountStatusLoaded(account) => {
+            Message::AccountStatusLoaded(mut account) => {
+                // Its texts are shown, and some go into fields.
+                let texts = [&mut account.login, &mut account.error];
+                texts.into_iter().flatten().for_each(clean_line);
+                // The name and the addresses fill the author: their direction marks stay.
+                let author = [&mut account.name, &mut account.noreply_email];
+                for text in author.into_iter().flatten().chain(&mut account.verified_emails) {
+                    *text = text.replace(ends_the_shaper, " ");
+                }
                 self.account_loading = false;
                 let key_before = self.current_preview_input_key();
                 // `None` until a first account status exists: nothing to replace yet.
@@ -2891,7 +3048,8 @@ impl App {
                     }
                     Err(err) => {
                         self.config_loaded = false;
-                        self.config_error = Some(err);
+                        // Drawn as it is, not through a toast or a notice.
+                        self.config_error = Some(drawable(&err));
                         self.maybe_settle_startup();
                     }
                 }
@@ -3152,7 +3310,16 @@ impl App {
                 }
                 self.repos_loading = false;
                 match result {
-                    Ok(repos) => {
+                    Ok(mut repos) => {
+                        for repo in &mut repos {
+                            let texts = [
+                                &mut repo.full_name,
+                                &mut repo.name,
+                                &mut repo.default_branch,
+                                &mut repo.clone_url,
+                            ];
+                            texts.into_iter().for_each(clean_line);
+                        }
                         self.repos = repos;
                         self.repos_error = None;
                     }
@@ -3374,6 +3541,21 @@ impl App {
                     *self.executing_counts.entry(commit.date.clone()).or_insert(0) += 1;
                 }
                 let repo_path = self.bound_repo_path().to_string();
+                if !self.take_batch_out_of_note(Instant::now()) {
+                    self.executing_counts.clear();
+                    let file = self.note_file();
+                    self.toasts.push(
+                        ToastKind::Error,
+                        tf!(
+                            "Chưa tạo commit: không sửa được {file}, file còn có thể giữ ngày \
+                             của đợt này. Đóng chương trình đang giữ file rồi thử lại.",
+                            "No commits were made: {file} may still hold days of this batch and \
+                             cannot be changed. Close what holds the file and try again."
+                        ),
+                        Instant::now(),
+                    );
+                    return Task::none();
+                }
                 self.handover.arm(StepId::Commits);
                 self.session.activity_start(ActivityKind::Execute);
                 let services = Arc::clone(&self.services);
@@ -3391,6 +3573,7 @@ impl App {
                     let count = resp.batch.commit_count;
                     let executed = std::mem::take(&mut self.executing_counts);
                     self.draft_counts.retain(|date, _| !executed.contains_key(date));
+                    self.restored_counts.retain(|date, _| self.draft_counts.contains_key(date));
                     self.pending_push.record_batch(&resp.batch.id, executed);
                     // Step 4 stays for its ticks if it was seen when the reply came.
                     let seen = self.session.selected_step_id == StepId::Commits
@@ -3458,7 +3641,9 @@ impl App {
                 Ok(resp) => {
                     self.session.activity_end(ActivityKind::Undo, true);
                     let count = resp.undone_batch.commit_count;
-                    self.pending_push.undo_batch(&resp.undone_batch.id);
+                    let undone = self.pending_push.undo_batch(&resp.undone_batch.id);
+                    self.paint_again(undone.unwrap_or_default());
+                    self.invalidate_preview();
                     self.rebuild_heatmap_grid();
                     self.last_created_batch = None;
                     self.just_pushed = false;
@@ -3657,6 +3842,7 @@ impl App {
                     self.draft_counts.retain(|date, _| {
                         date.as_str() < start.as_str() || date.as_str() > end.as_str()
                     });
+                    self.restored_counts.retain(|date, _| self.draft_counts.contains_key(date));
                     self.invalidate_preview();
                     self.rebuild_heatmap_grid();
                     let cleared = drafted
@@ -4312,6 +4498,11 @@ impl App {
         .into()
     }
 
+    /// Until when a press on the place of a card put away is the rest of a double click.
+    fn card_place_shut_until(&self) -> Option<Instant> {
+        self.card_put_away.map(|at| at + DOUBLE_CLICK)
+    }
+
     /// The boot screen or the autofill window is up, or still on its way out: no update card.
     fn update_card_covered(&self) -> bool {
         self.boot_screen_up() || self.autofill_modal.open || self.anim.is_modal_visible()
@@ -4498,8 +4689,8 @@ impl App {
         });
         // For a moment after "Hide" and "Later" the card's place takes no press, also when the
         // card has come back there by itself.
-        let shut = self.card_put_away.filter(|_| !covered);
-        root = root.push(update_card::keep_place(drawn, shut.map(|at| at + DOUBLE_CLICK)));
+        let shut = self.card_place_shut_until().filter(|_| !covered);
+        root = root.push(update_card::keep_place(drawn, shut));
         // The wallpaper under it, and the blocked panels, are the shell's (`SurfaceInput`).
         if self.anim.is_boot_splash_visible() {
             root = root.push(boot::boot_screen(
@@ -4517,16 +4708,24 @@ impl App {
             toast_stack(&self.toasts, Message::DismissToast),
             measured.map(|card| card.map(Message::Update)),
         ));
-        wave_scope(root, &self.waves)
+        crate::widgets::safe_paste::safe_paste(wave_scope(root, &self.waves))
     }
 }
 
 #[cfg(test)]
 #[allow(dead_code)]
 impl App {
-    /// As if `ago` had passed since "Hide" or "Later" was pressed.
+    /// As if `ago` had passed since "Hide" or "Later" was pressed, however long the machine
+    /// takes until the next press: within a double click the place stays shut for a minute.
+    /// `the_place_of_the_card_is_shut_for_a_double_click` holds the length itself.
     pub fn card_put_away_for_test(&mut self, ago: Duration) {
-        self.card_put_away = self.card_put_away.and(Instant::now().checked_sub(ago));
+        let now = Instant::now();
+        let at = if ago < DOUBLE_CLICK {
+            now.checked_add(Duration::from_secs(60))
+        } else {
+            now.checked_sub(ago)
+        };
+        self.card_put_away = self.card_put_away.and(at);
     }
 
     pub fn apply_today_for_test(&mut self, today: NaiveDate) {
@@ -4564,15 +4763,27 @@ pub mod tests {
     use git_canvas_core::models::{ContributionsSource, PlannedCommit};
     use git_canvas_core::storage::{StoragePaths, StorageService};
 
+    /// A storage folder that no other test sees, removed when the test's thread ends: the app
+    /// writes the painted days into it.
+    fn own_storage_dir() -> PathBuf {
+        type Folders = std::cell::RefCell<Vec<tempfile::TempDir>>;
+        thread_local!(static FOLDERS: Folders = Default::default());
+        let folder = tempfile::tempdir().expect("temp dir");
+        let path = folder.path().to_path_buf();
+        FOLDERS.with_borrow_mut(|folders| folders.push(folder));
+        path
+    }
+
     pub fn test_services() -> Arc<AppServices> {
+        let storage_dir = own_storage_dir();
         let storage = StorageService::new(
             StoragePaths {
-                config_file: PathBuf::from(r"C:\ContribFillerTests\app-data\.tool-config.json"),
-                history_file: PathBuf::from(r"C:\ContribFillerTests\app-data\.tool-history.json"),
+                config_file: storage_dir.join(".tool-config.json"),
+                history_file: storage_dir.join(".tool-history.json"),
                 default_repo_path: PathBuf::from(r"C:\ContribFillerTests\default-repo"),
             },
             PathBuf::from(r"C:\ContribFillerTests\app-root"),
-            vec![PathBuf::from(r"C:\ContribFillerTests\app-data")],
+            vec![storage_dir],
         );
         Arc::new(AppServices {
             storage,
@@ -7461,6 +7672,25 @@ pub mod tests {
         assert_eq!(task.units(), 1, "window is closed");
     }
 
+    /// Painted days are kept over a close; what became commits is not painted again.
+    #[test]
+    fn days_that_became_commits_are_not_painted_again_at_the_next_start() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut app = synced_ready_app();
+        app.services = crate::views::update_card::test_support::services_in(dir.path());
+        // A past year: the next start drops days that are after its own today.
+        let year = app.today.year() - 1;
+        app.year_option = YearOption::Specific(year);
+        app.only_empty_cells = false;
+        let (made, left) = (format!("{year}-03-02"), format!("{year}-07-09"));
+        app.draft_counts.insert(left.clone(), 4);
+        execute_through_preview(&mut app, "b1", &made, 3);
+        let _ = app.update(Message::CloseRequested(iced::window::Id::unique()));
+
+        let (next, _) = App::boot(Arc::clone(&app.services));
+        assert_eq!(next.draft_counts, BTreeMap::from([(left, 4)]));
+    }
+
     #[test]
     fn close_request_allowed_while_only_syncing() {
         let (mut app, _) = App::boot(test_services());
@@ -7936,6 +8166,114 @@ pub mod tests {
         assert_eq!(grid_cell(&app, &d2).existing_count, 0);
     }
 
+    fn undo_reply(id: &str, count: u32, left: u32) -> Message {
+        let mut undone = sample_execute_response().batch;
+        undone.id = id.to_string();
+        undone.commit_count = count;
+        Message::UndoCommitsCompleted(Ok(UndoResponse {
+            undone_batch: undone,
+            status: sample_repo_status_for_app(left),
+        }))
+    }
+
+    #[test]
+    fn undo_gives_the_painted_days_back() {
+        let mut app = synced_ready_app();
+        let day = days_ago(&app, 1);
+        execute_through_preview(&mut app, "b1", &day, 3);
+        assert!(app.draft_counts.is_empty());
+        // A preview made before the undo does not hold the days that come back.
+        app.preview = Some(sample_preview_with_commit());
+        app.session.activity_start(ActivityKind::Undo);
+        let _ = app.update(undo_reply("b1", 3, 0));
+
+        assert_eq!(app.draft_counts.get(&day).copied(), Some(3));
+        let cell = grid_cell(&app, &day);
+        assert_eq!((cell.existing_count, cell.planned_count), (0, 3), "drawn as painted");
+        assert!(cell.display_level > 0);
+        assert_eq!(app.heatmap_grid.total_planned, 3);
+        assert!(app.preview.is_none());
+        assert!(app.pending_push.is_empty());
+    }
+
+    /// What was painted since then wins, and only the undone batch comes back.
+    #[test]
+    fn undo_does_not_touch_what_was_painted_since() {
+        let mut app = synced_ready_app();
+        app.only_empty_cells = false;
+        let (d1, d2) = (days_ago(&app, 1), days_ago(&app, 2));
+        execute_through_preview(&mut app, "b1", &d1, 2);
+        execute_through_preview(&mut app, "b2", &d2, 4);
+        app.draft_counts.insert(d2.clone(), 9);
+        app.session.activity_start(ActivityKind::Undo);
+        let _ = app.update(undo_reply("b2", 4, 2));
+        assert_eq!(app.draft_counts, BTreeMap::from([(d2, 9)]));
+
+        // A batch of an earlier run: its days are not known.
+        app.session.activity_start(ActivityKind::Undo);
+        let _ = app.update(undo_reply("from before", 7, 0));
+        assert_eq!(app.draft_counts.len(), 1);
+    }
+
+    /// Two batches on one day, undone one after the other; the day holds at most 50.
+    #[test]
+    fn two_batches_of_one_day_give_their_sum_back() {
+        for (first, second, sum) in [(3, 2, 5), (30, 30, 50)] {
+            let mut app = synced_ready_app();
+            app.only_empty_cells = false;
+            let day = days_ago(&app, 1);
+            execute_through_preview(&mut app, "b1", &day, first);
+            execute_through_preview(&mut app, "b2", &day, second);
+            app.session.activity_start(ActivityKind::Undo);
+            let _ = app.update(undo_reply("b2", second, first));
+            assert_eq!(app.draft_counts.get(&day).copied(), Some(second));
+            app.session.activity_start(ActivityKind::Undo);
+            let _ = app.update(undo_reply("b1", first, 0));
+            assert_eq!(app.draft_counts.get(&day).copied(), Some(sum));
+        }
+    }
+
+    /// Painted again between the two, also with the same number, the day is the user's.
+    #[test]
+    fn a_day_painted_between_two_undos_is_not_added_to() {
+        let mut app = synced_ready_app();
+        app.only_empty_cells = false;
+        let day = days_ago(&app, 1);
+        execute_through_preview(&mut app, "b1", &day, 3);
+        execute_through_preview(&mut app, "b2", &day, 2);
+        app.session.activity_start(ActivityKind::Undo);
+        let _ = app.update(undo_reply("b2", 2, 3));
+        let _ = app.update(Message::HeatmapErase(day.clone()));
+        let _ = app.update(Message::SetBrushCount(2));
+        let _ = app.update(Message::HeatmapPaint(day.clone(), PaintOrigin::Press));
+        assert_eq!(app.draft_counts.get(&day).copied(), Some(2));
+        app.session.activity_start(ActivityKind::Undo);
+        let _ = app.update(undo_reply("b1", 3, 0));
+        assert_eq!(app.draft_counts.get(&day).copied(), Some(2));
+    }
+
+    /// Auto-fill of other days in between leaves the day as the first undo put it back.
+    #[test]
+    fn undoing_two_batches_of_a_day_gives_the_sum_across_an_auto_fill() {
+        let mut app = synced_ready_app();
+        app.only_empty_cells = false;
+        let day = days_ago(&app, 1);
+        execute_through_preview(&mut app, "b1", &day, 3);
+        execute_through_preview(&mut app, "b2", &day, 2);
+        app.session.activity_start(ActivityKind::Undo);
+        let _ = app.update(undo_reply("b2", 2, 3));
+        app.only_empty_cells = true;
+        app.rebuild_heatmap_grid();
+        let _ = app.update(Message::OpenAutoFillModal);
+        let _ = app.update(Message::AutoFillToDateInput(days_ago(&app, 5)));
+        let _ = app.update(Message::AutoFillDensitySlider(100));
+        let _ = app.update(Message::ApplyAutoFill);
+        assert!(app.draft_counts.len() > 1, "Auto-fill painted something");
+        app.session.activity_start(ActivityKind::Undo);
+        let _ = app.update(undo_reply("b1", 3, 0));
+        assert_eq!(app.draft_counts.get(&day).copied(), Some(5));
+    }
+
     #[test]
     fn repo_change_clears_pending() {
         let mut app = synced_ready_app();
@@ -7985,6 +8323,51 @@ pub mod tests {
         let _ = app.update(Message::ToggleOnlyEmptyCells);
         assert!(!app.effective_locked_dates().contains(&d));
         assert_eq!(grid_cell(&app, &d).planned_count, 5);
+    }
+
+    /// "Empty days only" locks the days of commits made in this run only. The others are named
+    /// next to the switch.
+    #[test]
+    fn unpushed_commits_of_an_earlier_run_are_named_in_step_3() {
+        let said = |app: &App| {
+            let size = Size::new(1360.0, 860.0);
+            let (_, op, _) = crate::ui_audit_tests::measure_and_audit(app.view(), size, "earlier");
+            let start = "Có 3 commit chưa push từ lần chạy trước";
+            op.texts.iter().any(|(_, text)| text.starts_with(start))
+        };
+        let with_ahead = |ahead| {
+            let mut app = synced_ready_app();
+            app.repo_status = Some(sample_repo_status_for_app(ahead));
+            let _ = app.update(Message::SelectStep(StepId::Paint));
+            tick_frames(&mut app, 45);
+            app
+        };
+
+        let mut app = with_ahead(3);
+        assert!(said(&app));
+        let _ = app.update(Message::ToggleOnlyEmptyCells);
+        tick_frames(&mut app, 45);
+        assert!(!said(&app), "the switch is off");
+
+        assert!(!said(&with_ahead(0)), "nothing waits for a push");
+
+        // A batch of this run: its days are locked.
+        let mut app = with_ahead(3);
+        app.pending_push.record_batch("b1", BTreeMap::from([(days_ago(&app, 1), 3)]));
+        assert!(!said(&app), "the commits are this run's");
+    }
+
+    #[test]
+    fn the_commands_to_check_by_hand_do_not_push() {
+        let mut app = synced_ready_app();
+        app.repo_status = Some(sample_repo_status_for_app(3));
+        let _ = app.update(Message::SelectStep(StepId::Commits));
+        tick_frames(&mut app, 45);
+        let size = Size::new(1360.0, 860.0);
+        let (_, op, _) = crate::ui_audit_tests::measure_and_audit(app.view(), size, "commands");
+        let said = |wanted: &str| op.texts.iter().any(|(_, text)| text == wanted);
+        assert!(said("git status") && said("git log -n 5 --oneline"), "the checks are there");
+        assert!(!said("git push -u origin main"), "a push is no check");
     }
 
     #[test]
@@ -8364,14 +8747,30 @@ pub mod tests {
         assert_eq!(offset, 300.0, "the old content leaves from where it was read");
 
         // The frame that brings the new content opens it at its top.
-        let t0 = Instant::now().max(app.fx_now);
+        // From the app's clock, not the real one: on a slow machine the time since the last frame
+        // would let the first of these end the leave, and its task is not looked at.
+        let t0 = app.fx_now;
         let _ = app.update(Message::AnimationTick(t0));
+        assert_eq!(app.shown_step(), StepId::Commits, "the leave has begun");
         let task = app.update(Message::AnimationTick(t0 + Duration::from_millis(96)));
         let (viewport, content, offset) =
             run_on_view(&app, &mut tree, widget_operations(task), DETAIL_SCROLL_ID);
         assert_eq!(app.shown_step(), StepId::Paint);
         assert!(content > viewport + 400.0, "the draft list must overflow: {content} in {viewport}");
         assert_eq!(offset, 0.0, "the draft list opens part-way down");
+    }
+
+    #[test]
+    fn the_place_of_the_card_is_shut_for_a_double_click() {
+        let mut app = settled_boot_app();
+        assert_eq!(app.card_place_shut_until(), None);
+        let before = Instant::now();
+        let _ = app.update(Message::Update(update::Message::Later));
+        let after = Instant::now();
+        let until = app.card_place_shut_until().expect("shut");
+        assert!(before + DOUBLE_CLICK <= until && until <= after + DOUBLE_CLICK);
+        let _ = app.update(Message::Update(update::Message::Open));
+        assert_eq!(app.card_place_shut_until(), None);
     }
 
     #[test]

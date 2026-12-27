@@ -203,7 +203,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
+    /// For the tests of a server that says nothing.
     const STALL: Duration = Duration::from_millis(300);
+    /// For all others: a busy machine is not a server that has stopped.
+    const PATIENT: Duration = Duration::from_secs(10);
 
     #[derive(Clone)]
     struct Reply {
@@ -299,11 +302,15 @@ mod tests {
     }
 
     fn client_for(url: &str, https_only: bool) -> UpdateClient {
+        client_waiting(url, https_only, PATIENT)
+    }
+
+    fn client_waiting(url: &str, https_only: bool, stall: Duration) -> UpdateClient {
         UpdateClient::new(
             format!("{url}/feed"),
             format!("{url}/files"),
             vec![test_key()],
-            STALL,
+            stall,
             https_only,
         )
         .expect("client")
@@ -359,9 +366,13 @@ mod tests {
         })
     }
 
-    async fn download(setup: Reply, signature: Reply) -> Result<VerifiedSetup, UpdateError> {
+    async fn download(
+        setup: Reply,
+        signature: Reply,
+        stall: Duration,
+    ) -> Result<VerifiedSetup, UpdateError> {
         let (url, _) = files(setup, signature);
-        client_for(&url, false).download(&offer(SETUP.len() as u64), |_| {}).await
+        client_waiting(&url, false, stall).download(&offer(SETUP.len() as u64), |_| {}).await
     }
 
     /// The desktop runs these futures on a thread pool.
@@ -497,7 +508,7 @@ mod tests {
             ("no signature file", ok(SETUP), not_found(), UpdateError::Network),
             ("no setup file", not_found(), ok(SIGNATURE), UpdateError::Network),
         ] {
-            assert_eq!(download(setup, signature).await.map(|_| ()), Err(error), "{what}");
+            assert_eq!(download(setup, signature, PATIENT).await.map(|_| ()), Err(error), "{what}");
         }
 
         // Refused before anything is asked for.
@@ -515,7 +526,7 @@ mod tests {
         ] {
             let started = Instant::now();
             assert_eq!(
-                download(setup, ok(SIGNATURE)).await.map(|_| ()),
+                download(setup, ok(SIGNATURE), STALL).await.map(|_| ()),
                 Err(UpdateError::Stalled),
                 "{what}"
             );
@@ -529,7 +540,7 @@ mod tests {
         let started = Instant::now();
         // A check that fails is never "the download stopped": nothing was being downloaded.
         assert_eq!(
-            client_for(&url, false).find(version("1.0.0")).await,
+            client_waiting(&url, false, STALL).find(version("1.0.0")).await,
             Err(UpdateError::Network)
         );
         assert!(started.elapsed() < Duration::from_secs(3));
@@ -541,7 +552,7 @@ mod tests {
         ] {
             let started = Instant::now();
             assert_eq!(
-                download(setup, signature).await.map(|_| ()),
+                download(setup, signature, STALL).await.map(|_| ()),
                 Err(UpdateError::Stalled),
                 "{what}"
             );

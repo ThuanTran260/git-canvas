@@ -58,7 +58,8 @@ pub struct ToastStack {
 
 impl ToastStack {
     pub fn push(&mut self, kind: ToastKind, message: impl Into<String>, now: Instant) -> u64 {
-        let message = message.into();
+        // Many hold what git or gh said.
+        let message = git_canvas_core::browse::patch::drawable(&message.into());
 
         if let Some(pos) = self
             .items

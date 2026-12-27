@@ -25,6 +25,7 @@ mod chrome;
 mod diff_text;
 mod failure;
 mod frame;
+mod glyphs;
 mod key;
 mod layout;
 mod load;
@@ -42,6 +43,8 @@ mod tree;
 
 #[cfg(test)]
 mod app_tests;
+#[cfg(test)]
+mod hostile_tests;
 #[cfg(test)]
 mod seam_tests;
 

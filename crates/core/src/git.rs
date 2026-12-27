@@ -11,6 +11,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Child;
 use tokio::sync::{Mutex, MutexGuard};
 
+use crate::browse::patch::{ends_the_shaper, unsafe_to_draw};
 use crate::models::{
     BatchRecord, CommitEntryInput, ParsedPorcelainBranchStatus, PlannedCommit, PushRepoResponse,
     RepoStatus,
@@ -178,6 +179,12 @@ fn already_pushed_message() -> &'static str {
             "Đợt commit này đã được push lên remote; không thể hoàn tác.",
             "This batch of commits has already been pushed and cannot be undone."
         )
+}
+fn on_another_remote_branch_message() -> &'static str {
+    t!(
+        "Đợt commit này đã có trên GitHub dưới một nhánh khác; không thể hoàn tác. Nếu nhánh đó đã bị xóa trên GitHub, hãy chạy `git fetch --prune` trong thư mục rồi thử lại.",
+        "These commits are already at GitHub under another branch and cannot be undone. If that branch has been deleted at GitHub, run `git fetch --prune` in the folder and try again."
+    )
 }
 fn init_not_a_repository_message() -> &'static str {
     t!(
@@ -418,7 +425,11 @@ fn git_failure_message(output: &Output) -> String {
             "git exited with code {:?}.", output.status.code()
         ),
     };
-    redact_secrets(&combined)
+    // git repeats names and values of the repository in what it says. Secrets are hidden before
+    // the cleaning, which would cut a password in two, and again after it.
+    let said = redact_secrets(&combined);
+    let lines: Vec<String> = said.lines().map(printable).collect();
+    redact_secrets(&lines.join("\n"))
 }
 
 fn git_timeout_message(timeout: Duration) -> String {
@@ -582,6 +593,7 @@ pub fn parse_porcelain_branch_status(output: Option<&str>) -> ParsedPorcelainBra
     let mut head_sha: Option<String> = None;
     let mut branch: Option<String> = None;
     let mut is_detached_head = false;
+    let mut has_configured_upstream = false;
     let mut has_upstream = false;
     let mut ahead_count: u32 = 0;
     let mut behind_count: u32 = 0;
@@ -629,11 +641,12 @@ pub fn parse_porcelain_branch_status(output: Option<&str>) -> ParsedPorcelainBra
                 is_detached_head = false;
             }
         } else if let Some(rest) = header.strip_prefix("branch.upstream ") {
-            if !rest.trim().is_empty() {
-                has_upstream = true;
-            }
+            has_configured_upstream = !rest.trim().is_empty();
         } else if let Some(rest) = header.strip_prefix("branch.ab ") {
             if let Some(caps) = BRANCH_AB_RE.captures(rest.trim()) {
+                // Only here has git compared the branch with a tracking ref. A clone of an empty
+                // repository names an upstream that is not there, and says nothing of its commits.
+                has_upstream = has_configured_upstream;
                 ahead_count = caps
                     .get(1)
                     .and_then(|m| m.as_str().parse::<u32>().ok())
@@ -657,9 +670,11 @@ pub fn parse_porcelain_branch_status(output: Option<&str>) -> ParsedPorcelainBra
     }
 }
 
-/// Text from a repository must not break lines or drive a terminal where it is shown.
+/// Text from a repository must not break lines, drive a terminal or end the text shaper where it
+/// is shown. A space takes the place of a character: left out, a branch name could become the
+/// name of another branch.
 fn printable(text: &str) -> String {
-    text.replace(char::is_control, " ")
+    text.replace(unsafe_to_draw, " ")
 }
 
 fn parse_git_config_output(output: Option<&str>) -> (String, String, Option<String>) {
@@ -676,17 +691,17 @@ fn parse_git_config_output(output: Option<&str>) -> (String, String, Option<Stri
         let Some((key, value)) = entry.split_once('\n') else {
             continue;
         };
-        let value = printable(value);
-        let value = value.trim();
+        // The name and the address go into the commits: a direction mark is part of them.
+        let identity = || value.replace(ends_the_shaper, " ").trim().to_string();
+        let cleaned = printable(value);
+        let cleaned = cleaned.trim();
         match key {
-            "user.name" => author_name = value.to_string(),
-            "user.email" => author_email = value.to_string(),
+            "user.name" => author_name = identity(),
+            "user.email" => author_email = identity(),
             ORIGIN_URL_KEY => {
-                remote_url = if value.is_empty() {
-                    None
-                } else {
-                    Some(redact_secrets(value))
-                };
+                // Hidden before the cleaning, as in the errors, and again after it.
+                remote_url = (!cleaned.is_empty())
+                    .then(|| redact_secrets(printable(&redact_secrets(value)).trim()));
             }
             _ => {}
         }
@@ -1405,7 +1420,7 @@ async fn inspect_repo(
         repo_path: repo_path_str,
         exists: true,
         is_git_repo: true,
-        branch: parsed_status.branch,
+        branch: parsed_status.branch.as_deref().map(printable),
         is_detached_head: parsed_status.is_detached_head,
         head_sha: parsed_status.head_sha,
         author_name,
@@ -1912,6 +1927,13 @@ async fn is_in_upstream(repo_path: &Path, sha: &str) -> Result<bool, String> {
     }
 }
 
+/// Whether a branch of a remote holds `sha`, whatever its name: renamed there, the upstream of
+/// the branch is gone and the commits are at the remote all the same. An error stops the undo.
+async fn is_on_a_remote_branch(repo_path: &Path, sha: &str) -> Result<bool, String> {
+    let args = ["for-each-ref", "--count=1", "--contains", sha, "refs/remotes/"];
+    Ok(!run_git(&args, repo_path).await?.is_empty())
+}
+
 /// Safely reverts the most recent tool-created batch with a compare-and-swap `git update-ref`.
 pub async fn undo_last_batch(
     storage: &StorageService,
@@ -1980,6 +2002,12 @@ pub async fn undo_last_batch(
             }
             if is_in_upstream(&repo_path, &latest.after_head_sha).await? {
                 return Err(already_pushed_message().to_string());
+            }
+            // The oldest of the batch: whatever holds any of its commits holds that one.
+            let back = latest.commit_count.saturating_sub(1);
+            let oldest = format!("{}~{back}", latest.after_head_sha);
+            if is_on_a_remote_branch(&repo_path, &oldest).await? {
+                return Err(on_another_remote_branch_message().to_string());
             }
             move_branch_ref(
                 &repo_path,
@@ -5301,5 +5329,277 @@ mod tests {
         ] {
             assert!(!git_reads_attributes_from_tree(output), "{output}");
         }
+    }
+
+    /// What a clone of an empty repository looks like: an upstream, and no tracking ref.
+    #[tokio::test]
+    async fn an_upstream_without_a_tracking_ref_counts_as_not_pushed() {
+        let repo = RepoFixture::new().await;
+        repo.add_bare_origin().await;
+        repo.git(&["config", "branch.main.remote", "origin"]).await;
+        repo.git(&["config", "branch.main.merge", "refs/heads/main"]).await;
+
+        let (_, status) = repo.execute(3).await.expect("batch");
+        assert_eq!(status.ahead_count, 3);
+        assert!(!crate::draft::is_batch_pushed(Some(&status)));
+
+        let pushed = repo.push(true).await.expect("push");
+        assert_eq!(pushed.pushed_commit_count, 3);
+        assert_eq!(pushed.status.ahead_count, 0);
+        assert!(pushed.status.has_upstream);
+        assert!(crate::draft::is_batch_pushed(Some(&pushed.status)));
+    }
+
+    /// The same with a real `git clone` of an empty repository, before and after the commits.
+    #[tokio::test]
+    async fn commits_in_a_clone_of_an_empty_repository_wait_for_the_push() {
+        let repo = RepoFixture::new().await;
+        let bare = repo.add_bare_origin().await;
+        let clone = repo.tmp.path().join("clone");
+        run_test_git(
+            &["clone", &bare.to_string_lossy(), &clone.to_string_lossy()],
+            repo.tmp.path(),
+        )
+        .await;
+        let path = clone.to_string_lossy().into_owned();
+        let status = get_repo_status(&repo.storage, &path).await.expect("status");
+        assert_eq!(status.unsafe_config_key, None, "a clone is accepted");
+        assert_eq!((status.total_commit_count, status.ahead_count), (0, 0));
+        update_local_author(&repo.storage, &path, "Thuan Test", "test@example.com")
+            .await
+            .expect("author");
+        let (_, status) = execute_commit_plan(&repo.storage, &repo.mutex, &path, sample_plan(3))
+            .await
+            .expect("batch");
+        let at_remote = run_test_git(&["for-each-ref"], &bare).await;
+        assert_eq!(at_remote, "", "nothing is at the remote");
+        assert_eq!(status.ahead_count, 3);
+        assert!(!crate::draft::is_batch_pushed(Some(&status)));
+
+        let (_, status) = undo_last_batch(&repo.storage, &repo.mutex, &path).await.expect("undo");
+        assert_eq!((status.total_commit_count, status.ahead_count), (0, 0));
+    }
+
+    /// The other side: with a tracking ref the counts stay what git says.
+    #[tokio::test]
+    async fn a_pushed_behind_or_deleted_upstream_is_counted_as_it_is() {
+        let repo = RepoFixture::new().await;
+        let bare = repo.add_bare_origin().await;
+        repo.execute(2).await.expect("batch");
+        let pushed = repo.push(true).await.expect("push").status;
+        assert_eq!((pushed.has_upstream, pushed.ahead_count, pushed.behind_count), (true, 0, 0));
+        assert!(crate::draft::is_batch_pushed(Some(&pushed)));
+
+        // One local commit more.
+        let (_, ahead) = repo.execute(1).await.expect("second batch");
+        assert_eq!((ahead.has_upstream, ahead.ahead_count), (true, 1));
+        assert!(!crate::draft::is_batch_pushed(Some(&ahead)));
+        repo.push(true).await.expect("second push");
+
+        // Two commits more at the remote, made by another clone.
+        let other = repo.tmp.path().join("other");
+        run_test_git(&["clone", &bare.to_string_lossy(), &other.to_string_lossy()], repo.tmp.path())
+            .await;
+        for _ in 0..2 {
+            run_test_git(
+                &[
+                    "-c", "user.name=O", "-c", "user.email=o@example.com",
+                    "commit", "--allow-empty", "-m", "x",
+                ],
+                &other,
+            )
+            .await;
+        }
+        run_test_git(&["push", "origin", "main"], &other).await;
+        repo.git(&["fetch", "origin"]).await;
+        let behind = get_repo_status(&repo.storage, &repo.path).await.expect("behind");
+        assert_eq!((behind.has_upstream, behind.ahead_count, behind.behind_count), (true, 0, 2));
+        assert!(crate::draft::is_batch_pushed(Some(&behind)));
+
+        // A global setting that turns the counts off does not reach the porcelain format.
+        repo.git(&["config", "status.aheadBehind", "false"]).await;
+        let raw = repo.git(&["status", "--porcelain=v2", "--branch"]).await;
+        assert!(raw.contains("# branch.ab +0 -2"), "{raw}");
+        repo.git(&["config", "--unset", "status.aheadBehind"]).await;
+
+        // The branch is deleted at the remote, and the user fetches with --prune.
+        run_test_git(&["update-ref", "-d", "refs/heads/main"], &bare).await;
+        repo.git(&["fetch", "--prune", "origin"]).await;
+        let gone = get_repo_status(&repo.storage, &repo.path).await.expect("gone");
+        assert_eq!(gone.ahead_count, 3, "nothing of it is at the remote");
+        let again = repo.push(true).await.expect("push again");
+        assert_eq!((again.pushed_commit_count, again.status.ahead_count), (3, 0));
+    }
+
+    /// The branch is renamed at GitHub: after a fetch with --prune the upstream is gone, and the
+    /// commits are there under the new name.
+    #[tokio::test]
+    async fn commits_on_a_renamed_branch_of_the_remote_are_not_undone() {
+        let repo = RepoFixture::new().await;
+        let bare = repo.add_bare_origin().await;
+        repo.execute(2).await.expect("batch");
+        repo.push(true).await.expect("push");
+        run_test_git(&["branch", "-m", "main", "trunk"], &bare).await;
+        repo.git(&["fetch", "--prune", "origin"]).await;
+        let head = repo.git(&["rev-parse", "HEAD"]).await;
+
+        let refused = repo.undo().await.expect_err("the commits are at the remote");
+        assert_eq!(refused, on_another_remote_branch_message());
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]).await, head);
+    }
+
+    /// Only the oldest commit of the batch is at the remote, and that is enough. A batch that is
+    /// not there at all is undone, also with an older one on the remote.
+    #[tokio::test]
+    async fn undo_looks_at_every_branch_of_the_remote_for_the_batch() {
+        let repo = RepoFixture::new().await;
+        repo.add_bare_origin().await;
+        repo.execute(2).await.expect("first batch");
+        repo.push(true).await.expect("push");
+        repo.execute(3).await.expect("second batch");
+        repo.git(&["push", "origin", "HEAD~2:refs/heads/elsewhere"]).await;
+        let refused = repo.undo().await.expect_err("one commit of the batch is there");
+        assert_eq!(refused, on_another_remote_branch_message());
+
+        repo.git(&["push", "origin", "--delete", "elsewhere"]).await;
+        let (undone, status) = repo.undo().await.expect("only the first batch is there");
+        assert_eq!((undone.commit_count, status.total_commit_count), (3, 2));
+    }
+
+    /// The refusal names `git fetch --prune`, which is what helps when the branch is gone there.
+    #[tokio::test]
+    async fn undo_works_after_a_branch_deleted_at_the_remote_is_pruned() {
+        let repo = RepoFixture::new().await;
+        let bare = repo.add_bare_origin().await;
+        repo.execute(2).await.expect("batch");
+        repo.git(&["push", "origin", "HEAD:refs/heads/elsewhere"]).await;
+        run_test_git(&["update-ref", "-d", "refs/heads/elsewhere"], &bare).await;
+        let refused = repo.undo().await.expect_err("the old ref still holds the commits");
+        assert_eq!(refused, on_another_remote_branch_message());
+        repo.git(&["fetch", "--prune", "origin"]).await;
+        repo.undo().await.expect("undone");
+    }
+
+    /// Pushed in a terminal, while the app still says that the commits wait. Without `-u` the
+    /// branch has no upstream that would tell.
+    #[tokio::test]
+    async fn undo_keeps_commits_that_were_pushed_by_hand() {
+        for args in [&["push", "-u", "origin", "HEAD"][..], &["push", "origin", "HEAD"]] {
+            let repo = RepoFixture::new().await;
+            repo.add_bare_origin().await;
+            repo.execute(3).await.expect("batch");
+            repo.git(args).await;
+            let head = repo.git(&["rev-parse", "HEAD"]).await;
+
+            repo.undo().await.expect_err("the commits are at the remote");
+            assert_eq!(repo.git(&["rev-parse", "HEAD"]).await, head, "{args:?}");
+        }
+    }
+
+    /// Right-to-left names hold marks that do no harm to the shaper.
+    #[tokio::test]
+    async fn direction_marks_of_a_name_go_into_the_commits() {
+        let repo = RepoFixture::new().await;
+        let name = "\u{5d3}\u{5d5}\u{5d3}\u{200f} (Dev)";
+        let email = "\u{200e}dev@example.com";
+        repo.git(&["config", "user.name", name]).await;
+        repo.git(&["config", "user.email", email]).await;
+        let (_, status) = repo.execute(1).await.expect("batch");
+        assert_eq!((status.author_name.as_str(), status.author_email.as_str()), (name, email));
+        assert_eq!(repo.git(&["log", "-1", "--format=%an|%ae"]).await, format!("{name}|{email}"));
+    }
+
+    /// One such character beside text of another direction ends the app in the text shaper.
+    const BREAKS_THE_SHAPER: &str = "a\u{2029}\u{5d0}";
+
+    fn drawn_texts(status: &RepoStatus) -> Vec<String> {
+        [
+            status.branch.clone(),
+            Some(status.author_name.clone()),
+            Some(status.author_email.clone()),
+            status.remote_url.clone(),
+            status.unsafe_config_key.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    async fn status_of_a_folder_that_says(text: &str) -> RepoStatus {
+        let repo = RepoFixture::new().await;
+        std::fs::write(repo.dir.join(".git/HEAD"), format!("ref: refs/heads/{text}\n"))
+            .expect("HEAD");
+        repo.git(&["config", "user.name", text]).await;
+        repo.git(&["config", "user.email", text]).await;
+        repo.git(&["config", "remote.origin.url", text]).await;
+        get_repo_status(&repo.storage, &repo.path).await.expect("status")
+    }
+
+    #[tokio::test]
+    async fn texts_of_a_folder_are_safe_to_draw() {
+        // Control: text of two directions without the separator stays as it is.
+        let plain = status_of_a_folder_that_says("a-\u{5d0}").await;
+        assert_eq!(drawn_texts(&plain), ["a-\u{5d0}"; 4]);
+
+        let status = status_of_a_folder_that_says(BREAKS_THE_SHAPER).await;
+        assert!(status.is_git_repo && status.unsafe_config_key.is_none(), "it is accepted");
+        let texts = drawn_texts(&status);
+        assert_eq!(texts.len(), 4);
+        for text in &texts {
+            assert!(!text.chars().any(crate::browse::patch::unsafe_to_draw), "{text:?}");
+        }
+        // The cleaned name is no name that a commit or a push accepts.
+        assert!(!is_valid_branch_name(status.branch.as_deref().expect("branch")));
+    }
+
+    #[tokio::test]
+    async fn what_git_says_of_a_folder_is_safe_to_draw() {
+        let repo = RepoFixture::new().await;
+        let config = repo.dir.join(".git/config");
+        std::fs::write(
+            &config,
+            format!("[core]\n\trepositoryformatversion = {BREAKS_THE_SHAPER}\n"),
+        )
+        .expect("config");
+        // git quotes the value in what it says.
+        let said = get_repo_status(&repo.storage, &repo.path).await.expect_err("bad number");
+        assert!(said.contains("a \u{5d0}"), "{said:?}");
+        let bad = |c| c != '\n' && crate::browse::patch::unsafe_to_draw(c);
+        assert!(!said.chars().any(bad), "{said:?}");
+        std::fs::write(&config, format!("[a \"{BREAKS_THE_SHAPER}\"]\n\tb = c\n")).expect("config");
+        let refused = get_repo_status(&repo.storage, &repo.path).await.expect("refused");
+        let key = refused.unsafe_config_key.expect("key");
+        assert!(!key.chars().any(crate::browse::patch::unsafe_to_draw), "{key:?}");
+    }
+
+    /// A mark pasted into a password becomes a space when the text is cleaned, and the pattern
+    /// that hides credentials ends at a space.
+    #[test]
+    fn a_hidden_character_in_a_password_does_not_switch_its_hiding_off() {
+        for mark in ['\u{200e}', '\u{202c}', '\u{1f}'] {
+            let url = format!("https://me:hunter{mark}2@github.com/o/r.git");
+            let config = format!("remote.origin.url\n{url}\0");
+            let origin = parse_git_config_output(Some(&config)).2.expect("origin");
+            assert_eq!(origin, "https://<REDACTED>@github.com/o/r.git", "{mark:?}");
+            let said = git_failure_message(&Output {
+                status: Default::default(),
+                stdout: Vec::new(),
+                stderr: format!("fatal: unable to access '{url}/': x").into_bytes(),
+            });
+            assert_eq!(said, "fatal: unable to access 'https://<REDACTED>@github.com/o/r.git/': x");
+        }
+        // An address stays one line.
+        let origin = parse_git_config_output(Some("remote.origin.url\nhttps://a/b\nc\0")).2;
+        assert_eq!(origin.as_deref(), Some("https://a/b c"));
+    }
+
+    #[test]
+    fn a_folder_name_that_cannot_be_drawn_is_refused() {
+        let tmp = test_tempdir();
+        let storage = test_storage(tmp.path());
+        let path = |name: &str| tmp.path().join(name).to_string_lossy().into_owned();
+        assert!(storage.validate_path(&path("a-\u{5d0}")).is_ok());
+        assert!(storage.validate_path(&path("a\u{200f}\u{5d0}")).is_ok(), "a mark does no harm");
+        assert!(storage.validate_path(&path(BREAKS_THE_SHAPER)).is_err());
     }
 }

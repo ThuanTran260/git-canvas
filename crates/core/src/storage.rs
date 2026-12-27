@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
+use crate::browse::patch::ends_the_shaper;
 use crate::models::{BatchRecord, ToolConfig, ToolConfigPatch};
 use crate::path_guard::{
     is_valid_branch_name, is_valid_git_sha, normalize_for_compare, normalize_windows_verbatim,
@@ -74,7 +75,7 @@ async fn run_blocking<T: Send + 'static>(
 
 /// Copies unparsable storage bytes to `<file>.corrupt-<unixSeconds>`. Content that is already
 /// backed up is skipped, so repeated reads do not pile up copies.
-fn backup_corrupt_file(file_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn backup_corrupt_file(file_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let file_name = file_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -327,9 +328,11 @@ impl StorageService {
             _ => defaults.repo_path,
         };
 
+        // The name and the templates are shown, and some characters end the text shaper: a
+        // settings file with one would end every start. Direction marks do not, and they stay.
         let github_username = raw
             .github_username
-            .map(|u| u.trim().to_string())
+            .map(|u| u.replace(ends_the_shaper, " ").trim().to_string())
             .unwrap_or(defaults.github_username);
 
         let start_hour: u8 = raw
@@ -346,7 +349,10 @@ impl StorageService {
             .message_templates
             .unwrap_or_default()
             .into_iter()
-            .map(|item| NEWLINE_RUNS_RE.replace_all(&item, " ").trim().to_string())
+            .map(|item| {
+                let line = NEWLINE_RUNS_RE.replace_all(&item, " ");
+                line.replace(ends_the_shaper, " ").trim().to_string()
+            })
             .filter(|item| !item.is_empty())
             .collect();
 
@@ -1057,5 +1063,39 @@ mod tests {
 
         let final_history = service.read_history().await;
         assert_eq!(final_history.len(), 4);
+    }
+
+    /// A settings file with such a text would end every start when it is drawn.
+    #[tokio::test]
+    async fn direction_marks_in_the_settings_file_stay() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let service = test_service(tmp.path());
+        let config_file = service.paths().config_file.clone();
+        std::fs::create_dir_all(config_file.parent().expect("state dir")).expect("create dir");
+        let text = "\u{5d3}\u{5d5}\u{5d3}\u{200f} (Dev) \u{200e}{date}";
+        let stored = serde_json::json!({ "githubUsername": text, "messageTemplates": [text] });
+        std::fs::write(&config_file, stored.to_string()).expect("write config");
+
+        let config = service.read_config().await;
+        assert_eq!(config.github_username, text);
+        assert_eq!(config.message_templates, [text]);
+    }
+
+    #[tokio::test]
+    async fn texts_of_the_settings_file_are_safe_to_draw() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let service = test_service(tmp.path());
+        let config_file = service.paths().config_file.clone();
+        std::fs::create_dir_all(config_file.parent().expect("state dir")).expect("create dir");
+        let stored = serde_json::json!({
+            "githubUsername": "a\u{2029}\u{5d0}",
+            "messageTemplates": ["a\u{2029}\u{5d0}", "two\r\nlines\t{date}", "\u{85}"],
+        });
+        std::fs::write(&config_file, stored.to_string()).expect("write config");
+
+        let config = service.read_config().await;
+        assert_eq!(config.github_username, "a \u{5d0}");
+        // One line each, and a template with nothing left is dropped.
+        assert_eq!(config.message_templates, ["a \u{5d0}", "two lines {date}"]);
     }
 }

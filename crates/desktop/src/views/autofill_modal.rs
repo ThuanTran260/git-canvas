@@ -429,7 +429,8 @@ pub fn compute_autofill_preview_and_draft(
     let is_locked = |date_str: &str| -> bool {
         state.only_empty_cells
             && (locked_dates.contains(date_str)
-                || fetched_days.get(date_str).is_some_and(|d| d.count > 0))
+                || fetched_days.get(date_str).is_some_and(|d| d.count > 0)
+                || current_draft.get(date_str).is_some_and(|&count| count > 0))
     };
 
     let mut next_draft = current_draft.clone();
@@ -915,7 +916,10 @@ pub fn autofill_modal_overlay<'a, Message: Clone + 'a>(
 
     let only_empty_toggle = check(
         props.state.only_empty_cells,
-        t!("Chỉ tô ô trống (giữ nguyên commit cũ)", "Empty days only (keep existing commits)"),
+        t!(
+            "Chỉ tô ô trống (giữ commit cũ và ngày đã tô)",
+            "Empty days only (keeps commits and painted days)"
+        ),
         Some((props.on_toggle_only_empty_cells)(!props.state.only_empty_cells)),
     )
     .size(15.0)
@@ -1099,6 +1103,34 @@ mod tests {
             Point::new(20.0, 20.0),
             Point::new((SIZE.width - MODAL_WIDTH_PX) / 2.0 + 6.0, 400.0),
         ]
+    }
+
+    /// The two switches: a node with a box of 15 px beside the node of its label.
+    fn switch_labels(node: &iced::advanced::layout::Node, found: &mut Vec<Size>) {
+        if let [mark, label] = node.children() {
+            if mark.size() == Size::new(15.0, 15.0) {
+                found.push(label.size());
+            }
+        }
+        node.children().iter().for_each(|child| switch_labels(child, found));
+    }
+
+    #[test]
+    fn the_switches_stand_on_one_line_in_both_languages() {
+        use git_canvas_core::lang::{with_lang, Lang};
+        for lang in [Lang::Vi, Lang::En] {
+            with_lang(lang, || {
+                let state = test_state();
+                let view = modal_at(&state, 1.0, false);
+                let (node, _, _) = crate::ui_audit_tests::measure_and_audit(view, SIZE, "autofill");
+                let mut labels = Vec::new();
+                switch_labels(&node, &mut labels);
+                assert_eq!(labels.len(), 2, "{lang:?}: {labels:?}");
+                for label in &labels {
+                    assert!(label.height < 20.0, "{lang:?}: a label wraps: {labels:?}");
+                }
+            });
+        }
     }
 
     #[test]
@@ -1602,5 +1634,41 @@ mod tests {
         assert_eq!(footer.children().len(), 4);
         assert_vertically_centered(&footer.children()[2], 32.0, "cancel_btn");
         assert_vertically_centered(&footer.children()[3], 32.0, "apply_btn");
+    }
+
+    #[test]
+    fn empty_days_only_keeps_painted_days() {
+        for mode in [AutoFillMode::NaturalRandom, AutoFillMode::TextPixel, AutoFillMode::Streak] {
+            let mut state = default_modal_state(YearOption::Specific(2026), d(2026, 6, 15));
+            state.mode = mode;
+            state.pixel_text = "HI".to_string();
+            state.density_percent = "100".to_string();
+            state.reduce_weekends = false;
+            state.min_commits = "1".to_string();
+            state.max_commits = "1".to_string();
+            let fill = |state: &AutoFillModalState, painted: &BTreeMap<String, u32>| {
+                compute_autofill_preview_and_draft(
+                    state,
+                    &BTreeMap::new(),
+                    painted,
+                    &BTreeSet::new(),
+                    Some("2026-01-01"),
+                    Some("2026-12-31"),
+                    d(2026, 6, 15),
+                    1,
+                )
+                .expect("plan")
+            };
+            // A day that this mode fills.
+            let empty = fill(&state, &BTreeMap::new()).next_draft;
+            let day = empty.keys().next().expect("a filled day").clone();
+            let painted = BTreeMap::from([(day.clone(), 9)]);
+
+            let kept = fill(&state, &painted);
+            assert_eq!(kept.next_draft.get(&day).copied(), Some(9), "{mode:?}");
+            // Control: with the switch off it is filled over, as before.
+            state.only_empty_cells = false;
+            assert_eq!(fill(&state, &painted).next_draft.get(&day).copied(), Some(1), "{mode:?}");
+        }
     }
 }

@@ -167,7 +167,7 @@ Cấu hình (`.tool-config.json`), lịch sử dùng để hoàn tác (`.tool-hi
 - Bản Portable, bản cài đặt và các bản release khác: `%APPDATA%\com.thuantran.github-contribution-filler\`
 - Bản debug: `%APPDATA%\com.thuantran.github-contribution-filler-dev\`
 
-Bản đã cài còn lưu `.tool-update.json` ở đó: phiên bản đang cài, các ngày đã tô để khôi phục sau khi cập nhật, và lần gần nhất thẻ cập nhật được hiện. Bản Portable và bản release khác cũng đọc file này: các ngày đã tô còn trong đó sẽ hiện lại ở bản bạn đang mở, rồi bị xóa khỏi file.
+Các ngày đã tô mà chưa tạo commit được giữ trong `.tool-update.json` trong cùng thư mục. App ghi file khi cửa sổ mất tiêu điểm, vài giây sau khi bạn đổi ngày tô, và khi đóng app, nên tắt máy cũng không mất. Lần mở sau, dù là bản cài, bản Portable hay bản khác dùng thư mục đó, app tô lại các ngày này. Ngày đã thành commit thì được bỏ khỏi file. Bản đã cài còn lưu ở đó phiên bản đang cài và lần gần nhất thẻ cập nhật được hiện.
 
 ## Phát triển
 

@@ -12,10 +12,15 @@ use serde_json::Value;
 use super::Version;
 use crate::calendar::{parse_date, YearOption};
 use crate::draft::MAX_PLANNED_COUNT;
-use crate::storage::write_file_atomic;
+use crate::storage::{backup_corrupt_file, write_file_atomic};
 use crate::tf;
 
 const FILE_NAME: &str = ".tool-update.json";
+
+/// Where the note is, for a message that names it.
+pub fn note_path(storage_dir: &Path) -> std::path::PathBuf {
+    storage_dir.join(FILE_NAME)
+}
 /// A virus scanner or a backup tool can hold the file for a moment.
 const MAX_READ_RETRIES: usize = 5;
 const READ_RETRY_WAIT: Duration = Duration::from_millis(50);
@@ -24,7 +29,7 @@ const READ_RETRY_WAIT: Duration = Duration::from_millis(50);
 pub struct UpdateNote {
     /// The version whose installer was started.
     pub installing: Option<Version>,
-    /// Days painted and not committed when the app closed for it.
+    /// Days painted and not committed.
     pub draft: Option<SavedDraft>,
     /// The day the card was last shown, and for which version.
     pub shown: Option<(Version, NaiveDate)>,
@@ -58,17 +63,19 @@ pub fn load_note(storage_dir: &Path) -> UpdateNote {
 }
 
 /// As `load_note`, but an error when the file is there and could not be read, so that a caller
-/// that means to write does not take it for no file.
+/// that means to write does not take it for no file. A note that cannot be understood is copied
+/// to `.tool-update.json.corrupt-<time>` and is an empty one; an error when the copy fails.
 pub fn try_load_note(storage_dir: &Path) -> std::io::Result<UpdateNote> {
-    let bytes = match read_past_a_lock(&storage_dir.join(FILE_NAME)) {
+    let file = storage_dir.join(FILE_NAME);
+    let bytes = match read_past_a_lock(&file) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(UpdateNote::default()),
         Err(err) => return Err(err),
     };
-    Ok(serde_json::from_slice(&bytes)
-        .ok()
-        .and_then(|stored| note_from(&stored))
-        .unwrap_or_default())
+    match serde_json::from_slice(&bytes).ok().and_then(|stored| note_from(&stored)) {
+        Some(note) => Ok(note),
+        None => backup_corrupt_file(&file, &bytes).map(|()| UpdateNote::default()),
+    }
 }
 
 /// The bytes of `file`, trying again while something else holds it. A missing file answers at once.
@@ -225,6 +232,36 @@ mod tests {
         }
     }
 
+    /// As with the settings and the history: what cannot be understood is kept beside the file,
+    /// not lost to the next write.
+    #[test]
+    fn a_damaged_note_is_kept_aside() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let copies = || -> Vec<Vec<u8>> {
+            std::fs::read_dir(dir.path())
+                .expect("folder")
+                .flatten()
+                .filter(|entry| {
+                    let name = entry.file_name();
+                    name.to_string_lossy().starts_with(".tool-update.json.corrupt-")
+                })
+                .map(|entry| std::fs::read(entry.path()).expect("copy"))
+                .collect()
+        };
+        assert_eq!(load_note(dir.path()), UpdateNote::default());
+        assert!(copies().is_empty(), "there is no note");
+
+        let half = br#"{"draft":{"year":"2026","counts":{"2026-01-01":3"#;
+        std::fs::write(dir.path().join(".tool-update.json"), half).expect("write");
+        assert_eq!(try_load_note(dir.path()).expect("damaged"), UpdateNote::default());
+        load_note(dir.path());
+        assert_eq!(copies(), [half.to_vec()], "one copy, however often it is read");
+
+        save_note(dir.path(), &UpdateNote::default()).expect("save");
+        load_note(dir.path());
+        assert_eq!(copies().len(), 1);
+    }
+
     #[test]
     fn days_that_cannot_be_painted_are_dropped() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -351,6 +388,29 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(load_note(dir.path()), UpdateNote::default());
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// Not a check: how long one write of the note takes, with more days than a year has. The app
+    /// writes it on the thread that draws.
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_long_one_write_of_the_note_takes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let first = day("2025-01-01");
+        let counts = (0..400)
+            .map(|n| ((first + chrono::Duration::days(n)).to_string(), 50))
+            .collect();
+        let draft = SavedDraft { year: YearOption::LastYear, counts, only_empty_cells: true };
+        let note = UpdateNote { draft: Some(draft), ..UpdateNote::default() };
+        let mut took: Vec<Duration> = (0..200)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                save_note(dir.path(), &note).expect("save");
+                started.elapsed()
+            })
+            .collect();
+        took.sort();
+        println!("median {:?}, 95% {:?}, worst {:?}", took[100], took[190], took[199]);
     }
 
     #[test]
