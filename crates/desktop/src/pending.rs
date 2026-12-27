@@ -31,15 +31,11 @@ impl PendingPush {
         self.batches.push((batch_id.to_string(), counts));
     }
 
-    /// Removes a batch by id. Returns `false` when no batch has that id.
-    pub fn undo_batch(&mut self, batch_id: &str) -> bool {
-        match self.batches.iter().position(|(id, _)| id == batch_id) {
-            Some(index) => {
-                self.batches.remove(index);
-                true
-            }
-            None => false,
-        }
+    /// Removes a batch by id and gives back its days. `None` when no batch has that id, as for
+    /// one of an earlier run.
+    pub fn undo_batch(&mut self, batch_id: &str) -> Option<BTreeMap<String, u32>> {
+        let index = self.batches.iter().position(|(id, _)| id == batch_id)?;
+        Some(self.batches.remove(index).1)
     }
 
     /// Drops all pending and awaiting state.
@@ -190,10 +186,10 @@ mod tests {
             counts(&[("d1", 5), ("d2", 5)])
         );
 
-        assert!(pending.undo_batch("b2"));
+        assert_eq!(pending.undo_batch("b2"), Some(counts(&[("d1", 2), ("d2", 5)])));
         assert_eq!(pending.pending_counts(), counts(&[("d1", 3)]));
 
-        assert!(!pending.undo_batch("zzz"));
+        assert_eq!(pending.undo_batch("zzz"), None);
         assert_eq!(pending.pending_counts(), counts(&[("d1", 3)]));
     }
 

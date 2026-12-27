@@ -3483,7 +3483,13 @@ impl App {
                 Ok(resp) => {
                     self.session.activity_end(ActivityKind::Undo, true);
                     let count = resp.undone_batch.commit_count;
-                    self.pending_push.undo_batch(&resp.undone_batch.id);
+                    // Undone to be made again: the days are painted as before, except where
+                    // something else has been painted since.
+                    let undone = self.pending_push.undo_batch(&resp.undone_batch.id);
+                    for (date, count) in undone.into_iter().flatten() {
+                        self.draft_counts.entry(date).or_insert(count);
+                    }
+                    self.invalidate_preview();
                     self.rebuild_heatmap_grid();
                     self.last_created_batch = None;
                     self.just_pushed = false;
@@ -7959,6 +7965,55 @@ pub mod tests {
         );
         assert_eq!(app.pending_dates, BTreeSet::from([d1]));
         assert_eq!(grid_cell(&app, &d2).existing_count, 0);
+    }
+
+    fn undo_reply(id: &str, count: u32, left: u32) -> Message {
+        let mut undone = sample_execute_response().batch;
+        undone.id = id.to_string();
+        undone.commit_count = count;
+        Message::UndoCommitsCompleted(Ok(UndoResponse {
+            undone_batch: undone,
+            status: sample_repo_status_for_app(left),
+        }))
+    }
+
+    #[test]
+    fn undo_gives_the_painted_days_back() {
+        let mut app = synced_ready_app();
+        let day = days_ago(&app, 1);
+        execute_through_preview(&mut app, "b1", &day, 3);
+        assert!(app.draft_counts.is_empty());
+        // A preview made before the undo does not hold the days that come back.
+        app.preview = Some(sample_preview_with_commit());
+        app.session.activity_start(ActivityKind::Undo);
+        let _ = app.update(undo_reply("b1", 3, 0));
+
+        assert_eq!(app.draft_counts.get(&day).copied(), Some(3));
+        let cell = grid_cell(&app, &day);
+        assert_eq!((cell.existing_count, cell.planned_count), (0, 3), "drawn as painted");
+        assert!(cell.display_level > 0);
+        assert_eq!(app.heatmap_grid.total_planned, 3);
+        assert!(app.preview.is_none());
+        assert!(app.pending_push.is_empty());
+    }
+
+    /// What was painted since then wins, and only the undone batch comes back.
+    #[test]
+    fn undo_does_not_touch_what_was_painted_since() {
+        let mut app = synced_ready_app();
+        app.only_empty_cells = false;
+        let (d1, d2) = (days_ago(&app, 1), days_ago(&app, 2));
+        execute_through_preview(&mut app, "b1", &d1, 2);
+        execute_through_preview(&mut app, "b2", &d2, 4);
+        app.draft_counts.insert(d2.clone(), 9);
+        app.session.activity_start(ActivityKind::Undo);
+        let _ = app.update(undo_reply("b2", 4, 2));
+        assert_eq!(app.draft_counts, BTreeMap::from([(d2, 9)]));
+
+        // A batch of an earlier run: its days are not known.
+        app.session.activity_start(ActivityKind::Undo);
+        let _ = app.update(undo_reply("from before", 7, 0));
+        assert_eq!(app.draft_counts.len(), 1);
     }
 
     #[test]
