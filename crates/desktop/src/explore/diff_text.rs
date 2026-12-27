@@ -27,9 +27,9 @@ const MOST_WIDTHS: usize = 65_536;
 const MEASURED_PER_TEXT: usize = 256;
 /// and all of them in one run of the app no more than this.
 const MOST_MEASURED: usize = 4096;
-/// The advances of a cluster that is not measured: rather too wide, so that a line stays in its
-/// card.
-const UNMEASURED: f32 = 2.0;
+/// The advances of a cluster that is not measured: a little wider than an emoji, so that a line
+/// stays in its card.
+const UNMEASURED: f32 = 2.5;
 
 /// The widths known so far, and how many of them were measured.
 #[derive(Default)]
@@ -605,8 +605,8 @@ mod tests {
         };
         let first = layout();
         assert_eq!(measured(), MEASURED_PER_TEXT);
-        // Past the limit a cluster counts two advances: 10 of the 30 to a row of 20.
-        assert_eq!(first[29].len(), 3);
+        // Past the limit 8 of the 30 clusters go to a row of 20.
+        assert_eq!(first[29].len(), 4);
         assert_eq!(layout(), first);
         assert_eq!(measured(), MEASURED_PER_TEXT);
     }
