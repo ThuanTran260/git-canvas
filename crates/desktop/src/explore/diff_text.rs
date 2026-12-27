@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
 use git_canvas_core::browse::{FileDiff, Line, LineKind};
 use iced::advanced::text::{self, Paragraph as _};
@@ -22,18 +23,17 @@ const SLACK: f32 = 1e-3;
 
 /// Most widths of clusters that are kept. A comment has fewer characters than this.
 const MOST_WIDTHS: usize = 65_536;
-/// Measuring a cluster that no font has takes about a millisecond, on the thread of the window.
-/// So one cut of a text into rows measures no more new clusters than this,
-const MEASURED_PER_TEXT: usize = 256;
-/// and all of them in one run of the app no more than this.
-const MOST_MEASURED: usize = 4096;
+/// Measuring a cluster that no font has takes about a millisecond, and one of thousands of marks
+/// fifty times that, on the thread of the window. So one run of the app measures new clusters only
+/// until this much time has gone into it. A number of clusters would not bound that time.
+const MEASURING_TIME: Duration = Duration::from_millis(500);
 /// The advances of a cluster that is not measured: a little wider than an emoji, so that a line
 /// stays in its card.
 const UNMEASURED: f32 = 2.5;
 
-/// The widths known so far, and how many of them were measured.
+/// The widths known so far, and the time that measuring them has taken.
 #[derive(Default)]
-struct Widths(HashMap<Box<str>, f32>, usize);
+struct Widths(HashMap<Box<str>, f32>, Duration);
 
 thread_local! {
     /// Of the thread that draws: the app has one, and each test has its own.
@@ -41,21 +41,21 @@ thread_local! {
 }
 
 impl Widths {
-    /// The width of `key`. A new one is measured while `left`, what its text may still measure,
-    /// and [`MOST_MEASURED`] allow it; `None` for a key that stands for many, which always is.
-    /// Either way it is kept, so that the next layout gives the same rows and costs nothing.
-    fn of(&mut self, key: &str, left: Option<&mut usize>, measure: impl FnOnce(&str) -> f32) -> f32 {
+    /// The width of `key`. A new one is measured until [`MEASURING_TIME`] is used up, and always
+    /// when it stands for a `block` of characters. Either way it is kept, so that the next layout
+    /// gives the same rows and costs nothing. `measure` gives the width and the time it took.
+    fn of(&mut self, key: &str, block: bool, measure: impl FnOnce(&str) -> (f32, Duration)) -> f32 {
         if let Some(&wide) = self.0.get(key) {
             return wide;
         }
-        let wide = match left {
-            None => measure(key),
-            Some(left) if *left > 0 && self.1 < MOST_MEASURED => {
-                *left -= 1;
-                self.1 += 1;
-                measure(key)
-            }
-            Some(_) => UNMEASURED,
+        let wide = if block {
+            measure(key).0
+        } else if self.1 < MEASURING_TIME {
+            let (wide, took) = measure(key);
+            self.1 += took;
+            wide
+        } else {
+            UNMEASURED
         };
         self.keep(key, wide);
         wide
@@ -71,12 +71,11 @@ impl Widths {
 }
 
 /// Width of one cluster as it is drawn, in advances of one [`MONO_FONT`] character. Fallback
-/// fonts differ between PCs, so what the bundled font does not cover is measured, and kept;
-/// `left` is how many new ones the text at hand may still measure.
-fn cluster_width(cluster: &str, left: &mut usize) -> f32 {
+/// fonts differ between PCs, so what the bundled font does not cover is measured, and kept.
+fn cluster_width(cluster: &str) -> f32 {
     let mut chars = cluster.chars();
     let Some(first) = chars.next() else { return 0.0 };
-    let (mut key, mut left) = (cluster, Some(left));
+    let (mut key, mut block) = (cluster, false);
     if chars.next().is_none() {
         // ASCII, Latin and Vietnamese are all in the font, one advance each.
         if matches!(first, '\0'..='\u{ac}' | '\u{ae}'..='\u{24f}' | '\u{1e00}'..='\u{1eff}' | '₫')
@@ -86,13 +85,24 @@ fn cluster_width(cluster: &str, left: &mut usize) -> f32 {
         // Every ideograph or syllable of a block is as wide as the next one.
         match first {
             '\u{2e80}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}' => {
-                (key, left) = ("中", None);
+                (key, block) = ("中", true);
             }
-            '\u{ac00}'..='\u{d7a3}' => (key, left) = ("한", None),
+            '\u{ac00}'..='\u{d7a3}' => (key, block) = ("한", true),
             _ => {}
         }
     }
-    MEASURED.with_borrow_mut(|widths| widths.of(key, left, measure))
+    MEASURED.with_borrow_mut(|widths| widths.of(key, block, timed))
+}
+
+/// [`measure`], with the time it took.
+fn timed(content: &str) -> (f32, Duration) {
+    let start = Instant::now();
+    let wide = measure(content);
+    let took = start.elapsed();
+    // A test gives the cost, so that a busy PC does not change what it sees.
+    #[cfg(test)]
+    let took = tests::COST.get().unwrap_or(took);
+    (wide, took)
 }
 
 /// What iced's text shaping gives for `content`, in advances of "0".
@@ -130,8 +140,7 @@ fn clusters(text: &str) -> impl Iterator<Item = (usize, &str)> {
 
 /// Width of `text` in character advances: where a mark or a piece of a line starts and ends.
 pub fn width(text: &str) -> f32 {
-    let mut left = MEASURED_PER_TEXT;
-    clusters(text).map(|(_, cluster)| cluster_width(cluster, &mut left)).sum()
+    clusters(text).map(|(_, cluster)| cluster_width(cluster)).sum()
 }
 
 /// The rows of the two-column view, as line indices for the left and the right side: a run of
@@ -278,15 +287,14 @@ pub struct Piece {
 }
 
 /// Cuts `line` into pieces no wider than `room`: after a space or punctuation and around CJK
-/// characters, or anywhere in a word that is longer than a row. `left` is as for
-/// [`cluster_width`].
-fn wrap(line: &str, room: f32, left: &mut usize, mut piece: impl FnMut(Range<usize>, f32)) {
+/// characters, or anywhere in a word that is longer than a row.
+fn wrap(line: &str, room: f32, mut piece: impl FnMut(Range<usize>, f32)) {
     if line.len() as f32 <= room && line.is_ascii() {
         return piece(0..line.len(), 0.0);
     }
     let leading: f32 = clusters(line)
         .take_while(|(_, cluster)| cluster.starts_with(char::is_whitespace))
-        .map(|(_, cluster)| cluster_width(cluster, left))
+        .map(|(_, cluster)| cluster_width(cluster))
         .sum();
     let hanging = leading.min(room / 2.0);
     let (mut start, mut used, mut indent) = (0, 0.0_f32, 0.0);
@@ -301,7 +309,7 @@ fn wrap(line: &str, room: f32, left: &mut usize, mut piece: impl FnMut(Range<usi
             matches!(c, '\u{2e80}'..='\u{9fff}' | '\u{ac00}'..='\u{d7a3}' | '\u{f900}'..='\u{faff}'
                 | '\u{ff00}'..='\u{ff60}' | '\u{20000}'..='\u{3ffff}')
         });
-        let wide = cluster_width(cluster, left);
+        let wide = cluster_width(cluster);
         if cjk && word_seen && at > start {
             breakable = Some((at, used));
         }
@@ -326,9 +334,9 @@ fn wrap(line: &str, room: f32, left: &mut usize, mut piece: impl FnMut(Range<usi
     piece(start..line.len(), indent);
 }
 
-fn rows_of(line: &str, room: f32, left: &mut usize) -> usize {
+fn rows_of(line: &str, room: f32) -> usize {
     let mut rows = 0;
-    wrap(line, room, left, |_, _| rows += 1);
+    wrap(line, room, |_, _| rows += 1);
     rows
 }
 
@@ -396,15 +404,15 @@ impl Wrapped {
         let columns = Columns { left: room(columns.left), right: room(columns.right), ..columns };
         let mut wrapped =
             Self { columns, rows: Vec::new(), line_rows: vec![0; text.lines.len()] };
-        let (mut top, mut unmeasured) = (0, MEASURED_PER_TEXT);
+        let mut top = 0;
         for (left, right) in sides {
             if top >= enough {
                 break;
             }
-            let mut tall = |line: Option<usize>, on_right| {
+            let tall = |line: Option<usize>, on_right| {
                 line.map_or(0, |line| {
                     let room = wrapped.room(&text.lines[line], on_right);
-                    rows_of(&text.lines[line].text, room, &mut unmeasured)
+                    rows_of(&text.lines[line].text, room)
                 })
             };
             let height = tall(left, false).max(tall(right, true));
@@ -455,8 +463,8 @@ impl Wrapped {
     /// new side of two columns; it makes no difference to a hunk line or with one column.
     pub fn pieces(&self, text: &DiffText, line: usize, right: bool) -> Vec<Piece> {
         let line = &text.lines[line];
-        let (mut pieces, mut unmeasured) = (Vec::new(), MEASURED_PER_TEXT);
-        wrap(&line.text, self.room(line, right), &mut unmeasured, |bytes, indent| {
+        let mut pieces = Vec::new();
+        wrap(&line.text, self.room(line, right), |bytes, indent| {
             pieces.push(Piece { bytes, indent });
         });
         pieces
@@ -474,6 +482,15 @@ mod tests {
     use LineKind::{Add, Context, Hunk, Note, Remove};
 
     use super::*;
+
+    thread_local! {
+        /// What [`timed`] says a measurement took; the real time while there is none.
+        pub(super) static COST: std::cell::Cell<Option<Duration>> = Default::default();
+    }
+
+    fn costs(microseconds: u64) {
+        COST.set(Some(Duration::from_micros(microseconds)));
+    }
 
     fn line(kind: LineKind, text: &str) -> Line {
         Line { kind, old: None, new: None, text: text.into(), full: None }
@@ -530,60 +547,79 @@ mod tests {
         }
     }
 
-    /// How many clusters this test had measured one by one.
-    fn measured() -> usize {
-        MEASURED.with_borrow(|widths| widths.1)
-    }
-
-    #[test]
-    fn one_text_and_the_whole_run_measure_a_limited_number_of_clusters() {
-        let mut widths = Widths::default();
-        let calls = std::cell::Cell::new(0);
-        let ask = |widths: &mut Widths, n: usize, left: &mut usize| {
-            widths.of(&n.to_string(), Some(left), |_| {
-                calls.set(calls.get() + 1);
-                1.5
-            })
-        };
-        let mut left = MEASURED_PER_TEXT;
-        for n in 0..1000 {
-            let wanted = if n < MEASURED_PER_TEXT { 1.5 } else { UNMEASURED };
-            assert_eq!(ask(&mut widths, n, &mut left), wanted, "{n}");
-        }
-        assert_eq!((calls.get(), left), (MEASURED_PER_TEXT, 0));
-        // The same text again: the same widths, and nothing is measured.
-        let mut left = MEASURED_PER_TEXT;
-        for n in 0..1000 {
-            let wanted = if n < MEASURED_PER_TEXT { 1.5 } else { UNMEASURED };
-            assert_eq!(ask(&mut widths, n, &mut left), wanted, "{n}");
-        }
-        assert_eq!((calls.get(), left), (MEASURED_PER_TEXT, MEASURED_PER_TEXT));
-        // Further texts, until the run of the app has had its share.
-        for (n, at) in (1000..3 * MOST_MEASURED).enumerate() {
-            if n % MEASURED_PER_TEXT == 0 {
-                left = MEASURED_PER_TEXT;
-            }
-            ask(&mut widths, at, &mut left);
-        }
-        assert_eq!(calls.get(), MOST_MEASURED);
-        let mut left = MEASURED_PER_TEXT;
-        assert_eq!(ask(&mut widths, usize::MAX, &mut left), UNMEASURED);
-        // What stands for a whole block of characters is measured all the same.
-        assert_eq!(widths.of("中", None, |_| 1.7), 1.7);
+    /// The time this test has spent measuring, and the widths it keeps.
+    fn measured() -> (Duration, usize) {
+        MEASURED.with_borrow(|widths| (widths.1, widths.0.len()))
     }
 
     #[test]
     fn latin_vietnamese_and_cjk_never_count() {
+        costs(1_000);
         width("fn abc() { } Tiếng Việt ₫ 中文語あア한글𠀋");
-        assert_eq!(measured(), 0);
+        assert_eq!(measured().0, Duration::ZERO);
         width("\u{5d0}");
-        assert_eq!(measured(), 1);
+        assert_eq!(measured().0, Duration::from_millis(1));
         // Also when nothing more may be measured.
-        MEASURED.with_borrow_mut(|widths| *widths = Widths(HashMap::new(), MOST_MEASURED));
+        MEASURED.with_borrow_mut(|widths| *widths = Widths(HashMap::new(), MEASURING_TIME));
         for c in ['中', '한'] {
             assert!((1.2..1.99).contains(&advance(c)), "{c:?}: {}", advance(c));
         }
         assert_eq!(advance('\u{5d0}'), UNMEASURED);
+    }
+
+    #[test]
+    fn new_clusters_are_measured_until_measuring_has_taken_half_a_second() {
+        costs(100_000);
+        let hebrew = ['\u{5d0}', '\u{5d1}', '\u{5d2}', '\u{5d3}', '\u{5d4}'];
+        let first = hebrew.map(advance);
+        assert!(first.iter().all(|&wide| wide < UNMEASURED), "{first:?}");
+        assert_eq!(advance('\u{5d5}'), UNMEASURED);
+        // What is known stays, and what stands for a whole block is measured all the same.
+        assert_eq!(hebrew.map(advance), first);
+        for c in ['中', '한'] {
+            assert!((1.2..1.99).contains(&advance(c)), "{c:?}: {}", advance(c));
+        }
+        assert_eq!(advance('\u{5d5}'), UNMEASURED);
+    }
+
+    /// Thai and Hindi: more clusters in one text than any fixed number should stand in for.
+    #[test]
+    fn a_long_text_in_a_usual_script_is_measured_whole() {
+        // 1104 clusters that take 14 ms to measure, as they do in a release build.
+        costs(13);
+        let chars = |from: u32, to: u32| (from..=to).map(|c| char::from_u32(c).expect("a letter"));
+        let vowels = [
+            "", "\u{e31}", "\u{e34}", "\u{e35}", "\u{e36}", "\u{e37}", "\u{e38}", "\u{e39}",
+        ];
+        let mut thai = Vec::new();
+        for consonant in chars(0xe01, 0xe2e) {
+            for vowel in vowels {
+                for tone in ["", "\u{e48}", "\u{e49}"] {
+                    thai.push(format!("{consonant}{vowel}{tone}"));
+                }
+            }
+        }
+        assert_eq!(thai.len(), 1104);
+        let signs = [
+            "", "\u{93e}", "\u{93f}", "\u{940}", "\u{941}", "\u{942}", "\u{947}", "\u{948}",
+            "\u{94b}", "\u{94c}", "\u{902}",
+        ];
+        let hindi: Vec<String> = chars(0x915, 0x939)
+            .flat_map(|consonant| signs.map(|sign| format!("{consonant}{sign}")))
+            .collect();
+        let room = 60.0;
+        for (name, all) in [("Thai", thai), ("Hindi", hindi)] {
+            let text = diff(all.chunks(40).map(|chunk| line(Add, &chunk.concat())).collect());
+            let wrapped = Wrapped::new(&text, one(room));
+            for (at, chunk) in all.chunks(40).enumerate() {
+                let drawn: Vec<f32> = chunk.iter().map(|cluster| measure(cluster)).collect();
+                let counted: Vec<f32> = chunk.iter().map(|cluster| width(cluster)).collect();
+                assert_eq!(counted, drawn, "{name}, line {at}");
+                if drawn.iter().sum::<f32>() <= room {
+                    assert_eq!(wrapped.pieces(&text, at, false).len(), 1, "{name}, line {at}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -598,17 +634,20 @@ mod tests {
             })
             .collect();
         let text = diff(lines);
+        // So the time is used up after 250 of the 900.
+        costs(2_000);
         let layout = || {
             let wrapped = Wrapped::new(&text, one(20.0));
             let pieces = |at| wrapped.pieces(&text, at, false);
             (0..text.lines().len()).map(pieces).collect::<Vec<_>>()
         };
         let first = layout();
-        assert_eq!(measured(), MEASURED_PER_TEXT);
-        // Past the limit 8 of the 30 clusters go to a row of 20.
+        let after = measured();
+        assert_eq!(after.0, MEASURING_TIME);
+        // What is not measured counts wider: 8 of the 30 clusters go to a row of 20.
         assert_eq!(first[29].len(), 4);
         assert_eq!(layout(), first);
-        assert_eq!(measured(), MEASURED_PER_TEXT);
+        assert_eq!(measured(), after, "nothing was measured");
     }
 
     #[test]

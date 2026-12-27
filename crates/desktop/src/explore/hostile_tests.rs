@@ -401,8 +401,21 @@ fn a_megabyte_line_and_a_hundred_thousand_lines_end_soon() {
 
 /// `count` different clusters, 100 to a line. `HOSTILE_TEXT` picks them: characters from
 /// `HOSTILE_FROM` on (the default), `marks` for a letter with two marks, `emoji` for the common
-/// emoji and flags, `chinese` for the harmless control.
-fn hostile_body(count: usize) -> String {
+/// emoji and flags, `chinese` for the harmless control. `pairs` is a letter with two marks that
+/// no usual font has, and `stack` one such letter with 1990 of them to a line: both start at the
+/// `first`th such cluster, so that no two files or comments share one.
+fn hostile_body(count: usize, first: usize) -> String {
+    let rare = |m: usize| char::from_u32(0x1da00 + (m % 0x37) as u32).expect("a mark");
+    let head = |n: usize| [char::from(b'a' + (n % 26) as u8), rare(n / 26), rare(n / 26 / 0x37)];
+    let numbers = first..first + count;
+    if std::env::var("HOSTILE_TEXT").is_ok_and(|text| text == "pairs") {
+        let all: Vec<String> = numbers.map(|n| head(n).into_iter().collect()).collect();
+        return all.chunks(32).map(|line| line.concat()).collect::<Vec<_>>().join("\n");
+    }
+    if std::env::var("HOSTILE_TEXT").is_ok_and(|text| text == "stack") {
+        let line = |n| head(n).into_iter().chain((0..1988).map(rare)).collect::<String>();
+        return numbers.map(line).collect::<Vec<_>>().join("\n");
+    }
     let clusters: Vec<String> = match std::env::var("HOSTILE_TEXT").unwrap_or_default().as_str() {
         "marks" => (0..count)
             .map(|n| {
@@ -430,28 +443,70 @@ fn hostile_body(count: usize) -> String {
     clusters.chunks(100).map(|line| line.concat()).collect::<Vec<_>>().join("\n")
 }
 
+/// Not a check: how long a file takes whose lines are one long cluster each, a letter with many
+/// marks.
+#[test]
+#[ignore = "a measurement"]
+fn how_long_clusters_of_many_marks_take() {
+    crate::theme::register_bundled_fonts_for_test();
+    super::diff_text::width("中🚀");
+    // The control: one missing character at a time.
+    println!("control, Tangut 100: {:?}", opening(&distinct(0x17000, 100)));
+    for (name, from, block) in [("U+0300", 0x300, 100), ("SignWriting", 0x1da00, 0x37)] {
+        for marks in [1, 50, 500, 1990] {
+            let mut patch = String::from("@@ -1 +1 @@\n");
+            for n in 0..8_u32 {
+                patch.push('+');
+                patch.push(char::from(b'a' + n as u8));
+                let mark = |m: u32| char::from_u32(from + m % block).expect("a mark");
+                patch.extend((0..marks).map(|m| mark(if m == 0 { n } else { m })));
+                patch.push('\n');
+            }
+            let (first, second) = opening(&patch);
+            println!("{name}: 8 clusters of {marks} marks: {first:?}, again {second:?}");
+        }
+    }
+}
+
 /// Not a check: how long the window stands still when a comment of a stranger, or with
 /// `HOSTILE_FILE` a changed file, is opened that is made of `HOSTILE_CHARS` different clusters,
 /// and then when its card is laid out again. A comment on GitHub can have 65536.
+/// `HOSTILE_FILES` changed files or `HOSTILE_COMMENTS` comments are chosen together, each with
+/// that many clusters.
 #[test]
 #[ignore = "a measurement"]
 fn how_long_one_comment_stops_the_window() {
     crate::theme::register_bundled_fonts_for_test();
-    let body = hostile_body(set("HOSTILE_CHARS").unwrap_or(8000) as usize);
+    let count = set("HOSTILE_CHARS").unwrap_or(8000) as usize;
+    let body = hostile_body(count, 0);
     let file = std::env::var("HOSTILE_FILE").is_ok();
     let mut stranger = Stranger::new(&mut fastrand::Rng::with_seed(1));
     let mut comments = String::new();
     if file {
         let patch = format!("@@ -1 +1 @@\n+{}\n", body.replace('\n', "\n+"));
-        stranger.files = format!(
-            r#"{{"html_url":"u","parents":[1],"files":[{{"filename":"a.txt","status":"modified","additions":1,"deletions":0,"patch":{},"blob_url":null}}]}}"#,
-            json(&patch)
-        );
+        let one = |n: usize, patch: &str| {
+            format!(
+                r#"{{"filename":"a{n}.txt","status":"modified","additions":1,"deletions":0,"patch":{},"blob_url":null}}"#,
+                json(patch)
+            )
+        };
+        let mut files = vec![one(0, &patch)];
+        for more in 1..set("HOSTILE_FILES").unwrap_or(1) as usize {
+            let body = hostile_body(count, more * count).replace('\n', "\n+");
+            files.push(one(more, &format!("@@ -1 +1 @@\n+{body}\n")));
+        }
+        stranger.files = format!(r#"{{"html_url":"u","parents":[1],"files":[{}]}}"#, files.join(","));
     } else {
         comments = format!(
             r#"{{"__typename":"CommitComment","id":"c1","author":{{"login":"a"}},"body":{},"createdAt":"2026-12-01T12:00:00Z","url":"u"}}"#,
             json(&body)
         );
+        for more in 1..set("HOSTILE_COMMENTS").unwrap_or(1) as usize {
+            comments.push_str(&format!(
+                r#",{{"__typename":"CommitComment","id":"c{more}x","author":{{"login":"a"}},"body":{},"createdAt":"2026-12-01T12:00:00Z","url":"u"}}"#,
+                json(&hostile_body(count, more * count))
+            ));
+        }
     }
     stranger.extras = format!(
         r#"{{"data":{{"repository":{{"object":{{"associatedPullRequests":{{{PAGE},"nodes":[]}},"comments":{{{PAGE},"nodes":[{comments}]}}}}}}}}}}"#
@@ -474,11 +529,13 @@ fn how_long_one_comment_stops_the_window() {
     let keys: Vec<Key> = explore.tree.nodes().iter().map(|n| n.key.clone()).collect();
     keys.iter().for_each(|key| explore.tree.set_open(key, true));
     let kind = if file { Kind::File } else { Kind::Comment };
-    let chosen = explore.tree.nodes().iter().find(|n| n.kind == kind).expect("an item").key.clone();
+    let items = explore.tree.nodes().iter().filter(|n| n.kind == kind);
+    let chosen: Vec<Key> = items.map(|n| n.key.clone()).collect();
+    println!("items: {}", chosen.len());
     let mut rig = Rig::new(1100.0, 700.0);
     rig.draw(0, screen(&explore));
     let start = Instant::now();
-    explore.state.borrow_mut().cards.toggle_all(&[chosen]);
+    explore.state.borrow_mut().cards.toggle_all(&chosen);
     let tickets = explore.follow_choice();
     answer(&mut explore, &gh, tickets);
     println!("{} bytes, chosen: {:?}", body.len(), start.elapsed());
