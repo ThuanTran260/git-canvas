@@ -22,7 +22,9 @@ iced_wgpu = { version = "0.14", default-features = false }
 wgpu = { version = "27", default-features = false, features = ["std", "wgsl"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 tokio = { version = "1", features = ["sync", "time", "rt-multi-thread"] }
-rfd = "0.15"
+# The default features serve Linux only and bring 44 crates into Cargo.lock, zbus with
+# RUSTSEC-2026-0724 among them. A build for Linux needs a backend here: `xdg-portal` or `gtk3`.
+rfd = { version = "0.15", default-features = false }
 open = { version = "5", features = ["shellexecute-on-windows"] }
 single-instance = "0.3"
 dirs = "6"
