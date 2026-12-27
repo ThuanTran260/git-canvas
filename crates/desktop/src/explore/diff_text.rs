@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use git_canvas_core::browse::{FileDiff, Line, LineKind};
+#[cfg(test)]
+use git_canvas_core::browse::FileDiff;
+use git_canvas_core::browse::{Line, LineKind};
 use iced::advanced::text::{self, Paragraph as _};
 use iced::{alignment, Pixels, Size};
 use unicode_segmentation::UnicodeSegmentation;
@@ -217,8 +219,13 @@ impl std::fmt::Debug for DiffText {
 
 impl DiffText {
     /// A file without a patch has no lines.
+    #[cfg(test)]
     pub fn new(file: &FileDiff) -> Self {
-        let lines = file.lines.clone().unwrap_or_default();
+        Self::from_lines(file.lines.clone().unwrap_or_default())
+    }
+
+    /// The marks of changed words are bytes of these lines.
+    pub fn from_lines(lines: Vec<Line>) -> Self {
         let pairs = pair(&lines);
         let mut marks = vec![None; lines.len()];
         for &(left, right) in &pairs {

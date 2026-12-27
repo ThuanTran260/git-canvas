@@ -13,6 +13,7 @@ use git_canvas_core::browse::{
 use iced::Size;
 
 use super::failure::{retry, Failure};
+use super::glyphs::only_with_a_glyph;
 use super::key::{Key, Note};
 
 /// Days a first page of history opens by itself.
@@ -560,10 +561,12 @@ fn date_of(key: &Key) -> Option<NaiveDate> {
 }
 
 /// Characters unsafe to draw become U+FFFD, so text from GitHub can never break or reorder
-/// what is around it; so do those no font can be counted on to have.
+/// what is around it; so do those no font can be counted on to have, or none has.
 fn clean(text: &str) -> String {
     let text = mask_unassigned(text);
-    text.chars().map(|c| if unsafe_to_draw(c) { '\u{fffd}' } else { c }).collect()
+    let safe: String =
+        text.chars().map(|c| if unsafe_to_draw(c) { '\u{fffd}' } else { c }).collect();
+    only_with_a_glyph(&safe).into_owned()
 }
 
 /// Free text as one short line: runs of white space become one space, and it ends in "…" when
@@ -594,6 +597,22 @@ pub(super) fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn characters_no_font_has_are_not_drawn_in_names_and_titles() {
+        super::super::glyphs::tests::no_font_for('\u{17000}');
+        assert_eq!(clean("src/\u{17000}.rs"), "src/\u{fffd}.rs");
+        assert_eq!(one_line("x \u{17001}\n中"), "x \u{fffd} 中");
+
+        let mut tree = Tree::new();
+        tree.set_repos(repos(&["a"]));
+        tree.add_history(&repo_id("a"), history(vec![commit(1, 20)], None), true, utc());
+        let path = "\u{17000}.rs";
+        tree.set_detail(&repo_id("a"), &sha(1), &detail(&[], &[], &[path], false));
+        // What is asked for by the path keeps it as it came.
+        let file = tree.get(&file_key("a", 1, path)).expect("the file by its own path");
+        assert_eq!(file.title, "\u{fffd}.rs");
+    }
 
     #[test]
     fn private_and_unassigned_characters_are_replaced_in_names_and_titles() {

@@ -25,6 +25,7 @@ mod chrome;
 mod diff_text;
 mod failure;
 mod frame;
+mod glyphs;
 mod key;
 mod layout;
 mod load;

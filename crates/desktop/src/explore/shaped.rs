@@ -173,7 +173,7 @@ impl ShapedText {
     }
 }
 
-fn shape(content: &str, font: Font) -> Paragraph {
+pub(super) fn shape(content: &str, font: Font) -> Paragraph {
     Paragraph::with_text(text::Text {
         content,
         bounds: Size::INFINITE,
