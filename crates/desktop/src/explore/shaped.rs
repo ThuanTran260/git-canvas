@@ -180,7 +180,8 @@ fn shape(content: &str, font: Font) -> Paragraph {
         size: Pixels(SHAPED_PX),
         line_height: text::LineHeight::Relative(LINE_HEIGHT),
         font,
-        align_x: text::Alignment::Left,
+        // Not `Left`: iced then keeps a right-to-left line at the far edge of the endless bounds.
+        align_x: text::Alignment::Default,
         align_y: alignment::Vertical::Top,
         shaping: text::Shaping::Advanced,
         wrapping: text::Wrapping::None,
@@ -392,6 +393,22 @@ mod tests {
         }
         // Clipped where it was asked to be, not where the scaled clip would be.
         assert!((115..120).contains(&inked[0][1]), "{inked:?}");
+    }
+
+    #[test]
+    fn a_text_that_runs_right_to_left_starts_where_it_is_put() {
+        theme::register_bundled_fonts_for_test();
+        for content in ["שלום עולם", "#3 مرحبا ab", "א🚀"] {
+            for font in [UI_FONT, MONO_FONT] {
+                let shaped = shape(content, font);
+                let inside = -0.5..=shaped.min_width() + 0.5;
+                for run in shaped.buffer().layout_runs() {
+                    for glyph in run.glyphs {
+                        assert!(inside.contains(&glyph.x), "{content:?}: {} of {inside:?}", glyph.x);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
