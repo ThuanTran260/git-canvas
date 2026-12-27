@@ -190,7 +190,7 @@ Mở job màu đỏ, đọc dòng lỗi rồi chọn đúng cách. Mỗi lần c
   git tag -d v1.1.0
   ```
 
-- **`cargo audit` đỏ**: một lỗ hổng vừa được công bố. Sửa trên một branch mới theo mục F, merge, xóa tag cũ rồi làm lại bước 5.
+- **`cargo audit` đỏ**: một lỗ hổng vừa được công bố. Sửa trên một branch mới theo mục F, merge, xóa tag cũ rồi làm lại bước 5. Chỉ làm khi version đó **chưa** có release công khai.
 - **`apps installed from vX.Y.Z would refuse this release`**: chữ ký không được khóa nào trong `packaging/update-keys.txt` của release mới nhất chấp nhận, nên app đã cài sẽ từ chối bản này. Thường là secrets đã đổi quá sớm khi thay khóa: đặt lại hai secrets bằng khóa cũ (mục A.5) rồi **Re-run failed jobs**. Thay khóa đúng cách ở mục C.
 - **`none is marked latest`**: mở trang **Releases**, **Edit** release mới nhất không phải pre-release, chọn **Set as the latest release**, lưu rồi **Re-run failed jobs**.
 - **Bước `Sign the Setup exe` báo `holds no key` hoặc `no key of ... accepts`**: so dòng khóa công khai ở mục A.4 với `packaging/update-keys.txt`. File trong source thiếu hoặc sai: làm như mục trên. File đúng: secret `MINISIGN_SECRET_KEY` đang chứa khóa khác, sửa secret rồi **Re-run failed jobs**.
@@ -252,7 +252,9 @@ git push
 
 Nếu `cargo xtask licenses` dừng và nhắc tới một bảng (`PARTS`, `UPSTREAM`, `LEFT_OUT` hoặc `FONTS`) trong `crates/xtask/src/licenses.rs`, hãy xem các file giấy phép trong source của bản crate mới trước. Sau đó mới sửa bảng và chạy lại lệnh. Nếu bạn sửa file trong `packaging/licenses`, thêm cả thư mục đó vào `git add`.
 
-Có nhiều pull request loại này thì làm xong và merge từng cái một. Dependabot tự cập nhật những cái bạn chưa đẩy commit vào. Merge xong thì app đã cài vẫn còn lỗi đó: người dùng chỉ nhận bản vá khi bạn phát hành bản mới (mục B).
+Có nhiều pull request loại này thì làm xong và merge từng cái một. Dependabot tự cập nhật những cái bạn chưa đẩy commit vào.
+
+Merge xong thì app đã cài vẫn còn lỗi đó: người dùng chỉ nhận bản vá khi bạn phát hành bản mới (mục B).
 
 **`cargo audit` đỏ.** Một lỗ hổng vừa công bố làm đỏ mọi pull request đang mở, dù bạn không đổi crate nào. Sửa ngay trong pull request bạn muốn merge trước. Ví dụ crate bị nêu tên là `tokio`:
 
@@ -264,7 +266,7 @@ git commit -m "fix: update tokio for a security advisory"
 git push
 ```
 
-Nếu chưa có bản vá (`No fixed upgrade is available!`), hoặc `cargo update` không lên tới bản ghi ở dòng `Solution` vì một crate khác giữ bản cũ, hãy tự đánh giá rủi ro. Chấp nhận được thì cũng trong pull request đó, thêm ID kèm lý do và ngày vào `.cargo/audit.toml` (chưa có file thì tạo mới):
+Nếu chưa có bản vá (`No fixed upgrade is available!`), hoặc `cargo update` không lên tới phiên bản nêu ở dòng `Solution` vì một crate khác giữ bản cũ, hãy tự đánh giá rủi ro. Chấp nhận được thì cũng trong pull request đó, thêm ID kèm lý do và ngày vào `.cargo/audit.toml` (chưa có file thì tạo mới):
 
 ```toml
 [advisories]
