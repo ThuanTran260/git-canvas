@@ -4354,6 +4354,11 @@ impl App {
         .into()
     }
 
+    /// Until when a press on the place of a card put away is the rest of a double click.
+    fn card_place_shut_until(&self) -> Option<Instant> {
+        self.card_put_away.map(|at| at + DOUBLE_CLICK)
+    }
+
     /// The boot screen or the autofill window is up, or still on its way out: no update card.
     fn update_card_covered(&self) -> bool {
         self.boot_screen_up() || self.autofill_modal.open || self.anim.is_modal_visible()
@@ -4540,8 +4545,8 @@ impl App {
         });
         // For a moment after "Hide" and "Later" the card's place takes no press, also when the
         // card has come back there by itself.
-        let shut = self.card_put_away.filter(|_| !covered);
-        root = root.push(update_card::keep_place(drawn, shut.map(|at| at + DOUBLE_CLICK)));
+        let shut = self.card_place_shut_until().filter(|_| !covered);
+        root = root.push(update_card::keep_place(drawn, shut));
         // The wallpaper under it, and the blocked panels, are the shell's (`SurfaceInput`).
         if self.anim.is_boot_splash_visible() {
             root = root.push(boot::boot_screen(
@@ -4566,9 +4571,17 @@ impl App {
 #[cfg(test)]
 #[allow(dead_code)]
 impl App {
-    /// As if `ago` had passed since "Hide" or "Later" was pressed.
+    /// As if `ago` had passed since "Hide" or "Later" was pressed, however long the machine
+    /// takes until the next press: within a double click the place stays shut for a minute.
+    /// `the_place_of_the_card_is_shut_for_a_double_click` holds the length itself.
     pub fn card_put_away_for_test(&mut self, ago: Duration) {
-        self.card_put_away = self.card_put_away.and(Instant::now().checked_sub(ago));
+        let now = Instant::now();
+        let at = if ago < DOUBLE_CLICK {
+            now.checked_add(Duration::from_secs(60))
+        } else {
+            now.checked_sub(ago)
+        };
+        self.card_put_away = self.card_put_away.and(at);
     }
 
     pub fn apply_today_for_test(&mut self, today: NaiveDate) {
@@ -8519,14 +8532,30 @@ pub mod tests {
         assert_eq!(offset, 300.0, "the old content leaves from where it was read");
 
         // The frame that brings the new content opens it at its top.
-        let t0 = Instant::now().max(app.fx_now);
+        // From the app's clock, not the real one: on a slow machine the time since the last frame
+        // would let the first of these end the leave, and its task is not looked at.
+        let t0 = app.fx_now;
         let _ = app.update(Message::AnimationTick(t0));
+        assert_eq!(app.shown_step(), StepId::Commits, "the leave has begun");
         let task = app.update(Message::AnimationTick(t0 + Duration::from_millis(96)));
         let (viewport, content, offset) =
             run_on_view(&app, &mut tree, widget_operations(task), DETAIL_SCROLL_ID);
         assert_eq!(app.shown_step(), StepId::Paint);
         assert!(content > viewport + 400.0, "the draft list must overflow: {content} in {viewport}");
         assert_eq!(offset, 0.0, "the draft list opens part-way down");
+    }
+
+    #[test]
+    fn the_place_of_the_card_is_shut_for_a_double_click() {
+        let mut app = settled_boot_app();
+        assert_eq!(app.card_place_shut_until(), None);
+        let before = Instant::now();
+        let _ = app.update(Message::Update(update::Message::Later));
+        let after = Instant::now();
+        let until = app.card_place_shut_until().expect("shut");
+        assert!(before + DOUBLE_CLICK <= until && until <= after + DOUBLE_CLICK);
+        let _ = app.update(Message::Update(update::Message::Open));
+        assert_eq!(app.card_place_shut_until(), None);
     }
 
     #[test]
